@@ -530,6 +530,55 @@ const probeNonFlacTrack = async (
 const sha256Hex = (data: string | Uint8Array): string =>
   NodeCrypto.createHash("sha256").update(data).digest("hex");
 
+const FP_EMBEDDED_NO_SIDECAR = `v8:e1:${sha256Hex("sidecar:none\0folder:none\0embedded:present")}`;
+const FP_NO_EMBEDDED_NO_ASSETS = `v8:e0:${sha256Hex("sidecar:none\0folder:none\0embedded:none")}`;
+
+export interface FingerprintSidecarInput {
+  readonly format: LyricsFormat;
+  readonly mtimeMs: number;
+  readonly sizeBytes: number;
+}
+
+export interface FingerprintFolderInput {
+  readonly mimeType: string;
+  readonly mtimeMs: number;
+  readonly sizeBytes: number;
+}
+
+export const buildSourceFingerprint = (
+  sidecarStat: Option.Option<FingerprintSidecarInput>,
+  folderStat: Option.Option<FingerprintFolderInput>,
+  hasEmbeddedPicture: boolean,
+  folderFingerprintCache?: Map<string, string>,
+): string => {
+  const hasSidecar = Option.isSome(sidecarStat);
+  const hasFolder = !hasEmbeddedPicture && Option.isSome(folderStat);
+  if (!hasSidecar && !hasFolder) {
+    return hasEmbeddedPicture ? FP_EMBEDDED_NO_SIDECAR : FP_NO_EMBEDDED_NO_ASSETS;
+  }
+  if (!hasSidecar && hasFolder && folderFingerprintCache !== undefined) {
+    const folder = folderStat.value;
+    const cacheKey = `${hasEmbeddedPicture ? 1 : 0}:${folder.mimeType}:${folder.mtimeMs}:${folder.sizeBytes}`;
+    const cached = folderFingerprintCache.get(cacheKey);
+    if (cached !== undefined) return cached;
+    const digest = sha256Hex(
+      `sidecar:none\0folder:${folder.mimeType}:${folder.mtimeMs}:${folder.sizeBytes}\0embedded:none`,
+    );
+    const fingerprint = `v8:e0:${digest}`;
+    folderFingerprintCache.set(cacheKey, fingerprint);
+    return fingerprint;
+  }
+  const sidecarPart = hasSidecar
+    ? `sidecar:${sidecarStat.value.format}:${sidecarStat.value.mtimeMs}:${sidecarStat.value.sizeBytes}`
+    : "sidecar:none";
+  const folderPart = hasFolder
+    ? `folder:${folderStat.value.mimeType}:${folderStat.value.mtimeMs}:${folderStat.value.sizeBytes}`
+    : "folder:none";
+  const embeddedPart = hasEmbeddedPicture ? "embedded:present" : "embedded:none";
+  const digest = sha256Hex([sidecarPart, folderPart, embeddedPart].join("\0"));
+  return `v8:${hasEmbeddedPicture ? "e1" : "e0"}:${digest}`;
+};
+
 const deterministicTrackId = (relPath: string): TrackId =>
   TrackId.make(`trk_${sha256Hex(relPath).slice(0, 16)}`);
 
@@ -732,24 +781,6 @@ const make = Effect.gen(function* () {
     return Option.none<FolderCoverStat>();
   };
 
-  const buildSourceFingerprint = (
-    sidecarStat: Option.Option<Omit<SidecarStat, "path">>,
-    folderStat: Option.Option<Omit<FolderCoverStat, "path">>,
-    hasEmbeddedPicture: boolean,
-  ): string => {
-    const sidecarPart = Option.isSome(sidecarStat)
-      ? `sidecar:${sidecarStat.value.format}:${sidecarStat.value.mtimeMs}:${sidecarStat.value.sizeBytes}`
-      : "sidecar:none";
-    const folderPart =
-      !hasEmbeddedPicture && Option.isSome(folderStat)
-        ? `folder:${folderStat.value.mimeType}:${folderStat.value.mtimeMs}:${folderStat.value.sizeBytes}`
-        : "folder:none";
-    const embeddedPart = hasEmbeddedPicture ? "embedded:present" : "embedded:none";
-    const digest = sha256Hex([sidecarPart, folderPart, embeddedPart].join("\0"));
-    const prefix = "v8:";
-    return `${prefix}${hasEmbeddedPicture ? "e1" : "e0"}:${digest}`;
-  };
-
   const scanSemaphore = yield* Semaphore.make(1);
 
   // Untraced helper: called inside LibraryScanner.scanNow and LibraryScanner.scanPaths spans.
@@ -806,6 +837,7 @@ const make = Effect.gen(function* () {
     const { files, filesByDir, existingByPath, now } = input;
     const folderCoverStatCache = new Map<string, Option.Option<FolderCoverStat>>();
     const folderCoverHashCache = new Map<string, string | null>();
+    const folderFingerprintCache = new Map<string, string>();
     const knownCoverHashes = new Set<string>();
     const trackIdsByPath = new Map<string, TrackId>();
 
@@ -885,10 +917,20 @@ const make = Effect.gen(function* () {
         const embeddedPrefix = "v8:e1:";
         const noEmbeddedPrefix = "v8:e0:";
         if (existing.sourceFingerprint.startsWith(embeddedPrefix)) {
-          expectedFingerprint = buildSourceFingerprint(sidecarStat, Option.none(), true);
+          expectedFingerprint = buildSourceFingerprint(
+            sidecarStat,
+            Option.none(),
+            true,
+            folderFingerprintCache,
+          );
         } else if (existing.sourceFingerprint.startsWith(noEmbeddedPrefix)) {
           const folderStat = getFolderCoverStat(dirPath);
-          expectedFingerprint = buildSourceFingerprint(sidecarStat, folderStat, false);
+          expectedFingerprint = buildSourceFingerprint(
+            sidecarStat,
+            folderStat,
+            false,
+            folderFingerprintCache,
+          );
         }
 
         if (
@@ -987,6 +1029,7 @@ const make = Effect.gen(function* () {
           sidecarStat,
           folderStat,
           hasEmbeddedPicture,
+          folderFingerprintCache,
         );
 
         const trackId = deterministicTrackId(file.relPath);

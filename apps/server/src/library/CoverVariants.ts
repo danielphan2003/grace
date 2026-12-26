@@ -180,6 +180,8 @@ interface CacheFileEntry {
 interface DirectoryCacheState {
   totalBytes: number;
   readonly files: Map<string, CacheFileEntry>;
+  sortedByMtime: boolean;
+  maxMtimeMs: number;
   initialized: boolean;
   initPromise: Promise<void> | undefined;
   evicting: Promise<void> | undefined;
@@ -440,6 +442,8 @@ const getDirCacheState = (dirPath: string): DirectoryCacheState => {
     state = {
       totalBytes: 0,
       files: new Map<string, CacheFileEntry>(),
+      sortedByMtime: true,
+      maxMtimeMs: -Infinity,
       initialized: false,
       initPromise: undefined,
       evicting: undefined,
@@ -448,6 +452,18 @@ const getDirCacheState = (dirPath: string): DirectoryCacheState => {
     dirCaches.set(resolvedDir, state);
   }
   return state;
+};
+
+const sortFilesByMtime = (state: DirectoryCacheState): void => {
+  const sorted = [...state.files.entries()].sort((a, b) => a[1].mtimeMs - b[1].mtimeMs);
+  state.files.clear();
+  let maxMtimeMs = -Infinity;
+  for (const [filePath, entry] of sorted) {
+    state.files.set(filePath, entry);
+    if (entry.mtimeMs > maxMtimeMs) maxMtimeMs = entry.mtimeMs;
+  }
+  state.maxMtimeMs = maxMtimeMs;
+  state.sortedByMtime = true;
 };
 
 const runEvictionPass = (state: DirectoryCacheState, maxBytes: number): Promise<void> => {
@@ -465,16 +481,31 @@ const runEvictionPass = (state: DirectoryCacheState, maxBytes: number): Promise<
   const pass = (async () => {
     let targetMaxBytes: number | undefined = maxBytes;
     while (targetMaxBytes !== undefined) {
-      const limit = targetMaxBytes;
+      const limit: number = targetMaxBytes;
       state.pendingEvictMaxBytes = undefined;
       if (state.totalBytes > limit) {
-        const sorted = [...state.files.entries()].sort((a, b) => a[1].mtimeMs - b[1].mtimeMs);
-        for (const [filePath, entry] of sorted) {
+        if (!state.sortedByMtime) {
+          sortFilesByMtime(state);
+        }
+        for (const [filePath, entry] of state.files) {
           if (state.totalBytes <= limit) break;
-          await NodeFSP.unlink(filePath).catch(() => undefined);
-          if (state.files.delete(filePath)) {
-            state.totalBytes = Math.max(0, state.totalBytes - entry.size);
+          if (!state.sortedByMtime) {
+            state.pendingEvictMaxBytes =
+              state.pendingEvictMaxBytes === undefined
+                ? limit
+                : Math.min(state.pendingEvictMaxBytes, limit);
+            break;
           }
+          await NodeFSP.unlink(filePath).catch(() => undefined);
+          const current = state.files.get(filePath);
+          if (current !== undefined && current === entry) {
+            state.files.delete(filePath);
+            state.totalBytes = Math.max(0, state.totalBytes - current.size);
+          }
+        }
+        if (state.files.size === 0) {
+          state.maxMtimeMs = -Infinity;
+          state.sortedByMtime = true;
         }
       }
       targetMaxBytes = state.pendingEvictMaxBytes;
@@ -553,6 +584,7 @@ const initializeDirectoryCache = (
     }
 
     if (!initFailed) {
+      sortFilesByMtime(state);
       state.initialized = true;
       if (state.totalBytes > maxBytes) {
         await runEvictionPass(state, maxBytes);
@@ -583,6 +615,11 @@ export const recordCacheWrite = (
   }
   state.files.set(resolvedFile, { size, mtimeMs });
   state.totalBytes += size;
+  if (!(mtimeMs >= state.maxMtimeMs)) {
+    state.sortedByMtime = false;
+  } else {
+    state.maxMtimeMs = mtimeMs;
+  }
 
   if (!state.initialized) {
     return initializeDirectoryCache(dirPath, maxBytes, nowMs);
@@ -601,6 +638,11 @@ export const recordCacheTouch = (dirPath: string, filePath: string, mtimeMs: num
   if (existing === undefined) return;
   state.files.delete(resolvedFile);
   state.files.set(resolvedFile, { size: existing.size, mtimeMs });
+  if (!(mtimeMs >= state.maxMtimeMs)) {
+    state.sortedByMtime = false;
+  } else {
+    state.maxMtimeMs = mtimeMs;
+  }
 };
 
 const touchCachedVariant = (dirPath: string, filePath: string, nowMs: number): void => {

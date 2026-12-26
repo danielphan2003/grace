@@ -102,4 +102,33 @@ describe("Csv", () => {
     expect(parsed.length).toBe(50_000);
     expect(parsed).toEqual(reference);
   });
+
+  it("matches the reference parser byte-for-byte on Unix LF inputs with BOM, empty lines, and no trailing newline", () => {
+    const lines = [
+      '"artist","title","status","date","longitude","latitude"',
+      "",
+      '"Artist, One","Title ""Two""","MATCH","2025-01-02T00:15:00Z","10.123456",""',
+      'plain,field with spaces,"quoted, comma",last',
+      "",
+      '"Last Artist","No Trailing Newline","MATCH","2025-01-02T00:15:00Z","1.0","2.0"',
+    ];
+    const content = `\uFEFF${lines.join("\n")}`;
+    expect(csvRows(content, invalid)).toEqual(referenceCsvRows(content, invalid));
+    expect(csvRows(content, invalid)).toEqual([
+      ["artist", "title", "status", "date", "longitude", "latitude"],
+      ["Artist, One", 'Title "Two"', "MATCH", "2025-01-02T00:15:00Z", "10.123456", ""],
+      ["plain", "field with spaces", "quoted, comma", "last"],
+      ["Last Artist", "No Trailing Newline", "MATCH", "2025-01-02T00:15:00Z", "1.0", "2.0"],
+    ]);
+
+    const largeLines = ['"artist","title","status"'];
+    for (let i = 0; i < 19_999; i += 1) {
+      largeLines.push(`"Artist ${i % 100}","Title, ${i}","OK"`);
+    }
+    const largeLf = largeLines.join("\n");
+    const parsed = csvRows(largeLf, invalid, 20_000);
+    expect(parsed.length).toBe(20_000);
+    expect(parsed[0]).toEqual(["artist", "title", "status"]);
+    expect(parsed[19_999]).toEqual(["Artist 98", "Title, 19998", "OK"]);
+  });
 });

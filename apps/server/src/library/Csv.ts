@@ -7,14 +7,12 @@ const trimField = (value: string): string => {
 };
 
 const findDelimiter = (source: string, from: number): number => {
-  let best = source.length;
-  const comma = source.indexOf(",", from);
-  if (comma !== -1 && comma < best) best = comma;
-  const cr = source.indexOf("\r", from);
-  if (cr !== -1 && cr < best) best = cr;
-  const lf = source.indexOf("\n", from);
-  if (lf !== -1 && lf < best) best = lf;
-  return best;
+  const length = source.length;
+  for (let i = from; i < length; i += 1) {
+    const code = source.charCodeAt(i);
+    if (code === 44 || code === 10 || code === 13) return i;
+  }
+  return length;
 };
 
 export function csvRows(content: string, invalid: () => Error, maxRows = Infinity) {

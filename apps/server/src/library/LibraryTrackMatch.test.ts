@@ -157,4 +157,117 @@ describe("@grace/server/library/LibraryTrackMatch", () => {
       }),
     ).toBeUndefined();
   });
+
+  it("preserves Unicode matching, multi-alias deduplication, album penalty, and tie-breaking", () => {
+    const unicodeRows: LibraryTrackCandidate[] = [
+      {
+        id: "trk_tie_first",
+        title: "Bài Hát Đêm Khuya",
+        artist: "Sơn Tùng M-TP, Hoàng Thùy Linh",
+        album: "Chuyến Tàu Cuối Cùng",
+        durationMs: 210_000,
+        codec: "flac",
+        filePath: "a.flac",
+      },
+      {
+        id: "trk_tie_second",
+        title: "Bài Hát Đêm Khuya",
+        artist: "Sơn Tùng M-TP, Hoàng Thùy Linh",
+        album: "Chuyến Tàu Cuối Cùng",
+        durationMs: 210_000,
+        codec: "flac",
+        filePath: "b.flac",
+      },
+      {
+        id: "trk_album_match",
+        title: "Café Éclair",
+        artist: "Érid Ensemble, Nova Trio",
+        album: "Sérénade d'Automne",
+        durationMs: 183_000,
+        codec: "flac",
+        filePath: "c.flac",
+      },
+      {
+        id: "trk_closer_wrong_album",
+        title: "Café Éclair",
+        artist: "Érid Ensemble, Nova Trio",
+        album: "Khác Hoàn Toàn",
+        durationMs: 180_000,
+        codec: "flac",
+        filePath: "d.flac",
+      },
+    ];
+
+    const matcher = createLibraryTrackMatcher(unicodeRows);
+
+    // Exact duration/album tie keeps the first candidate in catalog order.
+    expect(
+      matcher.match({
+        title: "Bài Hát Đêm Khuya",
+        artist: ["Sơn Tùng M-TP", "Hoàng Thùy Linh"],
+        album: "Chuyen Tau Cuoi Cung",
+        durationMs: 210_000,
+      })?.id,
+    ).toBe("trk_tie_first");
+
+    // Album match beats a 3s closer candidate with a different album (+4_000 penalty).
+    expect(
+      matcher.match({
+        title: "Cafe Eclair",
+        artist: ["Erid Ensemble", "Nova Trio"],
+        album: "SERENADE D'AUTOMNE",
+        durationMs: 180_000,
+      })?.id,
+    ).toBe("trk_album_match");
+
+    // Multi-alias query hitting a single lossless row across multiple aliases must not self-collide as ambiguous.
+    const soloMatcher = createLibraryTrackMatcher([
+      {
+        id: "trk_solo_multi",
+        title: "Sugarcoat",
+        artist: "KISS OF LIFE, NATTY",
+        album: "KISS OF LIFE (Deluxe)",
+        durationMs: 180_000,
+        codec: "flac",
+        filePath: "solo.flac",
+      },
+    ]);
+    expect(
+      soloMatcher.match({
+        title: "Sugarcoat (NATTY Solo)",
+        artist: ["KISS OF LIFE", "NATTY"],
+        album: "kiss of life deluxe",
+        durationMs: 180_500,
+      })?.id,
+    ).toBe("trk_solo_multi");
+
+    // add() keeps ID-ordered tie-breaking across newly indexed rows.
+    const dynamic = createLibraryTrackMatcher<LibraryTrackCandidate>([]);
+    dynamic.add([
+      {
+        id: "trk_z",
+        title: "Nightfall",
+        artist: "Alpha, Beta",
+        album: "Echoes",
+        durationMs: 200_000,
+        codec: "flac",
+      },
+      {
+        id: "trk_a",
+        title: "Nightfall",
+        artist: "Alpha, Beta",
+        album: "Echoes",
+        durationMs: 200_000,
+        codec: "flac",
+      },
+    ]);
+    expect(
+      dynamic.match({
+        title: "Nightfall",
+        artist: ["Alpha", "Beta"],
+        album: "Echoes",
+        durationMs: 200_000,
+      })?.id,
+    ).toBe("trk_a");
+  });
 });

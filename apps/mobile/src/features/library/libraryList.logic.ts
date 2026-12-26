@@ -4,6 +4,7 @@ import {
   LOCAL_ENVIRONMENT_ID,
   type EnvironmentId,
   type EnvironmentSummary,
+  type GraceClientSnapshot,
 } from "@grace/client-runtime";
 import type { MusicMemory, Track, TrackId } from "@grace/contracts";
 import type { ListItem } from "nitro-ui-renderer";
@@ -806,6 +807,37 @@ export function filterAlbumTracks(
 ): ReadonlyArray<Track> {
   const key = albumArtistKey(album, artist);
   return tracks.filter((track) => albumArtistKey(track.album, track.artist) === key);
+}
+
+export function selectDetailTrackState(s: GraceClientSnapshot) {
+  return {
+    tracks: s.tracks,
+    activeTrackId: s.currentTrack?.id ?? null,
+    isPlaying: s.audio.isPlaying,
+    favoriteIds: s.favoriteIds,
+    pinnedTrackIds: s.pinnedTrackIds,
+    pinningTrackIds: s.pinningTrackIds,
+    unavailableTrackIds: s.unavailableTrackIds,
+  };
+}
+
+export function selectSearchScreenState(s: GraceClientSnapshot) {
+  return {
+    tracks: s.tracks,
+    recentTrackIds: s.recentTrackIds,
+    searchIndex: s.searchIndex,
+    favoriteIds: s.favoriteIds,
+    pinnedTrackIds: s.pinnedTrackIds,
+    pinningTrackIds: s.pinningTrackIds,
+    unavailableTrackIds: s.unavailableTrackIds,
+    environments: s.environments,
+    activeTrackId: s.currentTrack?.id ?? null,
+    isPlaying: s.audio.isPlaying,
+    canAcquisition: s.effectiveCapabilities.acquisition,
+    onDemandQuery: s.onDemandQuery,
+    onDemandSearching: s.onDemandSearching,
+    onDemandResults: s.onDemandResults,
+  };
 }
 
 export function buildTrackMenuActions(options: {

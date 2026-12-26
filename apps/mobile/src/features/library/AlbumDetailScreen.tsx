@@ -1,10 +1,10 @@
-import { useEffect, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import type { AlbumMetadataResponse, Track } from "@grace/contracts";
 import { SharedElement } from "nitro-ui-navigation";
 import { Image, Text, View } from "nitro-ui-renderer";
 import type { RootNavigationProp } from "../../navigation/routes.ts";
 import { gracePlatform } from "../../platform/native.ts";
-import { getGraceStore, useGraceState } from "../../state/graceStore.ts";
+import { getGraceStore, shallowEqualRecord, useGraceSelector } from "../../state/graceStore.ts";
 import { ContextMenu } from "../../ui/ContextMenu.tsx";
 import { GraceGlassPill, GraceGlassScope } from "../../ui/GraceGlass.ts";
 import { colorWithAlpha } from "../../ui/materialYou.logic.ts";
@@ -29,6 +29,7 @@ import {
   buildAlbumSharedKey,
   formatSongCount,
   groupAlbums,
+  selectDetailTrackState,
   totalDurationMs,
   trackRowFlags,
 } from "./libraryList.logic.ts";
@@ -78,7 +79,7 @@ export function AlbumDetailScreen(props: {
   readonly seedTrackId: string;
 }) {
   const store = getGraceStore();
-  const state = useGraceState();
+  const state = useGraceSelector(selectDetailTrackState, shallowEqualRecord);
   const theme = useTheme();
   const safeInsets = useSafeAreaInsets();
   const windowSize = useWindowSize();
@@ -99,16 +100,23 @@ export function AlbumDetailScreen(props: {
     };
   }, [props.artist, props.album, store]);
 
-  const albumTracks = albumTracksFor(state.tracks, props.album, props.artist).toSorted(
-    (a, b) =>
-      (a.discNumber ?? 1) - (b.discNumber ?? 1) ||
-      (a.trackNumber ?? 999) - (b.trackNumber ?? 999) ||
-      a.title.localeCompare(b.title),
+  const albumTracks = useMemo(
+    () =>
+      albumTracksFor(state.tracks, props.album, props.artist).toSorted(
+        (a, b) =>
+          (a.discNumber ?? 1) - (b.discNumber ?? 1) ||
+          (a.trackNumber ?? 999) - (b.trackNumber ?? 999) ||
+          a.title.localeCompare(b.title),
+      ),
+    [state.tracks, props.album, props.artist],
   );
 
-  const seed = trackById(state.tracks, props.seedTrackId) ?? albumTracks[0] ?? null;
-  const totalMs = totalDurationMs(albumTracks);
-  const bottomPadding = state.currentTrack ? MINI_PLAYER_HEIGHT + 36 : 28;
+  const seed = useMemo(
+    () => trackById(state.tracks, props.seedTrackId) ?? albumTracks[0] ?? null,
+    [state.tracks, props.seedTrackId, albumTracks],
+  );
+  const totalMs = useMemo(() => totalDurationMs(albumTracks), [albumTracks]);
+  const bottomPadding = state.activeTrackId !== null ? MINI_PLAYER_HEIGHT + 36 : 28;
   const sharedKey = buildAlbumSharedKey(props.album, props.artist);
 
   const coverUrl = seed ? store.getCoverUrlForTrack(seed, 512) : (albumMeta?.coverUrl ?? null);
@@ -131,19 +139,24 @@ export function AlbumDetailScreen(props: {
   );
 
   // Group tracks by disc number
-  const discMap = new Map<number, Track[]>();
-  for (const track of albumTracks) {
-    const disc = track.discNumber && track.discNumber > 0 ? track.discNumber : 1;
-    const list = discMap.get(disc);
-    if (list) list.push(track);
-    else discMap.set(disc, [track]);
-  }
-  const discs = [...discMap.entries()].toSorted(([a], [b]) => a - b);
+  const discs = useMemo(() => {
+    const discMap = new Map<number, Track[]>();
+    for (const track of albumTracks) {
+      const disc = track.discNumber && track.discNumber > 0 ? track.discNumber : 1;
+      const list = discMap.get(disc);
+      if (list) list.push(track);
+      else discMap.set(disc, [track]);
+    }
+    return [...discMap.entries()].toSorted(([a], [b]) => a - b);
+  }, [albumTracks]);
   const isMultiDisc = discs.length > 1;
 
   // Offline pin state for album
-  const allPinned =
-    albumTracks.length > 0 && albumTracks.every((track) => state.pinnedTrackIds.has(track.id));
+  const allPinned = useMemo(
+    () =>
+      albumTracks.length > 0 && albumTracks.every((track) => state.pinnedTrackIds.has(track.id)),
+    [albumTracks, state.pinnedTrackIds],
+  );
   const togglePinAlbum = () => {
     if (albumTracks.length === 0) return;
     triggerHaptic("selection");
@@ -156,11 +169,14 @@ export function AlbumDetailScreen(props: {
   };
 
   // More by Artist (other albums by same artist in library, capped at 2)
-  const allArtistAlbums = groupAlbums(artistTracksFor(state.tracks, props.artist), "", "Newest");
-  const normalizedAlbum = props.album.trim().toLowerCase();
-  const moreByAlbums = allArtistAlbums.filter(
-    (item) => item.album.trim().toLowerCase() !== normalizedAlbum,
+  const allArtistAlbums = useMemo(
+    () => groupAlbums(artistTracksFor(state.tracks, props.artist), "", "Newest"),
+    [state.tracks, props.artist],
   );
+  const moreByAlbums = useMemo(() => {
+    const normalizedAlbum = props.album.trim().toLowerCase();
+    return allArtistAlbums.filter((item) => item.album.trim().toLowerCase() !== normalizedAlbum);
+  }, [allArtistAlbums, props.album]);
   const moreByLeft = moreByAlbums[0] ?? null;
   const moreByRight = moreByAlbums[1] ?? null;
 
@@ -170,7 +186,7 @@ export function AlbumDetailScreen(props: {
     formatSongCount(albumTracks.length),
     totalMs > 0 ? formatMinutesLabel(totalMs) : null,
   ].filter((part): part is string => part !== null);
-  const codecSpec = formatAlbumCodecSpec(albumTracks);
+  const codecSpec = useMemo(() => formatAlbumCodecSpec(albumTracks), [albumTracks]);
 
   const colophonParts = [
     albumMeta?.releaseDate ? `Released ${albumMeta.releaseDate}` : null,
@@ -181,7 +197,10 @@ export function AlbumDetailScreen(props: {
       ? colophonParts.join(" · ")
       : `${formatSongCount(albumTracks.length)}, ${formatMinutesLabel(totalMs)}`;
 
-  const trackIndexById = new Map<string, number>(albumTracks.map((t, idx) => [t.id, idx]));
+  const trackIndexById = useMemo(
+    () => new Map<string, number>(albumTracks.map((t, idx) => [t.id, idx])),
+    [albumTracks],
+  );
 
   return (
     <GraceGlassScope

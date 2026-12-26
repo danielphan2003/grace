@@ -1,5 +1,6 @@
 import {
   defaultRemoteCapabilities,
+  type GraceClientSnapshot,
   LOCAL_ENVIRONMENT_CAPABILITIES,
   LOCAL_ENVIRONMENT_ID,
   type EnvironmentSummary,
@@ -24,6 +25,8 @@ import {
   type LibrarySuggestedCard,
   reconcileLibraryListRows,
   sameTrackRowFlags,
+  selectDetailTrackState,
+  selectSearchScreenState,
   trackRowFlags,
   tracksByIdFor,
   type TrackRowFlagInputs,
@@ -836,5 +839,212 @@ describe("libraryList.logic", () => {
     const cachedMap = tracksByIdFor(library);
     expect(tracksByIdFor(library)).toBe(cachedMap);
     expect(cachedMap.get("t1" as TrackId)).toBe(t1);
+  });
+
+  it("narrows detail and search selectors to rendered fields only", () => {
+    const shallowEqual = <T extends object>(a: T, b: T): boolean => {
+      const keys = Object.keys(a) as Array<keyof T>;
+      if (keys.length !== Object.keys(b).length) return false;
+      return keys.every((key) => Object.is(a[key], b[key]));
+    };
+    const trackA = makeTrack({ id: "t1", title: "One" });
+    const trackB = makeTrack({ id: "t2", title: "Two" });
+    const baseTracks = [trackA, trackB];
+    const recentTrackIds: ReadonlyArray<TrackId> = ["t1" as TrackId];
+    const searchIndex: ReadonlyMap<TrackId, string> = new Map();
+    const favoriteIds = new Set<TrackId>(["t1" as TrackId]);
+    const pinnedTrackIds = new Set<TrackId>();
+    const pinningTrackIds = new Set<TrackId>();
+    const unavailableTrackIds = new Set<TrackId>();
+    const environments: GraceClientSnapshot["environments"] = [];
+    const onDemandResults: GraceClientSnapshot["onDemandResults"] = [];
+
+    const makeSnap = (overrides: Partial<GraceClientSnapshot> = {}): GraceClientSnapshot =>
+      ({
+        tracks: baseTracks,
+        recentTrackIds,
+        searchIndex,
+        favoriteIds,
+        pinnedTrackIds,
+        pinningTrackIds,
+        unavailableTrackIds,
+        environments,
+        currentTrack: trackA,
+        audio: { isPlaying: false } as GraceClientSnapshot["audio"],
+        effectiveCapabilities: defaultRemoteCapabilities("env-home", "Home").features,
+        onDemandQuery: "",
+        onDemandSearching: false,
+        onDemandResults,
+        telemetryRevision: 1,
+        syncStatus: "idle",
+        connected: true,
+        localTrackCount: 0,
+        memories: [],
+        ...overrides,
+      }) as GraceClientSnapshot;
+
+    const base = makeSnap();
+    const unrelated = makeSnap({
+      telemetryRevision: 99,
+      syncStatus: "syncing",
+      connected: false,
+      localTrackCount: 12,
+      memories: [
+        {
+          id: "m1" as MemoryId,
+          userId: "u1" as UserId,
+          recognizedTitle: "Other",
+          recognizedArtist: "Artist",
+          heardAtMs: 1_000,
+          source: "playback",
+        },
+      ],
+      currentTrack: makeTrack({ id: "t1", title: "One (refreshed object)" }),
+      audio: { isPlaying: false, positionMs: 42_000 } as GraceClientSnapshot["audio"],
+      effectiveCapabilities: defaultRemoteCapabilities("env-home", "Home").features,
+      onDemandQuery: "changed",
+      onDemandSearching: true,
+      onDemandResults: [],
+    });
+
+    const detailBase = selectDetailTrackState(base);
+    expect(shallowEqual(detailBase, selectDetailTrackState(unrelated))).toBe(true);
+    expect(
+      shallowEqual(detailBase, selectDetailTrackState(makeSnap({ currentTrack: trackB }))),
+    ).toBe(false);
+    expect(
+      shallowEqual(
+        detailBase,
+        selectDetailTrackState(
+          makeSnap({ audio: { isPlaying: true } as GraceClientSnapshot["audio"] }),
+        ),
+      ),
+    ).toBe(false);
+    expect(
+      shallowEqual(
+        detailBase,
+        selectDetailTrackState(makeSnap({ favoriteIds: new Set<TrackId>() })),
+      ),
+    ).toBe(false);
+    expect(
+      shallowEqual(
+        detailBase,
+        selectDetailTrackState(makeSnap({ pinnedTrackIds: new Set<TrackId>(["t1" as TrackId]) })),
+      ),
+    ).toBe(false);
+    expect(
+      shallowEqual(
+        detailBase,
+        selectDetailTrackState(makeSnap({ pinningTrackIds: new Set<TrackId>(["t1" as TrackId]) })),
+      ),
+    ).toBe(false);
+    expect(
+      shallowEqual(
+        detailBase,
+        selectDetailTrackState(
+          makeSnap({ unavailableTrackIds: new Set<TrackId>(["t1" as TrackId]) }),
+        ),
+      ),
+    ).toBe(false);
+    expect(shallowEqual(detailBase, selectDetailTrackState(makeSnap({ tracks: [trackA] })))).toBe(
+      false,
+    );
+
+    const searchBase = selectSearchScreenState(base);
+    const searchUnrelated = makeSnap({
+      telemetryRevision: 99,
+      syncStatus: "syncing",
+      connected: false,
+      localTrackCount: 12,
+      memories: [],
+      currentTrack: makeTrack({ id: "t1", title: "One (refreshed object)" }),
+      audio: { isPlaying: false, positionMs: 42_000 } as GraceClientSnapshot["audio"],
+      effectiveCapabilities: defaultRemoteCapabilities("env-home", "Home").features,
+    });
+    expect(shallowEqual(searchBase, selectSearchScreenState(searchUnrelated))).toBe(true);
+    expect(
+      shallowEqual(
+        searchBase,
+        selectSearchScreenState(makeSnap({ recentTrackIds: ["t2" as TrackId] })),
+      ),
+    ).toBe(false);
+    expect(
+      shallowEqual(searchBase, selectSearchScreenState(makeSnap({ onDemandQuery: "bjork" }))),
+    ).toBe(false);
+    expect(
+      shallowEqual(searchBase, selectSearchScreenState(makeSnap({ onDemandSearching: true }))),
+    ).toBe(false);
+    expect(
+      shallowEqual(searchBase, selectSearchScreenState(makeSnap({ onDemandResults: [] }))),
+    ).toBe(false);
+    expect(
+      shallowEqual(
+        searchBase,
+        selectSearchScreenState(
+          makeSnap({
+            effectiveCapabilities: {
+              ...defaultRemoteCapabilities("env-home", "Home").features,
+              acquisition: false,
+            },
+          }),
+        ),
+      ),
+    ).toBe(false);
+
+    // Row flags still update immediately when favorite/pin sets change on narrowed state.
+    const toggledFav = selectSearchScreenState(
+      makeSnap({
+        favoriteIds: new Set<TrackId>(["t2" as TrackId]),
+        pinnedTrackIds: new Set<TrackId>(["t2" as TrackId]),
+      }),
+    );
+    expect(trackRowFlags(searchBase, "t2" as TrackId)).toMatchObject({
+      isFavorite: false,
+      isPinned: false,
+    });
+    expect(trackRowFlags(toggledFav, "t2" as TrackId)).toMatchObject({
+      isFavorite: true,
+      isPinned: true,
+    });
+  });
+
+  it("keeps Songs filter output invariant to favoriteIds and pinnedTrackIds", () => {
+    const emptySet: ReadonlySet<string> = new Set();
+    const populatedFavorites = new Set<string>(["t3", "t1"]);
+    const populatedPinned = new Set<string>(["t2"]);
+    const searchIndex = new Map<TrackId, string>(
+      tracks.map((t) => [t.id, `${t.title}\u0000${t.artist}\u0000${t.album}`.toLowerCase()]),
+    );
+    const sorts = ["Newest", "Oldest", "Title", "Artist"] as const;
+    const queries = ["", "alp", "first", "zebra"];
+    const alreadySortedOptions = [false, true] as const;
+
+    for (const sort of sorts) {
+      for (const query of queries) {
+        for (const alreadySortedByTitle of alreadySortedOptions) {
+          const withSets = filterAndSortTracks({
+            tracks,
+            favoriteIds: populatedFavorites,
+            pinnedTrackIds: populatedPinned,
+            filter: "Songs",
+            sort,
+            query,
+            searchIndex,
+            alreadySortedByTitle,
+          }).map((t) => t.id);
+          const withEmpty = filterAndSortTracks({
+            tracks,
+            favoriteIds: emptySet,
+            pinnedTrackIds: emptySet,
+            filter: "Songs",
+            sort,
+            query,
+            searchIndex,
+            alreadySortedByTitle,
+          }).map((t) => t.id);
+          expect(withEmpty).toEqual(withSets);
+        }
+      }
+    }
   });
 });

@@ -1,5 +1,6 @@
 package me.c137.grace
 
+import java.net.URLEncoder
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import java.util.LinkedHashMap
@@ -770,3 +771,25 @@ class CaptureSessionRouter(
     )
   }
 }
+
+private fun encodeDeepLinkPart(value: String): String =
+  URLEncoder.encode(value, Charsets.UTF_8.name()).replace("+", "%20")
+
+internal fun buildRecognizedMemoryDeepLink(memoryId: String?): String? {
+  val trimmed = memoryId?.trim().orEmpty()
+  if (trimmed.isEmpty()) return null
+  return "grace://memory/${encodeDeepLinkPart(trimmed)}"
+}
+
+internal fun buildRecognizedSearchDeepLink(title: String, artist: String): String? {
+  val query = listOf(title.trim(), artist.trim()).filter { it.isNotEmpty() }.joinToString(" ")
+  if (query.isEmpty()) return null
+  return "grace://search?q=${encodeDeepLinkPart(query)}"
+}
+
+internal fun buildRecognizedNotificationDeepLink(
+  memoryId: String?,
+  title: String,
+  artist: String,
+): String? =
+  buildRecognizedMemoryDeepLink(memoryId) ?: buildRecognizedSearchDeepLink(title, artist)

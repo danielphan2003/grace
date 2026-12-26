@@ -19,6 +19,7 @@ import android.media.AudioRecord
 import android.media.MediaRecorder
 import android.media.projection.MediaProjection
 import android.media.projection.MediaProjectionManager
+import android.net.Uri
 import android.os.Build
 import android.os.Bundle
 import android.os.Handler
@@ -57,7 +58,11 @@ class RecognizeForegroundService : Service() {
   }
 
   private sealed interface IdentifyOutcome {
-    data class Match(val title: String, val artist: String) : IdentifyOutcome
+    data class Match(
+      val title: String,
+      val artist: String,
+      val memoryId: String? = null,
+    ) : IdentifyOutcome
     data object NoMatch : IdentifyOutcome
     data class RateLimited(val retryAfterSec: Int?) : IdentifyOutcome
     data object Error : IdentifyOutcome
@@ -376,7 +381,7 @@ class RecognizeForegroundService : Service() {
               rateLimitedShown = false
               notifiedNetworkError = false
               if (clearRateLimit) updateSessionNotification()
-              handleMatch(outcome.title, outcome.artist)
+              handleMatch(outcome.title, outcome.artist, outcome.memoryId)
             }
             is IdentifyOutcome.NoMatch -> {
               captureSchedule.onNoMatch(identifiedAtMs)
@@ -727,10 +732,14 @@ class RecognizeForegroundService : Service() {
         }
         val title = song.optString("title", "").trim()
         val artist = song.optString("artist", "").trim()
+        val memoryId = payload.optJSONObject("memory")
+          ?.optString("id", "")
+          ?.trim()
+          ?.takeIf { it.isNotEmpty() }
         if (title.isEmpty() || artist.isEmpty()) {
           IdentifyOutcome.NoMatch
         } else {
-          IdentifyOutcome.Match(title, artist)
+          IdentifyOutcome.Match(title, artist, memoryId)
         }
       }
     } catch (err: Exception) {
@@ -742,18 +751,26 @@ class RecognizeForegroundService : Service() {
     }
   }
 
-  private fun handleMatch(title: String, artist: String) {
+  private fun handleMatch(title: String, artist: String, memoryId: String?) {
     if (!captureRouter.shouldAcceptMatch(title, artist)) return
     lastResultLabel = "$title · $artist"
     updateSessionNotification()
     val manager = getSystemService(NotificationManager::class.java) ?: return
     val saved = getString(R.string.recognize_result_saved)
+    val notificationId = RESULT_NOTIFICATION_ID_BASE + resultSequence++
+    val deepLinkUrl = buildRecognizedNotificationDeepLink(memoryId, title, artist)
+    val contentIntent = if (deepLinkUrl != null) {
+      openDeepLinkIntent(deepLinkUrl, notificationId)
+    } else {
+      openAppIntent()
+    }
     val notification = buildResultNotification(
       title = title,
       text = "$artist · $saved",
       bigText = "$title\n$artist\n$saved",
+      contentIntent = contentIntent,
     )
-    manager.notify(RESULT_NOTIFICATION_ID_BASE + resultSequence++, notification)
+    manager.notify(notificationId, notification)
   }
 
   private fun postErrorNotification(message: String) {
@@ -769,13 +786,14 @@ class RecognizeForegroundService : Service() {
     title: String,
     text: String,
     bigText: String? = null,
+    contentIntent: PendingIntent = openAppIntent(),
   ): Notification {
     val builder = Notification.Builder(this, CHANNEL_RESULT)
       .setSmallIcon(R.drawable.ic_recognize_tile)
       .setContentTitle(title)
       .setContentText(text)
       .setAutoCancel(true)
-      .setContentIntent(openAppIntent())
+      .setContentIntent(contentIntent)
       .setCategory(Notification.CATEGORY_STATUS)
     if (bigText != null) {
       builder.setStyle(Notification.BigTextStyle().bigText(bigText))
@@ -1075,6 +1093,18 @@ class RecognizeForegroundService : Service() {
     return PendingIntent.getActivity(
       this,
       1,
+      launch,
+      PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT,
+    )
+  }
+
+  private fun openDeepLinkIntent(url: String, requestCode: Int): PendingIntent {
+    val launch = Intent(Intent.ACTION_VIEW, Uri.parse(url), this, MainActivity::class.java).apply {
+      addFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP)
+    }
+    return PendingIntent.getActivity(
+      this,
+      requestCode,
       launch,
       PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT,
     )

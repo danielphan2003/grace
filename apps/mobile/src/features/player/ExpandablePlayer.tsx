@@ -142,6 +142,7 @@ function MiniProgressOverlay(props: {
 
 interface ExpandablePlayerProps {
   readonly miniHidden: boolean;
+  readonly collapseRef?: RefObject<(() => void) | null>;
   readonly onOpaqueCoverChange?: (opaque: boolean) => void;
   readonly onNavigateAlbum: (album: string, artist: string, seedTrackId: string) => void;
   readonly onNavigateArtist: (artist: string) => void;
@@ -1261,6 +1262,18 @@ export function ExpandablePlayer(props: ExpandablePlayerProps) {
       syncRestingVisibility,
     ],
   );
+
+  // oxlint-disable-next-line grace/no-unreasoned-state-sync -- exposes an imperative collapse hook so deep links can reveal the underlying stack
+  useEffect(() => {
+    const ref = props.collapseRef;
+    if (!ref) return;
+    ref.current = () => {
+      if (expandedRef.current) animateToExpanded(false);
+    };
+    return () => {
+      ref.current = null;
+    };
+  }, [props.collapseRef, animateToExpanded]);
 
   const triggerTapSideSeek = useCallback(
     (deltaSec: number) => {

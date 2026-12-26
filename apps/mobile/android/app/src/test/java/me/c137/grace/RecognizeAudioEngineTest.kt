@@ -1056,6 +1056,27 @@ class RecognizeAudioEngineTest {
   private fun readAscii(bytes: ByteArray, offset: Int, length: Int): String =
     String(bytes, offset, length, Charsets.US_ASCII)
 
+  @Test
+  fun recognizedNotificationDeepLinkPrefersMemoryAndFallsBackToSearch() {
+    assertEquals(
+      "grace://memory/mem_123-abc",
+      buildRecognizedNotificationDeepLink("mem_123-abc", "Sugarcoat", "KISS OF LIFE"),
+    )
+    assertEquals(
+      "grace://memory/mem%20with%20space%2Fslash",
+      buildRecognizedNotificationDeepLink("  mem with space/slash  ", "Sugarcoat", "KISS OF LIFE"),
+    )
+    assertEquals(
+      "grace://search?q=Sugarcoat%20KISS%20OF%20LIFE",
+      buildRecognizedNotificationDeepLink(null, "Sugarcoat", "KISS OF LIFE"),
+    )
+    assertEquals(
+      "grace://search?q=Sugarcoat%20KISS%20OF%20LIFE",
+      buildRecognizedNotificationDeepLink("   ", "Sugarcoat", "KISS OF LIFE"),
+    )
+    assertNull(buildRecognizedNotificationDeepLink(null, "  ", ""))
+  }
+
   private fun assertThrowsIllegalArgument(block: () -> Unit) {
     try {
       block()

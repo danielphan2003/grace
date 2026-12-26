@@ -242,31 +242,37 @@ function order(a: Track, b: Track) {
   );
 }
 
-function lowerBound(sorted: ReadonlyArray<Track>, target: Track): number {
+type TrackComparator = (a: Track, b: Track) => number;
+
+function lowerBound(sorted: ReadonlyArray<Track>, target: Track, compare: TrackComparator): number {
   let low = 0;
   let high = sorted.length;
   while (low < high) {
     const mid = (low + high) >>> 1;
-    if (order(sorted[mid]!, target) < 0) low = mid + 1;
+    if (compare(sorted[mid]!, target) < 0) low = mid + 1;
     else high = mid;
   }
   return low;
 }
 
-function upperBound(sorted: ReadonlyArray<Track>, target: Track): number {
+function upperBound(sorted: ReadonlyArray<Track>, target: Track, compare: TrackComparator): number {
   let low = 0;
   let high = sorted.length;
   while (low < high) {
     const mid = (low + high) >>> 1;
-    if (order(sorted[mid]!, target) <= 0) low = mid + 1;
+    if (compare(sorted[mid]!, target) <= 0) low = mid + 1;
     else high = mid;
   }
   return low;
 }
 
-function findTrackIndex(sorted: ReadonlyArray<Track>, target: Track): number {
-  let index = lowerBound(sorted, target);
-  while (index < sorted.length && order(sorted[index]!, target) === 0) {
+function findTrackIndex(
+  sorted: ReadonlyArray<Track>,
+  target: Track,
+  compare: TrackComparator,
+): number {
+  let index = lowerBound(sorted, target, compare);
+  while (index < sorted.length && compare(sorted[index]!, target) === 0) {
     if (sorted[index]!.id === target.id) return index;
     index += 1;
   }
@@ -279,6 +285,8 @@ export class Catalog {
   private snapshotGeneration: string | null = null;
   private snapshotDirty = false;
   private tracks = new Map<TrackId, Track>();
+  private readonly trackSequences = new Map<TrackId, number>();
+  private nextTrackSequence = 0;
   private sortedTracks: Track[] = [];
   private pending = Promise.resolve();
   private persistTimer: ReturnType<typeof setTimeout> | undefined;
@@ -342,6 +350,19 @@ export class Catalog {
       void this.flushPersist();
     }, Catalog.PERSIST_DEBOUNCE_MS);
   }
+  private compareTracks(a: Track, b: Track): number {
+    const orderDiff = order(a, b);
+    if (orderDiff !== 0) return orderDiff;
+    return (this.trackSequences.get(a.id) ?? 0) - (this.trackSequences.get(b.id) ?? 0);
+  }
+  private rebuildTrackSequences(): void {
+    this.trackSequences.clear();
+    this.nextTrackSequence = 0;
+    for (const id of this.tracks.keys()) {
+      this.trackSequences.set(id, this.nextTrackSequence);
+      this.nextTrackSequence += 1;
+    }
+  }
   getCursor(): number {
     return this.cursor;
   }
@@ -370,6 +391,7 @@ export class Catalog {
             : null;
         this.clearPersistTimer();
         this.tracks = new Map(snapshot.upsertedTracks.map((track) => [track.id, track]));
+        this.rebuildTrackSequences();
         this.sortedTracks = [...this.tracks.values()].sort(order);
         this.snapshotGeneration = snapshotGen ?? null;
         this.snapshotDirty = false;
@@ -406,12 +428,15 @@ export class Catalog {
     return job;
   }
   resetCursor(): Promise<void> {
+    this.clearPersistTimer();
     const job = this.pending.then(async () => {
       this.clearPersistTimer();
       this.cursor = 0;
       this.snapshotGeneration = null;
       this.snapshotDirty = false;
       this.tracks.clear();
+      this.trackSequences.clear();
+      this.nextTrackSequence = 0;
       this.sortedTracks = [];
       this.publish([], null);
       const persisted = await this.persistSnapshot([], 0, createSnapshotGeneration());
@@ -432,6 +457,7 @@ export class Catalog {
     upserted: ReadonlyArray<Track>,
     removedIds: ReadonlyArray<TrackId>,
     cursor: number,
+    options?: { readonly deferPersist?: boolean },
   ): Promise<void> {
     const job = this.pending.then(async () => {
       const tracksChanged = upserted.length > 0 || removedIds.length > 0;
@@ -444,32 +470,37 @@ export class Catalog {
         }
         return;
       }
+      const compare: TrackComparator = (a, b) => this.compareTracks(a, b);
       const changedCount = upserted.length + removedIds.length;
       if (changedCount <= 32) {
         const sorted = this.sortedTracks.slice();
         for (const id of removedIds) {
           const existing = this.tracks.get(id);
           if (existing === undefined) continue;
+          const index = findTrackIndex(sorted, existing, compare);
           this.tracks.delete(id);
-          const index = findTrackIndex(sorted, existing);
+          this.trackSequences.delete(id);
           if (index >= 0) sorted.splice(index, 1);
         }
         for (const track of upserted) {
           const existing = this.tracks.get(track.id);
           if (existing !== undefined) {
             if (order(existing, track) === 0) {
-              const index = findTrackIndex(sorted, existing);
+              const index = findTrackIndex(sorted, existing, compare);
               if (index >= 0) {
                 sorted[index] = track;
                 this.tracks.set(track.id, track);
                 continue;
               }
             }
-            const index = findTrackIndex(sorted, existing);
+            const index = findTrackIndex(sorted, existing, compare);
             if (index >= 0) sorted.splice(index, 1);
+          } else {
+            this.trackSequences.set(track.id, this.nextTrackSequence);
+            this.nextTrackSequence += 1;
           }
           this.tracks.set(track.id, track);
-          sorted.splice(upperBound(sorted, track), 0, track);
+          sorted.splice(upperBound(sorted, track, compare), 0, track);
         }
         this.sortedTracks = sorted;
         this.snapshotDirty = true;
@@ -477,19 +508,29 @@ export class Catalog {
         this.publish(sorted, null);
       } else {
         const removedSet = new Set(removedIds);
-        const upsertedSet = new Set(upserted.map((track) => track.id));
-        for (const id of removedIds) this.tracks.delete(id);
-        for (const track of upserted) this.tracks.set(track.id, track);
+        const upsertedById = new Map<TrackId, Track>();
+        for (const track of upserted) upsertedById.set(track.id, track);
+        for (const id of removedIds) {
+          this.tracks.delete(id);
+          this.trackSequences.delete(id);
+        }
+        for (const track of upsertedById.values()) {
+          if (!this.tracks.has(track.id)) {
+            this.trackSequences.set(track.id, this.nextTrackSequence);
+            this.nextTrackSequence += 1;
+          }
+          this.tracks.set(track.id, track);
+        }
         const retained = this.sortedTracks.filter(
-          (track) => !removedSet.has(track.id) && !upsertedSet.has(track.id),
+          (track) => !removedSet.has(track.id) && !upsertedById.has(track.id),
         );
-        const additions = [...upserted].sort(order);
+        const additions = [...upsertedById.values()].sort(compare);
         const merged = new Array<Track>(retained.length + additions.length);
         let retainedIndex = 0;
         let additionIndex = 0;
         let outputIndex = 0;
         while (retainedIndex < retained.length && additionIndex < additions.length) {
-          if (order(retained[retainedIndex]!, additions[additionIndex]!) <= 0) {
+          if (compare(retained[retainedIndex]!, additions[additionIndex]!) <= 0) {
             merged[outputIndex] = retained[retainedIndex]!;
             retainedIndex += 1;
           } else {
@@ -513,7 +554,7 @@ export class Catalog {
         this.snapshotGeneration = createSnapshotGeneration();
         this.publish(merged, null);
       }
-      this.schedulePersist();
+      if (!options?.deferPersist) this.schedulePersist();
     });
     this.pending = job.catch(() => undefined);
     return job;
@@ -563,8 +604,9 @@ export class Catalog {
     const cursorChanged = cursor !== this.cursor;
     this.cursor = cursor;
     if (tracksChanged) {
-      const sorted = [...tracks.values()].sort(order);
       this.tracks = tracks;
+      this.rebuildTrackSequences();
+      const sorted = [...tracks.values()].sort(order);
       this.sortedTracks = sorted;
       this.snapshotDirty = true;
       this.snapshotGeneration = createSnapshotGeneration();

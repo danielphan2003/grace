@@ -77,6 +77,7 @@ export interface LiveSyncReceivers {
     upserted: ReadonlyArray<Track>,
     removedIds: ReadonlyArray<TrackId>,
     cursor: number,
+    options?: { readonly deferPersist?: boolean },
   ) => Promise<void> | void;
   flushLibrary?: () => Promise<boolean> | Promise<void> | void;
   playlists?: (value: readonly LibraryPlaylist[]) => void;
@@ -567,7 +568,9 @@ export class LiveSync {
       if (incremental) {
         const hasChanges = page.upsertedTracks.length > 0 || page.removedTrackIds.length > 0;
         if (hasChanges || page.cursor > lastAppliedCursor) {
-          await this.receive.libraryDelta!(page.upsertedTracks, page.removedTrackIds, page.cursor);
+          await this.receive.libraryDelta!(page.upsertedTracks, page.removedTrackIds, page.cursor, {
+            deferPersist: true,
+          });
           if (hasChanges) appliedIncremental = true;
           lastAppliedCursor = Math.max(lastAppliedCursor, page.cursor);
           this.cursor = Math.max(this.cursor, page.cursor);
@@ -705,7 +708,7 @@ export class LiveSync {
 
     if (incremental) {
       if (commitCursor > lastAppliedCursor) {
-        await this.receive.libraryDelta!([], [], commitCursor);
+        await this.receive.libraryDelta!([], [], commitCursor, { deferPersist: true });
         lastAppliedCursor = commitCursor;
       }
       if (appliedIncremental) {

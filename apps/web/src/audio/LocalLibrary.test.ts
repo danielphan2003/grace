@@ -881,6 +881,34 @@ describe("LocalLibrary storage and import", () => {
     }
   });
 
+  it("cancels pending debounced metadata writes on dispose", async () => {
+    vi.useFakeTimers();
+    try {
+      vi.stubGlobal("indexedDB", new MemoryIndexedDbFactory());
+      const stored = new Map<string, string>();
+      const setItem = vi.fn((key: string, value: string) => {
+        stored.set(key, value);
+      });
+      vi.stubGlobal("localStorage", {
+        getItem: (key: string) => stored.get(key) ?? null,
+        setItem,
+        removeItem: (key: string) => {
+          stored.delete(key);
+        },
+      });
+      const lib = new LocalLibrary();
+      const id = TrackId.make("local_dispose_1");
+      await lib.setLocalFavorite(id, true, FIXED_NOW_MS);
+      expect(setItem).not.toHaveBeenCalled();
+      lib.dispose();
+      await vi.advanceTimersByTimeAsync(500);
+      await lib.flushMeta();
+      expect(setItem).not.toHaveBeenCalled();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it("batches import IndexedDB writes into one transaction and passes byte views to WebCrypto", async () => {
     const factory = new MemoryIndexedDbFactory();
     vi.stubGlobal("indexedDB", factory);

@@ -285,6 +285,7 @@ export class OpfsAudioCache {
   private storageMode: "opfs" | "memory" = "memory";
   private indexDirty = false;
   private indexTimer: ReturnType<typeof setTimeout> | undefined;
+  private disposed = false;
 
   constructor(maxCacheBytes = WEB_TRANSIENT_CACHE_DEFAULT_BYTES) {
     this.maxCacheBytes = maxCacheBytes;
@@ -337,7 +338,21 @@ export class OpfsAudioCache {
     this.cachedBytesTotal = 0;
   }
 
+  private cancelIndexPersist(): void {
+    if (this.indexTimer !== undefined) {
+      clearTimeout(this.indexTimer);
+      this.indexTimer = undefined;
+    }
+    this.indexDirty = false;
+  }
+
+  dispose(): void {
+    this.disposed = true;
+    this.cancelIndexPersist();
+  }
+
   private schedulePersistIndex(): void {
+    if (this.disposed) return;
     this.indexDirty = true;
     if (this.indexTimer !== undefined) clearTimeout(this.indexTimer);
     const timer: ReturnType<typeof setTimeout> = setTimeout(() => {
@@ -353,15 +368,23 @@ export class OpfsAudioCache {
       clearTimeout(this.indexTimer);
       this.indexTimer = undefined;
     }
-    if (!this.indexDirty) return;
+    if (this.disposed || !this.indexDirty) return;
     await this.serialize(async () => {
-      if (!this.indexDirty) return;
+      if (this.disposed || !this.indexDirty) return;
       this.indexDirty = false;
       const dir = await this.getDirectory();
-      if (dir === null) return;
+      if (dir === null || this.disposed) return;
       const persisted = await this.persistIndex(dir);
-      if (!persisted) this.indexDirty = true;
+      if (!persisted && !this.disposed) this.indexDirty = true;
     });
+  }
+
+  private async evictStaleRecord(cacheKey: string): Promise<void> {
+    const removed = this.deleteRecord(cacheKey);
+    this.memoryFallback.delete(cacheKey);
+    if (!removed) return;
+    this.schedulePersistIndex();
+    await this.flushIndex();
   }
 
   rememberTrackRevision(trackId: TrackId, revision: AudioRevision): void {
@@ -580,14 +603,11 @@ export class OpfsAudioCache {
     if (expired.length) await this.evict(expired);
   }
   clear() {
+    this.cancelIndexPersist();
     return this.serialize(() => this.removeAll());
   }
   private async removeAll() {
-    if (this.indexTimer !== undefined) {
-      clearTimeout(this.indexTimer);
-      this.indexTimer = undefined;
-    }
-    this.indexDirty = false;
+    this.cancelIndexPersist();
     this.clearRecords();
     this.memoryFallback.clear();
     const dir = await this.getDirectory();
@@ -927,20 +947,24 @@ export class OpfsAudioCache {
     dir: FileSystemDirectoryHandle,
     cacheKey: string,
   ): Promise<ArrayBuffer | null> {
+    const trackId = trackIdFromCacheKey(cacheKey);
+    const existingRecord = this.records.get(cacheKey);
+    const knownRevision = this.knownTrackRevisions.get(trackId);
+    if (
+      knownRevision !== undefined &&
+      existingRecord !== undefined &&
+      isRevisionStale(storedRevisionOfEntry(existingRecord), knownRevision)
+    ) {
+      await this.evictStaleRecord(cacheKey);
+      return null;
+    }
     try {
-      const trackId = trackIdFromCacheKey(cacheKey);
-      const existingRecord = this.records.get(cacheKey);
-      const knownRevision = this.knownTrackRevisions.get(trackId);
-      if (
-        knownRevision !== undefined &&
-        existingRecord !== undefined &&
-        isRevisionStale(storedRevisionOfEntry(existingRecord), knownRevision)
-      ) {
-        return null;
-      }
       const handle = await dir.getFileHandle(this.fileNameFor(cacheKey));
       const file = await handle.getFile();
-      if (!file.size || file.size > this.maxCacheBytes) return null;
+      if (!file.size || file.size > this.maxCacheBytes) {
+        await this.evictStaleRecord(cacheKey);
+        return null;
+      }
       const buffer = await file.arrayBuffer();
 
       if (existingRecord === undefined) {
@@ -968,6 +992,8 @@ export class OpfsAudioCache {
       }
       return buffer;
     } catch {
+      // Missing or unreadable file: evict the stale index entry so callers fall back to network.
+      await this.evictStaleRecord(cacheKey);
       return null;
     }
   }

@@ -1135,8 +1135,8 @@ export class GracePlayerStore {
         }
       },
       library: () => this.refreshSessionLibrary(session),
-      libraryDelta: (upserted, removedIds, cursor) =>
-        session.catalog.applyDelta(upserted, removedIds, cursor),
+      libraryDelta: (upserted, removedIds, cursor, options) =>
+        session.catalog.applyDelta(upserted, removedIds, cursor, options),
       flushLibrary: () => session.catalog.flushPersist(),
       playlists: (playlists) => {
         session.playlists = playlists;

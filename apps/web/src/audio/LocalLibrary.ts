@@ -2215,6 +2215,14 @@ export class LocalLibrary {
     this.metaFlushTimer = timer;
   }
 
+  dispose(): void {
+    if (this.metaFlushTimer !== undefined) {
+      clearTimeout(this.metaFlushTimer);
+      this.metaFlushTimer = undefined;
+    }
+    this.pendingMetaWrites.clear();
+  }
+
   async flushMeta(): Promise<void> {
     if (this.metaFlushTimer !== undefined) {
       clearTimeout(this.metaFlushTimer);

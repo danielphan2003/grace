@@ -1189,12 +1189,12 @@ const parseStoredArtists = (artistsJson: string | null, fallbackArtist: string):
   return normalized.length > 0 ? [...normalized] : [fallbackArtist];
 };
 
-// TrackRow has already been validated by decodeTrackRows at the SQL boundary; construct Track
-// directly to avoid a second full Effect Schema decode pass per row.
+// TrackRow has already been validated by decodeTrackRows at the SQL boundary; construct a plain
+// typed Track object directly to avoid a second full Effect Schema decode pass per row.
 const rowToTrack = (row: TrackRow): Track => {
   const artists = parseStoredArtists(row.artists_json, row.artist);
-  return Track.make({
-    id: TrackId.make(row.id),
+  return {
+    id: row.id as TrackId,
     title: row.title,
     artist: row.artist,
     ...(artists.length > 0 ? { artists } : {}),
@@ -1220,7 +1220,7 @@ const rowToTrack = (row: TrackRow): Track => {
     ...(row.cover_hash !== null ? { coverHash: row.cover_hash } : {}),
     updatedAtMs: row.updated_at_ms,
     ...(row.audio_updated_at_ms !== null ? { audioUpdatedAtMs: row.audio_updated_at_ms } : {}),
-  });
+  } as Track;
 };
 
 const storeError =
@@ -1372,7 +1372,50 @@ const make = Effect.gen(function* () {
   let coverBytesTotalBytes = 0;
   let statsGeneration = 0;
   const cachedListeningStats = new Map<string, ListeningStatsResponse>();
-  const cachedHistoryMlPriors = new Map<string, HistoryMlPriorsResponse>();
+  const MAX_HISTORY_ML_PRIOR_CACHE_ENTRIES = 16;
+  interface HistoryMlTrackAcc {
+    plays: number;
+    firstPlayedAtMs: number;
+    lastPlayedAtMs: number;
+    daypartPlays: number[];
+    recentExposure: number;
+    recentMomentum: number;
+  }
+  interface HistoryMlArtistAcc {
+    readonly artist: string;
+    plays: number;
+    lastPlayedAtMs: number;
+  }
+  interface HistoryMlTailEvent {
+    readonly trackId: string | null;
+    readonly artistKey: string | null;
+    readonly playedAtMs: number;
+  }
+  interface HistoryMlGapEvent {
+    readonly trackId: string | null;
+    readonly artistKey: string | null;
+  }
+  interface HistoryMlGapRecord {
+    readonly gapHours: number;
+    readonly onsetTs: number;
+    readonly preSilenceEvents: ReadonlyArray<HistoryMlGapEvent>;
+  }
+  interface HistoryMlPriorsCacheEntry {
+    dirty: boolean;
+    lastPlayEventId: number;
+    totalPlays: number;
+    earliestPlayAtMs: number | null;
+    latestPlayAtMs: number | null;
+    daypartPlays: number[];
+    dayOfWeekPlays: number[];
+    quarterPlays: number[];
+    trackMap: Map<string, HistoryMlTrackAcc>;
+    artistMap: Map<string, HistoryMlArtistAcc>;
+    dayLongestGap: Map<string, HistoryMlGapRecord>;
+    recentTail: HistoryMlTailEvent[];
+    response: HistoryMlPriorsResponse;
+  }
+  const cachedHistoryMlPriors = new Map<string, HistoryMlPriorsCacheEntry>();
   let tasteProfileGeneration = 0;
   const cachedTasteProfiles = new Map<string, CachedTasteProfile>();
 
@@ -1384,13 +1427,16 @@ const make = Effect.gen(function* () {
   const invalidateStats = () => {
     statsGeneration += 1;
     cachedListeningStats.clear();
-    cachedHistoryMlPriors.clear();
+    for (const entry of cachedHistoryMlPriors.values()) {
+      entry.dirty = true;
+    }
     invalidateTasteProfiles();
   };
 
   const invalidateCatalogCounts = () => {
     catalogCountsGeneration += 1;
     cachedCatalogCounts = undefined;
+    cachedHistoryMlPriors.clear();
     invalidateStats();
   };
 
@@ -2976,7 +3022,7 @@ const make = Effect.gen(function* () {
     // cursor <= boundary so concurrent inserts after the boundary can never be
     // skipped when a cold-start client advances to serverMaxCursor.
     const boundary = yield* readMaxSyncCursor(reader, userId);
-    const serverMaxCursor = SyncCursor.make(boundary);
+    const serverMaxCursor = boundary as SyncCursor;
 
     const eventRows =
       boundary <= safeFrom
@@ -3021,7 +3067,7 @@ const make = Effect.gen(function* () {
     const removedTrackIds: Array<TrackId> = [];
     for (const [entityId, tag] of latestTagByTrack.entries()) {
       if (tag === "TrackRemoved") {
-        removedTrackIds.push(TrackId.make(entityId));
+        removedTrackIds.push(entityId as TrackId);
       } else {
         upsertedIds.push(entityId);
       }
@@ -3046,14 +3092,14 @@ const make = Effect.gen(function* () {
             });
           });
 
-    return SyncDeltaResponse.make({
-      fromCursor: SyncCursor.make(safeFrom),
-      cursor: SyncCursor.make(cursor),
+    return {
+      fromCursor: safeFrom as SyncCursor,
+      cursor: cursor as SyncCursor,
       hasMore,
       upsertedTracks,
       removedTrackIds,
       serverMaxCursor,
-    });
+    } satisfies SyncDeltaResponse;
   }, storeError("LibraryStore.syncDelta"));
 
   const listArtists = Effect.fn("LibraryStore.listArtists")(function* () {
@@ -5532,146 +5578,163 @@ const make = Effect.gen(function* () {
     return rows.map(rowToPlayEventEntry);
   }, storeError("LibraryStore.exportPlayEvents"));
 
-  const getHistoryMlPriors = Effect.fn("LibraryStore.getHistoryMlPriors")(function* (
-    userId: UserId,
-    tzOffsetMin = 0,
-  ) {
-    const clampedTz = Math.max(-840, Math.min(840, Math.trunc(tzOffsetMin)));
-    const cacheKey = `${userId}\0${clampedTz}`;
-    const cached = readCacheEntry(cachedHistoryMlPriors, cacheKey);
-    if (cached !== undefined) {
-      return cached;
-    }
-    const generation = statsGeneration;
-    const rows = yield* reader<{
-      readonly track_id: string | null;
-      readonly artist: string;
-      readonly played_at_ms: number;
-    }>`
-      SELECT
-        p.track_id,
-        COALESCE(t.artist, p.artist) AS artist,
-        p.played_at_ms
-      FROM play_events p
-      LEFT JOIN tracks t ON t.id = p.track_id
-      WHERE p.user_id = ${userId} AND p.played_at_ms > 0
-      ORDER BY p.played_at_ms ASC
-    `;
+  const HISTORY_ML_MS_PER_HOUR = 3_600_000;
+  const HISTORY_ML_MS_PER_DAY = 86_400_000;
+  const HISTORY_ML_PRE_SILENCE_WINDOW_MS = 90 * 60_000;
+  const HISTORY_ML_EXPOSURE_TAU_HOURS = 36;
+  const HISTORY_ML_MOMENTUM_TAU_HOURS = 30 * 24;
+  const HISTORY_ML_SILENCE_AGE_TAU_DAYS = 60;
+  const HISTORY_ML_DAYPART_INDEX = new Map<string, number>(DAYPARTS.map((d, i) => [d, i]));
+  const roundHistoryMl3 = (v: number): number => Math.round(v * 1000) / 1000;
 
-    const MS_PER_HOUR = 3_600_000;
-    const MS_PER_DAY = 86_400_000;
-    const PRE_SILENCE_WINDOW_MS = 90 * 60_000;
-    const EXPOSURE_TAU_HOURS = 36;
-    const MOMENTUM_TAU_HOURS = 30 * 24;
-    const SILENCE_AGE_TAU_DAYS = 60;
+  interface HistoryMlPlayEventRow {
+    readonly id: number;
+    readonly track_id: string | null;
+    readonly artist: string;
+    readonly played_at_ms: number;
+  }
 
-    const daypartIndex = new Map<string, number>(DAYPARTS.map((d, i) => [d, i]));
-    const daypartPlays = new Array<number>(DAYPARTS.length).fill(0);
-    const dayOfWeekPlays = new Array<number>(7).fill(0);
-    const quarterPlays = new Array<number>(4).fill(0);
-    const silenceOnsetByHour = new Array<number>(24).fill(0);
-    const trackMap = new Map<
-      string,
-      {
-        plays: number;
-        firstPlayedAtMs: number;
-        lastPlayedAtMs: number;
-        daypartPlays: number[];
-        recentExposure: number;
-        recentMomentum: number;
-        preSilencePlays: number;
-      }
-    >();
-    const artistMap = new Map<
-      string,
-      { artist: string; plays: number; lastPlayedAtMs: number; preSilencePlays: number }
-    >();
+  const createEmptyHistoryMlAcc = (): HistoryMlPriorsCacheEntry => ({
+    dirty: false,
+    lastPlayEventId: 0,
+    totalPlays: 0,
+    earliestPlayAtMs: null,
+    latestPlayAtMs: null,
+    daypartPlays: new Array<number>(DAYPARTS.length).fill(0),
+    dayOfWeekPlays: new Array<number>(7).fill(0),
+    quarterPlays: new Array<number>(4).fill(0),
+    trackMap: new Map(),
+    artistMap: new Map(),
+    dayLongestGap: new Map(),
+    recentTail: [],
+    response: {
+      totalPlays: 0,
+      earliestPlayAtMs: null,
+      latestPlayAtMs: null,
+      daypartPlays: new Array<number>(DAYPARTS.length).fill(0),
+      dayOfWeekPlays: new Array<number>(7).fill(0),
+      quarterPlays: new Array<number>(4).fill(0),
+      tracks: [],
+      artists: [],
+    },
+  });
 
-    const earliestPlayAtMs: number | null = rows[0]?.played_at_ms ?? null;
-    const latestPlayAtMs: number | null = rows[rows.length - 1]?.played_at_ms ?? null;
-
-    // Track the longest qualifying silence gap (5h-16h) per local day bucket so brief
-    // daytime pauses do not dilute personal daily sleep/silence onset patterns.
-    const dayLongestGap = new Map<
-      string,
-      { readonly gapHours: number; readonly endIdx: number; readonly onsetTs: number }
-    >();
-
-    for (const [i, row] of rows.entries()) {
-      const ts = row.played_at_ms;
-      const local = decomposeLocalTime(ts, clampedTz);
-      const dpIdx = daypartIndex.get(local.daypart) ?? 0;
-      daypartPlays[dpIdx] = (daypartPlays[dpIdx] ?? 0) + 1;
-      dayOfWeekPlays[local.dayOfWeek] = (dayOfWeekPlays[local.dayOfWeek] ?? 0) + 1;
-      quarterPlays[local.quarter - 1] = (quarterPlays[local.quarter - 1] ?? 0) + 1;
-
-      if (row.track_id !== null) {
-        let entry = trackMap.get(row.track_id);
-        if (!entry) {
-          entry = {
-            plays: 0,
-            firstPlayedAtMs: ts,
-            lastPlayedAtMs: ts,
-            daypartPlays: new Array<number>(DAYPARTS.length).fill(0),
-            recentExposure: 0,
-            recentMomentum: 0,
-            preSilencePlays: 0,
-          };
-          trackMap.set(row.track_id, entry);
-        }
-        const dtHours =
-          entry.plays > 0 && ts > entry.lastPlayedAtMs
-            ? (ts - entry.lastPlayedAtMs) / MS_PER_HOUR
-            : 0;
-        entry.recentExposure =
-          entry.plays > 0 ? entry.recentExposure * Math.exp(-dtHours / EXPOSURE_TAU_HOURS) + 1 : 1;
-        entry.recentMomentum =
-          entry.plays > 0 ? entry.recentMomentum * Math.exp(-dtHours / MOMENTUM_TAU_HOURS) + 1 : 1;
-        entry.plays += 1;
-        if (ts < entry.firstPlayedAtMs) entry.firstPlayedAtMs = ts;
-        if (ts > entry.lastPlayedAtMs) entry.lastPlayedAtMs = ts;
-        entry.daypartPlays[dpIdx] = (entry.daypartPlays[dpIdx] ?? 0) + 1;
-      }
-
-      const trimmedArtist = row.artist.trim();
-      if (trimmedArtist.length > 0) {
-        const artistKey = trimmedArtist.toLowerCase();
-        const existing = artistMap.get(artistKey);
-        if (existing) {
-          existing.plays += 1;
-          if (ts > existing.lastPlayedAtMs) existing.lastPlayedAtMs = ts;
-        } else {
-          artistMap.set(artistKey, {
-            artist: trimmedArtist,
-            plays: 1,
-            lastPlayedAtMs: ts,
-            preSilencePlays: 0,
-          });
-        }
-      }
-
-      const nextRow = rows[i + 1];
-      if (nextRow !== undefined) {
-        const nextTs = nextRow.played_at_ms;
-        const gapHours = (nextTs - ts) / MS_PER_HOUR;
-        if (gapHours >= 5 && gapHours <= 16) {
-          // Shift by 6h so late-night gaps stay grouped with the evening that preceded them.
-          const shifted = decomposeLocalTime(ts - 6 * MS_PER_HOUR, clampedTz);
-          const dayKey = `${shifted.year}-${shifted.month}-${shifted.dayOfMonth}`;
-          const prev = dayLongestGap.get(dayKey);
-          if (!prev || gapHours > prev.gapHours) {
-            dayLongestGap.set(dayKey, { gapHours, endIdx: i, onsetTs: ts });
+  const foldHistoryMlEvent = (
+    acc: HistoryMlPriorsCacheEntry,
+    row: HistoryMlPlayEventRow,
+    clampedTz: number,
+  ): void => {
+    const ts = row.played_at_ms;
+    // Check gap from the prior latest play before mutating recentTail so pre-silence
+    // attribution uses the exact 90-minute window ending at the gap onset.
+    if (acc.latestPlayAtMs !== null) {
+      const prevTs = acc.latestPlayAtMs;
+      const gapHours = (ts - prevTs) / HISTORY_ML_MS_PER_HOUR;
+      if (gapHours >= 5 && gapHours <= 16) {
+        // Shift by 6h so late-night gaps stay grouped with the evening that preceded them.
+        const shifted = decomposeLocalTime(prevTs - 6 * HISTORY_ML_MS_PER_HOUR, clampedTz);
+        const dayKey = `${shifted.year}-${shifted.month}-${shifted.dayOfMonth}`;
+        const prevGap = acc.dayLongestGap.get(dayKey);
+        if (!prevGap || gapHours > prevGap.gapHours) {
+          const preSilenceEvents: Array<HistoryMlGapEvent> = [];
+          for (let j = acc.recentTail.length - 1; j >= 0; j -= 1) {
+            const tailEvent = acc.recentTail[j]!;
+            if (prevTs - tailEvent.playedAtMs > HISTORY_ML_PRE_SILENCE_WINDOW_MS) break;
+            preSilenceEvents.push({
+              trackId: tailEvent.trackId,
+              artistKey: tailEvent.artistKey,
+            });
           }
+          acc.dayLongestGap.set(dayKey, { gapHours, onsetTs: prevTs, preSilenceEvents });
         }
       }
     }
 
-    const refTs = latestPlayAtMs ?? 0;
+    const local = decomposeLocalTime(ts, clampedTz);
+    const dpIdx = HISTORY_ML_DAYPART_INDEX.get(local.daypart) ?? 0;
+    acc.daypartPlays[dpIdx] = (acc.daypartPlays[dpIdx] ?? 0) + 1;
+    acc.dayOfWeekPlays[local.dayOfWeek] = (acc.dayOfWeekPlays[local.dayOfWeek] ?? 0) + 1;
+    acc.quarterPlays[local.quarter - 1] = (acc.quarterPlays[local.quarter - 1] ?? 0) + 1;
+
+    if (row.track_id !== null) {
+      let entry = acc.trackMap.get(row.track_id);
+      if (!entry) {
+        entry = {
+          plays: 0,
+          firstPlayedAtMs: ts,
+          lastPlayedAtMs: ts,
+          daypartPlays: new Array<number>(DAYPARTS.length).fill(0),
+          recentExposure: 0,
+          recentMomentum: 0,
+        };
+        acc.trackMap.set(row.track_id, entry);
+      }
+      const dtHours =
+        entry.plays > 0 && ts > entry.lastPlayedAtMs
+          ? (ts - entry.lastPlayedAtMs) / HISTORY_ML_MS_PER_HOUR
+          : 0;
+      entry.recentExposure =
+        entry.plays > 0
+          ? entry.recentExposure * Math.exp(-dtHours / HISTORY_ML_EXPOSURE_TAU_HOURS) + 1
+          : 1;
+      entry.recentMomentum =
+        entry.plays > 0
+          ? entry.recentMomentum * Math.exp(-dtHours / HISTORY_ML_MOMENTUM_TAU_HOURS) + 1
+          : 1;
+      entry.plays += 1;
+      if (ts < entry.firstPlayedAtMs) entry.firstPlayedAtMs = ts;
+      if (ts > entry.lastPlayedAtMs) entry.lastPlayedAtMs = ts;
+      entry.daypartPlays[dpIdx] = (entry.daypartPlays[dpIdx] ?? 0) + 1;
+    }
+
+    const trimmedArtist = row.artist.trim();
+    const artistKey = trimmedArtist.length > 0 ? trimmedArtist.toLowerCase() : null;
+    if (artistKey !== null) {
+      const existing = acc.artistMap.get(artistKey);
+      if (existing) {
+        existing.plays += 1;
+        if (ts > existing.lastPlayedAtMs) existing.lastPlayedAtMs = ts;
+      } else {
+        acc.artistMap.set(artistKey, {
+          artist: trimmedArtist,
+          plays: 1,
+          lastPlayedAtMs: ts,
+        });
+      }
+    }
+
+    acc.totalPlays += 1;
+    if (acc.earliestPlayAtMs === null) acc.earliestPlayAtMs = ts;
+    acc.latestPlayAtMs = ts;
+    if (row.id > acc.lastPlayEventId) acc.lastPlayEventId = row.id;
+
+    acc.recentTail.push({ trackId: row.track_id, artistKey, playedAtMs: ts });
+    let pruneCount = 0;
+    while (
+      pruneCount < acc.recentTail.length &&
+      ts - acc.recentTail[pruneCount]!.playedAtMs > HISTORY_ML_PRE_SILENCE_WINDOW_MS
+    ) {
+      pruneCount += 1;
+    }
+    if (pruneCount > 0) {
+      acc.recentTail.splice(0, pruneCount);
+    }
+  };
+
+  const buildHistoryMlPriorsResponse = (
+    acc: HistoryMlPriorsCacheEntry,
+    clampedTz: number,
+  ): HistoryMlPriorsResponse => {
+    const refTs = acc.latestPlayAtMs ?? 0;
+    const silenceOnsetByHour = new Array<number>(24).fill(0);
+    const trackPreSilence = new Map<string, number>();
+    const artistPreSilence = new Map<string, number>();
     let silenceGapWeight = 0;
     let totalPreSilencePlays = 0;
-    for (const gap of dayLongestGap.values()) {
-      const ageDays = refTs > gap.onsetTs ? (refTs - gap.onsetTs) / MS_PER_DAY : 0;
-      const weight = Math.exp(-ageDays / SILENCE_AGE_TAU_DAYS);
+
+    for (const gap of acc.dayLongestGap.values()) {
+      const ageDays = refTs > gap.onsetTs ? (refTs - gap.onsetTs) / HISTORY_ML_MS_PER_DAY : 0;
+      const weight = Math.exp(-ageDays / HISTORY_ML_SILENCE_AGE_TAU_DAYS);
       const localOnset = decomposeLocalTime(gap.onsetTs, clampedTz);
       const h = ((localOnset.hour % 24) + 24) % 24;
       silenceOnsetByHour[h] = (silenceOnsetByHour[h] ?? 0) + 0.6 * weight;
@@ -5679,75 +5742,159 @@ const make = Effect.gen(function* () {
       silenceOnsetByHour[(h + 1) % 24] = (silenceOnsetByHour[(h + 1) % 24] ?? 0) + 0.2 * weight;
       silenceGapWeight += weight;
 
-      for (let j = gap.endIdx; j >= 0; j -= 1) {
-        const prevRow = rows[j];
-        if (prevRow === undefined) break;
-        if (gap.onsetTs - prevRow.played_at_ms > PRE_SILENCE_WINDOW_MS) break;
-        if (prevRow.track_id !== null) {
-          const entry = trackMap.get(prevRow.track_id);
-          if (entry) entry.preSilencePlays += weight;
+      for (const ev of gap.preSilenceEvents) {
+        if (ev.trackId !== null) {
+          trackPreSilence.set(ev.trackId, (trackPreSilence.get(ev.trackId) ?? 0) + weight);
         }
-        const trimmedArtist = prevRow.artist.trim();
-        if (trimmedArtist.length > 0) {
-          const artistEntry = artistMap.get(trimmedArtist.toLowerCase());
-          if (artistEntry) artistEntry.preSilencePlays += weight;
+        if (ev.artistKey !== null) {
+          artistPreSilence.set(ev.artistKey, (artistPreSilence.get(ev.artistKey) ?? 0) + weight);
         }
         totalPreSilencePlays += weight;
       }
     }
 
-    const round3 = (v: number): number => Math.round(v * 1000) / 1000;
-
-    const tracks = Array.from(trackMap, ([trackId, stat]) => {
+    const tracks: Array<HistoryMlTrackPrior> = [];
+    for (const [trackId, stat] of acc.trackMap) {
       const tailHours =
-        refTs > stat.lastPlayedAtMs ? (refTs - stat.lastPlayedAtMs) / MS_PER_HOUR : 0;
-      const decayedExposure = stat.recentExposure * Math.exp(-tailHours / EXPOSURE_TAU_HOURS);
-      const decayedMomentum = stat.recentMomentum * Math.exp(-tailHours / MOMENTUM_TAU_HOURS);
-      return HistoryMlTrackPrior.make({
-        trackId: TrackId.make(trackId),
+        refTs > stat.lastPlayedAtMs ? (refTs - stat.lastPlayedAtMs) / HISTORY_ML_MS_PER_HOUR : 0;
+      const decayedExposure =
+        stat.recentExposure * Math.exp(-tailHours / HISTORY_ML_EXPOSURE_TAU_HOURS);
+      const decayedMomentum =
+        stat.recentMomentum * Math.exp(-tailHours / HISTORY_ML_MOMENTUM_TAU_HOURS);
+      const preSilencePlays = trackPreSilence.get(trackId) ?? 0;
+      const item: {
+        trackId: TrackId;
+        plays: number;
+        firstPlayedAtMs: number;
+        lastPlayedAtMs: number;
+        daypartPlays: number[];
+        recentExposure?: number;
+        recentMomentum?: number;
+        preSilencePlays?: number;
+      } = {
+        trackId: trackId as TrackId,
         plays: stat.plays,
         firstPlayedAtMs: stat.firstPlayedAtMs,
         lastPlayedAtMs: stat.lastPlayedAtMs,
-        daypartPlays: stat.daypartPlays,
-        ...(decayedExposure >= 0.005 ? { recentExposure: round3(decayedExposure) } : {}),
-        ...(decayedMomentum >= 0.005 ? { recentMomentum: round3(decayedMomentum) } : {}),
-        ...(stat.preSilencePlays >= 0.005 ? { preSilencePlays: round3(stat.preSilencePlays) } : {}),
-      });
-    }).sort((a, b) => b.plays - a.plays || b.lastPlayedAtMs - a.lastPlayedAtMs);
+        daypartPlays: stat.daypartPlays.slice(),
+      };
+      if (decayedExposure >= 0.005) item.recentExposure = roundHistoryMl3(decayedExposure);
+      if (decayedMomentum >= 0.005) item.recentMomentum = roundHistoryMl3(decayedMomentum);
+      if (preSilencePlays >= 0.005) item.preSilencePlays = roundHistoryMl3(preSilencePlays);
+      tracks.push(item);
+    }
+    tracks.sort((a, b) => b.plays - a.plays || b.lastPlayedAtMs - a.lastPlayedAtMs);
 
-    const artists = Array.from(artistMap.values())
-      .sort((a, b) => b.plays - a.plays || b.lastPlayedAtMs - a.lastPlayedAtMs)
-      .slice(0, 500)
-      .map((stat) =>
-        HistoryMlArtistPrior.make({
-          artist: stat.artist,
-          plays: stat.plays,
-          lastPlayedAtMs: stat.lastPlayedAtMs,
-          ...(stat.preSilencePlays >= 0.005
-            ? { preSilencePlays: round3(stat.preSilencePlays) }
-            : {}),
-        }),
-      );
+    const sortedArtists = Array.from(acc.artistMap, ([artistKey, stat]) => ({ artistKey, stat }))
+      .sort((a, b) => b.stat.plays - a.stat.plays || b.stat.lastPlayedAtMs - a.stat.lastPlayedAtMs)
+      .slice(0, 500);
+    const artists: Array<HistoryMlArtistPrior> = [];
+    for (const { artistKey, stat } of sortedArtists) {
+      const preSilencePlays = artistPreSilence.get(artistKey) ?? 0;
+      const item: {
+        artist: string;
+        plays: number;
+        lastPlayedAtMs: number;
+        preSilencePlays?: number;
+      } = {
+        artist: stat.artist,
+        plays: stat.plays,
+        lastPlayedAtMs: stat.lastPlayedAtMs,
+      };
+      if (preSilencePlays >= 0.005) item.preSilencePlays = roundHistoryMl3(preSilencePlays);
+      artists.push(item);
+    }
 
-    const response = HistoryMlPriorsResponse.make({
-      totalPlays: rows.length,
-      earliestPlayAtMs,
-      latestPlayAtMs,
-      daypartPlays,
-      dayOfWeekPlays,
-      quarterPlays,
+    return {
+      totalPlays: acc.totalPlays,
+      earliestPlayAtMs: acc.earliestPlayAtMs,
+      latestPlayAtMs: acc.latestPlayAtMs,
+      daypartPlays: acc.daypartPlays.slice(),
+      dayOfWeekPlays: acc.dayOfWeekPlays.slice(),
+      quarterPlays: acc.quarterPlays.slice(),
       tracks,
       artists,
       ...(silenceGapWeight > 0
         ? {
-            silenceOnsetByHour: silenceOnsetByHour.map(round3),
-            silenceGapWeight: round3(silenceGapWeight),
-            totalPreSilencePlays: round3(totalPreSilencePlays),
+            silenceOnsetByHour: silenceOnsetByHour.map(roundHistoryMl3),
+            silenceGapWeight: roundHistoryMl3(silenceGapWeight),
+            totalPreSilencePlays: roundHistoryMl3(totalPreSilencePlays),
           }
         : {}),
-    });
+    };
+  };
+
+  const getHistoryMlPriors = Effect.fn("LibraryStore.getHistoryMlPriors")(function* (
+    userId: UserId,
+    tzOffsetMin = 0,
+  ) {
+    const clampedTz = Math.max(-840, Math.min(840, Math.trunc(tzOffsetMin)));
+    const cacheKey = `${userId}\0${clampedTz}`;
+    const existing = readCacheEntry(cachedHistoryMlPriors, cacheKey);
+    if (existing !== undefined && !existing.dirty) {
+      return existing.response;
+    }
+
+    if (existing !== undefined && existing.dirty) {
+      const generation = statsGeneration;
+      // NOT INDEXED forces a rowid range seek on INTEGER PRIMARY KEY even before ANALYZE.
+      const deltaRows = yield* reader<HistoryMlPlayEventRow>`
+        SELECT
+          p.id,
+          p.track_id,
+          COALESCE(t.artist, p.artist) AS artist,
+          p.played_at_ms
+        FROM play_events p NOT INDEXED
+        LEFT JOIN tracks t ON t.id = p.track_id
+        WHERE p.user_id = ${userId} AND p.id > ${existing.lastPlayEventId} AND p.played_at_ms > 0
+        ORDER BY p.id ASC
+      `;
+      if (generation === statsGeneration) {
+        if (deltaRows.length === 0) {
+          existing.dirty = false;
+          return existing.response;
+        }
+        let monotonic = true;
+        let prevTs = existing.latestPlayAtMs;
+        for (const row of deltaRows) {
+          if (prevTs !== null && row.played_at_ms < prevTs) {
+            monotonic = false;
+            break;
+          }
+          prevTs = row.played_at_ms;
+        }
+        if (monotonic) {
+          for (const row of deltaRows) {
+            foldHistoryMlEvent(existing, row, clampedTz);
+          }
+          existing.response = buildHistoryMlPriorsResponse(existing, clampedTz);
+          existing.dirty = false;
+          return existing.response;
+        }
+      }
+    }
+
+    const generation = statsGeneration;
+    const rows = yield* reader<HistoryMlPlayEventRow>`
+      SELECT
+        p.id,
+        p.track_id,
+        COALESCE(t.artist, p.artist) AS artist,
+        p.played_at_ms
+      FROM play_events p
+      LEFT JOIN tracks t ON t.id = p.track_id
+      WHERE p.user_id = ${userId} AND p.played_at_ms > 0
+      ORDER BY p.played_at_ms ASC, p.id ASC
+    `;
+
+    const acc = createEmptyHistoryMlAcc();
+    for (const row of rows) {
+      foldHistoryMlEvent(acc, row, clampedTz);
+    }
+    const response = buildHistoryMlPriorsResponse(acc, clampedTz);
+    acc.response = response;
     if (generation === statsGeneration) {
-      writeCacheEntry(cachedHistoryMlPriors, cacheKey, response, MAX_STATS_CACHE_ENTRIES);
+      writeCacheEntry(cachedHistoryMlPriors, cacheKey, acc, MAX_HISTORY_ML_PRIOR_CACHE_ENTRIES);
     }
     return response;
   }, storeError("LibraryStore.getHistoryMlPriors"));

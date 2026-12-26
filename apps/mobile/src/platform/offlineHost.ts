@@ -12,8 +12,14 @@ export interface NativeOfflinePlatform {
   listPinnedTrackIds(): string[];
 }
 
+const MAX_COVER_URI_CACHE_ENTRIES = 2048;
+
 export function createNativeOfflineHost(platform: NativeOfflinePlatform): GraceOfflineHost {
   let pinnedTrackIds: Set<string> | null = null;
+  const coverUriCache = new Map<string, string | null>();
+  const invalidateCoverUri = (trackId: string) => {
+    coverUriCache.delete(trackId);
+  };
   const refreshPinnedTrackIds = (): Set<string> => {
     const refreshed = new Set(platform.listPinnedTrackIds());
     pinnedTrackIds = refreshed;
@@ -30,23 +36,48 @@ export function createNativeOfflineHost(platform: NativeOfflinePlatform): GraceO
       if (uri === null) pinned.delete(trackId);
       return uri;
     },
-    getLocalCoverUri: (trackId) => platform.getLocalCoverUri(trackId) ?? null,
+    getLocalCoverUri: (trackId) => {
+      if (coverUriCache.has(trackId)) return coverUriCache.get(trackId) ?? null;
+      const uri = platform.getLocalCoverUri(trackId) ?? null;
+      if (coverUriCache.size >= MAX_COVER_URI_CACHE_ENTRIES) {
+        const oldest = coverUriCache.keys().next().value;
+        if (oldest !== undefined) coverUriCache.delete(oldest);
+      }
+      coverUriCache.set(trackId, uri);
+      return uri;
+    },
     pinCover: async (trackId, url, authHeader) => {
-      await platform.pinCover(trackId, url, authHeader);
+      try {
+        await platform.pinCover(trackId, url, authHeader);
+      } finally {
+        invalidateCoverUri(trackId);
+      }
     },
     getLocalLyrics: (trackId) => platform.getLocalLyrics(trackId) ?? null,
     saveLocalLyrics: (trackId, json) => platform.saveLocalLyrics(trackId, json),
     pinTrack: async (track) => {
-      await platform.pinTrack(track.id, track.streamUrl, track.authHeader ?? "");
-      (pinnedTrackIds ?? refreshPinnedTrackIds()).add(track.id);
+      try {
+        await platform.pinTrack(track.id, track.streamUrl, track.authHeader ?? "");
+        (pinnedTrackIds ?? refreshPinnedTrackIds()).add(track.id);
+      } finally {
+        invalidateCoverUri(track.id);
+      }
     },
     unpinTrack: async (trackId) => {
-      await platform.unpinTrack(trackId);
-      (pinnedTrackIds ?? refreshPinnedTrackIds()).delete(trackId);
+      try {
+        await platform.unpinTrack(trackId);
+        (pinnedTrackIds ?? refreshPinnedTrackIds()).delete(trackId);
+      } finally {
+        invalidateCoverUri(trackId);
+      }
     },
     clearAllPins: async () => {
-      await platform.clearOfflineFiles();
-      pinnedTrackIds = new Set();
+      try {
+        await platform.clearOfflineFiles();
+        pinnedTrackIds = new Set();
+      } finally {
+        coverUriCache.clear();
+      }
     },
     listPinnedTrackIds: () => {
       const ids = platform.listPinnedTrackIds();

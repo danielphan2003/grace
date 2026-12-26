@@ -293,12 +293,42 @@ const inferReleaseType = (params: {
   return "album";
 };
 
+const KANA_RE = /[\u3040-\u30ff\u31f0-\u31ff]/u;
+const HANGUL_RE = /[\uac00-\ud7af\u1100-\u11ff]/u;
+const HAN_RE = /[\u4e00-\u9fff]/u;
+const NON_LATIN_RE = /[^\u0000-\u024f]/u;
+
+export const inferItunesCountries = (text: string): ReadonlyArray<string | undefined> => {
+  const countries: Array<string | undefined> = [undefined];
+  const hasKana = KANA_RE.test(text);
+  const hasHangul = HANGUL_RE.test(text);
+  const hasHan = HAN_RE.test(text);
+  if (hasKana) {
+    countries.push("JP");
+  }
+  if (hasHangul) {
+    countries.push("KR");
+  }
+  if (hasHan) {
+    countries.push("TW");
+    if (!hasKana) {
+      countries.push("JP");
+    }
+  }
+  return countries;
+};
+
 const computeCandidateScore = (
   candidate: Omit<MetadataCandidate, "score">,
   input: {
     readonly title: string;
     readonly artist: string;
     readonly query: string;
+    readonly customQuery?: string | undefined;
+    readonly hintTitle?: string | undefined;
+    readonly hintArtist?: string | undefined;
+    readonly providerRank?: number | undefined;
+    readonly hasNonLatinQuery?: boolean | undefined;
     readonly durationMs?: number | undefined;
   },
 ): { readonly skip: boolean; readonly score: number } => {
@@ -354,6 +384,70 @@ const computeCandidateScore = (
     } else {
       score -= 220;
     }
+  }
+
+  // Custom query relevance: score candidates against user-entered query tokens
+  // and preserve positive-only soft hints for the track's own artist/title.
+  const customQuery = input.customQuery?.trim() ?? "";
+  if (customQuery.length > 0) {
+    const normCustom = normalizeText(customQuery);
+    const normCandCombined = normalizeText(
+      `${candidate.artist} ${candidate.title} ${candidate.album}`,
+    );
+    const normCandArtistTitle = normalizeText(`${candidate.artist} ${candidate.title}`);
+    if (normCustom.length > 0) {
+      if (normCandTitle === normCustom) {
+        score += 180;
+      } else if (
+        normCandArtistTitle.includes(normCustom) ||
+        normCustom.includes(normCandArtistTitle)
+      ) {
+        score += 140;
+      } else {
+        const queryTokens = normCustom.split(" ").filter((token) => token.length > 0);
+        if (queryTokens.length > 0) {
+          let matched = 0;
+          for (const token of queryTokens) {
+            if (normCandCombined.includes(token)) matched += 1;
+          }
+          if (matched === 0) {
+            score -= 180;
+          } else {
+            score += Math.round((140 * matched) / queryTokens.length);
+          }
+        }
+      }
+    }
+    if (
+      input.hintArtist &&
+      input.hintArtist.length > 0 &&
+      (isSameArtist(candidate.artist, input.hintArtist) ||
+        isSameArtist(candidate.albumArtist, input.hintArtist))
+    ) {
+      score += 130;
+    }
+    if (
+      input.hintTitle &&
+      input.hintTitle.length > 0 &&
+      (normCandTitle === normalizeText(input.hintTitle) ||
+        isSameName(candidate.title, input.hintTitle))
+    ) {
+      score += 70;
+    }
+  }
+
+  // Cross-script queries (e.g. Japanese/Korean/Chinese track matched to romanized artist on Deezer)
+  // benefit from trusting top provider-ranked hits so they aren't buried by unrelated US albums.
+  if (input.hasNonLatinQuery && input.providerRank !== undefined && input.providerRank < 5) {
+    const rankBoost =
+      input.providerRank === 0
+        ? 95
+        : input.providerRank === 1
+          ? 65
+          : input.providerRank === 2
+            ? 40
+            : 20;
+    score += rankBoost;
   }
 
   // Canonical albumArtist consistency (prefer releases credited to the song's artist, except soundtracks)
@@ -417,8 +511,9 @@ const computeCandidateScore = (
   // Earlier release year wins tiebreaks (bounded contribution so it never overrides relevance)
   if (candidate.releaseYear !== undefined) {
     score += 20;
-    // Flat recency bonus plus a gently scaled tiebreak that grows for older releases.
-    score += Math.max(0, Math.min(80, Math.round((2030 - candidate.releaseYear) * 1.2)));
+    // Small tiebreak so original releases beat later reissues without letting
+    // unrelated decades-old albums outrank current exact matches.
+    score += Math.max(0, Math.min(25, Math.round((2030 - candidate.releaseYear) * 0.4)));
   }
 
   // Official high-res artwork bonus
@@ -556,12 +651,16 @@ const queryItunesCandidates = async (
   fetchImpl: typeof fetch,
   timeoutMs: number,
   limit = 50,
+  country?: string,
 ): Promise<ReadonlyArray<Omit<MetadataCandidate, "score">>> => {
   const endpoint = new URL("https://itunes.apple.com/search");
   endpoint.searchParams.set("media", "music");
   endpoint.searchParams.set("entity", "song");
   endpoint.searchParams.set("limit", String(limit));
   endpoint.searchParams.set("term", term);
+  if (country) {
+    endpoint.searchParams.set("country", country);
+  }
 
   const response = await fetchImpl(endpoint, {
     headers: { accept: "application/json", "user-agent": USER_AGENT },
@@ -1031,13 +1130,23 @@ export const resolveMetadataCandidates = async (
     };
   }
 
-  const [itunesRaw, deezerRaw] = await Promise.all([
-    queryItunesCandidates(effectiveQuery, fetchImpl, timeoutMs, 50).catch((error: unknown) => {
-      console.warn(
-        `grace-acquisition: iTunes metadata lookup failed: ${error instanceof Error ? error.message : "Unknown error"}`,
-      );
-      return [];
-    }),
+  const scriptProbe = `${effectiveQuery} ${cleanArtist} ${cleanTitle}`;
+  const itunesCountries = inferItunesCountries(scriptProbe);
+  const hasNonLatinQuery = NON_LATIN_RE.test(scriptProbe);
+
+  const [itunesGroups, deezerRaw] = await Promise.all([
+    Promise.all(
+      itunesCountries.map((country) =>
+        queryItunesCandidates(effectiveQuery, fetchImpl, timeoutMs, 50, country).catch(
+          (error: unknown) => {
+            console.warn(
+              `grace-acquisition: iTunes metadata lookup failed${country ? ` (${country})` : ""}: ${error instanceof Error ? error.message : "Unknown error"}`,
+            );
+            return [] as ReadonlyArray<Omit<MetadataCandidate, "score">>;
+          },
+        ),
+      ),
+    ),
     queryDeezerCandidates(
       {
         title: customQuery.length > 0 ? "" : cleanTitle,
@@ -1055,9 +1164,24 @@ export const resolveMetadataCandidates = async (
     }),
   ]);
 
-  let combined: Array<Omit<MetadataCandidate, "score">> = [...itunesRaw, ...deezerRaw];
+  type RankedRawCandidate = {
+    readonly raw: Omit<MetadataCandidate, "score">;
+    readonly providerRank: number;
+  };
+  const combined: Array<RankedRawCandidate> = [];
+  // Prefer regional storefront groups before default US so native-script hits get top providerRank.
+  const orderedItunesGroups =
+    itunesGroups.length > 1 ? [...itunesGroups.slice(1), itunesGroups[0]!] : itunesGroups;
+  for (const group of orderedItunesGroups) {
+    for (let i = 0; i < group.length; i += 1) {
+      combined.push({ raw: group[i]!, providerRank: i });
+    }
+  }
+  for (let i = 0; i < deezerRaw.length; i += 1) {
+    combined.push({ raw: deezerRaw[i]!, providerRank: i });
+  }
 
-  const nonCompCount = combined.filter((c) => !c.isCompilation).length;
+  const nonCompCount = combined.filter((entry) => !entry.raw.isCompilation).length;
   const shouldQueryMb =
     input.includeMusicBrainz === true || (input.includeMusicBrainz !== false && nonCompCount < 2);
 
@@ -1076,16 +1200,23 @@ export const resolveMetadataCandidates = async (
       );
       return [];
     });
-    combined = [...combined, ...mbRaw];
+    for (let i = 0; i < mbRaw.length; i += 1) {
+      combined.push({ raw: mbRaw[i]!, providerRank: i });
+    }
   }
 
   const scored: Array<MetadataCandidate> = [];
-  for (const raw of combined) {
+  for (const { raw, providerRank } of combined) {
     if (raw.isCompilation) continue;
     const { skip, score } = computeCandidateScore(raw, {
       title: customQuery.length > 0 ? "" : cleanTitle,
       artist: customQuery.length > 0 ? "" : cleanArtist,
       query: effectiveQuery,
+      ...(customQuery.length > 0
+        ? { customQuery, hintTitle: cleanTitle, hintArtist: cleanArtist }
+        : {}),
+      providerRank,
+      hasNonLatinQuery,
       durationMs: input.durationMs,
     });
     if (skip) continue;

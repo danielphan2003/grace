@@ -4,6 +4,7 @@ import {
   cleanArtistNames,
   cleanArtistString,
   detectCompilation,
+  inferItunesCountries,
   rankItunesCatalogResults,
   resolveMetadataCandidates,
   stripReleaseSuffix,
@@ -419,6 +420,87 @@ describe("@grace/server/acquisition/MetadataResolver", () => {
       expect(songs[0]?.id).toBe("2");
       expect(songs[0]?.album).toBe("Future Nostalgia");
       expect(songs[0]?.artworkUrl).toContain("1200x1200bb");
+    });
+
+    it("queries regional iTunes storefronts for CJK scripts and keeps custom-query relevance above old unrelated albums", async () => {
+      expect(inferItunesCountries("The Weeknd Blinding Lights")).toEqual([undefined]);
+      expect(inferItunesCountries("さらさ Thinking of You")).toEqual([undefined, "JP"]);
+      expect(inferItunesCountries("小时姑娘 爱殇")).toEqual([undefined, "TW", "JP"]);
+      expect(inferItunesCountries("아이유 밤편지")).toEqual([undefined, "KR"]);
+
+      const requestedItunesCountries: Array<string | null> = [];
+      const mockFetch = (async (input: string | URL) => {
+        const url = new URL(String(input));
+        if (url.hostname === "itunes.apple.com") {
+          const country = url.searchParams.get("country");
+          requestedItunesCountries.push(country);
+          if (country === "JP") {
+            return new Response(
+              JSON.stringify({
+                results: [
+                  {
+                    trackId: 160001,
+                    trackName: "Thinking of You",
+                    artistName: "さらさ",
+                    collectionName: "Thinking of You - Single",
+                    collectionArtistName: "さらさ",
+                    trackCount: 1,
+                    trackTimeMillis: 245000,
+                    releaseDate: "2021-10-20T07:00:00Z",
+                    artworkUrl100: "https://is1-ssl.mzstatic.com/image/thumb/jp/100x100bb.jpg",
+                  },
+                ],
+              }),
+              { status: 200, headers: { "content-type": "application/json" } },
+            );
+          }
+          return new Response(
+            JSON.stringify({
+              results: [
+                {
+                  trackId: 90001,
+                  trackName: "Thinking of You",
+                  artistName: "Eddie Fisher",
+                  collectionName: "Eddie Fisher Sings",
+                  collectionArtistName: "Eddie Fisher",
+                  trackCount: 12,
+                  trackTimeMillis: 175000,
+                  releaseDate: "1952-01-01T08:00:00Z",
+                  artworkUrl100: "https://is1-ssl.mzstatic.com/image/thumb/us/100x100bb.jpg",
+                },
+              ],
+            }),
+            { status: 200, headers: { "content-type": "application/json" } },
+          );
+        }
+        return new Response(JSON.stringify({ data: [], recordings: [] }), { status: 200 });
+      }) as unknown as typeof fetch;
+
+      const autoResult = await resolveMetadataCandidates(
+        {
+          title: "Thinking of You",
+          artist: "さらさ",
+          durationMs: 245000,
+        },
+        { fetchImpl: mockFetch, enrichDeezerAlbums: false },
+      );
+
+      expect(requestedItunesCountries).toContain("JP");
+      expect(autoResult.candidates[0]?.artist).toBe("さらさ");
+      expect(autoResult.candidates[0]?.artworkUrl).toContain("1200x1200bb");
+
+      const customResult = await resolveMetadataCandidates(
+        {
+          title: "Thinking of You",
+          artist: "さらさ",
+          query: "thinking of You",
+          durationMs: 245000,
+        },
+        { fetchImpl: mockFetch, enrichDeezerAlbums: false },
+      );
+
+      expect(customResult.candidates[0]?.artist).toBe("さらさ");
+      expect(customResult.candidates[0]?.title).toBe("Thinking of You");
     });
   });
 });

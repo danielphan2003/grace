@@ -38,7 +38,11 @@ import {
   searchLyricsCandidates,
 } from "./LyricsFetcher.ts";
 import { fetchAlbumMetadata, fetchArtistMetadata } from "./ArtistAlbumMetadata.ts";
-import { rankItunesCatalogResults, resolveMetadataCandidates } from "./MetadataResolver.ts";
+import {
+  inferItunesCountries,
+  rankItunesCatalogResults,
+  resolveMetadataCandidates,
+} from "./MetadataResolver.ts";
 
 type CatalogSong = {
   readonly id: string;
@@ -778,22 +782,44 @@ const rankCatalogSongs = (
 };
 
 const searchItunesCatalog = async (query: string): Promise<ReadonlyArray<CatalogSong>> => {
-  const endpoint = new URL("https://itunes.apple.com/search");
-  endpoint.searchParams.set("media", "music");
-  endpoint.searchParams.set("entity", "song");
-  endpoint.searchParams.set("limit", "32");
-  endpoint.searchParams.set("term", query);
-
-  const response = await fetch(endpoint, {
-    headers: { accept: "application/json", "user-agent": "Grace/1.0" },
-    signal: AbortSignal.timeout(8_000),
-    redirect: "error",
-  });
-  if (!response.ok) throw new Error("catalog search failed");
-  const payload = (await response.json()) as {
-    results?: ReadonlyArray<Record<string, unknown>>;
+  const countries = inferItunesCountries(query);
+  const orderedCountries = countries.length > 1 ? [...countries.slice(1), countries[0]] : countries;
+  const fetchStorefront = async (
+    country: string | undefined,
+  ): Promise<ReadonlyArray<Record<string, unknown>>> => {
+    const endpoint = new URL("https://itunes.apple.com/search");
+    endpoint.searchParams.set("media", "music");
+    endpoint.searchParams.set("entity", "song");
+    endpoint.searchParams.set("limit", "32");
+    endpoint.searchParams.set("term", query);
+    if (country) {
+      endpoint.searchParams.set("country", country);
+    }
+    const response = await fetch(endpoint, {
+      headers: { accept: "application/json", "user-agent": "Grace/1.0" },
+      signal: AbortSignal.timeout(8_000),
+      redirect: "error",
+    });
+    if (!response.ok) throw new Error("catalog search failed");
+    const payload = (await response.json()) as {
+      results?: ReadonlyArray<Record<string, unknown>>;
+    };
+    return payload.results ?? [];
   };
-  return rankItunesCatalogResults(payload.results ?? [], query, 8);
+
+  const settled = await Promise.allSettled(orderedCountries.map(fetchStorefront));
+  const items: Array<Record<string, unknown>> = [];
+  let succeeded = 0;
+  for (const entry of settled) {
+    if (entry.status === "fulfilled") {
+      succeeded += 1;
+      for (const item of entry.value) {
+        items.push(item);
+      }
+    }
+  }
+  if (succeeded === 0) throw new Error("catalog search failed");
+  return rankItunesCatalogResults(items, query, 8);
 };
 
 const parseYtDlpVideoEntry = (entry: Record<string, unknown>): YoutubeSearchResult | null => {

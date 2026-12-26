@@ -1,5 +1,6 @@
 // @effect-diagnostics globalFetch:off globalDate:off globalTimers:off -- Acquisition metadata aggregation uses web fetch with bounded AbortSignal timeouts outside the Effect server runtime.
 import type { YoutubeMusicArtistProfile } from "@grace/providers/youtube";
+import { inferItunesCountries } from "./MetadataResolver.ts";
 
 export interface ExternalArtistTopSong {
   readonly title: string;
@@ -431,13 +432,26 @@ const fetchItunesArtistDiscography = async (
   fetchImpl: typeof fetch,
   artistName: string,
 ): Promise<ItunesArtistData | null> => {
-  const payload = asRecord(
-    await fetchJson(
-      fetchImpl,
-      `https://itunes.apple.com/search?term=${encodeURIComponent(artistName)}&entity=album&limit=30`,
-    ),
+  const countries = inferItunesCountries(artistName);
+  const orderedCountries = countries.length > 1 ? [...countries.slice(1), countries[0]] : countries;
+  const payloads = await Promise.all(
+    orderedCountries.map((country) => {
+      const countryParam = country ? `&country=${encodeURIComponent(country)}` : "";
+      return fetchJson(
+        fetchImpl,
+        `https://itunes.apple.com/search?term=${encodeURIComponent(artistName)}&entity=album&limit=30${countryParam}`,
+      ).catch(() => null);
+    }),
   );
-  const results = Array.isArray(payload?.results) ? payload.results : [];
+  const results: Array<unknown> = [];
+  for (const rawPayload of payloads) {
+    const payload = asRecord(rawPayload);
+    if (Array.isArray(payload?.results)) {
+      for (const item of payload.results) {
+        results.push(item);
+      }
+    }
+  }
   const targetKey = normalizeKey(artistName);
   const discography: ExternalArtistRelease[] = [];
   let primaryGenre: string | undefined;
@@ -664,13 +678,26 @@ const fetchItunesAlbum = async (
   artist: string,
   album: string,
 ): Promise<AlbumSourceData | null> => {
-  const payload = asRecord(
-    await fetchJson(
-      fetchImpl,
-      `https://itunes.apple.com/search?term=${encodeURIComponent(`${artist} ${album}`)}&entity=album&limit=5`,
-    ),
+  const countries = inferItunesCountries(`${artist} ${album}`);
+  const orderedCountries = countries.length > 1 ? [...countries.slice(1), countries[0]] : countries;
+  const payloads = await Promise.all(
+    orderedCountries.map((country) => {
+      const countryParam = country ? `&country=${encodeURIComponent(country)}` : "";
+      return fetchJson(
+        fetchImpl,
+        `https://itunes.apple.com/search?term=${encodeURIComponent(`${artist} ${album}`)}&entity=album&limit=5${countryParam}`,
+      ).catch(() => null);
+    }),
   );
-  const results = Array.isArray(payload?.results) ? payload.results : [];
+  const results: Array<unknown> = [];
+  for (const rawPayload of payloads) {
+    const payload = asRecord(rawPayload);
+    if (Array.isArray(payload?.results)) {
+      for (const item of payload.results) {
+        results.push(item);
+      }
+    }
+  }
   const albumKey = normalizeKey(album);
   const artistKey = normalizeKey(artist);
   let matched: Record<string, unknown> | undefined;

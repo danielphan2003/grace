@@ -45,6 +45,29 @@ export interface YoutubeSearchResult {
   readonly webpageUrl: string;
 }
 
+export interface YoutubeMusicArtistProfile {
+  readonly name: string;
+  readonly portraitUrl?: string;
+  readonly bio?: string;
+  readonly monthlyListeners?: string;
+  readonly topSongs: ReadonlyArray<{
+    readonly title: string;
+    readonly album?: string;
+    readonly durationMs?: number;
+    readonly coverUrl?: string;
+  }>;
+  readonly discography: ReadonlyArray<{
+    readonly title: string;
+    readonly year?: number;
+    readonly type: "album" | "ep" | "single";
+    readonly coverUrl?: string;
+  }>;
+  readonly similarArtists: ReadonlyArray<{
+    readonly name: string;
+    readonly avatarUrl?: string;
+  }>;
+}
+
 export class YoutubeVideoUnavailableError extends Error {
   readonly videoId: string;
   readonly reason: string;
@@ -151,6 +174,199 @@ export class YoutubeProvider implements MusicProvider {
       if (results.length >= limit) break;
     }
     return results;
+  }
+
+  async getMusicArtistProfile(name: string): Promise<YoutubeMusicArtistProfile | null> {
+    const query = name.trim();
+    if (query.length === 0) return null;
+    try {
+      const client = await this.client();
+      const search = await client.music.search(query, { type: "artist" });
+      const rawArtists = (search.artists?.contents ?? []) as ReadonlyArray<Record<string, unknown>>;
+      const normalizedQuery = query.toLowerCase();
+      let channelId: string | undefined;
+      let matchedName = query;
+      for (const item of rawArtists) {
+        const candidateId =
+          typeof item.id === "string"
+            ? item.id
+            : typeof item.browse_id === "string"
+              ? item.browse_id
+              : undefined;
+        const candidateName =
+          typeof item.name === "string"
+            ? item.name
+            : typeof item.title === "string"
+              ? item.title
+              : undefined;
+        if (!candidateId) continue;
+        if (!channelId) {
+          channelId = candidateId;
+          if (candidateName) matchedName = candidateName;
+        }
+        if (candidateName && candidateName.trim().toLowerCase() === normalizedQuery) {
+          channelId = candidateId;
+          matchedName = candidateName;
+          break;
+        }
+      }
+      if (!channelId) return null;
+
+      const artist = (await client.music.getArtist(channelId)) as unknown as Record<
+        string,
+        unknown
+      >;
+      const asRec = (value: unknown): Record<string, unknown> | undefined =>
+        typeof value === "object" && value !== null && !Array.isArray(value)
+          ? (value as Record<string, unknown>)
+          : undefined;
+      const readText = (value: unknown): string | undefined => {
+        if (typeof value === "string") {
+          const t = value.trim();
+          return t.length > 0 ? t : undefined;
+        }
+        const rec = asRec(value);
+        if (!rec) return undefined;
+        if (typeof rec.text === "string" && rec.text.trim().length > 0) return rec.text.trim();
+        if (typeof rec.toString === "function" && rec.toString !== Object.prototype.toString) {
+          const rendered = String(rec).trim();
+          if (rendered.length > 0 && rendered !== "[object Object]") return rendered;
+        }
+        return undefined;
+      };
+      const bestThumb = (value: unknown): string | undefined => {
+        const list = Array.isArray(value)
+          ? value
+          : Array.isArray(asRec(value)?.contents)
+            ? (asRec(value)?.contents as unknown[])
+            : [];
+        let bestUrl: string | undefined;
+        let bestWidth = -1;
+        for (const entry of list) {
+          const rec = asRec(entry);
+          const url = typeof rec?.url === "string" ? rec.url : undefined;
+          const width = typeof rec?.width === "number" ? rec.width : 0;
+          if (url && url.startsWith("https://") && width >= bestWidth) {
+            bestUrl = url;
+            bestWidth = width;
+          }
+        }
+        return bestUrl;
+      };
+
+      const header = asRec(artist.header);
+      const headerName = readText(header?.title);
+      if (headerName) matchedName = headerName;
+      const portraitUrl =
+        bestThumb(header?.thumbnail) ?? bestThumb(asRec(header?.thumbnail)?.contents);
+      const bio = readText(header?.description);
+      const monthlyListeners =
+        readText(header?.monthly_listener_count) ??
+        readText(header?.subscription_button) ??
+        readText(header?.subtitle);
+
+      const topSongs: Array<{
+        readonly title: string;
+        readonly album?: string;
+        readonly durationMs?: number;
+        readonly coverUrl?: string;
+      }> = [];
+      const discography: Array<{
+        readonly title: string;
+        readonly year?: number;
+        readonly type: "album" | "ep" | "single";
+        readonly coverUrl?: string;
+      }> = [];
+      const similarArtists: Array<{
+        readonly name: string;
+        readonly avatarUrl?: string;
+      }> = [];
+
+      const sections = Array.isArray(artist.sections) ? artist.sections : [];
+      for (const rawSection of sections) {
+        const section = asRec(rawSection);
+        if (!section) continue;
+        const heading = (readText(asRec(section.header)?.title) ?? readText(section.title) ?? "")
+          .toLowerCase()
+          .trim();
+        const contents = Array.isArray(section.contents) ? section.contents : [];
+        if (heading.includes("song")) {
+          for (const rawItem of contents) {
+            const item = asRec(rawItem);
+            if (!item) continue;
+            const title = readText(item.title);
+            if (!title) continue;
+            const album = readText(asRec(item.album)?.name) ?? readText(item.album);
+            const durSec = asRec(item.duration)?.seconds;
+            const durationMs =
+              typeof durSec === "number" && Number.isFinite(durSec) && durSec > 0
+                ? Math.round(durSec * 1000)
+                : undefined;
+            const coverUrl = bestThumb(item.thumbnail) ?? bestThumb(item.thumbnails);
+            topSongs.push({
+              title,
+              ...(album ? { album } : {}),
+              ...(durationMs !== undefined ? { durationMs } : {}),
+              ...(coverUrl ? { coverUrl } : {}),
+            });
+          }
+        } else if (heading.includes("album") || heading.includes("single")) {
+          const defaultType: "album" | "ep" | "single" = heading.includes("single")
+            ? "single"
+            : "album";
+          for (const rawItem of contents) {
+            const item = asRec(rawItem);
+            if (!item) continue;
+            const title = readText(item.title);
+            if (!title) continue;
+            const subtitle = readText(item.subtitle) ?? readText(item.year) ?? "";
+            const yearMatch = /\b(19\d{2}|20\d{2})\b/u.exec(subtitle);
+            const year = yearMatch ? Number.parseInt(yearMatch[1]!, 10) : undefined;
+            const lowerSub = subtitle.toLowerCase();
+            const type: "album" | "ep" | "single" = lowerSub.includes("ep")
+              ? "ep"
+              : lowerSub.includes("single")
+                ? "single"
+                : lowerSub.includes("album")
+                  ? "album"
+                  : defaultType;
+            const coverUrl = bestThumb(item.thumbnail) ?? bestThumb(item.thumbnails);
+            discography.push({
+              title,
+              ...(year !== undefined ? { year } : {}),
+              type,
+              ...(coverUrl ? { coverUrl } : {}),
+            });
+          }
+        } else if (heading.includes("fans might also like") || heading.includes("similar")) {
+          for (const rawItem of contents) {
+            const item = asRec(rawItem);
+            if (!item) continue;
+            const artistName = readText(item.title) ?? readText(item.name);
+            if (!artistName) continue;
+            const avatarUrl = bestThumb(item.thumbnail) ?? bestThumb(item.thumbnails);
+            similarArtists.push({
+              name: artistName,
+              ...(avatarUrl ? { avatarUrl } : {}),
+            });
+          }
+        }
+      }
+
+      return {
+        name: matchedName,
+        ...(portraitUrl ? { portraitUrl } : {}),
+        ...(bio ? { bio } : {}),
+        ...(monthlyListeners && /listener|subscriber/iu.test(monthlyListeners)
+          ? { monthlyListeners }
+          : {}),
+        topSongs,
+        discography,
+        similarArtists,
+      };
+    } catch {
+      return null;
+    }
   }
 
   prefetch(ids: readonly string[]) {

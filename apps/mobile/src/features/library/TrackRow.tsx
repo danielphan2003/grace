@@ -24,6 +24,7 @@ export const TrackRow = memo(function TrackRow(props: {
   readonly isPinning?: boolean;
   readonly isUnavailable?: boolean;
   readonly showTrackNumber?: number;
+  readonly subtitleOverride?: string | null;
   readonly onPress: () => void;
   readonly onOpenAlbum?: () => void;
   readonly onOpenArtist?: () => void;
@@ -179,21 +180,37 @@ export const TrackRow = memo(function TrackRow(props: {
               >
                 {track.title}
               </Text>
-              <View layout={{ flexDirection: "row", alignItems: "center", gap: 5 }}>
-                {isActive && isPlaying && props.showTrackNumber === undefined ? (
-                  <MaterialIcon name="graphic_eq" size={15} color={theme.primary} />
-                ) : null}
-                {isUnavailable ? (
-                  <MaterialIcon name="cloud_off" size={14} color={theme.muted} />
-                ) : isPinning ? (
-                  <MaterialIcon name="downloading" size={14} color={theme.primary} />
-                ) : isPinned ? (
-                  <MaterialIcon name="offline_pin" size={14} color={theme.primary} />
-                ) : null}
-                <Text fontSize={13} color={theme.muted} numberOfLines={1} layout={{ flex: 1 }}>
-                  {track.artist}
-                </Text>
-              </View>
+              {(() => {
+                const subtitleText =
+                  props.subtitleOverride !== undefined ? props.subtitleOverride : track.artist;
+                const hasEq = isActive && isPlaying && props.showTrackNumber === undefined;
+                const hasStatusIcon = isUnavailable || isPinning || isPinned;
+                if (subtitleText === null && !hasEq && !hasStatusIcon) return null;
+                return (
+                  <View layout={{ flexDirection: "row", alignItems: "center", gap: 5 }}>
+                    {hasEq ? (
+                      <MaterialIcon name="graphic_eq" size={15} color={theme.primary} />
+                    ) : null}
+                    {isUnavailable ? (
+                      <MaterialIcon name="cloud_off" size={14} color={theme.muted} />
+                    ) : isPinning ? (
+                      <MaterialIcon name="downloading" size={14} color={theme.primary} />
+                    ) : isPinned ? (
+                      <MaterialIcon name="offline_pin" size={14} color={theme.primary} />
+                    ) : null}
+                    {subtitleText !== null ? (
+                      <Text
+                        fontSize={13}
+                        color={theme.muted}
+                        numberOfLines={1}
+                        layout={{ flex: 1 }}
+                      >
+                        {subtitleText}
+                      </Text>
+                    ) : null}
+                  </View>
+                );
+              })()}
             </View>
 
             <Text fontSize={12} color={theme.muted} numberOfLines={1}>

@@ -25,6 +25,7 @@ import Migration0020 from "./Migrations/020_ProviderEnvironment.ts";
 import Migration0021 from "./Migrations/021_TrackIndexesAndQueueMembership.ts";
 import Migration0022 from "./Migrations/022_HotQueryIndexes.ts";
 import Migration0023 from "./Migrations/023_SharedYoutubeFilePaths.ts";
+import Migration0024 from "./Migrations/024_ArtistAlbumMetadataCache.ts";
 
 const migrationEntries = [
   [1, "InitialLibrary", Migration0001],
@@ -50,6 +51,7 @@ const migrationEntries = [
   [21, "TrackIndexesAndQueueMembership", Migration0021],
   [22, "HotQueryIndexes", Migration0022],
   [23, "SharedYoutubeFilePaths", Migration0023],
+  [24, "ArtistAlbumMetadataCache", Migration0024],
 ] as const;
 
 export const migrationManifest = migrationEntries.map(([id, name]) => [id, name] as const);

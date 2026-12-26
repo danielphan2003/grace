@@ -2,9 +2,13 @@
 import * as NodeCrypto from "node:crypto";
 
 import {
+  AlbumMetadataResponse,
   ApplyTrackLyricsResponse,
   type ApplyTrackLyricsRequest,
   type ApplyTrackMetadataRequest,
+  ArtistDetailResponse,
+  type ArtistDiscographyRelease,
+  type ArtistTopSong,
   type CreateMusicMemoryInput,
   type DiscoveryLyricsResponse,
   LibraryStats,
@@ -21,6 +25,7 @@ import {
   type ProviderEnvironmentUpdate,
   type RecordPlayInput,
   type SaveOnDemandResponse,
+  type SimilarArtistSummary,
   Track,
   TrackId,
   type TrackLyricsCandidatesRequest,
@@ -1058,3 +1063,364 @@ export const updateProviderEnvironment = Effect.fn("GraceOperations.updateProvid
     );
   },
 );
+
+const METADATA_CACHE_TTL_MS = 7 * 24 * 60 * 60 * 1000;
+const inflightArtistRefreshes = new Set<string>();
+const inflightAlbumRefreshes = new Set<string>();
+
+const normalizeMetadataKey = (value: string): string =>
+  value
+    .toLowerCase()
+    .normalize("NFKD")
+    .replace(/[\u0300-\u036f]/gu, "")
+    .replace(/\((?:deluxe|expanded|remastered|special|bonus|anniversary)[^)]*\)/giu, "")
+    .replace(/[^a-z0-9\p{L}\p{N}]+/gu, " ")
+    .trim();
+
+const ExternalArtistCachePayload = Schema.Struct({
+  name: Schema.NonEmptyString,
+  portraitUrl: Schema.optionalKey(Schema.String),
+  bio: Schema.optionalKey(Schema.String),
+  origin: Schema.optionalKey(Schema.String),
+  activeSince: Schema.optionalKey(Schema.String),
+  monthlyListeners: Schema.optionalKey(Schema.String),
+  genres: Schema.optionalKey(Schema.Array(Schema.NonEmptyString)),
+  topSongs: Schema.Array(
+    Schema.Struct({
+      title: Schema.NonEmptyString,
+      album: Schema.optionalKey(Schema.String),
+      durationMs: Schema.optionalKey(Schema.Int),
+      coverUrl: Schema.optionalKey(Schema.String),
+    }),
+  ),
+  discography: Schema.Array(
+    Schema.Struct({
+      title: Schema.NonEmptyString,
+      year: Schema.optionalKey(Schema.Int),
+      type: Schema.Literals(["album", "ep", "single"]),
+      trackCount: Schema.optionalKey(Schema.Int),
+      coverUrl: Schema.optionalKey(Schema.String),
+    }),
+  ),
+  similarArtists: Schema.Array(
+    Schema.Struct({
+      name: Schema.NonEmptyString,
+      avatarUrl: Schema.optionalKey(Schema.String),
+    }),
+  ),
+  fetchedAtMs: Schema.optionalKey(Schema.Int),
+});
+type ExternalArtistCachePayload = typeof ExternalArtistCachePayload.Type;
+const decodeExternalArtistPayload = Schema.decodeUnknownOption(ExternalArtistCachePayload);
+
+const ExternalAlbumCachePayload = Schema.Struct({
+  artist: Schema.NonEmptyString,
+  album: Schema.NonEmptyString,
+  releaseDate: Schema.optionalKey(Schema.String),
+  label: Schema.optionalKey(Schema.String),
+  note: Schema.optionalKey(Schema.String),
+  coverUrl: Schema.optionalKey(Schema.String),
+  fetchedAtMs: Schema.optionalKey(Schema.Int),
+});
+type ExternalAlbumCachePayload = typeof ExternalAlbumCachePayload.Type;
+const decodeExternalAlbumPayload = Schema.decodeUnknownOption(ExternalAlbumCachePayload);
+
+const parseJsonOption = (raw: string): Option.Option<unknown> => {
+  try {
+    return Option.some(JSON.parse(raw));
+  } catch {
+    return Option.none();
+  }
+};
+
+const fetchAndCacheArtistMetadata = Effect.fn("GraceOperations.fetchAndCacheArtistMetadata")(
+  function* (cacheKey: string, artistName: string) {
+    const store = yield* LibraryStore.LibraryStore;
+    const now = yield* Clock.currentTimeMillis;
+    const upstream = yield* fetchAcquisitionJson(
+      `/artist/metadata?name=${encodeURIComponent(artistName)}`,
+      { timeoutMs: 10_000 },
+    ).pipe(Effect.option);
+    if (Option.isNone(upstream) || !upstream.value.ok) {
+      return Option.none<ExternalArtistCachePayload>();
+    }
+    const decoded = decodeExternalArtistPayload(upstream.value.payload);
+    if (Option.isNone(decoded)) {
+      return Option.none<ExternalArtistCachePayload>();
+    }
+    const payload: ExternalArtistCachePayload = {
+      ...decoded.value,
+      fetchedAtMs: decoded.value.fetchedAtMs ?? now,
+    };
+    yield* store
+      .setArtistMetadataCache({
+        cacheKey,
+        payloadJson: JSON.stringify(payload),
+        fetchedAtMs: now,
+        expiresAtMs: now + METADATA_CACHE_TTL_MS,
+      })
+      .pipe(Effect.ignore);
+    return Option.some(payload);
+  },
+);
+
+const fetchAndCacheAlbumMetadata = Effect.fn("GraceOperations.fetchAndCacheAlbumMetadata")(
+  function* (cacheKey: string, artist: string, album: string) {
+    const store = yield* LibraryStore.LibraryStore;
+    const now = yield* Clock.currentTimeMillis;
+    const upstream = yield* fetchAcquisitionJson(
+      `/album/metadata?artist=${encodeURIComponent(artist)}&album=${encodeURIComponent(album)}`,
+      { timeoutMs: 10_000 },
+    ).pipe(Effect.option);
+    if (Option.isNone(upstream) || !upstream.value.ok) {
+      return Option.none<ExternalAlbumCachePayload>();
+    }
+    const decoded = decodeExternalAlbumPayload(upstream.value.payload);
+    if (Option.isNone(decoded)) {
+      return Option.none<ExternalAlbumCachePayload>();
+    }
+    const payload: ExternalAlbumCachePayload = {
+      ...decoded.value,
+      fetchedAtMs: decoded.value.fetchedAtMs ?? now,
+    };
+    yield* store
+      .setAlbumMetadataCache({
+        cacheKey,
+        payloadJson: JSON.stringify(payload),
+        fetchedAtMs: now,
+        expiresAtMs: now + METADATA_CACHE_TTL_MS,
+      })
+      .pipe(Effect.ignore);
+    return Option.some(payload);
+  },
+);
+
+export const getArtistDetail = Effect.fn("GraceOperations.getArtistDetail")(function* (
+  rawName: string,
+) {
+  const artistName = rawName.trim();
+  if (artistName.length === 0 || artistName.length > 200) {
+    return yield* new OperationBadRequestError({ error: "invalid artist name" });
+  }
+  const store = yield* LibraryStore.LibraryStore;
+  const now = yield* Clock.currentTimeMillis;
+  const cacheKey = artistName.toLowerCase();
+
+  const [cachedOpt, localTracks, allArtists] = yield* Effect.all([
+    store.getArtistMetadataCache(cacheKey),
+    store.listTracksByArtist(artistName),
+    store.listArtists(),
+  ]);
+
+  let external: ExternalArtistCachePayload | undefined;
+  let fetchedAtMs: number | undefined;
+  if (Option.isSome(cachedOpt)) {
+    const parsed = parseJsonOption(cachedOpt.value.payloadJson).pipe(
+      Option.flatMap(decodeExternalArtistPayload),
+    );
+    if (Option.isSome(parsed)) {
+      external = parsed.value;
+      fetchedAtMs = cachedOpt.value.fetchedAtMs;
+      if (now >= cachedOpt.value.expiresAtMs && !inflightArtistRefreshes.has(cacheKey)) {
+        inflightArtistRefreshes.add(cacheKey);
+        yield* Effect.forkDetach(
+          fetchAndCacheArtistMetadata(cacheKey, artistName).pipe(
+            Effect.ensuring(
+              Effect.sync(() => {
+                inflightArtistRefreshes.delete(cacheKey);
+              }),
+            ),
+            Effect.ignore,
+          ),
+        );
+      }
+    }
+  }
+
+  if (external === undefined) {
+    const fresh = yield* fetchAndCacheArtistMetadata(cacheKey, artistName);
+    if (Option.isSome(fresh)) {
+      external = fresh.value;
+      fetchedAtMs = fresh.value.fetchedAtMs ?? now;
+    }
+  }
+
+  // Index local tracks & albums for accurate inLibrary flags
+  const localTrackByTitle = new Map<string, Track>();
+  const localAlbums = new Map<
+    string,
+    { readonly title: string; count: number; coverHash?: string }
+  >();
+  for (const track of localTracks) {
+    const titleKey = normalizeMetadataKey(track.title);
+    if (titleKey.length > 0 && !localTrackByTitle.has(titleKey)) {
+      localTrackByTitle.set(titleKey, track);
+    }
+    const albumTitle = track.album.trim();
+    if (albumTitle.length > 0) {
+      const albumKey = normalizeMetadataKey(albumTitle);
+      const existing = localAlbums.get(albumKey);
+      if (existing) {
+        existing.count += 1;
+      } else {
+        localAlbums.set(albumKey, {
+          title: albumTitle,
+          count: 1,
+          ...(track.coverHash ? { coverHash: track.coverHash } : {}),
+        });
+      }
+    }
+  }
+
+  const localArtistSet = new Set(allArtists.map((a) => a.name.trim().toLowerCase()));
+
+  const topSongs: ArtistTopSong[] = [];
+  if (external && external.topSongs.length > 0) {
+    for (const song of external.topSongs) {
+      const localMatch = localTrackByTitle.get(normalizeMetadataKey(song.title));
+      topSongs.push({
+        title: song.title,
+        ...(song.album !== undefined
+          ? { album: song.album }
+          : localMatch !== undefined
+            ? { album: localMatch.album }
+            : {}),
+        ...(song.durationMs !== undefined
+          ? { durationMs: song.durationMs }
+          : localMatch !== undefined
+            ? { durationMs: localMatch.durationMs }
+            : {}),
+        ...(song.coverUrl !== undefined ? { coverUrl: song.coverUrl } : {}),
+        inLibrary: localMatch !== undefined,
+        ...(localMatch !== undefined ? { libraryTrackId: localMatch.id } : {}),
+      });
+    }
+  } else {
+    for (const track of localTracks.slice(0, 10)) {
+      topSongs.push({
+        title: track.title,
+        album: track.album,
+        durationMs: track.durationMs,
+        inLibrary: true,
+        libraryTrackId: track.id,
+      });
+    }
+  }
+
+  const discography: ArtistDiscographyRelease[] = [];
+  const matchedLocalAlbumKeys = new Set<string>();
+  for (const release of external?.discography ?? []) {
+    const key = normalizeMetadataKey(release.title);
+    const localMatch = localAlbums.get(key);
+    if (localMatch) matchedLocalAlbumKeys.add(key);
+    discography.push({
+      title: release.title,
+      ...(release.year !== undefined ? { year: release.year } : {}),
+      type: release.type,
+      ...(release.trackCount !== undefined
+        ? { trackCount: release.trackCount }
+        : localMatch !== undefined
+          ? { trackCount: localMatch.count }
+          : {}),
+      ...(release.coverUrl !== undefined ? { coverUrl: release.coverUrl } : {}),
+      inLibrary: localMatch !== undefined,
+      ...(localMatch !== undefined ? { libraryAlbumKey: localMatch.title } : {}),
+    });
+  }
+  for (const [key, localAlbum] of localAlbums) {
+    if (matchedLocalAlbumKeys.has(key)) continue;
+    discography.push({
+      title: localAlbum.title,
+      type: localAlbum.count <= 2 ? "single" : localAlbum.count <= 6 ? "ep" : "album",
+      trackCount: localAlbum.count,
+      inLibrary: true,
+      libraryAlbumKey: localAlbum.title,
+    });
+  }
+
+  const similarArtists: SimilarArtistSummary[] = [];
+  for (const sim of external?.similarArtists ?? []) {
+    similarArtists.push({
+      name: sim.name,
+      ...(sim.avatarUrl !== undefined ? { avatarUrl: sim.avatarUrl } : {}),
+      inLibrary: localArtistSet.has(sim.name.trim().toLowerCase()),
+    });
+  }
+
+  return ArtistDetailResponse.make({
+    name: artistName,
+    ...(external?.portraitUrl !== undefined ? { portraitUrl: external.portraitUrl } : {}),
+    ...(external?.bio !== undefined ? { bio: external.bio } : {}),
+    ...(external?.origin !== undefined ? { origin: external.origin } : {}),
+    ...(external?.activeSince !== undefined ? { activeSince: external.activeSince } : {}),
+    ...(external?.monthlyListeners !== undefined
+      ? { monthlyListeners: external.monthlyListeners }
+      : {}),
+    ...(external?.genres !== undefined && external.genres.length > 0
+      ? { genres: external.genres }
+      : {}),
+    topSongs,
+    discography,
+    similarArtists,
+    ...(fetchedAtMs !== undefined ? { fetchedAtMs } : {}),
+  });
+});
+
+export const getAlbumMetadata = Effect.fn("GraceOperations.getAlbumMetadata")(function* (
+  rawArtist: string,
+  rawAlbum: string,
+) {
+  const artist = rawArtist.trim();
+  const album = rawAlbum.trim();
+  if (artist.length === 0 || album.length === 0 || artist.length > 200 || album.length > 200) {
+    return yield* new OperationBadRequestError({ error: "invalid artist or album" });
+  }
+  const store = yield* LibraryStore.LibraryStore;
+  const now = yield* Clock.currentTimeMillis;
+  const cacheKey = `${artist.toLowerCase()}\0${album.toLowerCase()}`;
+
+  const cachedOpt = yield* store.getAlbumMetadataCache(cacheKey);
+  let external: ExternalAlbumCachePayload | undefined;
+  let fetchedAtMs: number | undefined;
+
+  if (Option.isSome(cachedOpt)) {
+    const parsed = parseJsonOption(cachedOpt.value.payloadJson).pipe(
+      Option.flatMap(decodeExternalAlbumPayload),
+    );
+    if (Option.isSome(parsed)) {
+      external = parsed.value;
+      fetchedAtMs = cachedOpt.value.fetchedAtMs;
+      if (now >= cachedOpt.value.expiresAtMs && !inflightAlbumRefreshes.has(cacheKey)) {
+        inflightAlbumRefreshes.add(cacheKey);
+        yield* Effect.forkDetach(
+          fetchAndCacheAlbumMetadata(cacheKey, artist, album).pipe(
+            Effect.ensuring(
+              Effect.sync(() => {
+                inflightAlbumRefreshes.delete(cacheKey);
+              }),
+            ),
+            Effect.ignore,
+          ),
+        );
+      }
+    }
+  }
+
+  if (external === undefined) {
+    const fresh = yield* fetchAndCacheAlbumMetadata(cacheKey, artist, album);
+    if (Option.isSome(fresh)) {
+      external = fresh.value;
+      fetchedAtMs = fresh.value.fetchedAtMs ?? now;
+    }
+  }
+
+  return AlbumMetadataResponse.make({
+    artist,
+    album,
+    ...(external?.releaseDate !== undefined ? { releaseDate: external.releaseDate } : {}),
+    ...(external?.label !== undefined ? { label: external.label } : {}),
+    ...(external?.note !== undefined ? { note: external.note } : {}),
+    ...(external?.coverUrl !== undefined ? { coverUrl: external.coverUrl } : {}),
+    ...(fetchedAtMs !== undefined ? { fetchedAtMs } : {}),
+  });
+});

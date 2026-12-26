@@ -1,9 +1,11 @@
 // @effect-diagnostics globalTimers:off globalDate:off -- shared Grace reactive client store managing multi-environment sync, playback, On Demand, lyrics, and offline pins.
 import type {
+  AlbumMetadataResponse,
   ApplyTrackLyricsRequest,
   ApplyTrackLyricsResponse,
   ApplyTrackMetadataRequest,
   ApplyTrackMetadataResponse,
+  ArtistDetailResponse,
   EnvironmentCapabilities,
   EnvironmentFeatures,
   LibraryPlaylist,
@@ -68,6 +70,7 @@ import {
   type LinkedEnvironmentConfig,
 } from "./environments.ts";
 import type {
+  GraceAbortSignal,
   GraceAudioHost,
   GraceAudioSnapshot,
   GraceAudioTrackRef,
@@ -2685,6 +2688,49 @@ export class GraceClientStore {
     if (!artworkUrl) return null;
     const api = this.getApiForTrack(trackId);
     return api?.onDemandCoverUrl(artworkUrl) ?? null;
+  }
+
+  async getArtistDetail(
+    name: string,
+    signal?: GraceAbortSignal,
+  ): Promise<ArtistDetailResponse | null> {
+    const session =
+      (this.primaryRemoteEnvId ? this.remoteSessions.get(this.primaryRemoteEnvId) : undefined) ??
+      this.remoteSessions.values().next().value;
+    if (!session) return null;
+    try {
+      const response = await session.api.getArtistDetail(name, signal);
+      if (!response) return null;
+      const envId = session.config.id;
+      const topSongs = response.topSongs.map((song) => {
+        if (!song.libraryTrackId) return song;
+        const scopedId = scopedTrackIdForEnvironment(
+          envId,
+          song.libraryTrackId,
+          this.primaryRemoteEnvId,
+        );
+        return scopedId === song.libraryTrackId ? song : { ...song, libraryTrackId: scopedId };
+      });
+      return { ...response, topSongs };
+    } catch {
+      return null;
+    }
+  }
+
+  async getAlbumMetadata(
+    artist: string,
+    album: string,
+    signal?: GraceAbortSignal,
+  ): Promise<AlbumMetadataResponse | null> {
+    const session =
+      (this.primaryRemoteEnvId ? this.remoteSessions.get(this.primaryRemoteEnvId) : undefined) ??
+      this.remoteSessions.values().next().value;
+    if (!session) return null;
+    try {
+      return await session.api.getAlbumMetadata(artist, album, signal);
+    } catch {
+      return null;
+    }
   }
 
   async fetchTrackMetadataCandidates(

@@ -1,7 +1,9 @@
 import * as Schema from "effect/Schema";
 import {
+  AlbumMetadataResponse as AlbumMetadataResponseSchema,
   ApplyTrackLyricsResponse as ApplyTrackLyricsResponseSchema,
   ApplyTrackMetadataResponse as ApplyTrackMetadataResponseSchema,
+  ArtistDetailResponse as ArtistDetailResponseSchema,
   EnvironmentCapabilities as EnvironmentCapabilitiesSchema,
   FavoritesResponse as FavoritesResponseSchema,
   LibraryStats as LibraryStatsSchema,
@@ -22,8 +24,10 @@ import {
   WsServerMessage as WsServerMessageSchema,
 } from "@grace/contracts";
 import type {
+  AlbumMetadataResponse,
   ApplyTrackLyricsResponse,
   ApplyTrackMetadataResponse,
+  ArtistDetailResponse,
   EnvironmentCapabilities,
   LibraryStats,
   ListeningHistoryEntry,
@@ -503,3 +507,9 @@ export const parseTrackLyricsCandidatesResponse = (raw: unknown): TrackLyricsCan
 
 export const parseApplyTrackLyricsResponse = (raw: unknown): ApplyTrackLyricsResponse =>
   decodeSync(ApplyTrackLyricsResponseSchema, raw, "Invalid apply track lyrics response");
+
+export const parseArtistDetailResponse = (raw: unknown): ArtistDetailResponse =>
+  decodeSync(ArtistDetailResponseSchema, raw, "Invalid artist detail response");
+
+export const parseAlbumMetadataResponse = (raw: unknown): AlbumMetadataResponse =>
+  decodeSync(AlbumMetadataResponseSchema, raw, "Invalid album metadata response");

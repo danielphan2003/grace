@@ -183,6 +183,14 @@ const routeParamOrError = (
 ): string | HttpServerResponse.HttpServerResponse =>
   raw !== undefined && raw.length > 0 ? raw : httpBadRequest(errorMessage);
 
+const decodeUriComponentSafe = (raw: string): string => {
+  try {
+    return decodeURIComponent(raw);
+  } catch {
+    return raw;
+  }
+};
+
 export const rangeNotSatisfiableResponse = (
   sizeBytes: number,
 ): HttpServerResponse.HttpServerResponse =>
@@ -2337,6 +2345,38 @@ const apiRoutes = Effect.gen(function* () {
     }),
   );
 
+  const artistDetail = Effect.gen(function* () {
+    const request = yield* HttpServerRequest.HttpServerRequest;
+    yield* auth.authenticateRequest(request);
+    const params = yield* HttpRouter.params;
+    const rawName = routeParamOrError(params.name, "missing artist name");
+    if (typeof rawName !== "string") return rawName;
+    const decodedName = decodeUriComponentSafe(rawName);
+    const response = yield* GraceOperations.getArtistDetail(decodedName);
+    return yield* HttpConditional.jsonResponse(request, response);
+  }).pipe(
+    catchHttpFailures({
+      libraryUnavailable: "artist metadata unavailable",
+    }),
+  );
+
+  const albumMetadata = Effect.gen(function* () {
+    const request = yield* HttpServerRequest.HttpServerRequest;
+    yield* auth.authenticateRequest(request);
+    const url = requestUrl(request);
+    const artist = url.searchParams.get("artist")?.trim() ?? "";
+    const album = url.searchParams.get("album")?.trim() ?? "";
+    if (artist.length === 0 || album.length === 0) {
+      return httpBadRequest("missing artist or album");
+    }
+    const response = yield* GraceOperations.getAlbumMetadata(artist, album);
+    return yield* HttpConditional.jsonResponse(request, response);
+  }).pipe(
+    catchHttpFailures({
+      libraryUnavailable: "album metadata unavailable",
+    }),
+  );
+
   const listMemories = Effect.gen(function* () {
     const request = yield* HttpServerRequest.HttpServerRequest;
     const user = yield* auth.authenticateRequest(request);
@@ -2721,6 +2761,8 @@ const apiRoutes = Effect.gen(function* () {
           favorites: () => finalizeHandler(getFavorites),
           setFavorite: () => finalizeHandler(toggleTrackFavorite(true)),
           unsetFavorite: () => finalizeHandler(toggleTrackFavorite(false)),
+          artistDetail: () => finalizeHandler(artistDetail),
+          albumMetadata: () => finalizeHandler(albumMetadata),
         })
         .handleRaw("lyricsCandidates", () => finalizeHandler(trackLyricsCandidates))
         .handleRaw("applyLyrics", () => finalizeHandler(applyTrackLyrics))

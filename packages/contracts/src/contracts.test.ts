@@ -11,6 +11,8 @@ import {
   ApiTokenItem,
   CreateTokenInput,
   CreateTokenResponse,
+  decodeAlbumMetadataResponse,
+  decodeArtistDetailResponse,
   decodeEnvironmentCapabilities,
   decodeHealthResponse,
   decodeLyricsDocument,
@@ -1357,4 +1359,58 @@ describe("GraceWsRpcGroup", () => {
       }).providers[0]?.id,
     ).toBe("youtube");
   });
+
+  it.effect("decodes artist detail and album metadata responses", () =>
+    Effect.gen(function* () {
+      const artist = yield* decodeArtistDetailResponse({
+        name: "Nadia Vance",
+        portraitUrl: "https://lh3.googleusercontent.com/nadia=w1200",
+        bio: "Kyoto-born composer.",
+        origin: "Kyoto & Berlin",
+        activeSince: "Since 2016",
+        monthlyListeners: "1.4M monthly listeners",
+        genres: ["Ambient", "Modern Classical"],
+        topSongs: [
+          {
+            title: "Glass Meridian",
+            album: "Glass Meridian",
+            durationMs: 278_000,
+            inLibrary: true,
+            libraryTrackId: "trk_01",
+          },
+        ],
+        discography: [
+          {
+            title: "Glass Meridian",
+            year: 2024,
+            type: "album",
+            trackCount: 11,
+            inLibrary: true,
+            libraryAlbumKey: "Glass Meridian",
+          },
+          {
+            title: "Winter Tape",
+            year: 2021,
+            type: "ep",
+            trackCount: 4,
+            inLibrary: false,
+          },
+        ],
+        similarArtists: [{ name: "Ryuji Sato", inLibrary: false }],
+        fetchedAtMs: 1_796_880_000_000,
+      });
+      expect(artist.discography).toHaveLength(2);
+      expect(artist.topSongs[0]?.libraryTrackId).toBe(TrackId.make("trk_01"));
+
+      const album = yield* decodeAlbumMetadataResponse({
+        artist: "Nadia Vance",
+        album: "Glass Meridian",
+        releaseDate: "2024-10-18",
+        label: "4AD",
+        note: "Recorded across two winters.",
+        fetchedAtMs: 1_796_880_000_000,
+      });
+      expect(album.label).toBe("4AD");
+    }),
+  );
 });

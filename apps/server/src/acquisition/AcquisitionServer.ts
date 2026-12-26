@@ -1122,9 +1122,19 @@ const proxyDirectYoutubeStream = async (
   response.once("close", onClientClose);
 
   try {
-    const youtube = await getYoutube();
+    let youtube: YoutubeProvider;
+    try {
+      youtube = await getYoutube();
+    } catch {
+      return clientAbort.signal.aborted;
+    }
     while (!clientAbort.signal.aborted) {
-      const resolved = await youtube.stream(id, skipped);
+      let resolved: Awaited<ReturnType<YoutubeProvider["stream"]>>;
+      try {
+        resolved = await youtube.stream(id, skipped);
+      } catch {
+        return clientAbort.signal.aborted;
+      }
       if (clientAbort.signal.aborted) return true;
       if (resolved === null) return false;
 

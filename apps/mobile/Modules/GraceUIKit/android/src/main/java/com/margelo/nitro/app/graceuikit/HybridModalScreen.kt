@@ -152,6 +152,9 @@ class GraceSheetModalFragment : BottomSheetDialogFragment(), ThemeRefreshable {
   private var sheetView: View? = null
   private var sheetBackground: MaterialShapeDrawable? = null
   private var currentCornerRadiusPx: Float = 0f
+  private var currentFillColor: Int = Int.MIN_VALUE
+  private var currentDark: Boolean = false
+  private var systemBarsApplied: Boolean = false
   private var isPageSheet: Boolean = false
   private var reachesTopEdge: Boolean = false
   private var cachedTopInsetPx: Int = 0
@@ -213,7 +216,8 @@ class GraceSheetModalFragment : BottomSheetDialogFragment(), ThemeRefreshable {
     installOutlineProvider: Boolean,
   ) {
     val clamped = radiusPx.coerceAtLeast(0f)
-    val fill = ColorStateList.valueOf(resolveSheetBackgroundColor(ctx))
+    val fillColor = resolveSheetBackgroundColor(ctx)
+    val fill = ColorStateList.valueOf(fillColor)
     // Prefer mutating Material's own attached MaterialShapeDrawable so BottomSheetBehavior
     // and MaterialBottomContainerBackHelper share the exact surface fill with zero uncolored gap.
     val existing = sheet.background as? MaterialShapeDrawable
@@ -222,6 +226,7 @@ class GraceSheetModalFragment : BottomSheetDialogFragment(), ThemeRefreshable {
     bg.fillColor = fill
     bg.elevation = 0f
     sheetBackground = bg
+    currentFillColor = fillColor
     if (sheet.background !== bg) {
       sheet.background = bg
     }
@@ -241,12 +246,12 @@ class GraceSheetModalFragment : BottomSheetDialogFragment(), ThemeRefreshable {
   private fun applyCornerRadius(radiusPx: Float) {
     val clamped = radiusPx.coerceAtLeast(0f)
     val sheet = sheetView ?: return
-    val ctx = GraceUIKitHelpers.themedContext()
-    val fill = ColorStateList.valueOf(resolveSheetBackgroundColor(ctx))
+    val ctx = sheet.context
+    val fillColor = resolveSheetBackgroundColor(ctx)
     val attached = sheet.background as? MaterialShapeDrawable
     val radiusChanged = kotlin.math.abs(clamped - currentCornerRadiusPx) >= 0.5f
-    val colorDrifted = attached == null || attached.fillColor != fill
-    if (!radiusChanged && !colorDrifted) return
+    val colorChanged = attached == null || fillColor != currentFillColor
+    if (!radiusChanged && !colorChanged) return
     currentCornerRadiusPx = clamped
     writeSheetSurface(sheet, ctx, clamped, installOutlineProvider = false)
   }
@@ -262,6 +267,9 @@ class GraceSheetModalFragment : BottomSheetDialogFragment(), ThemeRefreshable {
   private fun syncSystemBarsAppearance() {
     val window = dialog?.window ?: return
     val isDark = GraceUIKitHelpers.activePalette?.dark ?: true
+    if (systemBarsApplied && currentDark == isDark) return
+    currentDark = isDark
+    systemBarsApplied = true
     val controller = WindowCompat.getInsetsController(window, window.decorView)
     controller.isAppearanceLightStatusBars = !isDark
     controller.isAppearanceLightNavigationBars = !isDark
@@ -368,7 +376,9 @@ class GraceSheetModalFragment : BottomSheetDialogFragment(), ThemeRefreshable {
     if (sheet != null) {
       applySheetSurface(sheet, ctx, currentCornerRadiusPx)
     } else {
-      sheetBackground?.fillColor = ColorStateList.valueOf(resolveSheetBackgroundColor(ctx))
+      val fillColor = resolveSheetBackgroundColor(ctx)
+      currentFillColor = fillColor
+      sheetBackground?.fillColor = ColorStateList.valueOf(fillColor)
     }
     syncSystemBarsAppearance()
   }

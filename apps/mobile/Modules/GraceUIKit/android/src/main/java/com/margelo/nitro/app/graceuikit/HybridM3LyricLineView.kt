@@ -310,6 +310,8 @@ private class LyricLineCanvasView(context: Context) : View(context) {
   private var segmentSprings: ArrayList<SpringScalar> = ArrayList()
   private var visualLines: List<VisualLine> = emptyList()
   private var layoutValid: Boolean = false
+  private var widthsValid: Boolean = false
+  private var lastSegmentEndMs: Double = 0.0
   private var maxVisualLineWidth: Float = 0f
   private var totalContentHeight: Float = 0f
   private var cachedWrapWidth: Float = -1f
@@ -399,6 +401,7 @@ private class LyricLineCanvasView(context: Context) : View(context) {
       anchorUptimeMs = SystemClock.uptimeMillis()
     } else {
       if (prevSyllable != syllableSync) {
+        widthsValid = false
         ensureWordWidths()
         rebuildSegmentSprings()
       }
@@ -505,12 +508,17 @@ private class LyricLineCanvasView(context: Context) : View(context) {
       textPaint.typeface = tf
       sweepPaint.typeface = tf
       glowPaint.typeface = tf
+      widthsValid = false
+      layoutValid = false
+      cachedWrapWidth = -1f
+      cachedAlignedWidth = -1f
     }
     if (lastTextSizePx != sizePx) {
       lastTextSizePx = sizePx
       textPaint.textSize = sizePx
       sweepPaint.textSize = sizePx
       glowPaint.textSize = sizePx
+      widthsValid = false
       layoutValid = false
       cachedWrapWidth = -1f
       cachedAlignedWidth = -1f
@@ -585,8 +593,17 @@ private class LyricLineCanvasView(context: Context) : View(context) {
       }
     }
 
+    var maxSegmentEndMs = 0.0
+    for (w in parsed) {
+      if (w.endMs > maxSegmentEndMs) maxSegmentEndMs = w.endMs
+      for (part in w.parts) {
+        if (part.endMs > maxSegmentEndMs) maxSegmentEndMs = part.endMs
+      }
+    }
+    lastSegmentEndMs = maxSegmentEndMs
     words = parsed
     hasWordTiming = parsed.isNotEmpty()
+    widthsValid = true
     plainTokens = if (parsed.isEmpty()) tokenizePlainText(text) else emptyList()
   }
 
@@ -612,17 +629,11 @@ private class LyricLineCanvasView(context: Context) : View(context) {
   )
 
   private fun measureWordSegments(partTexts: List<String>, segCounter: Int): MeasuredWordSegments {
-    val joined = partTexts.joinToString("")
     var counter = segCounter
-    var charCursor = 0
-    var prevMeasure = 0f
     val widths = ArrayList<Float>(partTexts.size)
     val segmentIndices = ArrayList<Int>(partTexts.size)
     for (pt in partTexts) {
-      charCursor += pt.length
-      val nextMeasure = textPaint.measureText(joined, 0, charCursor)
-      widths.add((nextMeasure - prevMeasure).coerceAtLeast(0f))
-      prevMeasure = nextMeasure
+      widths.add(textPaint.measureText(pt).coerceAtLeast(0f))
       segmentIndices.add(if (syllableSync) counter++ else counter)
     }
     val wordSegmentIndex =
@@ -660,6 +671,7 @@ private class LyricLineCanvasView(context: Context) : View(context) {
 
   private fun ensureWordWidths() {
     if (!hasWordTiming) return
+    if (widthsValid) return
     val updated = ArrayList<LyricWordItem>(words.size)
     var segCounter = 0
     for (w in words) {
@@ -685,6 +697,7 @@ private class LyricLineCanvasView(context: Context) : View(context) {
       )
     }
     words = updated
+    widthsValid = true
   }
 
   private fun ensureWrappedLayout(availWidthPx: Float) {
@@ -900,10 +913,13 @@ private class LyricLineCanvasView(context: Context) : View(context) {
 
   private fun needsFrame(): Boolean {
     if (!isEffectivelyVisible || effectiveReduced) return false
-    if (isActive && isPlaying) return true
     if (!activeEmphasisSpring.isSettled) return true
     for (i in 0 until segmentSprings.size) {
       if (!segmentSprings[i].isSettled) return true
+    }
+    if (!hasWordTiming) return false
+    if (isActive && isPlaying) {
+      return currentInterpolatedPositionMs(SystemClock.uptimeMillis()) < lastSegmentEndMs
     }
     return false
   }

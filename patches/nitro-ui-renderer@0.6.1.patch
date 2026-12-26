@@ -4389,7 +4389,7 @@ index 0000000000000000000000000000000000000000..24e48a337fb9e4131de7c787b817f738
 +  return new ImageView();
 +}
 diff --git a/src/LayoutPropSetters.ts b/src/LayoutPropSetters.ts
-index 967d224fb75a7afd9cd3cea3478953b818a43e7e..055457a36347f211d89e256f4699754027010ddc 100644
+index 967d224fb75a7afd9cd3cea3478953b818a43e7e..8f21251c990418e636d4e0f4b97d15bbdae3df87 100644
 --- a/src/LayoutPropSetters.ts
 +++ b/src/LayoutPropSetters.ts
 @@ -3,33 +3,33 @@ import type { View } from './specs/View.nitro'
@@ -4453,18 +4453,19 @@ index 967d224fb75a7afd9cd3cea3478953b818a43e7e..055457a36347f211d89e256f46997540
  
  const positions = {
    absolute: nitroLayout.NLAbsolute,
-@@ -157,138 +157,169 @@ function gapLength(axisGap: LayoutLength | undefined, gap: LayoutLength | undefi
+@@ -157,138 +157,170 @@ function gapLength(axisGap: LayoutLength | undefined, gap: LayoutLength | undefi
    return gap ?? 0
  }
  
 -export function applyLayoutProps(view: View, props?: LayoutStyleProps, previousProps?: LayoutStyleProps): void {
+-  if (props === previousProps) return
 +export function applyLayoutProps(
 +  view: View,
 +  props?: LayoutStyleProps,
 +  previousProps?: LayoutStyleProps,
 +  deferNativeViewProps?: boolean,
-+): void {
-   if (props === previousProps) return
++): boolean {
++  if (props === previousProps) return false
 +  const isInitial = previousProps === undefined
    const next = props ?? emptyLayout
 -  const previous = previousProps ?? emptyLayout
@@ -4488,7 +4489,8 @@ index 967d224fb75a7afd9cd3cea3478953b818a43e7e..055457a36347f211d89e256f46997540
 +      if (!(key in next) && previous[key] !== undefined) changed |= fields[key]
 +    }
    }
-   if (changed === 0) return
+-  if (changed === 0) return
++  if (changed === 0) return false
  
    const node = getViewLayoutNode(view)
    if (changed & Field.Overflow) {
@@ -4627,6 +4629,7 @@ index 967d224fb75a7afd9cd3cea3478953b818a43e7e..055457a36347f211d89e256f46997540
 +      if (!deferNativeViewProps) view.borderWidth = next.borderWidth
 +    }
    }
++  return true
  }
  
 -function applyEdges(node: NLNodeRef, next: LayoutStyleProps, changed: number) {
@@ -4734,7 +4737,7 @@ index 967d224fb75a7afd9cd3cea3478953b818a43e7e..055457a36347f211d89e256f46997540
    }
  }
 diff --git a/src/NitroRendererHostConfig.ts b/src/NitroRendererHostConfig.ts
-index 436e9d6818209de2bce9491a0f0261a7ef9e9630..01b06bd2c4995434022216620010f7c1f96e5583 100644
+index 436e9d6818209de2bce9491a0f0261a7ef9e9630..aa3cd6607d0003cdd7c95e9d1d7b6ca81993863d 100644
 --- a/src/NitroRendererHostConfig.ts
 +++ b/src/NitroRendererHostConfig.ts
 @@ -12,8 +12,20 @@ import type {
@@ -4758,6 +4761,15 @@ index 436e9d6818209de2bce9491a0f0261a7ef9e9630..01b06bd2c4995434022216620010f7c1
  import { arePropArraysEqual } from "./utils/arePropArraysEqual";
  import { createTextRendererHint } from "./createTextRendererHint";
  import type { ReactNode } from "react";
+@@ -30,7 +42,7 @@ const reconcilerViewRegistry = viewRegistry as {
+   propSetters: Partial<
+     Record<
+       ReconcilerElementType,
+-      Record<string, (view: View, propValue: unknown, previousPropValue?: unknown) => void>
++      Record<string, (view: View, propValue: unknown, previousPropValue?: unknown) => unknown>
+     >
+   >;
+ };
 @@ -47,7 +59,16 @@ export function createNitroRenderer(rootView: View) {
    const disposedViews = new WeakSet<View>();
    const layoutRootNode = getViewLayoutNode(rootView);
@@ -4880,7 +4892,7 @@ index 436e9d6818209de2bce9491a0f0261a7ef9e9630..01b06bd2c4995434022216620010f7c1
        const layoutNode = getViewLayoutNode(instance);
        mountedViews.delete(layoutNode);
        // TODO: eagerly "gc", figure out if this is a good idea performance wise
-@@ -200,22 +249,37 @@ export function createNitroRenderer(rootView: View) {
+@@ -200,22 +249,38 @@ export function createNitroRenderer(rootView: View) {
        return null;
      },
      resetAfterCommit() {
@@ -4905,8 +4917,10 @@ index 436e9d6818209de2bce9491a0f0261a7ef9e9630..01b06bd2c4995434022216620010f7c1
 +      scheduleAndroidPoolRefill();
      },
      commitUpdate(instance, type, prevProps, nextProps, internalHandle) {
-+      noteMutation(instance);
-       updatePropsOnView(instance, type, nextProps, prevProps);
+-      updatePropsOnView(instance, type, nextProps, prevProps);
++      if (updatePropsOnView(instance, type, nextProps, prevProps)) {
++        noteMutation(instance);
++      }
        if (textRendererHint !== undefined && type === "Text") {
          textRendererHint.track(instance, nextProps, internalHandle);
        }
@@ -4920,7 +4934,7 @@ index 436e9d6818209de2bce9491a0f0261a7ef9e9630..01b06bd2c4995434022216620010f7c1
        setInstanceHidden(instance, false);
      },
  
-@@ -317,25 +381,28 @@ export function createNitroRenderer(rootView: View) {
+@@ -317,25 +382,28 @@ export function createNitroRenderer(rootView: View) {
      queueMicrotask(() => {
        if (isLayoutPending) {
          performLayout();
@@ -4956,7 +4970,7 @@ index 436e9d6818209de2bce9491a0f0261a7ef9e9630..01b06bd2c4995434022216620010f7c1
    }
  
    const reconciler = createReconciler(HostConfig);
-@@ -347,11 +414,22 @@ export function createNitroRenderer(rootView: View) {
+@@ -347,11 +415,22 @@ export function createNitroRenderer(rootView: View) {
      return reconciler.createPortal(children, container, null, key);
    }
  
@@ -4981,7 +4995,7 @@ index 436e9d6818209de2bce9491a0f0261a7ef9e9630..01b06bd2c4995434022216620010f7c1
    }
  
    return {
-@@ -359,6 +437,7 @@ export function createNitroRenderer(rootView: View) {
+@@ -359,6 +438,7 @@ export function createNitroRenderer(rootView: View) {
      requestLayout: requestLayout,
      createPortal: createPortal,
      flushSync: flushSync,
@@ -4989,7 +5003,7 @@ index 436e9d6818209de2bce9491a0f0261a7ef9e9630..01b06bd2c4995434022216620010f7c1
    };
  }
  
-@@ -384,6 +463,307 @@ function insertBefore(parent: View, child: View, beforeChild: View): void {
+@@ -384,14 +464,315 @@ function insertBefore(parent: View, child: View, beforeChild: View): void {
    nitroLayout.NLInsertBefore(parentNode, childNode, beforeNode);
  }
  
@@ -5297,17 +5311,48 @@ index 436e9d6818209de2bce9491a0f0261a7ef9e9630..01b06bd2c4995434022216620010f7c1
  const updatePropsOnView = ((
    view: View,
    type: ReconcilerElementType,
-@@ -434,7 +814,7 @@ const updatePropsOnView = ((
-     propSetter(view, propValue, previousPropValue)
-     needsAfterUpdate = true
+   props: ReconcilerProps,
+   prevProps?: ReconcilerProps,
+-) => {
++): boolean => {
+   const propSetters = reconcilerViewRegistry.propSetters[type]
+-  let needsAfterUpdate = prevProps === undefined
++  let mutated = prevProps === undefined
+ 
+   // Check if a prop has been removed
+   if (prevProps != null) {
+@@ -405,8 +786,10 @@ const updatePropsOnView = ((
+       // Prop was reset / removed:
+       const propSetter = propSetters?.[key]
+       if (propSetter != null) {
+-        propSetter(view, undefined, prevProps[key])
+-        needsAfterUpdate = true
++        const result = propSetter(view, undefined, prevProps[key])
++        if ((key !== "layout" && key !== "style") || result !== false) {
++          mutated = true
++        }
+       }
+     }
+   }
+@@ -431,10 +814,13 @@ const updatePropsOnView = ((
+         continue
+       }
+     }
+-    propSetter(view, propValue, previousPropValue)
+-    needsAfterUpdate = true
++    const result = propSetter(view, propValue, previousPropValue)
++    if ((key !== "layout" && key !== "style") || result !== false) {
++      mutated = true
++    }
    }
 -  if (needsAfterUpdate) {
-+  if (needsAfterUpdate && type !== "View") {
++  if (mutated && type !== "View") {
      view.afterUpdate();
    }
++  return mutated;
  });
 diff --git a/src/StylePropSetters.ts b/src/StylePropSetters.ts
-index 57e8d4829b084c1e419dd06292d5ec45b8fef13e..72fadcb69fcc8a949d8549897db3c99fe552c914 100644
+index 57e8d4829b084c1e419dd06292d5ec45b8fef13e..51c9c550d5eb0ef3e9bd6b3811def29e46f90461 100644
 --- a/src/StylePropSetters.ts
 +++ b/src/StylePropSetters.ts
 @@ -43,20 +43,25 @@ export const DEFAULTS = {
@@ -5367,11 +5412,48 @@ index 57e8d4829b084c1e419dd06292d5ec45b8fef13e..72fadcb69fcc8a949d8549897db3c99f
      },
    ],
  ]);
+@@ -246,11 +255,12 @@ export function applyStyleProps<TView extends View, Props extends object>(
+   props: Props | undefined,
+   previousProps: Props | undefined,
+   setters: ReadonlyMap<keyof Props, PropSetter<TView, Partial<Props>>>,
+-): void {
++): boolean {
+   if (props === previousProps) {
+-    return;
++    return false;
+   }
+   const nextProps: Partial<Props> = props ?? emptyStyleProps;
++  let mutated = false;
+   let key: keyof Props;
+   // A performance benchmark showed that Hermes favored scanning present keys
+   // over Object.keys() allocations or checking every supported prop.
+@@ -273,11 +283,12 @@ export function applyStyleProps<TView extends View, Props extends object>(
+       continue;
+     }
+     setter(view, nextProps, key, previousProps);
++    mutated = true;
+   }
+ 
+   // Apply removed style prop values next:
+   if (previousProps == null) {
+-    return;
++    return mutated;
+   }
+   for (key in previousProps) {
+     if (key in nextProps || previousProps[key] === undefined) {
+@@ -290,5 +301,7 @@ export function applyStyleProps<TView extends View, Props extends object>(
+     // we always pass the full style object
+     // in this case the prop exists on the previousProps but not in nextProps, so the read here will be "undefined"
+     setter(view, nextProps, key, previousProps);
++    mutated = true;
+   }
++  return mutated;
+ }
 diff --git a/src/ViewPropSetters.ts b/src/ViewPropSetters.ts
-index 1559456fe3b692b628f844a0e2f2064ff443f685..2ec8fc0f39d3c675cfe0d200ca22e13cbffeca6d 100644
+index 1559456fe3b692b628f844a0e2f2064ff443f685..def3ca7fdb28fec92701642413c2f531d8b172d9 100644
 --- a/src/ViewPropSetters.ts
 +++ b/src/ViewPropSetters.ts
-@@ -19,6 +19,8 @@ export type ViewProps<Background = ColorValue> = ViewPropsExtension & {
+@@ -19,21 +19,28 @@ export type ViewProps<Background = ColorValue> = ViewPropsExtension & {
    isUserInteractionEnabled?: boolean
  }
  
@@ -5380,9 +5462,15 @@ index 1559456fe3b692b628f844a0e2f2064ff443f685..2ec8fc0f39d3c675cfe0d200ca22e13c
  export const viewPropsSetters: {
    [propName in keyof ViewProps]: (
      view: View,
-@@ -30,10 +32,15 @@ export const viewPropsSetters: {
+     value: ViewProps[propName],
+     previousValue?: ViewProps[propName],
+-  ) => void
++  ) => unknown
+ } = {
+   layout: applyLayoutProps,
    style: (view, style, previousStyle) => {
-     applyStyleProps(view, style, previousStyle, stylePropSetters);
+-    applyStyleProps(view, style, previousStyle, stylePropSetters);
++    return applyStyleProps(view, style, previousStyle, stylePropSetters);
    },
 -  gestureRecognizers: (view, value) => {
 +  gestureRecognizers: (view, value, previousValue) => {
@@ -5400,7 +5488,7 @@ index 1559456fe3b692b628f844a0e2f2064ff443f685..2ec8fc0f39d3c675cfe0d200ca22e13c
    },
  };
 diff --git a/src/components/Image/Image.tsx b/src/components/Image/Image.tsx
-index de99141abd689a65371537dc988909a8810b18a1..004d8a5e7e2a8cd40d684ee265f9771987fd756a 100644
+index de99141abd689a65371537dc988909a8810b18a1..b447d8749e89c513ea1f9198494718ac63e4fa8c 100644
 --- a/src/components/Image/Image.tsx
 +++ b/src/components/Image/Image.tsx
 @@ -1,4 +1,6 @@
@@ -5410,7 +5498,7 @@ index de99141abd689a65371537dc988909a8810b18a1..004d8a5e7e2a8cd40d684ee265f97719
  import type { View as NativeView } from "../../specs/View.nitro";
  import type { PropertiesOf } from "../../types/PropertiesOf";
  import { viewPropsSetters } from "../../ViewPropSetters";
-@@ -26,7 +28,10 @@ export type ImageStyleProps = SharedStyleProps & ImageFilterStyle & {
+@@ -26,10 +28,13 @@ export type ImageStyleProps = SharedStyleProps & ImageFilterStyle & {
  export type ImageProps = Omit<SharedViewProps, "children" | "style"> &
    PropertiesOf<ImageView, NativeView> & { style?: ImageStyleProps };
  
@@ -5421,7 +5509,11 @@ index de99141abd689a65371537dc988909a8810b18a1..004d8a5e7e2a8cd40d684ee265f97719
 +  {
    ...viewPropsSetters,
    style(view, style, previousStyle) {
-     applyStyleProps(view, style, previousStyle, imageStylePropSetters);
+-    applyStyleProps(view, style, previousStyle, imageStylePropSetters);
++    return applyStyleProps(view, style, previousStyle, imageStylePropSetters);
+   },
+   image(view, propValue) {
+     view.image = propValue;
 diff --git a/src/components/List/List.tsx b/src/components/List/List.tsx
 index 3956d4e77d583c65864e99f4451dbbb7b3c1e4cf..9d845d15b559d74d927cf016b3810d9ec333e30e 100644
 --- a/src/components/List/List.tsx
@@ -5742,7 +5834,7 @@ index eac6310ec57b774519cf38bb7acdbaae6f9bd342..3503613cbd48d10dd5c0cada90c5b248
    },
  );
 diff --git a/src/components/View.ts b/src/components/View.ts
-index 3a1dff45ef8eff8859fcd5bfb534b8e36ba716d5..424a201c8b3c5b00a1bd030318ab943c53653bb8 100644
+index 3a1dff45ef8eff8859fcd5bfb534b8e36ba716d5..054fffaa62cf86a14689391125443373bad7c1c7 100644
 --- a/src/components/View.ts
 +++ b/src/components/View.ts
 @@ -1,4 +1,6 @@
@@ -5752,7 +5844,7 @@ index 3a1dff45ef8eff8859fcd5bfb534b8e36ba716d5..424a201c8b3c5b00a1bd030318ab943c
  import { registerView } from "../ViewRegistry";
  import { viewPropsSetters, type ViewProps as ViewPropsFromViewPropSetters } from "../ViewPropSetters";
  import type { PropsWithChildren } from "react";
-@@ -65,7 +67,7 @@ export type ViewProps<Background = ColorValue | LinearGradientBackground> =
+@@ -65,11 +67,11 @@ export type ViewProps<Background = ColorValue | LinearGradientBackground> =
  
  export const View = registerView(
    "View",
@@ -5761,6 +5853,11 @@ index 3a1dff45ef8eff8859fcd5bfb534b8e36ba716d5..424a201c8b3c5b00a1bd030318ab943c
    {
      ...viewPropsSetters,
      style: (view, style, previousStyle) => {
+-      applyStyleProps(view, style, previousStyle, containerStylePropSetters);
++      return applyStyleProps(view, style, previousStyle, containerStylePropSetters);
+     },
+   },
+ );
 diff --git a/src/contexts/RendererContext.ts b/src/contexts/RendererContext.ts
 index ca1222c6d99e4ead41ca1990f6e47107249e5244..a356dc4a7480ff2b9a32eeade8f55d712a4df0a9 100644
 --- a/src/contexts/RendererContext.ts

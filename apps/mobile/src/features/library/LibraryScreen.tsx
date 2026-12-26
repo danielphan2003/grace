@@ -1,6 +1,6 @@
 import { memo, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { filterTracksByEnvironment, foldSearchText } from "@grace/client-runtime";
-import type { MusicMemory, Track } from "@grace/contracts";
+import type { Track } from "@grace/contracts";
 import {
   Image,
   List,
@@ -17,7 +17,6 @@ import {
   getGraceStore,
   LIBRARY_FILTERS,
   LIBRARY_SORTS,
-  type LibraryFilter,
   pickAndScanLocalAudioFolder,
   shallowEqualRecord,
   useActiveBlurredCover,
@@ -40,16 +39,20 @@ import { type NativeMenuAction, triggerHaptic } from "../../ui/uikit.ts";
 import { formatClock } from "../player/playerMotion.logic.ts";
 import { AlbumPairRow } from "./AlbumPairRow.tsx";
 import {
-  type AlbumSummary,
   albumDetailParams,
   chunkPairs,
+  createLibraryListRowState,
   filterAndSortTracks,
   filterMemoriesByEnvironment,
   formatSongCount,
   getFilterableEnvironments,
   groupAlbums,
+  type LibraryListRowState,
+  type LibraryListTypes,
+  reconcileLibraryListRows,
   totalDurationMs,
   trackRowFlags,
+  type TrackRowFlagInputs,
 } from "./libraryList.logic.ts";
 import { TrackRow } from "./TrackRow.tsx";
 
@@ -74,64 +77,6 @@ function formatMemoryDate(heardAtMs: number): string {
   });
   return memoryDateFormatter.format(heardAtMs);
 }
-
-type LibraryListTypes = {
-  readonly top: {
-    readonly filter: LibraryFilter;
-  };
-  readonly shuffle: {
-    readonly filter: LibraryFilter;
-    readonly count: number;
-    readonly summary: string;
-    readonly first: Track;
-    readonly second: Track;
-    readonly themeKey: string;
-  };
-  readonly suggestions: {
-    readonly title: string;
-    readonly subtitle: string;
-    readonly first: Track;
-    readonly second: Track;
-    readonly themeKey: string;
-  };
-  readonly track: {
-    readonly track: Track;
-    readonly index: number;
-    readonly isActive: boolean;
-    readonly isPlaying: boolean;
-    readonly isFavorite: boolean;
-    readonly isPinned: boolean;
-    readonly isPinning: boolean;
-    readonly isUnavailable: boolean;
-    readonly themeKey: string;
-  };
-  readonly albumPair: {
-    readonly left: AlbumSummary;
-    readonly right: AlbumSummary | null;
-    readonly themeKey: string;
-  };
-  readonly memory: {
-    readonly memory: MusicMemory;
-    readonly linkedTrack: Track | null;
-    readonly isActive: boolean;
-    readonly isPlaying: boolean;
-    readonly isFavorite: boolean;
-    readonly themeKey: string;
-  };
-  readonly searchCatalog: {
-    readonly query: string;
-    readonly themeKey: string;
-  };
-  readonly empty: {
-    readonly title: string;
-    readonly subtitle: string;
-    readonly showOnboardingActions?: boolean;
-    readonly themeKey: string;
-  };
-  readonly spacer: {
-    readonly height: number;
-  };
-};
 
 const EMPTY_STRING_SET: ReadonlySet<string> = new Set();
 const EMPTY_TRACKS: ReadonlyArray<Track> = [];
@@ -287,6 +232,14 @@ export function LibraryScreen(props: { readonly navigation: RootNavigationProp }
   );
 
   const activeTrackId = state.activeTrackId;
+  const currentRowFlags: TrackRowFlagInputs = {
+    activeTrackId,
+    isPlaying: state.isPlaying,
+    favoriteIds: state.favoriteIds,
+    pinnedTrackIds: state.pinnedTrackIds,
+    pinningTrackIds: state.pinningTrackIds,
+    unavailableTrackIds: state.unavailableTrackIds,
+  };
   const envStateKey = state.environments.map((e) => `${e.id}:${e.status}`).join(",");
   const themeKey = `${theme.dark ? "d" : "l"}:${theme.primary}:${theme.secondaryContainer}:${envStateKey}`;
 
@@ -397,6 +350,8 @@ export function LibraryScreen(props: { readonly navigation: RootNavigationProp }
     store,
   ]);
 
+  const suggestedCardKey = suggestedCard?.key ?? null;
+  const hasSuggestedCard = suggestedCard !== null;
   const bottomSpacerHeight = state.hasCurrentTrack
     ? MINI_PLAYER_HEIGHT + Math.max(insets.bottom, 16) + 28
     : Math.max(insets.bottom, 16) + 20;
@@ -562,19 +517,15 @@ export function LibraryScreen(props: { readonly navigation: RootNavigationProp }
     visibleAlbums,
     visibleMemories,
     visibleTracks,
-    suggestedCard,
-    activeTrackId,
-    state.isPlaying,
-    state.favoriteIds,
-    state.pinnedTrackIds,
-    state.pinningTrackIds,
-    state.unavailableTrackIds,
+    suggestedCardKey,
+    hasSuggestedCard,
     state.connected,
     state.localTrackCount,
     state.canAcquisition,
-    bottomSpacerHeight,
     themeKey,
   ]);
+
+  const rowStateRef = useRef<LibraryListRowState | null>(null);
 
   const [dataSource] = useState(() => {
     const ds = new ListDataSource<LibraryListTypes>({
@@ -625,13 +576,46 @@ export function LibraryScreen(props: { readonly navigation: RootNavigationProp }
       },
     });
     ds.replaceData(listItems, false);
+    rowStateRef.current = createLibraryListRowState({
+      baseItems: listItems,
+      flags: currentRowFlags,
+      suggestedCard,
+      bottomSpacerHeight,
+      themeKey,
+    });
     return ds;
   });
 
   // oxlint-disable-next-line grace/no-unreasoned-state-sync -- synchronously updates virtualized Library ListDataSource before native paint to avoid tab-switch flicker
   useLayoutEffect(() => {
-    dataSource.replaceData(listItems, false);
-  }, [dataSource, listItems]);
+    const operation = reconcileLibraryListRows(rowStateRef.current, {
+      baseItems: listItems,
+      flags: currentRowFlags,
+      suggestedCard,
+      bottomSpacerHeight,
+      themeKey,
+    });
+    rowStateRef.current = operation.state;
+    if (operation.kind === "replace") {
+      dataSource.replaceData(operation.items, false);
+      return;
+    }
+    for (const update of operation.updates) {
+      dataSource.updateItem(update.index, update.item);
+    }
+  }, [
+    dataSource,
+    listItems,
+    activeTrackId,
+    state.isPlaying,
+    state.favoriteIds,
+    state.pinnedTrackIds,
+    state.pinningTrackIds,
+    state.unavailableTrackIds,
+    suggestedCard,
+    bottomSpacerHeight,
+    themeKey,
+  ]);
 
   const visibleTracksRef = useRef(visibleTracks);
   visibleTracksRef.current = visibleTracks;

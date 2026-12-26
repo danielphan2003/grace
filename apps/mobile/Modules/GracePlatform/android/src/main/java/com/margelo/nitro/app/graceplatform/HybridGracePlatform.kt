@@ -64,6 +64,11 @@ class HybridGracePlatform : HybridGracePlatformSpec() {
   private val inFlightCoverLoads = ConcurrentHashMap<String, CompletableFuture<ByteArray?>>()
   private val coverCacheWrites = AtomicInteger(0)
   private var cachedPinIndex: MutableMap<String, String>? = null
+  @Volatile private var offlineDirCache: File? = null
+  @Volatile private var offlineCoversDirCache: File? = null
+  @Volatile private var offlineLyricsDirCache: File? = null
+  @Volatile private var localCoversDirCache: File? = null
+  @Volatile private var coverCacheDirCache: File? = null
   private val baseDownloadHttp = OkHttpClient.Builder()
     .connectTimeout(15, TimeUnit.SECONDS)
     .readTimeout(30, TimeUnit.SECONDS)
@@ -80,19 +85,29 @@ class HybridGracePlatform : HybridGracePlatformSpec() {
     context().getSharedPreferences("grace_nitro_kv", Context.MODE_PRIVATE)
 
   private fun offlineDir(): File =
-    File(context().filesDir, "offline_audio").apply { mkdirs() }
+    offlineDirCache ?: File(context().filesDir, "offline_audio").apply { mkdirs() }.also {
+      offlineDirCache = it
+    }
 
   private fun offlineCoversDir(): File =
-    File(context().filesDir, "offline_covers").apply { mkdirs() }
+    offlineCoversDirCache ?: File(context().filesDir, "offline_covers").apply { mkdirs() }.also {
+      offlineCoversDirCache = it
+    }
 
   private fun offlineLyricsDir(): File =
-    File(context().filesDir, "offline_lyrics").apply { mkdirs() }
+    offlineLyricsDirCache ?: File(context().filesDir, "offline_lyrics").apply { mkdirs() }.also {
+      offlineLyricsDirCache = it
+    }
 
   private fun localCoversDir(): File =
-    File(context().cacheDir, "local_covers").apply { mkdirs() }
+    localCoversDirCache ?: File(context().cacheDir, "local_covers").apply { mkdirs() }.also {
+      localCoversDirCache = it
+    }
 
   private fun coverCacheDir(): File =
-    File(context().cacheDir, "cover_bytes").apply { mkdirs() }
+    coverCacheDirCache ?: File(context().cacheDir, "cover_bytes").apply { mkdirs() }.also {
+      coverCacheDirCache = it
+    }
 
   private fun writeFileAtomically(target: File, write: (File) -> Unit): Boolean {
     val dir = target.parentFile ?: return false
@@ -155,15 +170,15 @@ class HybridGracePlatform : HybridGracePlatformSpec() {
   private fun writePinIndex(map: Map<String, String>) {
     val snapshot = HashMap(map)
     cachedPinIndex = snapshot
+    // Copy for the background writer because a later updatePinIndex mutates cachedPinIndex in place.
+    val toWrite = HashMap(snapshot)
     val gen = pinIndexWriteGen.incrementAndGet()
     val ctx = context()
-    // Serialize under the lock: the background writer must not iterate a map that updatePinIndex
-    // can mutate in place between pinTrack/unpinTrack calls.
-    val obj = JSONObject()
-    for ((k, v) in snapshot) obj.put(k, v)
-    val payload = obj.toString()
     kvWriteExecutor.execute {
       if (pinIndexWriteGen.get() != gen) return@execute
+      val obj = JSONObject()
+      for ((k, v) in toWrite) obj.put(k, v)
+      val payload = obj.toString()
       val target = kvBlobFile(ctx, KEY_PIN_INDEX)
       if (writeFileAtomically(target) { it.writeText(payload, Charsets.UTF_8) }) {
         val p = prefs()
@@ -239,9 +254,26 @@ class HybridGracePlatform : HybridGracePlatformSpec() {
     return ArrayBuffer.copy(ByteBuffer.wrap(plain))
   }
 
+  private fun nextKvBlobWriteGen(key: String): Long =
+    kvBlobWriteGen.merge(key, 1L) { prev, _ -> prev + 1L } ?: 1L
+
   private fun enqueueKvBlobWrite(ctx: Context, key: String, value: String) {
+    val gen = nextKvBlobWriteGen(key)
+    val trackPending = value.length > KV_BLOB_CACHE_MAX_CHARS
+    if (trackPending) {
+      kvPendingOversizedWrites[key] = gen to value
+    } else {
+      kvPendingOversizedWrites.remove(key)
+    }
     kvWriteExecutor.execute {
-      if (kvBlobCache[key] != value) return@execute
+      if (kvBlobWriteGen[key] != gen) {
+        if (trackPending) {
+          kvPendingOversizedWrites.computeIfPresent(key) { _, cur ->
+            if (cur.first == gen) null else cur
+          }
+        }
+        return@execute
+      }
       val target = kvBlobFile(ctx, key)
       if (writeFileAtomically(target) { it.writeText(value, Charsets.UTF_8) }) {
         val p = ctx.getSharedPreferences("grace_nitro_kv", Context.MODE_PRIVATE)
@@ -249,12 +281,19 @@ class HybridGracePlatform : HybridGracePlatformSpec() {
           p.edit().remove(key).apply()
         }
       }
+      if (trackPending) {
+        kvPendingOversizedWrites.computeIfPresent(key) { _, cur ->
+          if (cur.first == gen) null else cur
+        }
+      }
     }
   }
 
   private fun enqueueKvBlobDelete(ctx: Context, key: String) {
+    val gen = nextKvBlobWriteGen(key)
+    kvPendingOversizedWrites.remove(key)
     kvWriteExecutor.execute {
-      if (kvBlobCache[key] != KV_ABSENT) return@execute
+      if (kvBlobWriteGen[key] != gen) return@execute
       runCatching { kvBlobFile(ctx, key).delete() }
     }
   }
@@ -277,7 +316,7 @@ class HybridGracePlatform : HybridGracePlatformSpec() {
     val value = readKvItemRaw(ctx, key, p)
     if (kvBlobCache.containsKey(key)) return value
     if (value != null && value.length >= KV_BLOB_THRESHOLD) {
-      kvBlobCache[key] = value
+      kvBlobCache[key] = if (value.length <= KV_BLOB_CACHE_MAX_CHARS) value else KV_OVERSIZED
       enqueueKvBlobWrite(ctx, key, value)
       return value
     }
@@ -288,23 +327,19 @@ class HybridGracePlatform : HybridGracePlatformSpec() {
   override fun setItem(key: String, value: String) {
     val ctx = context()
     if (value.length >= KV_BLOB_THRESHOLD) {
-      kvBlobCache[key] = value
+      kvBlobCache[key] = if (value.length <= KV_BLOB_CACHE_MAX_CHARS) value else KV_OVERSIZED
       enqueueKvBlobWrite(ctx, key, value)
       return
     }
-    val prev = kvBlobCache.put(key, KV_ABSENT)
-    if (prev != null && prev !== KV_ABSENT) {
-      enqueueKvBlobDelete(ctx, key)
-    }
+    kvBlobCache[key] = KV_ABSENT
+    enqueueKvBlobDelete(ctx, key)
     prefs().edit().putString(key, value).apply()
   }
 
   override fun removeItem(key: String) {
     val ctx = context()
-    val prev = kvBlobCache.put(key, KV_ABSENT)
-    if (prev == null || prev !== KV_ABSENT) {
-      enqueueKvBlobDelete(ctx, key)
-    }
+    kvBlobCache[key] = KV_ABSENT
+    enqueueKvBlobDelete(ctx, key)
     val p = prefs()
     if (p.contains(key)) {
       p.edit().remove(key).apply()
@@ -970,12 +1005,23 @@ class HybridGracePlatform : HybridGracePlatformSpec() {
     private const val LOCAL_SCAN_CACHE_FILE = "local_scan_cache_v1.json"
     private const val IMAGE_ACCEPT_HEADER = "image/webp, image/jpeg"
     private const val KV_BLOB_THRESHOLD = 4096
+    private const val KV_BLOB_CACHE_MAX_CHARS = 512 * 1024
+    private const val HASH_CACHE_MAX_ENTRIES = 2048
     private const val KV_ABSENT = "\u0000__GRACE_KV_ABSENT__"
+    private const val KV_OVERSIZED = "\u0000__GRACE_KV_OVERSIZED__"
     private const val COVER_CACHE_MAX_BYTES = 64L shl 20
     private const val COVER_CACHE_TRIM_TARGET_BYTES = 48L shl 20
     private const val MAX_CACHED_COVER_BYTES = 8 shl 20
     private const val REQUEST_PICK_LOCAL_AUDIO_FOLDER = 4102
     private val kvBlobCache = ConcurrentHashMap<String, String>()
+    private val kvBlobWriteGen = ConcurrentHashMap<String, Long>()
+    private val kvPendingOversizedWrites = ConcurrentHashMap<String, Pair<Long, String>>()
+    private val hashBaseNameCache = object : LinkedHashMap<String, String>(256, 0.75f, true) {
+      override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, String>?): Boolean =
+        size > HASH_CACHE_MAX_ENTRIES
+    }
+    private val sha256Digest: ThreadLocal<MessageDigest> =
+      ThreadLocal.withInitial<MessageDigest> { MessageDigest.getInstance("SHA-256") }
     private val legacyMigrationLock = Any()
     private val folderListLock = Any()
     private val folderPickLock = Any()
@@ -1062,14 +1108,21 @@ class HybridGracePlatform : HybridGracePlatformSpec() {
     ): String? {
       val cached = kvBlobCache[key]
       if (cached != null) {
-        if (cached !== KV_ABSENT) return cached
+        if (cached === KV_ABSENT) return prefs.getString(key, null)
+        if (cached !== KV_OVERSIZED) return cached
+        kvPendingOversizedWrites[key]?.let { return it.second }
+        val blobFile = kvBlobFile(ctx, key)
+        if (blobFile.isFile) {
+          val fromFile = runCatching { blobFile.readText(Charsets.UTF_8) }.getOrNull()
+          if (fromFile != null) return fromFile
+        }
         return prefs.getString(key, null)
       }
       val blobFile = kvBlobFile(ctx, key)
       if (blobFile.isFile) {
         val fromFile = runCatching { blobFile.readText(Charsets.UTF_8) }.getOrNull()
         if (fromFile != null) {
-          kvBlobCache[key] = fromFile
+          kvBlobCache[key] = if (fromFile.length <= KV_BLOB_CACHE_MAX_CHARS) fromFile else KV_OVERSIZED
           return fromFile
         }
       }
@@ -1105,8 +1158,17 @@ class HybridGracePlatform : HybridGracePlatformSpec() {
     }
 
     private fun nitroHashedBaseName(trackId: String): String {
-      val bytes = MessageDigest.getInstance("SHA-256").digest(trackId.toByteArray(Charsets.UTF_8))
-      return bytes.joinToString("") { "%02x".format(it) }.take(32)
+      synchronized(hashBaseNameCache) {
+        hashBaseNameCache[trackId]?.let { return it }
+      }
+      val md = sha256Digest.get() ?: MessageDigest.getInstance("SHA-256")
+      md.reset()
+      val digest = md.digest(trackId.toByteArray(Charsets.UTF_8))
+      val result = bytesToLowerHex(digest, 16)
+      synchronized(hashBaseNameCache) {
+        hashBaseNameCache[trackId] = result
+      }
+      return result
     }
 
     private fun decryptLegacyComposeSession(ctx: Context): Pair<String, JSONObject>? {

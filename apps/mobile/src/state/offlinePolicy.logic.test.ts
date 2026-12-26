@@ -148,4 +148,52 @@ describe("mobile offlinePolicy.logic", () => {
     expect(filtered.runnableIds).toEqual([t2, t3]);
     expect(filtered.deferredFailedCount).toBe(1);
   });
+
+  it("reuses the cached valid track id set across favorite toggles on the same tracks array", () => {
+    const libraryTracks = [
+      makeTrack("trk_keep", "Keep"),
+      makeTrack("od_pending", "Pending"),
+      makeTrack("env_home::yt_scoped", "Scoped"),
+      makeTrack("trk_second", "Second"),
+    ];
+    const favoriteIds = new Set<TrackId>([
+      "trk_second" as TrackId,
+      "missing" as TrackId,
+      "od_pending" as TrackId,
+      "trk_keep" as TrackId,
+    ]);
+
+    expect(computeDesiredOfflineTrackIds("favorites", libraryTracks, favoriteIds, [])).toEqual([
+      "trk_second",
+      "trk_keep",
+    ]);
+
+    favoriteIds.add("trk_third" as TrackId);
+    const upgradedTracks = [...libraryTracks, makeTrack("trk_third", "Third")];
+    expect(computeDesiredOfflineTrackIds("favorites", libraryTracks, favoriteIds, [])).toEqual([
+      "trk_second",
+      "trk_keep",
+    ]);
+    expect(computeDesiredOfflineTrackIds("favorites", upgradedTracks, favoriteIds, [])).toEqual([
+      "trk_second",
+      "trk_keep",
+      "trk_third",
+    ]);
+  });
+
+  it("unions favorites and capped recent tracks without duplicating ids", () => {
+    const libraryTracks = Array.from({ length: 30 }, (_, i) => makeTrack(`trk_${i}`, `Song ${i}`));
+    const favoriteIds = new Set<TrackId>(["trk_29" as TrackId, "trk_0" as TrackId]);
+    const recentIds = libraryTracks.map((track) => track.id);
+    const desired = computeDesiredOfflineTrackIds(
+      "favorites_and_recent",
+      libraryTracks,
+      favoriteIds,
+      recentIds,
+    );
+    expect(desired).toHaveLength(26);
+    expect(desired[0]).toBe("trk_29");
+    expect(desired[1]).toBe("trk_0");
+    expect(new Set(desired).size).toBe(26);
+  });
 });

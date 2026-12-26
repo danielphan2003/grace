@@ -36,6 +36,7 @@ import {
   filterAndSortTracks,
   groupAlbums,
   trackRowFlags,
+  tracksByIdFor,
 } from "./libraryList.logic.ts";
 import { TrackRow } from "./TrackRow.tsx";
 
@@ -160,10 +161,7 @@ export function SearchScreen(props: {
 
   const recentTracks = useMemo(() => {
     if (trimmed.length > 0) return [];
-    const byId = new Map<string, Track>();
-    for (const track of state.tracks) {
-      byId.set(track.id, track);
-    }
+    const byId = tracksByIdFor(state.tracks);
     const seen = new Set<string>();
     const out: Track[] = [];
     for (const id of state.recentTrackIds) {
@@ -187,9 +185,10 @@ export function SearchScreen(props: {
       sort,
       query: trimmed,
       searchIndex: state.searchIndex,
+      alreadySortedByTitle: true,
     });
     if (activeLyricMatches.length === 0) return localMatches;
-    const stateTracksById = new Map(state.tracks.map((track) => [track.id, track]));
+    const stateTracksById = tracksByIdFor(state.tracks);
     const seen = new Set(localMatches.map((track) => track.id));
     const combined = [...localMatches];
     for (const row of activeLyricMatches) {

@@ -312,8 +312,11 @@ describe("@grace/server/scanner", () => {
     expect(fallbackDoc.lines[3]?.romanization).toBeUndefined();
     expect(fallbackDoc.lines[4]?.romanization).toBe("wu qing hua");
     expect(fallbackDoc.lines[5]?.romanization).toBe("arigatou");
-    // Japanese lines with Kanji wait for explicit upstream transliteration rather than half-Kanji output.
-    expect(fallbackDoc.lines[6]?.romanization).toBeUndefined();
+    if (Romanizer.isJapaneseKanjiRomanizerAvailable()) {
+      expect(fallbackDoc.lines[6]?.romanization).toBe("hoshi o kiku");
+    } else {
+      expect(fallbackDoc.lines[6]?.romanization).toBeUndefined();
+    }
 
     const overlapTtml = `<?xml version="1.0" encoding="UTF-8"?>
 <tt xmlns="http://www.w3.org/ns/ttml" xmlns:ttm="http://www.w3.org/ns/ttml#metadata" xml:lang="en">
@@ -353,6 +356,93 @@ describe("@grace/server/scanner", () => {
     expect(multiDoc.lines[0]?.startMs).toBe(1_000);
     expect(multiDoc.lines[0]?.endMs).toBe(3_500);
     expect(multiDoc.lines[1]?.startMs).toBe(10_000);
+  });
+
+  it("romanizes Japanese Kanji lyrics, particles, simplified Hanzi typos, and backfills cached docs", () => {
+    const japaneseLines = [
+      "どうしてなの",
+      "悲しみがとまらない",
+      "あなたに彼女 会わせたことを",
+      "あの日电话が",
+      "ふいに鸣ったの",
+      "爱がここにないことを",
+      "君は東京へ行く",
+    ];
+    expect(Romanizer.isJapaneseLyricDocument(japaneseLines)).toBe(true);
+    expect(Romanizer.isJapaneseLyricDocument(["无情画", "愿为你放下万千的荣华"])).toBe(false);
+
+    if (!Romanizer.isJapaneseKanjiRomanizerAvailable()) return;
+
+    const lrc = japaneseLines
+      .map((line, index) => `[00:${String(index * 4 + 1).padStart(2, "0")}.00]${line}`)
+      .join("\n");
+    const doc = LyricsParser.parseLrcLyrics(TrackId.make("trk_ja_kanji"), `${lrc}\n`, "lrc");
+    expect(doc.lines).toHaveLength(japaneseLines.length);
+    for (const line of doc.lines) {
+      expect(line.romanization).toBeDefined();
+      expect(line.romanization).not.toMatch(/[\u3040-\u30ff\u3400-\u9fff]/u);
+    }
+    expect(doc.lines[1]?.romanization).toContain("kanashimi");
+    expect(doc.lines[1]?.romanization).toContain("tomaranai");
+    expect(doc.lines[2]?.romanization).toContain("kanojo");
+    expect(doc.lines[2]?.romanization).toMatch(/\bo$/u);
+    // Simplified Chinese characters inside Japanese lyrics are normalized to Shinjitai before MeCab.
+    expect(doc.lines[3]?.romanization).toContain("denwa");
+    expect(doc.lines[4]?.romanization).toContain("natta");
+    expect(doc.lines[5]?.romanization).toContain("ai");
+    // Particle readings は -> wa, へ -> e.
+    expect(doc.lines[6]?.romanization).toContain("wa");
+    expect(doc.lines[6]?.romanization).toContain("e");
+
+    const staleDoc = LyricsDocument.make({
+      trackId: TrackId.make("trk_ja_stale"),
+      format: "elrc",
+      lines: [
+        LyricLine.make({
+          startMs: 1_000,
+          endMs: 3_000,
+          text: "どうしてなの",
+          romanization: "doushitenano",
+          voice: "lead",
+          words: [],
+        }),
+        LyricLine.make({
+          startMs: 4_000,
+          endMs: 6_000,
+          text: "悲しみがとまらない",
+          voice: "lead",
+          words: [],
+        }),
+        LyricLine.make({
+          startMs: 7_000,
+          endMs: 9_000,
+          text: "あの日电话が",
+          voice: "lead",
+          words: [],
+        }),
+      ],
+    });
+    const backfilled = LyricsParser.backfillMissingRomanizations(staleDoc);
+    expect(backfilled).not.toBeNull();
+    expect(backfilled?.lines[0]?.romanization).toBe("doushitenano");
+    expect(backfilled?.lines[1]?.romanization).toContain("kanashimi");
+    expect(backfilled?.lines[2]?.romanization).toContain("denwa");
+    expect(LyricsParser.backfillMissingRomanizations(backfilled!)).toBeNull();
+
+    const chineseDoc = LyricsDocument.make({
+      trackId: TrackId.make("trk_zh_no_backfill"),
+      format: "lrc",
+      lines: [
+        LyricLine.make({
+          startMs: 1_000,
+          endMs: 3_000,
+          text: "无情画",
+          voice: "lead",
+          words: [],
+        }),
+      ],
+    });
+    expect(LyricsParser.backfillMissingRomanizations(chineseDoc)).toBeNull();
   });
 
   it("groups split syllables and punctuation into word cues while preserving source spacing", () => {

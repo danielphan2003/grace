@@ -1,6 +1,9 @@
 import { describe, expect, it } from "bun:test";
 import * as NodeZlib from "node:zlib";
 
+import { TrackId } from "@grace/contracts";
+
+import * as LyricsParser from "../scanner/LyricsParser.ts";
 import {
   cleanTitle,
   decryptKrc,
@@ -8,6 +11,7 @@ import {
   decryptQrc,
   decryptQrcBytes,
   pinyinVariants,
+  resetBetterLyricsThrottleForTest,
   sameSong,
   stripCjkSubtitle,
   unwatermark,
@@ -347,5 +351,336 @@ describe("@grace/server/acquisition/LyricsFetcher", () => {
     const corruptHex = refEncryptRaw(corrupt);
     expect(decryptQrcBytes(corruptHex)).toEqual(refDecryptBytes(corruptHex));
     expect(() => decryptQrc(corruptHex)).toThrow();
+  });
+
+  it("requests NetEase rv=1 and preserves yromalrc on word-timed YRC as TTML", async () => {
+    resetBetterLyricsThrottleForTest();
+    const yrc = [
+      "[1000,2000](1000,1000,0)悲しみ(2000,1000,0)がとまらない",
+      "[4000,2000](4000,1000,0)あなたに(5000,1000,0)彼女",
+      "[7000,2000](7000,1000,0)あの日(8000,1000,0)電話が",
+      "[10000,2000](10000,1000,0)ふいに(11000,1000,0)鳴ったの",
+      "[13000,2000](13000,1000,0)どうして(14000,1000,0)なの",
+    ].join("\n");
+    const yromalrc = [
+      "[1000,2000](1000,1000,0)kanashimi (2000,1000,0)ga tomaranai",
+      "[4000,2000](4000,1000,0)anata ni (5000,1000,0)kanojo",
+      "[7000,2000](7000,1000,0)ano hi (8000,1000,0)denwa ga",
+      "[10000,2000](10000,1000,0)fui ni (11000,1000,0)natta no",
+      "[13000,2000](13000,1000,0)doushite (14000,1000,0)na no",
+    ].join("\n");
+    const neteasePayload = JSON.stringify({
+      yrc: { lyric: yrc },
+      yromalrc: { lyric: yromalrc },
+    });
+
+    await withFetchMock(
+      async (url) => {
+        if (url.includes("/api/search/get")) {
+          return new Response(NETEASE_SEARCH_BODY, { status: 200 });
+        }
+        if (url.includes("/api/song/lyric/v1")) {
+          expect(url).toContain("rv=1");
+          return new Response(neteasePayload, { status: 200 });
+        }
+        return new Response("not found", { status: 404 });
+      },
+      async () => {
+        const result = await lookupBestLyrics("Test Artist", "Test Song", "Test Album", 200);
+        expect(result.source).toBe("netease");
+        expect(result.level).toBe("word");
+        expect(result.extension).toBe(".ttml");
+        expect(result.content).toContain('grace:romanization="kanashimi ga tomaranai"');
+        const parsed = LyricsParser.parseTtmlLyrics(
+          TrackId.make("trk_ncm_roma"),
+          result.content ?? "",
+        );
+        expect(parsed.lines).toHaveLength(5);
+        expect(parsed.lines[0]?.romanization).toBe("kanashimi ga tomaranai");
+        expect(parsed.lines[0]?.words).toHaveLength(2);
+        expect(parsed.lines[2]?.romanization).toBe("ano hi denwa ga");
+      },
+    );
+  });
+
+  it("requests QQ roma=1 and preserves decrypted QQ romanizations as word-timed TTML", async () => {
+    resetBetterLyricsThrottleForTest();
+    const rawQrc = [
+      "[1000,2000]悲しみ(1000,1000)がとまらない(2000,1000)",
+      "[4000,2000]あなたに(4000,1000)彼女(5000,1000)",
+      "[7000,2000]あの日(7000,1000)電話が(8000,1000)",
+      "[10000,2000]ふいに(10000,1000)鳴ったの(11000,1000)",
+      "[13000,2000]どうして(13000,1000)なの(14000,1000)",
+    ].join("\n");
+    const rawRoma = [
+      "[1000,2000]kanashimi (1000,1000)ga tomaranai(2000,1000)",
+      "[4000,2000]anata ni (4000,1000)kanojo(5000,1000)",
+      "[7000,2000]ano hi (7000,1000)denwa ga(8000,1000)",
+      "[10000,2000]fui ni (10000,1000)natta no(11000,1000)",
+      "[13000,2000]doushite (13000,1000)na no(14000,1000)",
+    ].join("\n");
+    const qrcHex = refEncryptPayload(
+      Buffer.from(`<Lyric_1 LyricType="1" LyricContent="${rawQrc}"/>`, "utf8"),
+    );
+    const romaHex = refEncryptPayload(
+      Buffer.from(`<Lyric_1 LyricType="1" LyricContent="${rawRoma}"/>`, "utf8"),
+    );
+    let sawRomaFlag = false;
+
+    await withFetchMock(
+      async (url, init) => {
+        if (url.includes("c.y.qq.com/soso/fcgi-bin/client_search_cp")) {
+          return new Response(
+            JSON.stringify({
+              data: {
+                song: {
+                  list: [
+                    {
+                      songid: 777,
+                      songname: "Test Song",
+                      interval: 200,
+                      singer: [{ name: "Test Artist" }],
+                    },
+                  ],
+                },
+              },
+            }),
+            { status: 200 },
+          );
+        }
+        if (url.includes("u.y.qq.com/cgi-bin/musicu.fcg")) {
+          const body = typeof init?.body === "string" ? init.body : "";
+          sawRomaFlag = body.includes('"roma":1');
+          return new Response(
+            JSON.stringify({
+              req: {
+                data: {
+                  qrc: 1,
+                  lyric: qrcHex,
+                  roma: romaHex,
+                },
+              },
+            }),
+            { status: 200 },
+          );
+        }
+        return new Response("not found", { status: 404 });
+      },
+      async () => {
+        const result = await lookupBestLyrics("Test Artist", "Test Song", "Test Album", 200);
+        expect(sawRomaFlag).toBe(true);
+        expect(result.source).toBe("qq");
+        expect(result.level).toBe("word");
+        expect(result.extension).toBe(".ttml");
+        const parsed = LyricsParser.parseTtmlLyrics(
+          TrackId.make("trk_qq_roma"),
+          result.content ?? "",
+        );
+        expect(parsed.lines).toHaveLength(5);
+        expect(parsed.lines[0]?.romanization).toBe("kanashimi ga tomaranai");
+        expect(parsed.lines[3]?.romanization).toBe("fui ni natta no");
+      },
+    );
+  });
+
+  it("preserves Kugou KRC language transliteration as word-timed TTML", async () => {
+    resetBetterLyricsThrottleForTest();
+    const krcKey = Buffer.from([
+      0x40, 0x47, 0x61, 0x77, 0x5e, 0x32, 0x74, 0x47, 0x51, 0x36, 0x31, 0x2d, 0xce, 0xd2, 0x6e,
+      0x69,
+    ]);
+    const languageHeader = Buffer.from(
+      JSON.stringify({
+        content: [
+          {
+            type: 1,
+            lyricContent: [
+              ["kanashimi", "ga", "tomaranai"],
+              ["anata", "ni", "kanojo"],
+              ["ano", "hi", "denwa", "ga"],
+              ["fui", "ni", "natta", "no"],
+              ["doushite", "na", "no"],
+            ],
+          },
+        ],
+        version: 0,
+      }),
+      "utf8",
+    ).toString("base64");
+    const plainKrc = [
+      `[language:${languageHeader}]`,
+      "[1000,2000]<0,1000,0>悲しみ<1000,1000,0>がとまらない",
+      "[4000,2000]<0,1000,0>あなたに<1000,1000,0>彼女",
+      "[7000,2000]<0,1000,0>あの日<1000,1000,0>電話が",
+      "[10000,2000]<0,1000,0>ふいに<1000,1000,0>鳴ったの",
+      "[13000,2000]<0,1000,0>どうして<1000,1000,0>なの",
+    ].join("\n");
+    const deflated = NodeZlib.deflateSync(Buffer.from(plainKrc, "utf8"));
+    const xored = Buffer.alloc(4 + deflated.length);
+    xored.write("krc1", 0, "ascii");
+    for (let i = 0; i < deflated.length; i++) {
+      xored[4 + i] = deflated[i]! ^ krcKey[i % 16]!;
+    }
+    const krcBase64 = xored.toString("base64");
+
+    await withFetchMock(
+      async (url) => {
+        if (url.includes("mobilecdn.kugou.com/api/v3/search/song")) {
+          return new Response(
+            JSON.stringify({
+              data: {
+                info: [
+                  {
+                    songname: "Test Song",
+                    singername: "Test Artist",
+                    duration: 200,
+                    hash: "abc123",
+                  },
+                ],
+              },
+            }),
+            { status: 200 },
+          );
+        }
+        if (url.includes("krcs.kugou.com/search")) {
+          return new Response(
+            JSON.stringify({
+              candidates: [
+                {
+                  id: "1",
+                  accesskey: "key",
+                  song: "Test Song",
+                  singer: "Test Artist",
+                  duration: 200_000,
+                },
+              ],
+            }),
+            { status: 200 },
+          );
+        }
+        if (url.includes("lyrics.kugou.com/download")) {
+          return new Response(JSON.stringify({ content: krcBase64 }), { status: 200 });
+        }
+        return new Response("not found", { status: 404 });
+      },
+      async () => {
+        const result = await lookupBestLyrics("Test Artist", "Test Song", "Test Album", 200);
+        expect(result.source).toBe("kugou");
+        expect(result.level).toBe("word");
+        expect(result.extension).toBe(".ttml");
+        const parsed = LyricsParser.parseTtmlLyrics(
+          TrackId.make("trk_kugou_roma"),
+          result.content ?? "",
+        );
+        expect(parsed.lines).toHaveLength(5);
+        expect(parsed.lines[0]?.romanization).toBe("kanashimi ga tomaranai");
+        expect(parsed.lines[4]?.romanization).toBe("doushite na no");
+      },
+    );
+  });
+
+  it("prefers word-timed lyrics over BetterLyrics line TTML while borrowing its transliterations, and falls back to line TTML before LRC", async () => {
+    const refLrc = [
+      "[00:01.00]悲しみがとまらない",
+      "[00:04.00]あなたに彼女",
+      "[00:07.00]あの日電話が",
+      "[00:10.00]ふいに鳴ったの",
+      "[00:13.00]どうしてなの",
+    ].join("\n");
+    const betterLineTtml = `<?xml version="1.0" encoding="UTF-8"?>
+<tt xmlns="http://www.w3.org/ns/ttml" xmlns:itunes="http://music.apple.com/lyric-ttml-internal" itunes:timing="Line" xml:lang="ja">
+  <head>
+    <metadata>
+      <iTunesMetadata xmlns="http://music.apple.com/lyric-ttml-internal">
+        <transliterations>
+          <transliteration xml:lang="ja-Latn">
+            <text for="L1">kanashimi ga tomaranai</text>
+            <text for="L2">anata ni kanojo</text>
+            <text for="L3">ano hi denwa ga</text>
+            <text for="L4">fui ni natta no</text>
+            <text for="L5">doushite na no</text>
+          </transliteration>
+        </transliterations>
+      </iTunesMetadata>
+    </metadata>
+  </head>
+  <body dur="03:20.000">
+    <div>
+      <p begin="00:01.000" end="00:03.000" itunes:key="L1">悲しみがとまらない</p>
+      <p begin="00:04.000" end="00:06.000" itunes:key="L2">あなたに彼女</p>
+      <p begin="00:07.000" end="00:09.000" itunes:key="L3">あの日電話が</p>
+      <p begin="00:10.000" end="00:12.000" itunes:key="L4">ふいに鳴ったの</p>
+      <p begin="00:13.000" end="00:15.000" itunes:key="L5">どうしてなの</p>
+    </div>
+  </body>
+</tt>`;
+    const yrcWithoutRoma = [
+      "[1000,2000](1000,1000,0)悲しみ(2000,1000,0)がとまらない",
+      "[4000,2000](4000,1000,0)あなたに(5000,1000,0)彼女",
+      "[7000,2000](7000,1000,0)あの日(8000,1000,0)電話が",
+      "[10000,2000](10000,1000,0)ふいに(11000,1000,0)鳴ったの",
+      "[13000,2000](13000,1000,0)どうして(14000,1000,0)なの",
+    ].join("\n");
+
+    // Case 1: Word-timed NetEase YRC wins over BetterLyrics line TTML, borrowing transliterations.
+    resetBetterLyricsThrottleForTest();
+    await withFetchMock(
+      async (url) => {
+        if (url.includes("/api/search/get")) {
+          return new Response(NETEASE_SEARCH_BODY, { status: 200 });
+        }
+        if (url.includes("/api/song/lyric/v1")) {
+          return new Response(JSON.stringify({ yrc: { lyric: yrcWithoutRoma } }), { status: 200 });
+        }
+        if (url.includes("lrclib.net/api/get")) {
+          return new Response(JSON.stringify({ syncedLyrics: refLrc }), { status: 200 });
+        }
+        if (url.includes("api.betterlyrics.org/getLyrics")) {
+          return new Response(JSON.stringify({ ttml: betterLineTtml }), { status: 200 });
+        }
+        return new Response("not found", { status: 404 });
+      },
+      async () => {
+        const result = await lookupBestLyrics("Test Artist", "Test Song", "Test Album", 200);
+        expect(result.source).toBe("netease");
+        expect(result.level).toBe("word");
+        expect(result.extension).toBe(".ttml");
+        const parsed = LyricsParser.parseTtmlLyrics(
+          TrackId.make("trk_word_plus_better"),
+          result.content ?? "",
+        );
+        expect(parsed.lines).toHaveLength(5);
+        expect(parsed.lines[0]?.words).toHaveLength(2);
+        expect(parsed.lines[0]?.romanization).toBe("kanashimi ga tomaranai");
+        expect(parsed.lines[2]?.romanization).toBe("ano hi denwa ga");
+      },
+    );
+
+    // Case 2: No word-timed provider exists -> falls back to BetterLyrics line-timed TTML before LRCLIB LRC.
+    resetBetterLyricsThrottleForTest();
+    await withFetchMock(
+      async (url) => {
+        if (url.includes("lrclib.net/api/get")) {
+          return new Response(JSON.stringify({ syncedLyrics: refLrc }), { status: 200 });
+        }
+        if (url.includes("api.betterlyrics.org/getLyrics")) {
+          return new Response(JSON.stringify({ ttml: betterLineTtml }), { status: 200 });
+        }
+        return new Response("not found", { status: 404 });
+      },
+      async () => {
+        const result = await lookupBestLyrics("Test Artist", "Test Song", "Test Album", 200);
+        expect(result.source).toBe("betterlyrics");
+        expect(result.level).toBe("line");
+        expect(result.extension).toBe(".ttml");
+        const parsed = LyricsParser.parseTtmlLyrics(
+          TrackId.make("trk_better_line_fallback"),
+          result.content ?? "",
+        );
+        expect(parsed.lines).toHaveLength(5);
+        expect(parsed.lines[0]?.romanization).toBe("kanashimi ga tomaranai");
+        expect(parsed.lines[4]?.romanization).toBe("doushite na no");
+      },
+    );
   });
 });

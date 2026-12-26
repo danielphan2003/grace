@@ -87,6 +87,7 @@ import * as ProviderSettings from "../library/ProviderSettings.ts";
 import * as Sqlite from "../persistence/Sqlite.ts";
 import * as LibraryScanner from "../scanner/LibraryScanner.ts";
 import {
+  backfillMissingRomanizations,
   detectLyricsFormat,
   isPoisonedPlainLyricsDocument,
   parseLyricsByFormat,
@@ -1645,6 +1646,12 @@ const apiRoutes = Effect.gen(function* () {
     const entry = yield* store.getLyricsEntry(trackId);
     const cachedDoc = Option.isSome(entry) ? entry.value.doc : null;
     if (cachedDoc !== null && !isPoisonedPlainLyricsDocument(cachedDoc)) {
+      const backfilled = backfillMissingRomanizations(cachedDoc);
+      if (backfilled !== null) {
+        const now = yield* Clock.currentTimeMillis;
+        yield* store.upsertLyrics(backfilled, now).pipe(Effect.ignore);
+        return yield* conditionalJson(request, backfilled, `lyrics-${rawId}`);
+      }
       return yield* conditionalJson(request, cachedDoc, `lyrics-${rawId}`);
     }
     if (cachedDoc !== null) {

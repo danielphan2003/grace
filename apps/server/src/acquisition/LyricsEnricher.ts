@@ -10,6 +10,7 @@ import * as Option from "effect/Option";
 import * as ServerConfig from "../config/ServerConfig.ts";
 import * as LibraryStore from "../library/LibraryStore.ts";
 import {
+  backfillMissingRomanizations,
   detectLyricsFormat,
   hasWordTiming,
   isPoisonedPlainLyricsDocument,
@@ -168,8 +169,13 @@ export const layer = Layer.effect(
       const isOnDemand = foundFile.value.filePath.startsWith("youtube://");
 
       if (usableCached !== null) {
-        if (hasWordTiming(usableCached)) {
-          return Option.some(usableCached);
+        const backfilled = backfillMissingRomanizations(usableCached);
+        const currentCached = backfilled ?? usableCached;
+        if (backfilled !== null) {
+          yield* store.upsertLyrics(backfilled, now).pipe(Effect.orElseSucceed(() => undefined));
+        }
+        if (hasWordTiming(currentCached)) {
+          return Option.some(currentCached);
         }
         const staleUpgrade =
           cached !== null &&
@@ -177,7 +183,7 @@ export const layer = Layer.effect(
           (cached.sourceMtimeMs === foundFile.value.mtimeMs ||
             now - cached.sourceMtimeMs >= UPGRADE_RETRY_MS);
         if (!staleUpgrade && !options?.force) {
-          return Option.some(usableCached);
+          return Option.some(currentCached);
         }
       }
 

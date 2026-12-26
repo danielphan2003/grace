@@ -1,5 +1,7 @@
-// Zero-dependency fallback lyric romanizer for Korean (Revised Romanization),
-// Japanese Kana (Hepburn), and Chinese Hanzi (ICU Mandarin Pinyin).
+// @effect-diagnostics nodeBuiltinImport:off -- invokes optional local mecab binary for contextual Japanese Kanji romanization.
+// Fallback lyric romanizer for Korean (Revised Romanization),
+// Japanese Kana/Kanji (Hepburn + optional MeCab IPADIC), and Chinese Hanzi (ICU Mandarin Pinyin).
+import * as NodeChildProcess from "node:child_process";
 
 const HANGUL_RE = /[\uac00-\ud7a3]/u;
 const KANA_RE = /[\u3040-\u30ff]/u;
@@ -601,30 +603,267 @@ const romanizeHanziText = (text: string): string => {
   return out.replace(/\s+/gu, " ").trim();
 };
 
-/**
- * Generates deterministic fallback romanization for lines missing explicit transliteration.
- * Returns undefined for Latin-only lines or Japanese lines containing Kanji (which need
- * contextual readings from upstream transliterations to avoid broken half-Kanji output).
- */
-export const romanizeLyricLine = (text: string): string | undefined => {
-  const trimmed = text.trim();
-  if (trimmed.length === 0) return undefined;
+// Common Simplified Chinese -> Japanese Shinjitai mappings so crowd-sourced CJK
+// Japanese lyrics (e.g. 电话 -> 電話, 鸣 -> 鳴, 爱 -> 愛) still tokenize cleanly in IPADIC.
+const SIMPLIFIED_TO_SHINJITAI: Readonly<Record<string, string>> = Object.fromEntries(
+  "电電,话話,鸣鳴,别別,误誤,爱愛,夺奪,说説,听聴,梦夢,风風,云雲,时時,间間,门門,开開,关関,见見,长長,东東,车車,马馬,鸟鳥,鱼魚,龙龍,乐楽,气気,发発,头頭,脸顔,泪涙,伤傷,遗遺,记記,忆憶,离離,难難,谁誰,问問,语語,谢謝,欢歓,运運,动動,过過,还還,这這,为為,从従,众衆,边辺,远遠,连連,选選,达達,违違,经経,结結,给給,绝絶,统統,续続,维維,综綜,绿緑,线線,红紅,约約,纸紙,细細,终終,组組,织織,绘絵,网網,罗羅,罚罰,罢罷,义義,习習,飞飛,饭飯,饮飲,饰飾,饱飽,馆館,惊驚,验験,齐斉,齿歯,龄齢,无無,书書,决決,净浄,准準,减減,几幾,击撃,创創,则則,刚剛,剑剣,剧劇,务務,劳労,势勢,华華,单単,卖売,卫衛,历歴,压圧,变変,叹嘆,响響,唤喚,图図,圆円,圣聖,场場,坏壊,坚堅,报報,执執,处処,备備,复複,奋奮,奖奨,妇婦,实実,审審,导導,专専,寻尋,对対,尘塵,层層,岁歳,岛島,带帯,广広,庆慶,应応,张張,归帰,录録,彻徹,怀懐,态態,总総,恶悪,恼悩,悬懸,惯慣,愿願,戏戯,战戦,拥擁,择択,换換,损損,摇揺,晓暁,暂暫,极極,构構,树樹,样様,桥橋,检検,步歩,毁毀,每毎,毕畢,汉漢,沟溝,测測,济済,浑渾,浓濃,涂塗,涩渋,满満,滨浜,滩灘,灭滅,灵霊,灾災,灿燦,炼錬,烂爛,热熱,烧焼,烦煩,牵牽,犹猶,猎猟,现現,环環,畅暢,疗療,疯瘋,盐塩,监監,盖蓋,盘盤,确確,碎砕,种種,积積,稳穏,穷窮,竞競,笔筆,筑築,简簡,签簽,类類,粮糧,紧緊,纠糾,级級,纪紀,纯純,纲綱,纳納,纵縦,纷紛,纹紋,纺紡,纽紐,练練,绅紳,绊絆,绑縛,绕繞,络絡,丝糸,继継,绩績,绪緒,绮綺,绵綿,缓緩,编編,缘縁,缠纏,缩縮,缝縫,缴繳,职職,联連,聪聡,肃粛,胜勝,胶膠,脏臓,脑脳,腊臘,腻膩,腾騰,临臨,举挙,兴興,舍舎,舰艦,艺芸,节節,苍蒼,苏蘇,荣栄,药薬,获獲,莹蛍,营営,萧蕭,萨薩,叶葉,蓝藍,藏蔵,虽雖,蚀蝕,补補,制製,袭襲,观観,规規,视視,览覧,觉覚,计計,订訂,认認,讨討,让譲,训訓,议議,讯訊,讲講,讳諱,许許,论論,讼訟,讽諷,设設,访訪,证証,评評,诅詛,识識,诉訴,诊診,词詞,译訳,试試,诗詩,诚誠,诞誕,询詢,该該,详詳,请請,诸諸,诺諾,读読,课課,调調,谅諒,谈談,谊誼,谋謀,谓謂,谎嘘,谜謎,谣謡,谦謙,谨謹,谱譜,丰豊,贝貝,贞貞,负負,贡貢,财財,责責,贤賢,败敗,货貨,质質,贪貪,贫貧,购購,贮貯,贯貫,贱賤,贴貼,贵貴,贷貸,贸貿,费費,贺賀,贼賊,资資,赏賞,赐賜,赔賠,赖頼,赛賽,赞賛,赠贈,趋趨,跃躍,踪跡,轨軌,轩軒,转転,轮輪,软軟,轰轟,轻軽,载載,较較,辅輔,辆両,辈輩,辉輝,输輸,辽遼,迁遷,迈邁,进進,迟遅,适適,逊遜,递逓,逻邏,邮郵,邻隣,郁鬱,郑鄭,乡郷,醉酔,采採,释釈,针針,钉釘,钓釣,钟鐘,钢鋼,钥鍵,钦欽,钩鉤,钮鈕,钱銭,钻鑽,铁鉄,铃鈴,铅鉛,铜銅,铭銘,银銀,铸鋳,铺舗,链鎖,销消,锁鎖,锅鍋,锋鋒,错錯,锡錫,锦錦,键鍵,镇鎮,镜鏡,闪閃,闭閉,闯闖,闰閏,闲閑,闷悶,闹鬧,闻聞,阁閣,阅閲,阔闊,队隊,阳陽,阴陰,阵陣,阶階,际際,陆陸,陈陳,险険,隐隠,雏雛,杂雑,鸡鶏,雾霧,霸覇,韵韻,页頁,顶頂,顷頃,项項,顺順,须須,顽頑,顾顧,顿頓,颁頒,颂頌,预予,领領,颇頗,颈頸,频頻,颗顆,题題,额額,颜顔,颠顛,飘漂,饥飢,饲飼,饶饒,饺餃,饼餅,饿餓,驱駆,驳駁,驻駐,驼駝,驾駕,驿駅,骂罵,骄驕,骆駱,骇駭,骏駿,骑騎,骗騙,骚騒,骤驟,斗闘,鲁魯,鲜鮮,鲸鯨,鸭鴨,鸿鴻,鹅鵝,鹊鵲,鹏鵬,鹤鶴,鹰鷹,黑黒,默黙,龟亀"
+    .split(",")
+    .map((pair) => [pair[0]!, pair[1]!] as const),
+);
 
-  let result: string | undefined;
-  if (HANGUL_RE.test(trimmed)) {
-    result = romanizeHangulText(trimmed);
-  } else if (KANA_RE.test(trimmed)) {
-    if (HAN_RE.test(trimmed)) return undefined;
-    result = romanizeKanaText(trimmed);
-  } else if (HAN_RE.test(trimmed)) {
-    result = romanizeHanziText(trimmed);
-  } else {
-    return undefined;
+const normalizeSimplifiedKanjiForJapanese = (text: string): string => {
+  let out = "";
+  for (const ch of text) {
+    out += SIMPLIFIED_TO_SHINJITAI[ch] ?? ch;
   }
+  return out;
+};
 
-  const normalized = result.replace(/\s+/gu, " ").trim();
-  if (normalized.length === 0 || normalized.toLowerCase() === trimmed.toLowerCase()) {
-    return undefined;
+const MECAB_EOS_MARKER = "\u001e";
+let cachedMecabBin: string | null | undefined;
+
+const resolveMecabBin = (): string | null => {
+  const override = process.env.GRACE_MECAB_PATH?.trim();
+  if (override && override.length > 0) return override;
+  if (cachedMecabBin !== undefined) return cachedMecabBin;
+  const probe = NodeChildProcess.spawnSync("mecab", ["--version"], {
+    encoding: "utf8",
+    timeout: 2_000,
+    stdio: ["ignore", "pipe", "ignore"],
+  });
+  cachedMecabBin = !probe.error && probe.status === 0 ? "mecab" : null;
+  return cachedMecabBin;
+};
+
+export const isJapaneseKanjiRomanizerAvailable = (): boolean => resolveMecabBin() !== null;
+
+const CLOSING_PUNCT_RE = /^[,.;:!?)\]】」』’”'"、。！？・…]+$/u;
+const OPENING_PUNCT_RE = /^[([【「『‘“']+$/u;
+const APOSTROPHE_LIKE_RE = /^['’]/u;
+
+const shouldJoinPreviousJapaneseToken = (
+  pos: string,
+  subpos: string,
+  surface: string,
+  prevPos: string,
+  prevSubpos: string,
+): boolean => {
+  if (CLOSING_PUNCT_RE.test(surface) || APOSTROPHE_LIKE_RE.test(surface)) return true;
+  if (pos === "助動詞") return true;
+  if (pos === "助詞" && subpos === "接続助詞") return true;
+  if (pos === "動詞" && (subpos === "非自立" || subpos === "接尾")) return true;
+  if (pos === "形容詞" && (subpos === "非自立" || subpos === "接尾")) return true;
+  if (pos === "名詞" && subpos === "接尾" && (prevPos === "名詞" || prevPos === "接頭詞")) {
+    return true;
   }
+  if (prevPos === "接頭詞") return true;
+  if (prevPos === "動詞" && prevSubpos === "自立" && surface === "て") return true;
+  return false;
+};
+
+const assembleMecabSentence = (rawSentence: string): string | undefined => {
+  const rows = rawSentence.split("\n");
+  const chunks: Array<string> = [];
+  let currentKana = "";
+  let prevPos = "";
+  let prevSubpos = "";
+  let prevEndedOpenPunct = false;
+
+  const flushKana = (): void => {
+    if (currentKana.length === 0) return;
+    const romanized = romanizeKanaText(currentKana)
+      .replaceAll("　", " ")
+      .replaceAll("、", ",")
+      .replaceAll("。", ".")
+      .replaceAll("！", "!")
+      .replaceAll("？", "?")
+      .trim();
+    if (romanized.length > 0) {
+      chunks.push(romanized);
+    }
+    currentKana = "";
+  };
+
+  for (const row of rows) {
+    if (row.length === 0) continue;
+    const parts = row.split("\t");
+    const surface = parts[0] ?? "";
+    if (surface.length === 0) continue;
+    const reading = parts[1] ?? "";
+    const pos = parts[2] ?? "";
+    const subpos = parts[3] ?? "";
+
+    let rawPiece: string;
+    if (pos === "助詞" && surface === "は") {
+      rawPiece = "wa";
+    } else if (pos === "助詞" && surface === "へ") {
+      rawPiece = "e";
+    } else if (pos === "助詞" && surface === "を") {
+      rawPiece = "o";
+    } else if (reading.length > 0 && reading !== "*" && KANA_RE.test(reading)) {
+      rawPiece = reading;
+    } else {
+      rawPiece = surface;
+    }
+
+    const cleanedRaw = rawPiece.replaceAll("　", " ").trim();
+    if (cleanedRaw.length === 0) continue;
+
+    const joinPrev =
+      (chunks.length === 0 && currentKana.length === 0) ||
+      prevEndedOpenPunct ||
+      shouldJoinPreviousJapaneseToken(pos, subpos, surface, prevPos, prevSubpos);
+
+    if (!joinPrev) {
+      flushKana();
+    }
+    currentKana += cleanedRaw;
+    prevPos = pos;
+    prevSubpos = subpos;
+    prevEndedOpenPunct = OPENING_PUNCT_RE.test(surface);
+  }
+  flushKana();
+
+  const normalized = chunks.join(" ").replace(/\s+/gu, " ").trim();
+  if (normalized.length === 0 || HAN_RE.test(normalized)) return undefined;
   return normalized;
 };
+
+const romanizeJapaneseBatch = (lines: ReadonlyArray<string>): ReadonlyArray<string | undefined> => {
+  if (lines.length === 0) return [];
+  const mecabBin = resolveMecabBin();
+  if (mecabBin === null) return lines.map(() => undefined);
+
+  const sanitized = lines.map((line) =>
+    normalizeSimplifiedKanjiForJapanese(line.replace(/[\r\n]+/gu, " ").trim()),
+  );
+  const res = NodeChildProcess.spawnSync(
+    mecabBin,
+    [
+      "--node-format=%m\t%f[7]\t%f[0]\t%f[1]\n",
+      "--unk-format=%m\t\tUNK\t\n",
+      `--eos-format=${MECAB_EOS_MARKER}\n`,
+    ],
+    {
+      input: `${sanitized.join("\n")}\n`,
+      encoding: "utf8",
+      timeout: 5_000,
+      maxBuffer: 4 * 1024 * 1024,
+      stdio: ["pipe", "pipe", "ignore"],
+    },
+  );
+  if (res.error || res.status !== 0 || typeof res.stdout !== "string") {
+    return lines.map(() => undefined);
+  }
+
+  const blocks = res.stdout.split(`${MECAB_EOS_MARKER}\n`);
+  return lines.map((_, index) => {
+    const block = blocks[index];
+    if (block === undefined) return undefined;
+    return assembleMecabSentence(block);
+  });
+};
+
+export interface RomanizeDocumentOptions {
+  readonly language?: string;
+}
+
+export const isJapaneseLyricDocument = (
+  lines: ReadonlyArray<string>,
+  language?: string,
+): boolean => {
+  if (language !== undefined && /^ja(?:$|-|_)/iu.test(language.trim())) return true;
+  let kanaLines = 0;
+  let hanOnlyLines = 0;
+  for (const line of lines) {
+    if (KANA_RE.test(line)) {
+      kanaLines += 1;
+    } else if (HAN_RE.test(line) && !HANGUL_RE.test(line)) {
+      hanOnlyLines += 1;
+    }
+  }
+  return kanaLines >= 3 && kanaLines > hanOnlyLines;
+};
+
+/**
+ * Generates deterministic fallback romanizations for a batch of lyric lines,
+ * batching Japanese lines through MeCab IPADIC in a single process invocation
+ * when available so Kanji readings and particle pronunciation (wa/e/o) are preserved.
+ */
+export const romanizeLyricLines = (
+  lines: ReadonlyArray<string>,
+  options?: RomanizeDocumentOptions,
+): ReadonlyArray<string | undefined> => {
+  if (lines.length === 0) return [];
+  const japaneseDoc = isJapaneseLyricDocument(lines, options?.language);
+  const out: Array<string | undefined> = Array.from({ length: lines.length }, () => undefined);
+  const japaneseIndices: Array<number> = [];
+  const japaneseInputs: Array<string> = [];
+  const canUseMecab = isJapaneseKanjiRomanizerAvailable();
+
+  for (let i = 0; i < lines.length; i += 1) {
+    const trimmed = lines[i]!.trim();
+    if (trimmed.length === 0) continue;
+
+    if (HANGUL_RE.test(trimmed)) {
+      const normalized = romanizeHangulText(trimmed).replace(/\s+/gu, " ").trim();
+      if (normalized.length > 0 && normalized.toLowerCase() !== trimmed.toLowerCase()) {
+        out[i] = normalized;
+      }
+      continue;
+    }
+
+    const hasKana = KANA_RE.test(trimmed);
+    const hasHan = HAN_RE.test(trimmed);
+
+    if (hasKana || (japaneseDoc && hasHan)) {
+      if (canUseMecab && (hasHan || japaneseDoc)) {
+        japaneseIndices.push(i);
+        japaneseInputs.push(trimmed);
+      } else if (hasKana && !hasHan) {
+        const normalized = romanizeKanaText(trimmed).replace(/\s+/gu, " ").trim();
+        if (normalized.length > 0 && normalized.toLowerCase() !== trimmed.toLowerCase()) {
+          out[i] = normalized;
+        }
+      }
+      continue;
+    }
+
+    if (hasHan) {
+      const normalized = romanizeHanziText(trimmed).replace(/\s+/gu, " ").trim();
+      if (normalized.length > 0 && normalized.toLowerCase() !== trimmed.toLowerCase()) {
+        out[i] = normalized;
+      }
+    }
+  }
+
+  if (japaneseInputs.length > 0) {
+    const batchResults = romanizeJapaneseBatch(japaneseInputs);
+    for (let j = 0; j < japaneseIndices.length; j += 1) {
+      const idx = japaneseIndices[j]!;
+      const trimmed = japaneseInputs[j]!;
+      let candidate = batchResults[j];
+      if (candidate === undefined && KANA_RE.test(trimmed) && !HAN_RE.test(trimmed)) {
+        candidate = romanizeKanaText(trimmed).replace(/\s+/gu, " ").trim();
+      }
+      if (
+        candidate !== undefined &&
+        candidate.length > 0 &&
+        candidate.toLowerCase() !== trimmed.toLowerCase()
+      ) {
+        out[idx] = candidate;
+      }
+    }
+  }
+
+  return out;
+};
+
+/**
+ * Generates deterministic fallback romanization for a single lyric line missing
+ * explicit transliteration. Uses MeCab IPADIC for Japanese Kanji lines when available.
+ */
+export const romanizeLyricLine = (
+  text: string,
+  options?: RomanizeDocumentOptions,
+): string | undefined => romanizeLyricLines([text], options)[0];

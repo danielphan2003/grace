@@ -35,6 +35,7 @@ interface ParsedLine {
   end: number;
   text: string;
   readonly cues: Array<ParsedCue>;
+  romanization?: string;
 }
 
 const UA = "Mozilla/5.0 (X11; Linux x86_64)";
@@ -513,6 +514,230 @@ const toElrc = (lines: ReadonlyArray<ParsedLine>): string =>
     })
     .join("\n")}\n`;
 
+const escapeXmlText = (value: string): string =>
+  value.replaceAll("&", "&amp;").replaceAll("<", "&lt;").replaceAll(">", "&gt;");
+
+const escapeXmlAttr = (value: string): string =>
+  escapeXmlText(value).replaceAll('"', "&quot;").replaceAll("'", "&apos;");
+
+const toTtml = (lines: ReadonlyArray<ParsedLine>): string => {
+  const hasWordTiming = lines.some((line) => line.cues.length > 0);
+  const timing = hasWordTiming ? "Word" : "Line";
+  const bodyLines = lines.map((line) => {
+    const roma = line.romanization?.trim() ?? "";
+    const romaAttr = roma.length > 0 ? ` grace:romanization="${escapeXmlAttr(roma)}"` : "";
+    if (line.cues.length === 0) {
+      return `      <p begin="${formatTtmlClock(line.start)}" end="${formatTtmlClock(line.end)}"${romaAttr}>${escapeXmlText(line.text)}</p>`;
+    }
+    const spans = line.cues
+      .map((cue) => {
+        const leadingSpace = /^\s/u.test(cue.word) ? " " : "";
+        const trailingSpace = /\s$/u.test(cue.word) ? " " : "";
+        const trimmed = cue.word.trim();
+        if (trimmed.length === 0) return " ";
+        return `${leadingSpace}<span begin="${formatTtmlClock(cue.start)}" end="${formatTtmlClock(cue.end)}">${escapeXmlText(trimmed)}</span>${trailingSpace}`;
+      })
+      .join("")
+      .trim();
+    return `      <p begin="${formatTtmlClock(line.start)}" end="${formatTtmlClock(line.end)}"${romaAttr}>${spans}</p>`;
+  });
+  return [
+    '<?xml version="1.0" encoding="UTF-8"?>',
+    `<tt xmlns="http://www.w3.org/ns/ttml" xmlns:itunes="http://music.apple.com/lyric-ttml-internal" xmlns:grace="https://grace.c-137.me/ns/lyrics" itunes:timing="${timing}">`,
+    "  <body>",
+    "    <div>",
+    ...bodyLines,
+    "    </div>",
+    "  </body>",
+    "</tt>",
+    "",
+  ].join("\n");
+};
+
+const parseTimedRomanizationLines = (
+  raw: string,
+): Array<{ readonly start: number; readonly text: string }> => {
+  const out: Array<{ readonly start: number; readonly text: string }> = [];
+  for (const rawLine of raw.split(/\r?\n/u)) {
+    const trimmed = rawLine.trim();
+    if (trimmed.length === 0 || trimmed.startsWith("{")) continue;
+    const msHead = /^\[(\d+),(\d+)\](.*)$/u.exec(trimmed);
+    if (msHead) {
+      const start = Number.parseInt(msHead[1]!, 10);
+      const text = (msHead[3] ?? "")
+        .replace(/\(\d+,\d+(?:,\d+)?\)/gu, "")
+        .replace(/<\d+,\d+,\d+>/gu, "")
+        .replace(/<\d+:\d+(?:[.:]\d+)?>/gu, "")
+        .replace(/\s+/gu, " ")
+        .trim();
+      if (text.length > 0 && !CREDIT_RE.test(text) && !NOTICE_RE.test(text)) {
+        out.push({ start, text });
+      }
+      continue;
+    }
+    const tagMatches = [...trimmed.matchAll(/\[(\d+):(\d+(?:[.:]\d+)?)\]/gu)];
+    if (tagMatches.length === 0) continue;
+    const body = trimmed
+      .replace(/\[(\d+):(\d+(?:[.:]\d+)?)\]/gu, "")
+      .replace(/<\d+:\d+(?:[.:]\d+)?>/gu, "")
+      .replace(/\s+/gu, " ")
+      .trim();
+    if (body.length === 0 || CREDIT_RE.test(body) || NOTICE_RE.test(body)) continue;
+    for (const tag of tagMatches) {
+      out.push({ start: parseStampMs(tag[1]!, tag[2]!), text: body });
+    }
+  }
+  out.sort((a, b) => a.start - b.start);
+  return out;
+};
+
+const attachLineRomanizations = (
+  lines: ReadonlyArray<ParsedLine>,
+  raw: string | undefined,
+): boolean => {
+  if (!raw || raw.trim().length === 0 || lines.length === 0) return false;
+  const entries = parseTimedRomanizationLines(raw);
+  if (entries.length === 0) return false;
+  const used = new Set<number>();
+  let attached = false;
+  for (const line of lines) {
+    if (line.romanization !== undefined && line.romanization.length > 0) continue;
+    const lineNorm = norm(line.text);
+    let bestIdx = -1;
+    let bestDiff = 751;
+    for (let i = 0; i < entries.length; i++) {
+      if (used.has(i)) continue;
+      const diff = Math.abs(entries[i]!.start - line.start);
+      if (diff < bestDiff) {
+        bestDiff = diff;
+        bestIdx = i;
+      }
+    }
+    if (bestIdx === -1) continue;
+    const candidate = entries[bestIdx]!.text;
+    const candNorm = norm(candidate);
+    if (candNorm.length === 0 || candNorm === lineNorm) continue;
+    line.romanization = candidate;
+    used.add(bestIdx);
+    attached = true;
+  }
+  return attached;
+};
+
+const extractTtmlTransliterationLines = (
+  xml: string,
+): Array<{ readonly start: number; readonly text: string; readonly romanization: string }> => {
+  const translitByKey = new Map<string, string>();
+  const fallbackByKey = new Map<string, string>();
+  const blockRe =
+    /<(?:[a-z0-9_-]+:)?(translation|transliteration)\b([^>]*?)(?:\/>|>([\s\S]*?)<\/(?:[a-z0-9_-]+:)?\1>)/giu;
+  const textRe = /<(?:[a-z0-9_-]+:)?text\b([^>]*?)(?:\/>|>([\s\S]*?)<\/(?:[a-z0-9_-]+:)?text>)/giu;
+  for (const block of xml.matchAll(blockRe)) {
+    const body = block[3];
+    if (!body) continue;
+    const tagKind = (block[1] ?? "").toLowerCase();
+    const blockAttrs = block[2] ?? "";
+    const lang = /\b(?:xml:)?lang="([^"]+)"/iu.exec(blockAttrs)?.[1]?.trim();
+    const type = /\btype="([^"]+)"/iu.exec(blockAttrs)?.[1]?.trim().toLowerCase();
+    const isTranslit = tagKind === "transliteration";
+    const isRoman =
+      isTranslit ||
+      (lang !== undefined && /(?:^|-)latn(?:$|-)/iu.test(lang)) ||
+      type === "pronunciation" ||
+      type === "transliteration";
+    if (!isRoman) continue;
+    const target = isTranslit ? translitByKey : fallbackByKey;
+    for (const item of body.matchAll(textRe)) {
+      const textBody = item[2];
+      if (!textBody) continue;
+      const key = /\bfor="([^"]+)"/iu.exec(item[1] ?? "")?.[1];
+      if (!key) continue;
+      const value = decodeXmlEntities(textBody.replace(/<[^>]+>/gu, ""))
+        .replace(/\s+/gu, " ")
+        .trim();
+      if (value.length > 0 && !target.has(key)) {
+        target.set(key, value);
+      }
+    }
+  }
+  for (const [key, value] of fallbackByKey) {
+    if (!translitByKey.has(key)) translitByKey.set(key, value);
+  }
+
+  const out: Array<{
+    readonly start: number;
+    readonly text: string;
+    readonly romanization: string;
+  }> = [];
+  for (const match of xml.matchAll(/<p\b([^>]*)>([\s\S]*?)<\/p>/giu)) {
+    const attrs = match[1] ?? "";
+    const inner = match[2] ?? "";
+    const beginMatch = /\bbegin="([^"]+)"/iu.exec(attrs);
+    if (!beginMatch) continue;
+    const start = parseTtmlClockMs(beginMatch[1]);
+    const key = /\bitunes:key="([^"]+)"/iu.exec(attrs)?.[1];
+    const attrRoma = /\bgrace:romanization="([^"]+)"/iu.exec(attrs)?.[1];
+    const inlineRomaMatches = [
+      ...inner.matchAll(/<span\b[^>]*ttm:role="x-roman"[^>]*>([\s\S]*?)<\/span>/giu),
+    ]
+      .map((m) =>
+        decodeXmlEntities((m[1] ?? "").replace(/<[^>]+>/gu, ""))
+          .replace(/\s+/gu, " ")
+          .trim(),
+      )
+      .filter((part) => part.length > 0);
+    const inlineRoma = inlineRomaMatches.length > 0 ? inlineRomaMatches.join(" ") : undefined;
+    const romanization =
+      inlineRoma ??
+      (attrRoma !== undefined ? decodeXmlEntities(attrRoma).trim() : undefined) ??
+      (key !== undefined ? translitByKey.get(key) : undefined);
+    if (!romanization || romanization.length === 0) continue;
+    const text = decodeXmlEntities(
+      inner
+        .replace(/<span\b[^>]*ttm:role="x-(?:roman|translation)"[^>]*>[\s\S]*?<\/span>/giu, "")
+        .replace(/<[^>]+>/gu, ""),
+    )
+      .replace(/\s+/gu, " ")
+      .trim();
+    if (text.length === 0 || norm(romanization) === norm(text)) continue;
+    out.push({ start, text, romanization });
+  }
+  return out;
+};
+
+const attachTtmlTransliterations = (lines: ReadonlyArray<ParsedLine>, xml: string): boolean => {
+  const entries = extractTtmlTransliterationLines(xml);
+  if (entries.length === 0 || lines.length === 0) return false;
+  const used = new Set<number>();
+  let attached = false;
+  for (const line of lines) {
+    if (line.romanization !== undefined && line.romanization.length > 0) continue;
+    const lineNorm = norm(line.text);
+    let bestIdx = -1;
+    let bestScore = -1;
+    for (let i = 0; i < entries.length; i++) {
+      if (used.has(i)) continue;
+      const entry = entries[i]!;
+      const diff = Math.abs(entry.start - line.start);
+      if (diff > 1_200) continue;
+      const overlap = matchingCharRatio(lineNorm, norm(entry.text), "contained");
+      if (overlap < 0.55 && diff > 500) continue;
+      const score = overlap * 2_000 - diff;
+      if (score > bestScore) {
+        bestScore = score;
+        bestIdx = i;
+      }
+    }
+    if (bestIdx === -1) continue;
+    const roma = entries[bestIdx]!.romanization;
+    if (norm(roma) === lineNorm) continue;
+    line.romanization = roma;
+    used.add(bestIdx);
+    attached = true;
+  }
+  return attached;
+};
+
 const HOMOGLYPHS: Readonly<Record<string, string>> = {
   а: "a",
   е: "e",
@@ -817,6 +1042,8 @@ interface NeteasePayload {
   readonly pureMusic?: boolean;
   readonly lrc?: { readonly lyric?: string };
   readonly yrc?: { readonly lyric?: string };
+  readonly romalrc?: { readonly lyric?: string };
+  readonly yromalrc?: { readonly lyric?: string };
 }
 
 const findNeteaseSongId = async (
@@ -865,19 +1092,36 @@ const findNeteaseSongId = async (
   return best?.id ?? null;
 };
 
-const yrcToElrc = (yrc: string): string | null => {
-  const out: Array<string> = [];
-  for (const line of yrc.split(/\r?\n/u)) {
-    const head = /^\[(\d+),(\d+)\]/u.exec(line);
+const parseYrc = (yrc: string): Array<ParsedLine> | null => {
+  const lines: Array<ParsedLine> = [];
+  for (const raw of yrc.split(/\r?\n/u)) {
+    const head = /^\[(\d+),(\d+)\]/u.exec(raw);
     if (!head) continue;
-    const cues = [...line.slice(head[0].length).matchAll(/\((\d+),(\d+),\d+\)([^(]*)/gu)];
+    const start = Number.parseInt(head[1]!, 10);
+    const lineDur = Number.parseInt(head[2]!, 10);
+    const cues: Array<ParsedCue> = [];
+    for (const c of raw.slice(head[0].length).matchAll(/\((\d+),(\d+),\d+\)([^(]*)/gu)) {
+      const word = c[3] ?? "";
+      if (!word) continue;
+      const cueStart = Number.parseInt(c[1]!, 10);
+      const cueDur = Number.parseInt(c[2]!, 10);
+      cues.push({ start: cueStart, end: cueStart + Math.max(0, cueDur), word });
+    }
     if (cues.length === 0) continue;
-    const text = cues.map((c) => `<${stamp(Number.parseInt(c[1]!, 10))}>${c[3] ?? ""}`).join("");
-    const last = cues.at(-1)!;
-    const end = Number.parseInt(last[1]!, 10) + Number.parseInt(last[2]!, 10);
-    out.push(`[${stamp(Number.parseInt(head[1]!, 10))}]${text}<${stamp(end)}>`);
+    const lastCue = cues.at(-1)!;
+    const end = Math.max(start + lineDur, lastCue.end);
+    lines.push({
+      start,
+      end,
+      text: cues
+        .map((c) => c.word)
+        .join("")
+        .replace(/\s+/gu, " ")
+        .trim(),
+      cues,
+    });
   }
-  return out.length >= 5 ? `${out.join("\n")}\n` : null;
+  return lines.length >= 5 ? lines : null;
 };
 
 // LRCLIB
@@ -982,13 +1226,23 @@ const fetchUnison = async (
 
 let lastBetterLyricsAtMs = 0;
 
+/** @internal */
+export const resetBetterLyricsThrottleForTest = (): void => {
+  lastBetterLyricsAtMs = 0;
+};
+
+interface BetterLyricsResult {
+  readonly level: "word" | "line";
+  readonly ttml: string;
+}
+
 const fetchBetterLyrics = async (
   artist: string,
   title: string,
   album: string,
   seconds: number,
   reference: ReferenceLyrics,
-): Promise<string | null> => {
+): Promise<BetterLyricsResult | null> => {
   if (!isTimedReference(reference) || seconds <= 0) return null;
   const now = Date.now();
   const wait = lastBetterLyricsAtMs + 4_000 - now;
@@ -1006,14 +1260,20 @@ const fetchBetterLyrics = async (
   );
   const text = answer?.ttml ?? "";
   if (!text) return null;
-  if (!/\bitunes:timing="(?:Word|Syllable)"/iu.test(text)) return null;
+  const isWord = /\bitunes:timing="(?:Word|Syllable)"/iu.test(text) || ttmlHasWordTiming(text);
+  const parsedLines = extractTtmlLines(text);
+  const isLine = /\bitunes:timing="Line"/iu.test(text) || parsedLines.length >= 5;
+  if (!isWord && !isLine) return null;
   const durMatch = /<body\b[^>]*\bdur="([^"]+)"/iu.exec(text);
   const lengthSec = durMatch ? parseTtmlClockMs(durMatch[1]) / 1_000 : null;
   if (lengthSec === null || Math.abs(lengthSec - seconds) > 3) return null;
-  if (accept(extractTtmlLines(text), 1, reference)) {
-    return normalizeTtmlClockTimes(
-      text.replace(/itunes:timing="Syllable"/iu, 'itunes:timing="Word"'),
-    );
+  if (accept(parsedLines, 1, reference)) {
+    return {
+      level: isWord ? "word" : "line",
+      ttml: normalizeTtmlClockTimes(
+        text.replace(/itunes:timing="Syllable"/iu, 'itunes:timing="Word"'),
+      ),
+    };
   }
   return null;
 };
@@ -1032,11 +1292,37 @@ export const decryptKrc = (raw: Buffer): string => {
   return NodeZlib.inflateSync(xored).toString("utf8");
 };
 
+const parseKrcLanguageRomanizations = (text: string): ReadonlyArray<string> | null => {
+  const match = /^\[language:([^\]]+)\]/mu.exec(text);
+  if (!match?.[1]) return null;
+  try {
+    const decoded = JSON.parse(Buffer.from(match[1].trim(), "base64").toString("utf8")) as {
+      readonly content?: ReadonlyArray<{
+        readonly type?: number;
+        readonly lyricContent?: ReadonlyArray<ReadonlyArray<string>>;
+      }>;
+    };
+    const romaEntry = decoded.content?.find(
+      (entry) => entry.type === 1 && Array.isArray(entry.lyricContent),
+    );
+    if (!romaEntry?.lyricContent) return null;
+    return romaEntry.lyricContent.map((row) =>
+      Array.isArray(row) ? row.join(" ").replace(/\s+/gu, " ").trim() : "",
+    );
+  } catch {
+    return null;
+  }
+};
+
 const parseKrc = (text: string): Array<ParsedLine> => {
+  const krcRomanizations = parseKrcLanguageRomanizations(text);
   const lines: Array<ParsedLine> = [];
+  let lineIndex = 0;
   for (const raw of text.split(/\r?\n/u)) {
     const head = /^\[(\d+),(\d+)\]/u.exec(raw);
     if (!head) continue;
+    const currentIndex = lineIndex;
+    lineIndex += 1;
     const start = Number.parseInt(head[1]!, 10);
     const cues: Array<ParsedCue> = [];
     for (const m of raw.slice(head[0].length).matchAll(/<(\d+),(\d+),\d+>([^<]*)/gu)) {
@@ -1047,7 +1333,21 @@ const parseKrc = (text: string): Array<ParsedLine> => {
       cues.push({ start: start + offset, end: start + offset + dur, word });
     }
     if (cues.length > 0) {
-      lines.push({ start, end: 0, text: cues.map((c) => c.word).join(""), cues });
+      const lineText = cues.map((c) => c.word).join("");
+      const candidateRoma = krcRomanizations?.[currentIndex];
+      const romanization =
+        candidateRoma !== undefined &&
+        candidateRoma.length > 0 &&
+        norm(candidateRoma) !== norm(lineText)
+          ? candidateRoma
+          : undefined;
+      lines.push({
+        start,
+        end: 0,
+        text: lineText,
+        cues,
+        ...(romanization !== undefined ? { romanization } : {}),
+      });
     }
   }
   return lines;
@@ -1488,7 +1788,9 @@ const fetchQq = async (
     if (match === 0 || tried >= 2) continue;
     tried += 1;
     const answer = await fetchJson<{
-      readonly req?: { readonly data?: { readonly qrc?: number; readonly lyric?: string } };
+      readonly req?: {
+        readonly data?: { readonly qrc?: number; readonly lyric?: string; readonly roma?: string };
+      };
     }>("https://u.y.qq.com/cgi-bin/musicu.fcg", {
       method: "POST",
       headers: { referer: "https://y.qq.com/", "content-type": "application/json" },
@@ -1501,7 +1803,7 @@ const fetchQq = async (
             songID: song.songid,
             qrc: 1,
             trans: 0,
-            roma: 0,
+            roma: 1,
             crypt: 1,
             type: 0,
             ct: 19,
@@ -1515,7 +1817,18 @@ const fetchQq = async (
     const content = decryptQrc(data.lyric);
     const lyricAttr = /LyricContent="([\s\S]*?)"\s*\/>/u.exec(content);
     const rawQrc = lyricAttr ? decodeXmlEntities(lyricAttr[1]!) : content;
-    const lines = accept(finishLines(parseQrc(rawQrc), title), match, reference);
+    const parsed = parseQrc(rawQrc);
+    if (data.roma && data.roma.length > 0) {
+      try {
+        const romaContent = decryptQrc(data.roma);
+        const romaAttr = /LyricContent="([\s\S]*?)"\s*\/>/u.exec(romaContent);
+        const rawRoma = romaAttr ? decodeXmlEntities(romaAttr[1]!) : romaContent;
+        attachLineRomanizations(parsed, rawRoma);
+      } catch {
+        // Ignore malformed optional QQ romanization payloads.
+      }
+    }
+    const lines = accept(finishLines(parsed, title), match, reference);
     if (lines) return lines;
   }
   return null;
@@ -1764,6 +2077,26 @@ const safeRun = async <T>(provider: string, fn: () => Promise<T>): Promise<T | n
   }
 };
 
+const formatWordTimedResult = (
+  lines: ReadonlyArray<ParsedLine>,
+  source: string,
+  reference: ReferenceLyrics,
+  betterLineTtml: string | null,
+): LyricsLookupResult => {
+  const mutable = lines.map((line) => ({ ...line }));
+  if (betterLineTtml !== null && !mutable.some((line) => line.romanization !== undefined)) {
+    attachTtmlTransliterations(mutable, betterLineTtml);
+  }
+  const hasRomanization = mutable.some((line) => line.romanization !== undefined);
+  const raw = hasRomanization ? toTtml(mutable) : toElrc(mutable);
+  return {
+    level: "word",
+    extension: hasRomanization ? ".ttml" : ".elrc",
+    content: repair(raw, reference),
+    source,
+  };
+};
+
 const lookupBestLyricsOnce = async (
   artist: string,
   title: string,
@@ -1776,7 +2109,7 @@ const lookupBestLyricsOnce = async (
   if (songId !== null) {
     const neteasePromise = safeRun("netease-lyrics", () =>
       fetchJson<NeteasePayload>(
-        `https://music.163.com/api/song/lyric/v1?id=${songId}&lv=1&yv=1&tv=-1&rv=-1`,
+        `https://music.163.com/api/song/lyric/v1?id=${songId}&lv=1&yv=1&tv=-1&rv=1`,
         { headers: { referer: "https://music.163.com/" } },
       ),
     );
@@ -1830,59 +2163,50 @@ const lookupBestLyricsOnce = async (
       source: "unison",
     };
   }
-  const betterXml = await safeRun("betterlyrics", () =>
+  const betterRes = await safeRun("betterlyrics", () =>
     fetchBetterLyrics(artist, title, album, seconds, reference),
   );
-  if (betterXml) {
+  if (betterRes?.level === "word") {
     return {
       level: "word",
       extension: ".ttml",
-      content: repair(betterXml, reference),
+      content: repair(betterRes.ttml, reference),
       source: "betterlyrics",
     };
   }
+  const betterLineTtml = betterRes?.level === "line" ? betterRes.ttml : null;
 
   // NetEase YRC
-  const elrc = yrcToElrc(netease.yrc?.lyric ?? "");
-  if (elrc !== null && agrees(parseSimpleLrc(elrc), reference) !== false) {
-    return {
-      level: "word",
-      extension: ".elrc",
-      content: repair(elrc, reference),
-      source: "netease",
-    };
+  const yrcLines = parseYrc(netease.yrc?.lyric ?? "");
+  if (yrcLines !== null && agrees(yrcLines, reference) !== false) {
+    attachLineRomanizations(yrcLines, netease.yromalrc?.lyric);
+    attachLineRomanizations(yrcLines, netease.romalrc?.lyric);
+    return formatWordTimedResult(yrcLines, "netease", reference, betterLineTtml);
   }
 
-  // Word-timed ELRC sources (QQ, Kugou, Zing)
+  // Word-timed ELRC/TTML sources (QQ, Kugou, Zing)
   const qqLines = await safeRun("qq", () => fetchQq(artist, title, seconds, reference));
   if (qqLines) {
-    return {
-      level: "word",
-      extension: ".elrc",
-      content: repair(toElrc(qqLines), reference),
-      source: "qq",
-    };
+    return formatWordTimedResult(qqLines, "qq", reference, betterLineTtml);
   }
   const kugouLines = await safeRun("kugou", () => fetchKugou(artist, title, seconds, reference));
   if (kugouLines) {
-    return {
-      level: "word",
-      extension: ".elrc",
-      content: repair(toElrc(kugouLines), reference),
-      source: "kugou",
-    };
+    return formatWordTimedResult(kugouLines, "kugou", reference, betterLineTtml);
   }
   const zingLines = await safeRun("zing", () => fetchZing(artist, title, seconds, reference));
   if (zingLines) {
-    return {
-      level: "word",
-      extension: ".elrc",
-      content: repair(toElrc(zingLines), reference),
-      source: "zing",
-    };
+    return formatWordTimedResult(zingLines, "zing", reference, betterLineTtml);
   }
 
-  // Line-synced fallbacks
+  // Line-synced fallbacks (prefer line-timed TTML with native transliterations over plain LRC)
+  if (betterLineTtml !== null) {
+    return {
+      level: "line",
+      extension: ".ttml",
+      content: repair(betterLineTtml, reference),
+      source: "betterlyrics",
+    };
+  }
   if (lrcRes.synced && realLines(lrcRes.synced).length >= 5) {
     return {
       level: "line",
@@ -1892,10 +2216,22 @@ const lookupBestLyricsOnce = async (
     };
   }
   if (realLines(neteaseLrc).length >= 5 && TIMESTAMP_LINE_RE.test(neteaseLrc)) {
+    const cleanedNeteaseLrc = `${realLines(neteaseLrc).join("\n")}\n`;
+    if (netease.romalrc?.lyric) {
+      const parsedNeteaseLrc = parseSimpleLrc(cleanedNeteaseLrc);
+      if (attachLineRomanizations(parsedNeteaseLrc, netease.romalrc.lyric)) {
+        return {
+          level: "line",
+          extension: ".ttml",
+          content: unwatermark(toTtml(parsedNeteaseLrc)),
+          source: "netease",
+        };
+      }
+    }
     return {
       level: "line",
       extension: ".lrc",
-      content: unwatermark(`${realLines(neteaseLrc).join("\n")}\n`),
+      content: unwatermark(cleanedNeteaseLrc),
       source: "netease",
     };
   }
@@ -2110,7 +2446,7 @@ const searchNeteaseCandidates = async (query: string): Promise<Array<LyricsSearc
         }),
         safeRun("netease-lyrics", () =>
           fetchJson<NeteasePayload>(
-            `https://music.163.com/api/song/lyric/v1?id=${song.id}&lv=1&yv=1&tv=-1&rv=-1`,
+            `https://music.163.com/api/song/lyric/v1?id=${song.id}&lv=1&yv=1&tv=-1&rv=1`,
             { headers: { referer: "https://music.163.com/" } },
           ),
         ),
@@ -2138,19 +2474,24 @@ const searchNeteaseCandidates = async (query: string): Promise<Array<LyricsSearc
       }
 
       if (!netease || netease.pureMusic) return null;
-      const yrcElrc = yrcToElrc(netease.yrc?.lyric ?? "");
-      if (yrcElrc) {
-        const cleaned = unwatermark(yrcElrc);
-        const previewLines = previewLinesFromContent(cleaned, "elrc");
+      const yrcLines = parseYrc(netease.yrc?.lyric ?? "");
+      if (yrcLines) {
+        attachLineRomanizations(yrcLines, netease.yromalrc?.lyric);
+        attachLineRomanizations(yrcLines, netease.romalrc?.lyric);
+        const hasRomanization = yrcLines.some((line) => line.romanization !== undefined);
+        const format = hasRomanization ? "ttml" : "elrc";
+        const extension = hasRomanization ? ".ttml" : ".elrc";
+        const cleaned = unwatermark(hasRomanization ? toTtml(yrcLines) : toElrc(yrcLines));
+        const previewLines = previewLinesFromContent(cleaned, format);
         if (previewLines.length > 0) {
           return buildSearchCandidate(
             {
-              id: makeCandidateId("netease", String(song.id), "elrc"),
+              id: makeCandidateId("netease", String(song.id), format),
               source: "netease",
               title,
               artist,
-              format: "elrc",
-              extension: ".elrc",
+              format,
+              extension,
               syncLevel: "word",
               previewLines,
               content: cleaned,
@@ -2165,6 +2506,30 @@ const searchNeteaseCandidates = async (query: string): Promise<Array<LyricsSearc
       const lines = realLines(lrcRaw);
       if (lines.length < 3) return null;
       const isSynced = TIMESTAMP_LINE_RE.test(lrcRaw);
+      if (isSynced && netease.romalrc?.lyric) {
+        const parsedNeteaseLrc = parseSimpleLrc(`${lines.join("\n")}\n`);
+        if (attachLineRomanizations(parsedNeteaseLrc, netease.romalrc.lyric)) {
+          const content = unwatermark(toTtml(parsedNeteaseLrc));
+          const previewLines = previewLinesFromContent(content, "ttml");
+          if (previewLines.length > 0) {
+            return buildSearchCandidate(
+              {
+                id: makeCandidateId("netease", String(song.id), "ttml-line"),
+                source: "netease",
+                title,
+                artist,
+                format: "ttml",
+                extension: ".ttml",
+                syncLevel: "line",
+                previewLines,
+                content,
+              },
+              album,
+              durationMs,
+            );
+          }
+        }
+      }
       const content = isSynced
         ? unwatermark(`${lines.join("\n")}\n`)
         : unwatermark(

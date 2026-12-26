@@ -53,11 +53,13 @@ import com.margelo.nitro.core.callAndForget
 import com.margelo.nitro.renderer.AndroidHost
 import java.io.File
 import java.io.InterruptedIOException
+import java.util.AbstractList
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.Executors
 import java.util.concurrent.Future
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicReferenceArray
 import kotlin.math.min
 import kotlin.math.pow
 import okhttp3.CacheControl
@@ -170,6 +172,19 @@ class GracePlaybackService : MediaSessionService() {
   }
 }
 
+private class TrackSnapshotList(initial: List<GraceAudioTrack>) : AbstractList<GraceAudioTrack>() {
+  private val items = AtomicReferenceArray(initial.toTypedArray())
+
+  override val size: Int
+    get() = items.length()
+
+  override fun get(index: Int): GraceAudioTrack = items.get(index)
+
+  fun update(index: Int, track: GraceAudioTrack) {
+    items.set(index, track)
+  }
+}
+
 @OptIn(UnstableApi::class)
 object GraceAudioController {
   private val EMPTY_STATE = GraceAudioState(
@@ -217,6 +232,7 @@ object GraceAudioController {
   private var sleepingForOffload: Boolean = false
   private var lastWakeMode: Int = C.WAKE_MODE_NONE
   @Volatile private var currentTracks: List<GraceAudioTrack> = emptyList()
+  @Volatile private var trackIndicesById: Map<String, IntArray> = emptyMap()
 
   private var retryAttempt: Int = 0
   private var retryGeneration: Long = 0L
@@ -231,7 +247,9 @@ object GraceAudioController {
   private var stallWatchdogRunnable: Runnable? = null
   private var stallRecoveryCount: Int = 0
 
+  private const val AUTH_ORIGIN_CACHE_LIMIT = 8_192
   private val authHeadersByOrigin = ConcurrentHashMap<String, String>()
+  private val authOriginKeyByUrl = ConcurrentHashMap<String, String>()
   @Volatile private var replayGainMode: String = "track"
   @Volatile private var repeatMode: Int = Player.REPEAT_MODE_OFF
   @Volatile private var playbackSpeed: Float = 1.0f
@@ -322,17 +340,111 @@ object GraceAudioController {
     }
   }
 
+  private fun fastOriginKey(raw: String): String? {
+    val len = raw.length
+    val schemeEnd = raw.indexOf("://")
+    if (schemeEnd <= 0 || schemeEnd + 3 >= len) return null
+    val isHttps = when {
+      schemeEnd == 4 && raw.regionMatches(0, "http", 0, 4, ignoreCase = true) -> false
+      schemeEnd == 5 && raw.regionMatches(0, "https", 0, 5, ignoreCase = true) -> true
+      else -> return null
+    }
+    val authStart = schemeEnd + 3
+    var authorityEnd = len
+    var i = authStart
+    while (i < len) {
+      val c = raw[i]
+      if (c == '/' || c == '?' || c == '#') {
+        authorityEnd = i
+        break
+      }
+      if (c == '@' || c == '[' || c == ']' || c == '%' || c == '\\' || c <= ' ' || c.code >= 128) {
+        return null
+      }
+      i += 1
+    }
+    if (authStart >= authorityEnd) return null
+    var colon = -1
+    for (j in authStart until authorityEnd) {
+      val c = raw[j]
+      if (c == ':') {
+        if (colon != -1) return null
+        colon = j
+      } else if (
+        c == '[' || c == ']' || c == '@' || c == '%' || c == '\\' || c <= ' ' || c.code >= 128
+      ) {
+        return null
+      }
+    }
+    val hostEnd = if (colon == -1) authorityEnd else colon
+    if (hostEnd <= authStart) return null
+    var port = if (isHttps) 443 else 80
+    if (colon != -1) {
+      if (colon + 1 >= authorityEnd) return null
+      var parsed = 0
+      for (j in colon + 1 until authorityEnd) {
+        val c = raw[j]
+        if (c < '0' || c > '9') return null
+        parsed = parsed * 10 + (c - '0')
+        if (parsed > 65535) return null
+      }
+      if (parsed <= 0) return null
+      port = parsed
+    }
+    val hostLen = hostEnd - authStart
+    if (
+      hostLen == RelayE2eeRegistry.VIRTUAL_HOST.length &&
+      raw.regionMatches(authStart, RelayE2eeRegistry.VIRTUAL_HOST, 0, hostLen, ignoreCase = true)
+    ) {
+      return null
+    }
+    val first = raw[authStart]
+    val last = raw[hostEnd - 1]
+    if (first == '.' || first == '-' || last == '.' || last == '-') return null
+    val sb = StringBuilder(hostLen + 12)
+    if (isHttps) sb.append("https://") else sb.append("http://")
+    var prevDot = false
+    for (j in authStart until hostEnd) {
+      val c = raw[j]
+      when {
+        c in 'A'..'Z' -> sb.append((c.code + 32).toChar())
+        c in 'a'..'z' || c in '0'..'9' || c == '-' -> sb.append(c)
+        c == '.' -> {
+          if (prevDot) return null
+          sb.append(c)
+        }
+        else -> return null
+      }
+      prevDot = c == '.'
+    }
+    sb.append(':').append(port)
+    return sb.toString()
+  }
+
+  private fun resolveOriginKey(url: String): String? {
+    authOriginKeyByUrl[url]?.let { return it }
+    val key = fastOriginKey(url) ?: url.toHttpUrlOrNull()?.let(::originKey) ?: return null
+    if (authOriginKeyByUrl.size >= AUTH_ORIGIN_CACHE_LIMIT) {
+      authOriginKeyByUrl.clear()
+    }
+    authOriginKeyByUrl[url] = key
+    return key
+  }
+
   private fun registerAuthHeader(url: String, header: String) {
     if (url.isBlank() || header.isBlank() || isLocalUri(url)) return
-    val parsed = url.toHttpUrlOrNull() ?: return
-    authHeadersByOrigin[originKey(parsed)] = header
+    val key = resolveOriginKey(url) ?: return
+    if (authHeadersByOrigin[key] == header) return
+    authHeadersByOrigin[key] = header
   }
 
   private fun registerTrackAuthHeaders(tracks: List<GraceAudioTrack>) {
-    for (track in tracks) {
-      if (track.authHeader.isBlank()) continue
-      registerAuthHeader(track.streamUrl, track.authHeader)
-      registerAuthHeader(track.coverUrl, track.authHeader)
+    for (i in tracks.indices) {
+      val track = tracks[i]
+      val header = track.authHeader
+      if (header.isBlank()) continue
+      registerAuthHeader(track.streamUrl, header)
+      registerAuthHeader(track.coverUrl, header)
     }
   }
 
@@ -1006,6 +1118,34 @@ object GraceAudioController {
     p.volume = min(1.0, gain.coerceAtLeast(0.05)).toFloat()
   }
 
+  private fun buildTrackIndices(tracks: List<GraceAudioTrack>): Map<String, IntArray> {
+    if (tracks.isEmpty()) return emptyMap()
+    val indices = HashMap<String, IntArray>(tracks.size * 2)
+    for (i in tracks.indices) {
+      val id = tracks[i].id
+      val existing = indices[id]
+      if (existing == null) {
+        indices[id] = intArrayOf(i)
+      } else {
+        val next = IntArray(existing.size + 1)
+        existing.copyInto(next)
+        next[existing.size] = i
+        indices[id] = next
+      }
+    }
+    return indices
+  }
+
+  private fun replaceCurrentTracks(nextTracks: List<GraceAudioTrack>) {
+    currentTracks = TrackSnapshotList(nextTracks)
+    trackIndicesById = buildTrackIndices(nextTracks)
+  }
+
+  private fun clearCurrentTracks() {
+    currentTracks = emptyList()
+    trackIndicesById = emptyMap()
+  }
+
   private fun isSamePlaylist(next: List<GraceAudioTrack>, p: ExoPlayer): Boolean {
     if (next.size != currentTracks.size || p.mediaItemCount != next.size) return false
     for (i in next.indices) {
@@ -1050,7 +1190,7 @@ object GraceAudioController {
       lastError = ""
 
       if (nextTracks.isEmpty()) {
-        currentTracks = emptyList()
+        clearCurrentTracks()
         p.clearMediaItems()
         p.playWhenReady = false
       } else {
@@ -1058,7 +1198,7 @@ object GraceAudioController {
         val safePos = startPositionMs.coerceAtLeast(0L)
         if (isSamePlaylist(nextTracks, p)) {
           // Fast-path: jump cleanly inside the live playlist without tearing down buffered MediaSources.
-          currentTracks = nextTracks
+          replaceCurrentTracks(nextTracks)
           p.seekTo(clamped, safePos)
           if (p.playbackState == Player.STATE_IDLE || p.playbackState == Player.STATE_ENDED) {
             p.prepare()
@@ -1066,7 +1206,7 @@ object GraceAudioController {
         } else {
           cancelPendingPrewarms()
           offloadDisabledTrackId = null
-          currentTracks = nextTracks
+          replaceCurrentTracks(nextTracks)
           val items = nextTracks.map(::buildMediaItem)
           p.setMediaItems(items, clamped, safePos)
           p.prepare()
@@ -1110,7 +1250,7 @@ object GraceAudioController {
         val after = nextTracks.subList(currentIndex + 1, nextTracks.size).map(::buildMediaItem)
         if (before.isNotEmpty()) p.addMediaItems(0, before)
         if (after.isNotEmpty()) p.addMediaItems(after)
-        currentTracks = nextTracks
+        replaceCurrentTracks(nextTracks)
         applyReplayGain()
         refreshNotificationLayout()
         publishState()
@@ -1367,8 +1507,17 @@ object GraceAudioController {
 
   fun updateTrackFavorite(trackId: String, favorite: Boolean) {
     mainHandler.post {
-      currentTracks = currentTracks.map {
-        if (it.id == trackId) it.copy(isFavorite = favorite) else it
+      val indices = trackIndicesById[trackId]
+      if (indices != null) {
+        val tracks = currentTracks as? TrackSnapshotList
+        if (tracks != null) {
+          for (index in indices) {
+            val track = tracks.getOrNull(index) ?: continue
+            if (track.isFavorite != favorite) {
+              tracks.update(index, track.copy(isFavorite = favorite))
+            }
+          }
+        }
       }
       refreshNotificationLayout()
     }
@@ -1430,6 +1579,7 @@ object GraceAudioController {
 
   fun clearAuth() {
     authHeadersByOrigin.clear()
+    authOriginKeyByUrl.clear()
     cancelPendingPrewarms()
   }
 

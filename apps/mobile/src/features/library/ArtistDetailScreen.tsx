@@ -5,6 +5,7 @@ import { getGraceStore, useGraceState } from "../../state/graceStore.ts";
 import { ScrollPage } from "../../ui/ScrollPage.tsx";
 import { CONTENT_GUTTER, MINI_PLAYER_HEIGHT, useTheme } from "../../ui/theme.ts";
 import { AlbumPairRow } from "./AlbumPairRow.tsx";
+import { artistTracksFor } from "./detailIndexes.ts";
 import {
   albumDetailParams,
   chunkPairs,
@@ -24,10 +25,10 @@ export function ArtistDetailScreen(props: {
   const state = useGraceState();
   const theme = useTheme();
 
-  const artistTracks = useMemo(() => {
-    const key = props.artist.trim().toLowerCase();
-    return state.tracks.filter((t) => t.artist.trim().toLowerCase() === key);
-  }, [state.tracks, props.artist]);
+  const artistTracks = useMemo(
+    () => artistTracksFor(state.tracks, props.artist),
+    [state.tracks, props.artist],
+  );
 
   const artistAlbums = useMemo(() => groupAlbums(artistTracks, "", "Newest"), [artistTracks]);
   const albumPairs = useMemo(() => chunkPairs(artistAlbums), [artistAlbums]);

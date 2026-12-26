@@ -421,9 +421,7 @@ export function PlayerQueueList(props: {
             onSelect={(actionId) => {
               if (actionId === "clear") {
                 triggerHaptic("impact");
-                for (let idx = item.data.queueLength - 1; idx > item.data.queueIndex; idx--) {
-                  store.removeFromQueue(idx);
-                }
+                store.clearUpcomingQueue();
               }
             }}
           >

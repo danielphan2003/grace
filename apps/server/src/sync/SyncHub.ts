@@ -17,6 +17,7 @@ import * as Layer from "effect/Layer";
 import * as Queue from "effect/Queue";
 import * as Schema from "effect/Schema";
 import * as Stream from "effect/Stream";
+import type * as Scope from "effect/Scope";
 
 const SUBSCRIBER_QUEUE_CAPACITY = 256;
 
@@ -65,6 +66,9 @@ export class SyncHub extends Context.Service<
       memories: ReadonlyArray<MusicMemory>,
     ) => Effect.Effect<void>;
     readonly streamForUser: (userId: UserId) => Stream.Stream<string, SlowConsumerError>;
+    readonly subscribeForUser: (
+      userId: UserId,
+    ) => Effect.Effect<Stream.Stream<string, SlowConsumerError>, never, Scope.Scope>;
   }
 >()("@grace/server/sync/SyncHub") {}
 
@@ -163,24 +167,24 @@ const make = Effect.sync(() => {
     yield* publishEncoded(userId, WsServerMessage.cases.MemoriesUpdated.make({ memories }));
   });
 
-  const streamForUser = (userId: UserId): Stream.Stream<string, SlowConsumerError> =>
-    Stream.unwrap(
-      Effect.gen(function* () {
-        const id = nextSubscriberId;
-        nextSubscriberId += 1;
-        const queue = yield* Queue.bounded<string, Cause.Done | SlowConsumerError>(
-          SUBSCRIBER_QUEUE_CAPACITY,
-        );
-        subscribers.set(id, { userId, queue });
-        yield* Effect.addFinalizer(() =>
-          Effect.sync(() => {
-            subscribers.delete(id);
-            Queue.shutdownUnsafe(queue);
-          }),
-        );
-        return Stream.fromQueue(queue);
+  const subscribeForUser = Effect.fn("SyncHub.subscribeForUser")(function* (userId: UserId) {
+    const id = nextSubscriberId;
+    nextSubscriberId += 1;
+    const queue = yield* Queue.bounded<string, Cause.Done | SlowConsumerError>(
+      SUBSCRIBER_QUEUE_CAPACITY,
+    );
+    subscribers.set(id, { userId, queue });
+    yield* Effect.addFinalizer(() =>
+      Effect.sync(() => {
+        subscribers.delete(id);
+        Queue.shutdownUnsafe(queue);
       }),
     );
+    return Stream.fromQueue(queue);
+  });
+
+  const streamForUser = (userId: UserId): Stream.Stream<string, SlowConsumerError> =>
+    Stream.unwrap(subscribeForUser(userId));
 
   return SyncHub.of({
     publishQueue,
@@ -194,6 +198,7 @@ const make = Effect.sync(() => {
     publishMemoryDeleted,
     publishMemoriesUpdated,
     streamForUser,
+    subscribeForUser,
   });
 });
 

@@ -29,6 +29,7 @@ import Migration0024 from "./Migrations/024_ArtistAlbumMetadataCache.ts";
 import Migration0025 from "./Migrations/025_CoverOptimizeAttemptedAndPartialIndexes.ts";
 import Migration0026 from "./Migrations/026_CoverDimensionsAndUpgradeState.ts";
 import Migration0027 from "./Migrations/027_TrackUpgradeState.ts";
+import Migration0028 from "./Migrations/028_UpgraderAndCoverIndexes.ts";
 
 const migrationEntries = [
   [1, "InitialLibrary", Migration0001],
@@ -58,6 +59,7 @@ const migrationEntries = [
   [25, "CoverOptimizeAttemptedAndPartialIndexes", Migration0025],
   [26, "CoverDimensionsAndUpgradeState", Migration0026],
   [27, "TrackUpgradeState", Migration0027],
+  [28, "UpgraderAndCoverIndexes", Migration0028],
 ] as const;
 
 export const migrationManifest = migrationEntries.map(([id, name]) => [id, name] as const);

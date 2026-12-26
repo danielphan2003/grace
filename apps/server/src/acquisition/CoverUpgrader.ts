@@ -19,6 +19,7 @@ import { fetchRemoteCover } from "./TrackMetadataService.ts";
 
 const DEFAULT_SWEEP_LIMIT = 10;
 const MANUAL_SWEEP_LIMIT = 25;
+const COVER_HEADER_MAX_BYTES = 16_384;
 const BACKOFF_STEPS_MS = [
   60 * 60_000,
   6 * 60 * 60_000,
@@ -33,7 +34,12 @@ const backoffForAttempts = (attempts: number): number =>
 const CountRow = Schema.Struct({ count: Schema.Int });
 const decodeCountRows = Schema.decodeUnknownEffect(Schema.Array(CountRow));
 
-const MissingDimRow = Schema.Struct({ hash: Schema.String });
+const MissingDimRow = Schema.Struct({
+  hash: Schema.String,
+  mime_type: Schema.String,
+  data_len: Schema.Int,
+  header: Schema.NullOr(Schema.Uint8Array),
+});
 const decodeMissingDimRows = Schema.decodeUnknownEffect(Schema.Array(MissingDimRow));
 
 const LowResCandidateRow = Schema.Struct({
@@ -104,25 +110,56 @@ export const layer = Layer.effect(
 
     const backfillDimensions = Effect.fn("CoverUpgrader.backfillDimensions")(function* () {
       const missing = yield* sql`
-        SELECT hash FROM covers WHERE width IS NULL OR height IS NULL LIMIT 2000
+        SELECT
+          hash,
+          mime_type,
+          length(data) AS data_len,
+          substr(data, 1, ${COVER_HEADER_MAX_BYTES}) AS header
+        FROM covers
+        WHERE width IS NULL OR height IS NULL
+        LIMIT 2000
       `.pipe(
         Effect.flatMap(decodeMissingDimRows),
         Effect.orElseSucceed(() => []),
       );
+      if (missing.length === 0) return;
+      const updates: Array<{
+        readonly hash: string;
+        readonly width: number;
+        readonly height: number;
+      }> = [];
       for (const row of missing) {
-        const coverOpt = yield* store.getCover(row.hash).pipe(Effect.orElseSucceed(Option.none));
-        if (Option.isNone(coverOpt)) continue;
-        const dims = CoverVariants.readCoverDimensions(coverOpt.value.data);
+        let header: Uint8Array;
+        if (row.data_len > 0 && row.header !== null) {
+          header = row.header;
+        } else {
+          const headerOpt = yield* store
+            .readCoverHeader(row.hash, COVER_HEADER_MAX_BYTES)
+            .pipe(Effect.orElseSucceed(Option.none));
+          if (Option.isNone(headerOpt)) continue;
+          header = headerOpt.value;
+        }
+        let dims = CoverVariants.readCoverDimensions(header);
+        if (
+          dims === undefined &&
+          header.byteLength >= COVER_HEADER_MAX_BYTES &&
+          (row.data_len === 0 || row.data_len > header.byteLength)
+        ) {
+          // Fall back to a full read for images whose dimensions appear after the first 16 KiB
+          // (for example JPEGs with large EXIF metadata blocks before SOF).
+          const coverOpt = yield* store.getCover(row.hash).pipe(Effect.orElseSucceed(Option.none));
+          if (Option.isNone(coverOpt)) continue;
+          dims = CoverVariants.readCoverDimensions(coverOpt.value.data);
+        }
         if (dims !== undefined) {
-          yield* store
-            .setCoverDimensions(row.hash, dims.width, dims.height)
-            .pipe(Effect.orElseSucceed(() => undefined));
+          updates.push({ hash: row.hash, width: dims.width, height: dims.height });
         } else {
           // Mark unrecognized images as 0x0 so they are not re-read on every pass.
-          yield* store
-            .setCoverDimensions(row.hash, 0, 0)
-            .pipe(Effect.orElseSucceed(() => undefined));
+          updates.push({ hash: row.hash, width: 0, height: 0 });
         }
+      }
+      if (updates.length > 0) {
+        yield* store.setCoverDimensionsBatch(updates).pipe(Effect.orElseSucceed(() => undefined));
       }
     });
 
@@ -134,7 +171,10 @@ export const layer = Layer.effect(
           FROM tracks t
           JOIN covers c ON c.hash = t.cover_hash
           WHERE c.width > 0 AND c.height > 0
-            AND (c.width < ${CoverVariants.LOW_RES_COVER_MIN_PX} OR c.height < ${CoverVariants.LOW_RES_COVER_MIN_PX})
+            AND (
+              c.width < ${sql.literal(String(CoverVariants.LOW_RES_COVER_MIN_PX))}
+              OR c.height < ${sql.literal(String(CoverVariants.LOW_RES_COVER_MIN_PX))}
+            )
         `.pipe(
           Effect.flatMap(decodeCountRows),
           Effect.orElseSucceed(() => []),
@@ -317,7 +357,10 @@ export const layer = Layer.effect(
           JOIN covers c ON c.hash = t.cover_hash
           LEFT JOIN cover_upgrade_state s ON s.track_id = t.id
           WHERE c.width > 0 AND c.height > 0
-            AND (c.width < ${CoverVariants.LOW_RES_COVER_MIN_PX} OR c.height < ${CoverVariants.LOW_RES_COVER_MIN_PX})
+            AND (
+              c.width < ${sql.literal(String(CoverVariants.LOW_RES_COVER_MIN_PX))}
+              OR c.height < ${sql.literal(String(CoverVariants.LOW_RES_COVER_MIN_PX))}
+            )
             AND (s.status IS NULL OR s.status <> 'upgraded')
           ORDER BY CASE WHEN c.width < c.height THEN c.width ELSE c.height END ASC, COALESCE(s.last_attempted_at, 0) ASC
           LIMIT ${Math.max(limit * 4, 40)}

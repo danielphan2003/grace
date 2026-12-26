@@ -10,6 +10,7 @@ import * as SqlClient from "effect/sql/SqlClient";
 import { describe, expect, it } from "../testing/effectTest.ts";
 import * as Migrations from "./Migrations.ts";
 import Migration0025 from "./Migrations/025_CoverOptimizeAttemptedAndPartialIndexes.ts";
+import Migration0028 from "./Migrations/028_UpgraderAndCoverIndexes.ts";
 import * as Sqlite from "./Sqlite.ts";
 
 const bunDriver: Sqlite.SqliteDriver = {
@@ -298,6 +299,190 @@ describe("@grace/server/persistence/Sqlite", () => {
             const detail = plans[indexName].map((row) => row.detail).join("\n");
             expect(detail, `${indexName} plan:\n${detail}`).toContain(indexName);
           }
+        }).pipe(Effect.provide(sqliteLayer));
+      }).pipe(Effect.provide(baseLayer)),
+  );
+
+  it.effect(
+    "applies migration 28 idempotently and EXPLAIN QUERY PLAN uses all 6 upgrader and cover indexes",
+    () =>
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const dir = yield* fs.makeTempDirectoryScoped({ prefix: "grace-m28-test-" });
+        const dbPath = path.join(dir, "grace.sqlite");
+
+        const sqliteLayer = Sqlite.makeLayer(bunDriver, {
+          filename: dbPath,
+          backgroundMaintenance: false,
+        }).pipe(Layer.provide(baseLayer));
+
+        yield* Effect.gen(function* () {
+          const writer = yield* SqlClient.SqlClient;
+
+          const applied = yield* writer<{ readonly migration_id: number; readonly name: string }>`
+            SELECT migration_id, name
+            FROM effect_sql_migrations
+            WHERE migration_id = 28
+          `;
+          expect(applied.map((row) => [row.migration_id, row.name])).toEqual([
+            [28, "UpgraderAndCoverIndexes"],
+          ]);
+
+          // Re-running migration 28 directly must be idempotent.
+          yield* Migration0028;
+
+          const expectedIndexes = [
+            "idx_favorite_tracks_track_created",
+            "idx_play_events_track_played",
+            "idx_tracks_lossy_local_album",
+            "idx_covers_missing_dimensions",
+            "idx_covers_low_res",
+            "idx_cover_upgrade_state_upgraded",
+          ] as const;
+
+          const created = yield* writer<{ readonly name: string }>`
+            SELECT name FROM sqlite_schema
+            WHERE type = 'index' AND name IN (
+              'idx_favorite_tracks_track_created',
+              'idx_play_events_track_played',
+              'idx_tracks_lossy_local_album',
+              'idx_covers_missing_dimensions',
+              'idx_covers_low_res',
+              'idx_cover_upgrade_state_upgraded'
+            )
+          `;
+          expect(new Set(created.map((row) => row.name))).toEqual(new Set(expectedIndexes));
+
+          // Seed enough skewed rows that ANALYZE chooses each partial/covering index realistically.
+          yield* writer`INSERT INTO users (id, username, display_name, role, created_at_ms) VALUES ('u1', 'danie', 'Daniel', 'admin', 1)`;
+          yield* writer.withTransaction(
+            Effect.gen(function* () {
+              for (let i = 0; i < 40; i++) {
+                const hash = `c_${i}`;
+                const isLow = i < 4;
+                const isMissing = i >= 4 && i < 8;
+                yield* writer`
+                  INSERT INTO covers (hash, mime_type, data, size_bytes, width, height)
+                  VALUES (${hash}, 'image/png', ${new Uint8Array(0)}, 100, ${isMissing ? null : isLow ? 300 : 1000}, ${isMissing ? null : isLow ? 300 : 1000})
+                `;
+              }
+              for (let i = 0; i < 80; i++) {
+                const id = i < 3 ? `od_${i}` : `trk_${i}`;
+                const filePath = i < 3 ? `youtube://v_${i}` : `m/${id}.flac`;
+                const codec = i >= 3 && i < 8 ? "mp3" : i < 3 ? "opus" : "flac";
+                yield* writer`
+                  INSERT INTO tracks (id, title, artist, album, duration_ms, size_bytes, codec, has_lyrics, file_path, cover_hash, updated_at_ms)
+                  VALUES (${id}, 'T', ${`A_${i % 10}`}, ${`Al_${i % 20}`}, 180000, 1000, ${codec}, 0, ${filePath}, ${`c_${i % 40}`}, ${1000 + i})
+                `;
+              }
+              for (let i = 0; i < 20; i++) {
+                yield* writer`INSERT INTO favorite_tracks (user_id, track_id, created_at_ms) VALUES ('u1', ${`trk_${i + 10}`}, ${1000 + i})`;
+              }
+              for (let i = 0; i < 120; i++) {
+                yield* writer`
+                  INSERT INTO play_events (user_id, track_id, title, artist, album, duration_ms, played_at_ms)
+                  VALUES ('u1', ${i % 10 === 0 ? null : `trk_${(i % 40) + 10}`}, 'T', 'A', 'Al', 180000, ${1000 + i})
+                `;
+              }
+              for (let i = 0; i < 20; i++) {
+                yield* writer`
+                  INSERT INTO cover_upgrade_state (track_id, status, attempt_count, last_attempted_at, upgraded_at)
+                  VALUES (${`trk_${i + 10}`}, ${i < 5 ? "upgraded" : "no_match"}, 1, 1000, ${i < 5 ? 1000 : null})
+                `;
+              }
+            }),
+          );
+          yield* writer`ANALYZE`;
+
+          const now = 1_750_000_000_000;
+          const sweepOnDemandPlan = (yield* writer<{ readonly detail: string }>`
+            EXPLAIN QUERY PLAN
+            WITH candidates AS MATERIALIZED (
+              SELECT
+                t.id,
+                t.updated_at_ms,
+                s.track_id AS state_track_id,
+                s.last_attempted_at,
+                (SELECT MAX(f.created_at_ms) FROM favorite_tracks f WHERE f.track_id = t.id) AS fav_at,
+                (SELECT MAX(pe.played_at_ms) FROM play_events pe WHERE pe.track_id = t.id AND pe.track_id IS NOT NULL) AS played_at
+              FROM tracks t
+              LEFT JOIN track_upgrade_state s ON s.track_id = t.id
+              WHERE t.id LIKE 'od_%'
+                AND t.file_path LIKE 'youtube://%'
+                AND (s.track_id IS NULL OR (s.status <> 'upgraded' AND s.next_retry_at <= ${now}))
+            )
+            SELECT id
+            FROM candidates
+            ORDER BY
+              CASE WHEN fav_at IS NOT NULL THEN 0 ELSE 1 END ASC,
+              CASE WHEN played_at IS NOT NULL THEN 0 ELSE 1 END ASC,
+              CASE WHEN state_track_id IS NULL THEN 0 ELSE 1 END ASC,
+              COALESCE(played_at, 0) DESC,
+              COALESCE(fav_at, 0) DESC,
+              COALESCE(last_attempted_at, 0) ASC,
+              updated_at_ms DESC,
+              id ASC
+            LIMIT 25
+          `)
+            .map((row) => row.detail)
+            .join("\n");
+          expect(sweepOnDemandPlan).toContain("MATERIALIZE candidates");
+          expect(sweepOnDemandPlan).toContain("CORRELATED SCALAR SUBQUERY");
+          expect(sweepOnDemandPlan).toContain("idx_favorite_tracks_track_created");
+          expect(sweepOnDemandPlan).toContain("idx_play_events_track_played");
+
+          const sweepAlbumsPlan = (yield* writer<{ readonly detail: string }>`
+            EXPLAIN QUERY PLAN
+            WITH eligible AS (
+              SELECT artist, album, json_array(artist, album) AS album_key, MIN(updated_at_ms) AS oldest
+              FROM tracks
+              WHERE file_path NOT LIKE '%://%' AND codec NOT IN ('flac', 'wav', 'alac')
+              GROUP BY artist, album
+            )
+            SELECT e.artist, e.album, e.album_key FROM eligible e
+            LEFT JOIN album_upgrade_state s ON s.album_key = e.album_key
+            WHERE s.status IS NULL OR (s.status <> 'upgraded' AND
+              (s.last_attempted_at IS NULL OR s.last_attempted_at <= ${now - 6 * 60 * 60_000}))
+            ORDER BY s.last_attempted_at ASC, e.oldest ASC, e.album_key ASC
+            LIMIT 1
+          `)
+            .map((row) => row.detail)
+            .join("\n");
+          expect(sweepAlbumsPlan).toContain("idx_tracks_lossy_local_album");
+
+          const backfillPlan = (yield* writer<{ readonly detail: string }>`
+            EXPLAIN QUERY PLAN
+            SELECT hash, mime_type, length(data) AS data_len, substr(data, 1, 16384) AS header
+            FROM covers
+            WHERE width IS NULL OR height IS NULL
+            LIMIT 2000
+          `)
+            .map((row) => row.detail)
+            .join("\n");
+          expect(backfillPlan).toContain("idx_covers_missing_dimensions");
+
+          const lowResPlan = (yield* writer<{ readonly detail: string }>`
+            EXPLAIN QUERY PLAN
+            SELECT COUNT(*) AS count
+            FROM tracks t
+            JOIN covers c ON c.hash = t.cover_hash
+            WHERE c.width > 0 AND c.height > 0
+              AND (c.width < ${600} OR c.height < ${600})
+          `)
+            .map((row) => row.detail)
+            .join("\n");
+          expect(lowResPlan).toContain("idx_covers_low_res");
+
+          const upgradedPlan = (yield* writer<{ readonly detail: string }>`
+            EXPLAIN QUERY PLAN
+            SELECT COUNT(*) AS count
+            FROM cover_upgrade_state
+            WHERE status = 'upgraded'
+          `)
+            .map((row) => row.detail)
+            .join("\n");
+          expect(upgradedPlan).toContain("idx_cover_upgrade_state_upgraded");
         }).pipe(Effect.provide(sqliteLayer));
       }).pipe(Effect.provide(baseLayer)),
   );

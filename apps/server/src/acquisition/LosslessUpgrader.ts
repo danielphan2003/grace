@@ -510,6 +510,20 @@ export const layer = Layer.effect(
       "LosslessUpgrader.reconcileSavedOnDemandMatches",
     )(
       function* () {
+        const virtualRows = yield* sql<{
+          readonly id: string;
+          readonly title: string;
+          readonly artist: string;
+          readonly album: string;
+          readonly duration_ms: number;
+        }>`
+        SELECT id, title, artist, album, duration_ms
+        FROM tracks
+        WHERE id LIKE 'od_%' AND file_path LIKE 'youtube://%'
+        ORDER BY id
+      `;
+        if (virtualRows.length === 0) return { checked: 0, merged: 0 };
+
         const localRows = yield* sql<{
           readonly id: string;
           readonly title: string;
@@ -525,20 +539,6 @@ export const layer = Layer.effect(
         ORDER BY id
       `;
         if (localRows.length === 0) return { checked: 0, merged: 0 };
-
-        const virtualRows = yield* sql<{
-          readonly id: string;
-          readonly title: string;
-          readonly artist: string;
-          readonly album: string;
-          readonly duration_ms: number;
-        }>`
-        SELECT id, title, artist, album, duration_ms
-        FROM tracks
-        WHERE id LIKE 'od_%' AND file_path LIKE 'youtube://%'
-        ORDER BY id
-      `;
-        if (virtualRows.length === 0) return { checked: 0, merged: 0 };
 
         const matcher = createLibraryTrackMatcher(
           localRows.map((row) => ({
@@ -588,32 +588,31 @@ export const layer = Layer.effect(
       }
       const now = yield* Clock.currentTimeMillis;
       const candidateResult = yield* sql<{ readonly id: string }>`
-        SELECT t.id
-        FROM tracks t
-        LEFT JOIN track_upgrade_state s ON s.track_id = t.id
-        LEFT JOIN (
-          SELECT track_id, MAX(created_at_ms) AS fav_at
-          FROM favorite_tracks
-          GROUP BY track_id
-        ) fav ON fav.track_id = t.id
-        LEFT JOIN (
-          SELECT track_id, MAX(played_at_ms) AS played_at
-          FROM play_events
-          WHERE track_id IS NOT NULL
-          GROUP BY track_id
-        ) played ON played.track_id = t.id
-        WHERE t.id LIKE 'od_%'
-          AND t.file_path LIKE 'youtube://%'
-          AND (s.track_id IS NULL OR (s.status <> 'upgraded' AND s.next_retry_at <= ${now}))
+        WITH candidates AS MATERIALIZED (
+          SELECT
+            t.id,
+            t.updated_at_ms,
+            s.track_id AS state_track_id,
+            s.last_attempted_at,
+            (SELECT MAX(f.created_at_ms) FROM favorite_tracks f WHERE f.track_id = t.id) AS fav_at,
+            (SELECT MAX(pe.played_at_ms) FROM play_events pe WHERE pe.track_id = t.id AND pe.track_id IS NOT NULL) AS played_at
+          FROM tracks t
+          LEFT JOIN track_upgrade_state s ON s.track_id = t.id
+          WHERE t.id LIKE 'od_%'
+            AND t.file_path LIKE 'youtube://%'
+            AND (s.track_id IS NULL OR (s.status <> 'upgraded' AND s.next_retry_at <= ${now}))
+        )
+        SELECT id
+        FROM candidates
         ORDER BY
-          CASE WHEN fav.fav_at IS NOT NULL THEN 0 ELSE 1 END ASC,
-          CASE WHEN played.played_at IS NOT NULL THEN 0 ELSE 1 END ASC,
-          CASE WHEN s.track_id IS NULL THEN 0 ELSE 1 END ASC,
-          COALESCE(played.played_at, 0) DESC,
-          COALESCE(fav.fav_at, 0) DESC,
-          COALESCE(s.last_attempted_at, 0) ASC,
-          t.updated_at_ms DESC,
-          t.id ASC
+          CASE WHEN fav_at IS NOT NULL THEN 0 ELSE 1 END ASC,
+          CASE WHEN played_at IS NOT NULL THEN 0 ELSE 1 END ASC,
+          CASE WHEN state_track_id IS NULL THEN 0 ELSE 1 END ASC,
+          COALESCE(played_at, 0) DESC,
+          COALESCE(fav_at, 0) DESC,
+          COALESCE(last_attempted_at, 0) ASC,
+          updated_at_ms DESC,
+          id ASC
         LIMIT ${limit}
       `.pipe(
         Effect.tapError((error) =>

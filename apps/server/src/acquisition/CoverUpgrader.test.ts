@@ -5,16 +5,23 @@ import * as NodeOS from "node:os";
 import * as NodePath from "node:path";
 
 import { Track, TrackId } from "@grace/contracts";
+import * as BunServices from "@effect/platform-bun/BunServices";
 import * as Effect from "effect/Effect";
+import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
+import * as Reactivity from "effect/reactivity/Reactivity";
 import * as SqlClient from "effect/sql/SqlClient";
 
 import * as CoverVariants from "../library/CoverVariants.ts";
 import * as LibraryStore from "../library/LibraryStore.ts";
+import * as Main from "../Main.ts";
+import * as Sqlite from "../persistence/Sqlite.ts";
 import * as LibraryScanner from "../scanner/LibraryScanner.ts";
 import {
+  bunSqliteDriver,
   closeLoopbackServer,
   FIXTURES_TRACKS_DIR,
+  makeTestConfigLayer,
   makeTestServicesLayer,
   serverUrl,
   startLoopbackServer,
@@ -71,6 +78,46 @@ const makeAvifIspeHeader = (width: number, height: number): Uint8Array => {
   view.setUint32(32, height, false);
   return bytes;
 };
+
+const makeJpegWithLargeExif = (
+  width: number,
+  height: number,
+  exifPayloadBytes: number,
+): Uint8Array => {
+  // SOI (2) + APP1 marker/len (4) + EXIF payload (exifPayloadBytes) + SOF0 (11) + EOI (2)
+  const total = 2 + 4 + exifPayloadBytes + 11 + 2;
+  const bytes = new Uint8Array(total);
+  const view = new DataView(bytes.buffer);
+  bytes[0] = 0xff;
+  bytes[1] = 0xd8; // SOI
+  bytes[2] = 0xff;
+  bytes[3] = 0xe1; // APP1 (EXIF)
+  view.setUint16(4, exifPayloadBytes + 2, false);
+  bytes.set(Buffer.from("Exif\0\0"), 6);
+  const sofPos = 2 + 4 + exifPayloadBytes;
+  bytes[sofPos] = 0xff;
+  bytes[sofPos + 1] = 0xc0; // SOF0
+  view.setUint16(sofPos + 2, 11, false);
+  bytes[sofPos + 4] = 8;
+  view.setUint16(sofPos + 5, height, false);
+  view.setUint16(sofPos + 7, width, false);
+  bytes[total - 2] = 0xff;
+  bytes[total - 1] = 0xd9; // EOI
+  return bytes;
+};
+
+const makeFileTestServicesLayer = (dbPath: string, musicDir: string) =>
+  Main.services.pipe(
+    Layer.provideMerge(
+      Sqlite.makeLayer(bunSqliteDriver, {
+        filename: dbPath,
+        backgroundMaintenance: false,
+      }),
+    ),
+    Layer.provideMerge(Reactivity.layer),
+    Layer.provideMerge(makeTestConfigLayer({ dbPath, musicDir })),
+    Layer.provideMerge(BunServices.layer),
+  );
 
 const makeTrack = (overrides: Partial<Track> & { readonly id: TrackId }): Track =>
   Track.make({
@@ -337,6 +384,294 @@ describe("@grace/server/acquisition/CoverUpgrader", () => {
               await closeLoopbackServer(acquisitionServer);
               await closeLoopbackServer(importerServer);
               await NodeFSP.rm(tempMusicDir, { recursive: true, force: true });
+            }),
+          ),
+        );
+      }),
+  );
+
+  it.effect(
+    "preserves disk and memory cover variants and coverBytesCache on dimension updates",
+    () =>
+      Effect.gen(function* () {
+        const tempDir = yield* Effect.promise(() =>
+          NodeFSP.mkdtemp(NodePath.join(NodeOS.tmpdir(), "grace-cover-dims-")),
+        );
+        const dbPath = NodePath.join(tempDir, "grace.sqlite");
+        const variantDir = NodePath.join(CoverVariants.resolveCacheRoot(dbPath), "cover-variants");
+        const layer = makeFileTestServicesLayer(dbPath, tempDir);
+
+        yield* Effect.gen(function* () {
+          const store = yield* LibraryStore.LibraryStore;
+          const pngA = makePngHeader(400, 400);
+          const pngB = makePngHeader(1000, 1000);
+
+          yield* store.upsertCover({
+            hash: "hash-a",
+            mimeType: "image/png",
+            data: pngA,
+            sizeBytes: pngA.byteLength,
+          });
+          yield* store.upsertCover({
+            hash: "hash-b",
+            mimeType: "image/png",
+            data: pngB,
+            sizeBytes: pngB.byteLength,
+          });
+
+          // Populate coverMetaCache, coverBytesCache, disk variant, and memory variant cache.
+          expect(Option.isSome(yield* store.getCoverMeta("hash-a"))).toBe(true);
+          expect(Option.isSome(yield* store.getCoverMeta("hash-b"))).toBe(true);
+          expect(Option.isSome(yield* store.getCover("hash-a"))).toBe(true);
+          expect(Option.isSome(yield* store.getCover("hash-b"))).toBe(true);
+
+          const beforeCacheStats = yield* store.getCoverCacheStats();
+          expect(beforeCacheStats.bytesEntries).toBe(2);
+
+          yield* Effect.promise(async () => {
+            await NodeFSP.mkdir(variantDir, { recursive: true });
+            await NodeFSP.writeFile(
+              NodePath.join(variantDir, "hash-a-256.webp"),
+              Buffer.from(
+                "RIFF\x1a\x00\x00\x00WEBPVP8 \x0e\x00\x00\x00\x00\x00\x00\x9d\x01\x2a\x01\x00\x01\x00",
+              ),
+            );
+            await NodeFSP.writeFile(
+              NodePath.join(variantDir, "hash-b-256.webp"),
+              Buffer.from(
+                "RIFF\x1a\x00\x00\x00WEBPVP8 \x0e\x00\x00\x00\x00\x00\x00\x9d\x01\x2a\x01\x00\x01\x00",
+              ),
+            );
+          });
+
+          // Prime memory variant cache via CoverVariants.getOrCreateVariant (reads disk file).
+          const memBefore = CoverVariants.getCoverVariantMemoryCacheStats();
+          const variantA = yield* CoverVariants.getOrCreateVariant({
+            dbPath,
+            hash: "hash-a",
+            width: 256,
+            format: "webp",
+            loadOriginal: store.getCover("hash-a"),
+          });
+          expect(Option.isSome(variantA)).toBe(true);
+          const memAfterPrime = CoverVariants.getCoverVariantMemoryCacheStats();
+          expect(memAfterPrime.entries).toBe(memBefore.entries + 1);
+
+          // Single update must preserve disk variant, memory variant, and coverBytesCache,
+          // while refreshing coverMetaCache dimensions.
+          yield* store.setCoverDimensions("hash-a", 411, 422);
+          const metaA = yield* store.getCoverMeta("hash-a");
+          expect(Option.isSome(metaA)).toBe(true);
+          if (Option.isSome(metaA)) {
+            expect(metaA.value.width).toBe(411);
+            expect(metaA.value.height).toBe(422);
+          }
+
+          // Batch update must behave identically.
+          yield* store.setCoverDimensionsBatch([
+            { hash: "hash-a", width: 433, height: 444 },
+            { hash: "hash-b", width: 1011, height: 1022 },
+          ]);
+          const metaA2 = yield* store.getCoverMeta("hash-a");
+          const metaB2 = yield* store.getCoverMeta("hash-b");
+          expect(Option.getOrThrow(metaA2)).toMatchObject({ width: 433, height: 444 });
+          expect(Option.getOrThrow(metaB2)).toMatchObject({ width: 1011, height: 1022 });
+
+          const afterCacheStats = yield* store.getCoverCacheStats();
+          expect(afterCacheStats.bytesEntries).toBe(2);
+          expect(afterCacheStats.bytesTotal).toBe(beforeCacheStats.bytesTotal);
+
+          const memAfterUpdate = CoverVariants.getCoverVariantMemoryCacheStats();
+          expect(memAfterUpdate.entries).toBe(memAfterPrime.entries);
+
+          const diskExistsA = yield* Effect.promise(() =>
+            NodeFSP.access(NodePath.join(variantDir, "hash-a-256.webp")).then(
+              () => true,
+              () => false,
+            ),
+          );
+          const diskExistsB = yield* Effect.promise(() =>
+            NodeFSP.access(NodePath.join(variantDir, "hash-b-256.webp")).then(
+              () => true,
+              () => false,
+            ),
+          );
+          expect(diskExistsA).toBe(true);
+          expect(diskExistsB).toBe(true);
+        }).pipe(
+          Effect.provide(layer),
+          Effect.ensuring(
+            Effect.promise(async () => {
+              CoverVariants.clearCoverVariantMemoryCache();
+              await NodeFSP.rm(tempDir, { recursive: true, force: true });
+            }),
+          ),
+        );
+      }),
+  );
+
+  it.effect(
+    "backfills inline and externalized PNG, JPEG, >16 KiB EXIF JPEG, WebP, AVIF, and corrupt covers without thrashing coverBytesCache",
+    () =>
+      Effect.gen(function* () {
+        const tempDir = yield* Effect.promise(() =>
+          NodeFSP.mkdtemp(NodePath.join(NodeOS.tmpdir(), "grace-cover-backfill-")),
+        );
+        const dbPath = NodePath.join(tempDir, "grace.sqlite");
+        const layer = makeFileTestServicesLayer(dbPath, tempDir);
+
+        yield* Effect.gen(function* () {
+          const store = yield* LibraryStore.LibraryStore;
+          const sql = yield* SqlClient.SqlClient;
+          const upgrader = yield* CoverUpgrader.CoverUpgrader;
+
+          const fixtures: ReadonlyArray<{
+            readonly hash: string;
+            readonly mimeType: string;
+            readonly data: Uint8Array;
+            readonly inline: boolean;
+            readonly expectedWidth: number | undefined;
+            readonly expectedHeight: number | undefined;
+          }> = [
+            {
+              hash: "ext-png",
+              mimeType: "image/png",
+              data: makePngHeader(640, 480),
+              inline: false,
+              expectedWidth: 640,
+              expectedHeight: 480,
+            },
+            {
+              hash: "ext-jpeg",
+              mimeType: "image/jpeg",
+              data: makeJpegHeader(800, 600),
+              inline: false,
+              expectedWidth: 800,
+              expectedHeight: 600,
+            },
+            {
+              hash: "ext-exif-jpeg",
+              mimeType: "image/jpeg",
+              data: makeJpegWithLargeExif(1234, 987, 20_000),
+              inline: false,
+              expectedWidth: 1234,
+              expectedHeight: 987,
+            },
+            {
+              hash: "ext-webp",
+              mimeType: "image/webp",
+              data: makeWebpVp8xHeader(900, 900),
+              inline: false,
+              expectedWidth: 900,
+              expectedHeight: 900,
+            },
+            {
+              hash: "ext-avif",
+              mimeType: "image/avif",
+              data: makeAvifIspeHeader(1024, 768),
+              inline: false,
+              expectedWidth: 1024,
+              expectedHeight: 768,
+            },
+            {
+              hash: "ext-corrupt-short",
+              mimeType: "image/jpeg",
+              data: new Uint8Array([0x01, 0x02, 0x03, 0x04]),
+              inline: false,
+              expectedWidth: undefined,
+              expectedHeight: undefined,
+            },
+            {
+              hash: "ext-corrupt-large",
+              mimeType: "image/jpeg",
+              data: new Uint8Array(24_000).fill(0xaa),
+              inline: false,
+              expectedWidth: undefined,
+              expectedHeight: undefined,
+            },
+            {
+              hash: "inline-png",
+              mimeType: "image/png",
+              data: makePngHeader(512, 512),
+              inline: true,
+              expectedWidth: 512,
+              expectedHeight: 512,
+            },
+            {
+              hash: "inline-exif-jpeg",
+              mimeType: "image/jpeg",
+              data: makeJpegWithLargeExif(1500, 1500, 19_000),
+              inline: true,
+              expectedWidth: 1500,
+              expectedHeight: 1500,
+            },
+            {
+              hash: "inline-corrupt",
+              mimeType: "image/png",
+              data: new Uint8Array([9, 8, 7, 6]),
+              inline: true,
+              expectedWidth: undefined,
+              expectedHeight: undefined,
+            },
+          ];
+
+          for (const fixture of fixtures) {
+            if (fixture.inline) {
+              yield* sql`
+                INSERT INTO covers (hash, mime_type, data, size_bytes, width, height)
+                VALUES (${fixture.hash}, ${fixture.mimeType}, ${fixture.data}, ${fixture.data.byteLength}, NULL, NULL)
+              `;
+            } else {
+              yield* store.upsertCover({
+                hash: fixture.hash,
+                mimeType: fixture.mimeType,
+                data: fixture.data,
+                sizeBytes: fixture.data.byteLength,
+              });
+              yield* sql`UPDATE covers SET width = NULL, height = NULL WHERE hash = ${fixture.hash}`;
+            }
+          }
+
+          // Verify readCoverHeader respects maxBytes for both inline and externalized rows.
+          const extHeader = Option.getOrThrow(
+            yield* store.readCoverHeader("ext-exif-jpeg", 16_384),
+          );
+          expect(extHeader.byteLength).toBe(16_384);
+          const inlineHeader = Option.getOrThrow(
+            yield* store.readCoverHeader("inline-exif-jpeg", 16_384),
+          );
+          expect(inlineHeader.byteLength).toBe(16_384);
+          expect(Option.isNone(yield* store.readCoverHeader("nonexistent-hash", 16_384))).toBe(
+            true,
+          );
+
+          const beforeStats = yield* store.getCoverCacheStats();
+          expect(beforeStats.bytesEntries).toBe(0);
+
+          const status = yield* upgrader.status();
+          // Low-res (<600): inline-png (512x512) has 0 tracks referencing it, so lowResCount is 0.
+          expect(status.lowResCount).toBe(0);
+
+          // Only fallback full reads (>16 KiB unrecognized headers: ext-exif-jpeg, inline-exif-jpeg,
+          // ext-corrupt-large) should have entered coverBytesCache!
+          const afterStats = yield* store.getCoverCacheStats();
+          expect(afterStats.bytesEntries).toBe(3);
+
+          for (const fixture of fixtures) {
+            const meta = Option.getOrThrow(yield* store.getCoverMeta(fixture.hash));
+            expect(meta.width, fixture.hash).toBe(fixture.expectedWidth);
+            expect(meta.height, fixture.hash).toBe(fixture.expectedHeight);
+            const raw = yield* sql<{ readonly width: number; readonly height: number }>`
+              SELECT width, height FROM covers WHERE hash = ${fixture.hash}
+            `;
+            expect(raw[0]?.width, fixture.hash).toBe(fixture.expectedWidth ?? 0);
+            expect(raw[0]?.height, fixture.hash).toBe(fixture.expectedHeight ?? 0);
+          }
+        }).pipe(
+          Effect.provide(layer),
+          Effect.ensuring(
+            Effect.promise(async () => {
+              await NodeFSP.rm(tempDir, { recursive: true, force: true });
             }),
           ),
         );

@@ -974,4 +974,170 @@ describe("@grace/server/acquisition/LosslessUpgrader", () => {
         }).pipe(Effect.provide(makeTestServicesLayer({ acquisitionUrl: url, importUrl: url })));
       }),
   );
+
+  it.effect("reconcileSavedOnDemandMatches returns immediately when no virtual tracks exist", () =>
+    Effect.gen(function* () {
+      const store = yield* LibraryStore.LibraryStore;
+      const upgrader = yield* LosslessUpgrader.LosslessUpgrader;
+      yield* store.upsertTrack({
+        track: Track.make({
+          id: TrackId.make("trk_local_only"),
+          title: "Local Track",
+          artist: "Local Artist",
+          album: "Local Album",
+          durationMs: 180_000,
+          sizeBytes: 12_000_000,
+          codec: "flac",
+          hasLyrics: false,
+          updatedAtMs: 1_700_000_000_000,
+        }),
+        filePath: "Local Artist/Local Album/01 Local Track.flac",
+      });
+      const result = yield* upgrader.reconcileSavedOnDemandMatches();
+      expect(result).toEqual({ checked: 0, merged: 0 });
+    }).pipe(Effect.provide(makeTestServicesLayer())),
+  );
+
+  it.effect(
+    "sweepSavedOnDemand CTE query preserves exact ordering parity with full GROUP BY subqueries",
+    () =>
+      Effect.gen(function* () {
+        const store = yield* LibraryStore.LibraryStore;
+        const sql = yield* SqlClient.SqlClient;
+        const user = yield* store.upsertUser({
+          username: "danie",
+          displayName: "Daniel",
+          role: "admin",
+        });
+
+        const seedTracks = [
+          { id: "od_fav_played_new", updatedAt: 100 },
+          { id: "od_fav_played_old", updatedAt: 500 },
+          { id: "od_fav_unplayed_a", updatedAt: 300 },
+          { id: "od_fav_unplayed_b", updatedAt: 300 },
+          { id: "od_fav_retried", updatedAt: 400 },
+          { id: "od_unfav_played", updatedAt: 200 },
+          { id: "od_unfav_unplayed_new", updatedAt: 900 },
+          { id: "od_unfav_unplayed_old", updatedAt: 100 },
+          { id: "od_upgraded", updatedAt: 999 },
+          { id: "od_backoff", updatedAt: 999 },
+        ] as const;
+
+        for (const t of seedTracks) {
+          yield* store.upsertTrack({
+            track: Track.make({
+              id: TrackId.make(t.id),
+              title: t.id,
+              artist: "Artist",
+              album: "Album",
+              durationMs: 180_000,
+              sizeBytes: 0,
+              codec: "opus",
+              hasLyrics: false,
+              updatedAtMs: t.updatedAt,
+            }),
+            filePath: `youtube://${t.id}`,
+          });
+        }
+
+        // Favorites
+        yield* sql`
+          INSERT INTO favorite_tracks (user_id, track_id, created_at_ms) VALUES
+            (${user.id}, 'od_fav_played_new', 1000),
+            (${user.id}, 'od_fav_played_old', 2000),
+            (${user.id}, 'od_fav_unplayed_a', 3000),
+            (${user.id}, 'od_fav_unplayed_b', 3000),
+            (${user.id}, 'od_fav_retried', 4000)
+        `;
+
+        // Play events including NULL track_id rows
+        yield* sql`
+          INSERT INTO play_events (user_id, track_id, title, artist, album, duration_ms, played_at_ms) VALUES
+            (${user.id}, NULL, 'Ghost', 'Ghost', 'Ghost', 0, 999999),
+            (${user.id}, 'od_fav_played_new', 'T', 'A', 'Al', 180000, 5000),
+            (${user.id}, 'od_fav_played_new', 'T', 'A', 'Al', 180000, 8000),
+            (${user.id}, 'od_fav_played_old', 'T', 'A', 'Al', 180000, 4000),
+            (${user.id}, 'od_unfav_played', 'T', 'A', 'Al', 180000, 9000)
+        `;
+
+        const now = 50_000;
+        yield* sql`
+          INSERT INTO track_upgrade_state (track_id, status, attempt_count, last_attempted_at, next_retry_at) VALUES
+            ('od_fav_retried', 'no_match', 1, 10000, 40000),
+            ('od_upgraded', 'upgraded', 1, 10000, 0),
+            ('od_backoff', 'no_match', 1, 45000, 90000)
+        `;
+
+        const legacyRows = yield* sql<{ readonly id: string }>`
+          SELECT t.id
+          FROM tracks t
+          LEFT JOIN track_upgrade_state s ON s.track_id = t.id
+          LEFT JOIN (
+            SELECT track_id, MAX(created_at_ms) AS fav_at
+            FROM favorite_tracks
+            GROUP BY track_id
+          ) fav ON fav.track_id = t.id
+          LEFT JOIN (
+            SELECT track_id, MAX(played_at_ms) AS played_at
+            FROM play_events
+            WHERE track_id IS NOT NULL
+            GROUP BY track_id
+          ) played ON played.track_id = t.id
+          WHERE t.id LIKE 'od_%'
+            AND t.file_path LIKE 'youtube://%'
+            AND (s.track_id IS NULL OR (s.status <> 'upgraded' AND s.next_retry_at <= ${now}))
+          ORDER BY
+            CASE WHEN fav.fav_at IS NOT NULL THEN 0 ELSE 1 END ASC,
+            CASE WHEN played.played_at IS NOT NULL THEN 0 ELSE 1 END ASC,
+            CASE WHEN s.track_id IS NULL THEN 0 ELSE 1 END ASC,
+            COALESCE(played.played_at, 0) DESC,
+            COALESCE(fav.fav_at, 0) DESC,
+            COALESCE(s.last_attempted_at, 0) ASC,
+            t.updated_at_ms DESC,
+            t.id ASC
+          LIMIT 25
+        `;
+
+        const newRows = yield* sql<{ readonly id: string }>`
+          WITH candidates AS MATERIALIZED (
+            SELECT
+              t.id,
+              t.updated_at_ms,
+              s.track_id AS state_track_id,
+              s.last_attempted_at,
+              (SELECT MAX(f.created_at_ms) FROM favorite_tracks f WHERE f.track_id = t.id) AS fav_at,
+              (SELECT MAX(pe.played_at_ms) FROM play_events pe WHERE pe.track_id = t.id AND pe.track_id IS NOT NULL) AS played_at
+            FROM tracks t
+            LEFT JOIN track_upgrade_state s ON s.track_id = t.id
+            WHERE t.id LIKE 'od_%'
+              AND t.file_path LIKE 'youtube://%'
+              AND (s.track_id IS NULL OR (s.status <> 'upgraded' AND s.next_retry_at <= ${now}))
+          )
+          SELECT id
+          FROM candidates
+          ORDER BY
+            CASE WHEN fav_at IS NOT NULL THEN 0 ELSE 1 END ASC,
+            CASE WHEN played_at IS NOT NULL THEN 0 ELSE 1 END ASC,
+            CASE WHEN state_track_id IS NULL THEN 0 ELSE 1 END ASC,
+            COALESCE(played_at, 0) DESC,
+            COALESCE(fav_at, 0) DESC,
+            COALESCE(last_attempted_at, 0) ASC,
+            updated_at_ms DESC,
+            id ASC
+          LIMIT 25
+        `;
+
+        expect(newRows.map((r) => r.id)).toEqual(legacyRows.map((r) => r.id));
+        expect(newRows.map((r) => r.id)).toEqual([
+          "od_fav_played_new",
+          "od_fav_played_old",
+          "od_fav_unplayed_a",
+          "od_fav_unplayed_b",
+          "od_fav_retried",
+          "od_unfav_played",
+          "od_unfav_unplayed_new",
+          "od_unfav_unplayed_old",
+        ]);
+      }).pipe(Effect.provide(makeTestServicesLayer())),
+  );
 });

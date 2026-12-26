@@ -26,6 +26,141 @@ import {
   type BenchmarkRunResult,
 } from "../packages/providers/src/SongRecHarness.ts";
 
+export interface OrderedPoolItem<Job, Result> {
+  readonly job: Job;
+  readonly result: Result;
+}
+
+export interface OrderedPool<Job, Result> {
+  next(): Promise<OrderedPoolItem<Job, Result> | undefined>;
+  cancel(): Promise<void>;
+}
+
+const parsePositiveInt = (raw: string | undefined): number | undefined => {
+  if (raw === undefined) return undefined;
+  const trimmed = raw.trim();
+  if (!/^[1-9]\d*$/u.test(trimmed)) return undefined;
+  const parsed = Number.parseInt(trimmed, 10);
+  return Number.isSafeInteger(parsed) && parsed > 0 ? parsed : undefined;
+};
+
+export const resolveClipConcurrency = (
+  options: {
+    readonly override?: number | undefined;
+    readonly envValue?: string | undefined;
+    readonly parallelism?: number | undefined;
+  } = {},
+): number => {
+  if (
+    options.override !== undefined &&
+    Number.isInteger(options.override) &&
+    options.override > 0
+  ) {
+    return options.override;
+  }
+  const fromEnv = parsePositiveInt(
+    "envValue" in options ? options.envValue : NodeProcess.env.GRACE_SONGREC_CLIP_CONCURRENCY,
+  );
+  if (fromEnv !== undefined) return fromEnv;
+  const parallelism = options.parallelism ?? NodeOS.availableParallelism();
+  return Math.max(1, Math.min(8, Math.floor(parallelism)));
+};
+
+export function createOrderedPool<Job, Result>(options: {
+  readonly jobs: ReadonlyArray<Job>;
+  readonly concurrency: number;
+  readonly generate: (job: Job, index: number) => Promise<Result>;
+}): OrderedPool<Job, Result> {
+  const { jobs, generate } = options;
+  if (jobs.length === 0) {
+    return {
+      next: async () => undefined,
+      cancel: async () => {},
+    };
+  }
+  const limit = Math.max(1, Math.min(jobs.length, Math.floor(options.concurrency)));
+  const maxBuffered = limit;
+  const completed = new Map<number, Result>();
+  const waiters: Array<() => void> = [];
+  let nextToStart = 0;
+  let nextToYield = 0;
+  let cancelled = false;
+  let failure: { readonly index: number; readonly error: unknown } | null = null;
+
+  const signal = () => {
+    while (waiters.length > 0) waiters.shift()!();
+  };
+  const waitForSignal = () => new Promise<void>((resolve) => waiters.push(resolve));
+
+  const worker = async (): Promise<void> => {
+    while (true) {
+      while (true) {
+        if (cancelled || failure !== null || nextToStart >= jobs.length) return;
+        if (nextToStart - nextToYield < maxBuffered) break;
+        await waitForSignal();
+      }
+      const index = nextToStart;
+      nextToStart += 1;
+      try {
+        const result = await generate(jobs[index]!, index);
+        if (!cancelled) {
+          completed.set(index, result);
+        }
+      } catch (error) {
+        if (failure === null) failure = { index, error };
+      } finally {
+        signal();
+      }
+    }
+  };
+
+  const workersPromise = Promise.all(Array.from({ length: limit }, () => worker())).then(
+    () => undefined,
+  );
+  let cancelPromise: Promise<void> | null = null;
+
+  const cancel = (): Promise<void> => {
+    if (cancelPromise === null) {
+      cancelled = true;
+      completed.clear();
+      signal();
+      cancelPromise = workersPromise;
+    }
+    return cancelPromise;
+  };
+
+  const next = async (): Promise<OrderedPoolItem<Job, Result> | undefined> => {
+    while (true) {
+      if (cancelled) return undefined;
+      if (completed.has(nextToYield)) {
+        const result = completed.get(nextToYield)!;
+        completed.delete(nextToYield);
+        const index = nextToYield;
+        nextToYield += 1;
+        signal();
+        return { job: jobs[index]!, result };
+      }
+      if (failure !== null && failure.index === nextToYield) {
+        const error = failure.error;
+        await cancel();
+        throw error;
+      }
+      if (nextToYield >= jobs.length) {
+        await workersPromise;
+        if (failure !== null) {
+          const error = failure.error;
+          await cancel();
+          throw error;
+        }
+        return undefined;
+      }
+      await waitForSignal();
+    }
+  };
+
+  return { next, cancel };
+}
+
 interface TrackManifestEntry {
   readonly file: string;
   readonly title: string;
@@ -158,6 +293,7 @@ function usage(): string {
     "  --json <path>              Write full structured JSON report to <path>",
     `  --request-interval-ms <n>  Minimum delay between live recognition calls in ms (default: ${DEFAULT_REQUEST_INTERVAL_MS}, 0 for --dry-run)`,
     "  --no-stop-on-429           Continue running after HTTP 429 rate-limit responses instead of stopping early",
+    "  --env GRACE_SONGREC_CLIP_CONCURRENCY=<n>  Max parallel clip generation workers (default: min(8, CPUs))",
     "  --dry-run                  Generate clips and verify RMS/SNR/size <= 5 MiB without calling Shazam API",
     "  --help, -h                 Show this help",
     "",
@@ -530,8 +666,11 @@ async function main() {
     : args.endpoint
       ? `endpoint:${args.endpoint}`
       : "local-songrec";
+  const clipConcurrency = resolveClipConcurrency({
+    envValue: NodeProcess.env.GRACE_SONGREC_CLIP_CONCURRENCY,
+  });
   console.log(
-    `Running SongRec acoustic harness (${mode}) | tracks=${tracks.length} | profiles=${profiles.length} | interval=${args.requestIntervalMs}ms | stopOn429=${args.stopOn429} | ffmpeg=${ffmpegPath}${songrecPath ? ` | songrec=${songrecPath}` : ""}`,
+    `Running SongRec acoustic harness (${mode}) | tracks=${tracks.length} | profiles=${profiles.length} | interval=${args.requestIntervalMs}ms | stopOn429=${args.stopOn429} | clips=${clipConcurrency} | ffmpeg=${ffmpegPath}${songrecPath ? ` | songrec=${songrecPath}` : ""}`,
   );
 
   const results: Array<BenchmarkRunResult> = [];
@@ -540,105 +679,146 @@ async function main() {
   let requestCount = 0;
   let stoppedOn429 = false;
 
-  positiveLoop: for (const track of tracks) {
-    const trackId = `${track.artist} - ${track.title}`;
+  interface PositiveClipJob {
+    readonly track: TrackManifestEntry;
+    readonly profile: AcousticProfile;
+    readonly durationSec: number;
+  }
+  const positiveJobs: Array<PositiveClipJob> = [];
+  for (const track of tracks) {
     for (const profile of positiveProfiles) {
       const durations = args.durations ?? [profile.defaultDurationSec];
       for (const durationSec of durations) {
-        const clip = await simulateClip({
-          sourcePath: track.file,
-          profileId: profile.id,
-          ...(track.startSec !== undefined ? { startSec: track.startSec } : {}),
-          durationSec,
-          ffmpegPath,
-        });
-
-        let recognized: RecognizedSong | null = null;
-        let latencyMs = 0;
-        let throttled = false;
-        let rateLimitRetryAfterSec: number | undefined;
-        let error: string | undefined;
-
-        if (recognizer) {
-          if (requestCount > 0 && args.requestIntervalMs > 0) {
-            await sleep(args.requestIntervalMs);
-          }
-          requestCount++;
-          const startedAt = performance.now();
-          try {
-            recognized = await recognizer.recognize(clip.bytes, clip.mimeType);
-          } catch (err) {
-            if (err instanceof RecognitionRateLimitedError) {
-              throttled = true;
-              rateLimitRetryAfterSec = err.retryAfterSec;
-            } else {
-              error = err instanceof Error ? err.message : "recognition error";
-            }
-          }
-          latencyMs = performance.now() - startedAt;
-        }
-
-        const hasError = !args.dryRun && !throttled && error !== undefined;
-        const match = args.dryRun
-          ? undefined
-          : matchRecognizedSong({ title: track.title, artist: track.artist }, recognized);
-        const passed = args.dryRun
-          ? clip.withinSizeLimit && clip.byteLength > 0 && clip.metrics.sampleCount > 0
-          : Boolean(match?.matched && !throttled && !hasError);
-        const noMatch = !args.dryRun && !throttled && !hasError && recognized === null;
-        const wrongMatch =
-          !args.dryRun && !throttled && !hasError && recognized !== null && !match?.matched;
-        const missed = noMatch;
-
-        results.push({
-          trackId,
-          expectedTitle: track.title,
-          expectedArtist: track.artist,
-          profileId: profile.id,
-          group: profile.group,
-          capture: profile.capture,
-          expectMatch: true,
-          durationSec: clip.durationSec,
-          byteLength: clip.byteLength,
-          withinSizeLimit: clip.withinSizeLimit,
-          ...(clip.targetSnrDb !== undefined ? { targetSnrDb: clip.targetSnrDb } : {}),
-          ...(clip.actualSnrDb !== undefined ? { actualSnrDb: clip.actualSnrDb } : {}),
-          rmsDbfs: clip.metrics.rmsDbfs,
-          latencyMs,
-          recognized,
-          ...(match !== undefined ? { match } : {}),
-          passed,
-          missed,
-          noMatch,
-          wrongMatch,
-          falsePositive: false,
-          throttled,
-          ...(error !== undefined ? { error } : {}),
-        });
-
-        if (throttled && args.stopOn429) {
-          console.error(
-            `Stopping early on HTTP 429 rate limit (retry-after ${rateLimitRetryAfterSec ?? 60}s). Pass --no-stop-on-429 to continue.`,
-          );
-          stoppedOn429 = true;
-          break positiveLoop;
-        }
+        positiveJobs.push({ track, profile, durationSec });
       }
     }
+  }
+  const positivePool = createOrderedPool({
+    jobs: positiveJobs,
+    concurrency: clipConcurrency,
+    generate: (job) =>
+      simulateClip({
+        sourcePath: job.track.file,
+        profileId: job.profile.id,
+        ...(job.track.startSec !== undefined ? { startSec: job.track.startSec } : {}),
+        durationSec: job.durationSec,
+        ffmpegPath,
+      }),
+  });
+  try {
+    while (true) {
+      const item = await positivePool.next();
+      if (!item) break;
+      const { track, profile } = item.job;
+      const clip = item.result;
+      const trackId = `${track.artist} - ${track.title}`;
+
+      let recognized: RecognizedSong | null = null;
+      let latencyMs = 0;
+      let throttled = false;
+      let rateLimitRetryAfterSec: number | undefined;
+      let error: string | undefined;
+
+      if (recognizer) {
+        if (requestCount > 0 && args.requestIntervalMs > 0) {
+          await sleep(args.requestIntervalMs);
+        }
+        requestCount++;
+        const startedAt = performance.now();
+        try {
+          recognized = await recognizer.recognize(clip.bytes, clip.mimeType);
+        } catch (err) {
+          if (err instanceof RecognitionRateLimitedError) {
+            throttled = true;
+            rateLimitRetryAfterSec = err.retryAfterSec;
+          } else {
+            error = err instanceof Error ? err.message : "recognition error";
+          }
+        }
+        latencyMs = performance.now() - startedAt;
+      }
+
+      const hasError = !args.dryRun && !throttled && error !== undefined;
+      const match = args.dryRun
+        ? undefined
+        : matchRecognizedSong({ title: track.title, artist: track.artist }, recognized);
+      const passed = args.dryRun
+        ? clip.withinSizeLimit && clip.byteLength > 0 && clip.metrics.sampleCount > 0
+        : Boolean(match?.matched && !throttled && !hasError);
+      const noMatch = !args.dryRun && !throttled && !hasError && recognized === null;
+      const wrongMatch =
+        !args.dryRun && !throttled && !hasError && recognized !== null && !match?.matched;
+      const missed = noMatch;
+
+      results.push({
+        trackId,
+        expectedTitle: track.title,
+        expectedArtist: track.artist,
+        profileId: profile.id,
+        group: profile.group,
+        capture: profile.capture,
+        expectMatch: true,
+        durationSec: clip.durationSec,
+        byteLength: clip.byteLength,
+        withinSizeLimit: clip.withinSizeLimit,
+        ...(clip.targetSnrDb !== undefined ? { targetSnrDb: clip.targetSnrDb } : {}),
+        ...(clip.actualSnrDb !== undefined ? { actualSnrDb: clip.actualSnrDb } : {}),
+        rmsDbfs: clip.metrics.rmsDbfs,
+        latencyMs,
+        recognized,
+        ...(match !== undefined ? { match } : {}),
+        passed,
+        missed,
+        noMatch,
+        wrongMatch,
+        falsePositive: false,
+        throttled,
+        ...(error !== undefined ? { error } : {}),
+      });
+
+      if (throttled && args.stopOn429) {
+        console.error(
+          `Stopping early on HTTP 429 rate limit (retry-after ${rateLimitRetryAfterSec ?? 60}s). Pass --no-stop-on-429 to continue.`,
+        );
+        stoppedOn429 = true;
+        break;
+      }
+    }
+  } finally {
+    await positivePool.cancel();
   }
 
   // Negative controls are deterministic and independent of source tracks, so run once per duration.
   const referenceTrack = tracks[0]!;
   if (!stoppedOn429) {
-    negativeLoop: for (const profile of negativeProfiles) {
+    interface NegativeClipJob {
+      readonly profile: AcousticProfile;
+      readonly durationSec: number;
+    }
+    const negativeJobs: Array<NegativeClipJob> = [];
+    for (const profile of negativeProfiles) {
       const durations = args.durations ?? [profile.defaultDurationSec];
       for (const durationSec of durations) {
-        const clip = await simulateClip({
+        negativeJobs.push({ profile, durationSec });
+      }
+    }
+    const negativePool = createOrderedPool({
+      jobs: negativeJobs,
+      concurrency: clipConcurrency,
+      generate: (job) =>
+        simulateClip({
           sourcePath: referenceTrack.file,
-          profileId: profile.id,
-          durationSec,
+          profileId: job.profile.id,
+          durationSec: job.durationSec,
           ffmpegPath,
-        });
+        }),
+    });
+    try {
+      while (true) {
+        const item = await negativePool.next();
+        if (!item) break;
+        const { profile } = item.job;
+        const clip = item.result;
 
         let recognized: RecognizedSong | null = null;
         let latencyMs = 0;
@@ -701,9 +881,11 @@ async function main() {
             `Stopping early on HTTP 429 rate limit (retry-after ${rateLimitRetryAfterSec ?? 60}s). Pass --no-stop-on-429 to continue.`,
           );
           stoppedOn429 = true;
-          break negativeLoop;
+          break;
         }
       }
+    } finally {
+      await negativePool.cancel();
     }
   }
 

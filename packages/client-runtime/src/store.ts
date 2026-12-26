@@ -2015,7 +2015,10 @@ export class GraceClientStore {
   }
 
   getApiForTrack(trackId: TrackId): GraceApiClient | null {
-    const origin = this.getTrackOrigin(trackId);
+    return this.getApiForOrigin(this.getTrackOrigin(trackId));
+  }
+
+  private getApiForOrigin(origin: TrackOrigin): GraceApiClient | null {
     if (origin.environmentId === LOCAL_ENVIRONMENT_ID) return null;
     return this.remoteSessions.get(origin.environmentId)?.api ?? null;
   }
@@ -2606,8 +2609,17 @@ export class GraceClientStore {
   private getRemoteCoverUrl(track: Track | null, width = 512): string | null {
     if (!track) return null;
     const origin = this.getTrackOrigin(track.id);
+    const api = this.getApiForOrigin(origin);
+    return this.remoteCoverUrlForTrackWithOrigin(track, width, origin, api);
+  }
+
+  private remoteCoverUrlForTrackWithOrigin(
+    track: Track,
+    width: number,
+    origin: TrackOrigin,
+    api: GraceApiClient | null,
+  ): string | null {
     if (origin.environmentId === LOCAL_ENVIRONMENT_ID) return null;
-    const api = this.getApiForTrack(track.id);
     if (!api) return null;
 
     if (isOnDemandTrackId(origin.rawTrackId)) {
@@ -2622,8 +2634,12 @@ export class GraceClientStore {
     return api.coverUrl(track.coverHash, width);
   }
 
-  getCoverUrlForTrack(track: Track, width = 512): string | null {
-    const origin = this.getTrackOrigin(track.id);
+  private coverUrlForTrackWithOrigin(
+    track: Track,
+    width: number,
+    origin: TrackOrigin,
+    api: GraceApiClient | null,
+  ): string | null {
     if (origin.environmentId === LOCAL_ENVIRONMENT_ID) {
       return (
         this.localCoverUriResolver?.(origin.rawTrackId) ??
@@ -2644,15 +2660,21 @@ export class GraceClientStore {
     const customCover = this.localCoverUriResolver?.(track.id) ?? null;
     if (customCover) return customCover;
 
-    const remoteCover = this.getRemoteCoverUrl(track, width);
+    const remoteCover = this.remoteCoverUrlForTrackWithOrigin(track, width, origin, api);
     if (remoteCover) return remoteCover;
 
     const localDupId = this.localDuplicateMap.get(track.id);
     return localDupId ? (this.localCoverUriResolver?.(localDupId) ?? null) : null;
   }
 
+  getCoverUrlForTrack(track: Track, width = 512): string | null {
+    const origin = this.getTrackOrigin(track.id);
+    const api = this.getApiForOrigin(origin);
+    return this.coverUrlForTrackWithOrigin(track, width, origin, api);
+  }
+
   getAuthHeaderForTrack(track: Track): string | null {
-    const api = this.getApiForTrack(track.id);
+    const api = this.getApiForOrigin(this.getTrackOrigin(track.id));
     return api?.getAuthHeader() ?? null;
   }
 
@@ -2790,8 +2812,11 @@ export class GraceClientStore {
     return { ...response, track: scopedTrack };
   }
 
-  getStreamUrlForTrack(track: Track): string | null {
-    const origin = this.getTrackOrigin(track.id);
+  private streamUrlForTrackWithOrigin(
+    track: Track,
+    origin: TrackOrigin,
+    api: GraceApiClient | null,
+  ): string | null {
     if (origin.environmentId === LOCAL_ENVIRONMENT_ID) {
       return (
         this.localTrackUriResolver?.(origin.rawTrackId) ??
@@ -2818,16 +2843,21 @@ export class GraceClientStore {
       : null;
     if (pinnedUri) return pinnedUri;
 
-    const api = this.getApiForTrack(track.id);
     if (!api) return null;
 
     if (isOnDemandTrackId(origin.rawTrackId)) {
       return this.onDemandStreamUrlFor(api, track, origin);
     }
-    if (this.shouldUseMeteredOpus(track)) {
+    if (this.shouldUseMeteredOpusForOrigin(origin)) {
       return api.streamUrl(origin.rawTrackId, "opus", 128);
     }
     return api.streamUrl(origin.rawTrackId);
+  }
+
+  getStreamUrlForTrack(track: Track): string | null {
+    const origin = this.getTrackOrigin(track.id);
+    const api = this.getApiForOrigin(origin);
+    return this.streamUrlForTrackWithOrigin(track, origin, api);
   }
 
   isTrackStreamingOpus(track: Track): boolean {
@@ -2843,11 +2873,14 @@ export class GraceClientStore {
     return ytId ? api.onDemandStreamUrl(ytId) : api.streamUrl(origin.rawTrackId);
   }
 
-  private shouldUseMeteredOpus(track: Track): boolean {
+  private shouldUseMeteredOpusForOrigin(origin: TrackOrigin): boolean {
     if (this.state.cellularLossless) return false;
     if (!(this.isNetworkMetered?.() ?? false)) return false;
-    const origin = this.getTrackOrigin(track.id);
     return !isOnDemandTrackId(origin.rawTrackId);
+  }
+
+  private shouldUseMeteredOpus(track: Track): boolean {
+    return this.shouldUseMeteredOpusForOrigin(this.getTrackOrigin(track.id));
   }
 
   buildAudioTrackRef(
@@ -2855,18 +2888,18 @@ export class GraceClientStore {
     options?: { readonly forceLossless?: boolean },
   ): GraceAudioTrackRef {
     const origin = this.getTrackOrigin(track.id);
+    const api = this.getApiForOrigin(origin);
     let streamUrl: string;
     if (options?.forceLossless) {
-      const api = this.getApiForTrack(track.id);
       if (!api) {
-        streamUrl = this.getStreamUrlForTrack(track) ?? "";
+        streamUrl = this.streamUrlForTrackWithOrigin(track, origin, api) ?? "";
       } else if (isOnDemandTrackId(origin.rawTrackId)) {
         streamUrl = this.onDemandStreamUrlFor(api, track, origin);
       } else {
         streamUrl = api.streamUrl(origin.rawTrackId);
       }
     } else {
-      streamUrl = this.getStreamUrlForTrack(track) ?? "";
+      streamUrl = this.streamUrlForTrackWithOrigin(track, origin, api) ?? "";
     }
 
     let replayGainDb: number | null = null;
@@ -2885,8 +2918,8 @@ export class GraceClientStore {
       album: track.album,
       durationMs: track.durationMs,
       streamUrl,
-      coverUrl: this.getCoverUrlForTrack(track, 512),
-      authHeader: this.getAuthHeaderForTrack(track),
+      coverUrl: this.coverUrlForTrackWithOrigin(track, 512, origin, api),
+      authHeader: api?.getAuthHeader() ?? null,
       replayGainDb,
       replayGainPeak,
       isFavorite: this.state.favoriteIds.has(track.id),

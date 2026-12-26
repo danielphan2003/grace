@@ -63,8 +63,34 @@ export interface MergeEnvironmentLibrariesOptions {
 
 const LOCAL_DUPLICATE_DURATION_TOLERANCE_MS = 2_500;
 
-const normalizedTrackKey = (track: Track): string =>
-  `${foldSearchText(track.title)}\0${foldSearchText(track.artist)}\0${foldSearchText(track.album)}`;
+interface CachedNormalizedTrackKey {
+  readonly title: string;
+  readonly artist: string;
+  readonly album: string;
+  readonly key: string;
+}
+
+const normalizedTrackKeyCache = new WeakMap<object, CachedNormalizedTrackKey>();
+
+const normalizedTrackKey = (track: Track): string => {
+  const cached = normalizedTrackKeyCache.get(track);
+  if (
+    cached !== undefined &&
+    cached.title === track.title &&
+    cached.artist === track.artist &&
+    cached.album === track.album
+  ) {
+    return cached.key;
+  }
+  const key = `${foldSearchText(track.title)}\0${foldSearchText(track.artist)}\0${foldSearchText(track.album)}`;
+  normalizedTrackKeyCache.set(track, {
+    title: track.title,
+    artist: track.artist,
+    album: track.album,
+    key,
+  });
+  return key;
+};
 
 const isRemoteStatusUnavailable = (status: EnvironmentConnectionStatus): boolean =>
   status === "offline" || status === "auth-required" || status === "error";
@@ -153,16 +179,21 @@ export function mergeEnvironmentLibraries(
     string,
     Array<{ readonly id: TrackId; readonly durationMs: number }>
   >();
-  for (const slice of slices) {
-    if (slice.environmentId !== LOCAL_ENVIRONMENT_ID) continue;
-    for (const track of slice.tracks) {
-      const key = normalizedTrackKey(track);
-      const bucket = localIndex.get(key);
-      const entry = { id: track.id, durationMs: track.durationMs };
-      if (bucket) {
-        bucket.push(entry);
-      } else {
-        localIndex.set(key, [entry]);
+  const hasRemoteTracks = slices.some(
+    (slice) => slice.environmentId !== LOCAL_ENVIRONMENT_ID && slice.tracks.length > 0,
+  );
+  if (hasRemoteTracks) {
+    for (const slice of slices) {
+      if (slice.environmentId !== LOCAL_ENVIRONMENT_ID) continue;
+      for (const track of slice.tracks) {
+        const key = normalizedTrackKey(track);
+        const bucket = localIndex.get(key);
+        const entry = { id: track.id, durationMs: track.durationMs };
+        if (bucket) {
+          bucket.push(entry);
+        } else {
+          localIndex.set(key, [entry]);
+        }
       }
     }
   }

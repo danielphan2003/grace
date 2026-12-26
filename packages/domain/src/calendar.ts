@@ -1,5 +1,8 @@
 export const MS_PER_DAY = 86_400_000;
 
+const MONTH_OFFSETS_COMMON = [0, 31, 59, 90, 120, 151, 181, 212, 243, 273, 304, 334] as const;
+const MONTH_OFFSETS_LEAP = [0, 31, 60, 91, 121, 152, 182, 213, 244, 274, 305, 335] as const;
+
 export function civilFromDays(daysSinceEpoch: number): {
   readonly year: number;
   readonly month: number;
@@ -22,9 +25,7 @@ export function civilFromDays(daysSinceEpoch: number): {
   const year = y + (month <= 2 ? 1 : 0);
   const isLeap = (year % 4 === 0 && year % 100 !== 0) || year % 400 === 0;
   const daysInYear = isLeap ? 366 : 365;
-  const monthOffsets = isLeap
-    ? [0, 31, 60, 91, 121, 152, 182, 213, 244, 274, 305, 335]
-    : [0, 31, 59, 90, 120, 151, 181, 212, 243, 273, 304, 334];
+  const monthOffsets = isLeap ? MONTH_OFFSETS_LEAP : MONTH_OFFSETS_COMMON;
   const dayOfYear = (monthOffsets[month - 1] ?? 0) + dayOfMonth;
   return { year, month, dayOfMonth, dayOfYear, daysInYear };
 }

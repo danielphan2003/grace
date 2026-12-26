@@ -187,6 +187,78 @@ describe("@grace/client-runtime environmentRegistry", () => {
     ).toEqual([localMatch.id, localMismatchDuration.id]);
   });
 
+  it("merges local-only libraries without remote indexing while preserving favorites and memories", () => {
+    const localA = makeTrack("local_a", {
+      title: "Same Title",
+      artist: "Artist",
+      album: "Album",
+      durationMs: 200_000,
+    });
+    const localB = makeTrack("local_b", {
+      title: "Same Title",
+      artist: "Artist",
+      album: "Album",
+      durationMs: 200_000,
+    });
+    const merged = mergeEnvironmentLibraries([
+      {
+        environmentId: LOCAL_ENVIRONMENT_ID,
+        status: "local",
+        tracks: [localA, localB],
+        favoriteIds: new Set([localA.id]),
+        favoriteAddedAtMs: new Map([[localA.id, FIXED_TS_MS]]),
+        memories: [makeMemory("mem_local", localA.id)],
+      },
+    ]);
+    expect(merged.tracks).toEqual([localA, localB]);
+    expect(merged.localDuplicateMap.size).toBe(0);
+    expect(merged.unavailableTrackIds.size).toBe(0);
+    expect(merged.favoriteIds).toEqual(new Set([localA.id]));
+    expect(merged.favoriteAddedAtMs.get(localA.id)).toBe(FIXED_TS_MS);
+    expect(merged.memories.find((memory) => memory.id === "mem_local")?.trackId).toBe(localA.id);
+  });
+
+  it("recomputes cached normalized keys when track title, artist, or album strings mutate", () => {
+    const local = makeTrack("local_mut", {
+      title: "Cafe Del Mar",
+      artist: "Energy 52",
+      album: "Classics",
+      durationMs: 210_000,
+    });
+    const remote = makeTrack("trk_mut", {
+      title: "Cafe Del Mar",
+      artist: "Energy 52",
+      album: "Classics",
+      durationMs: 211_000,
+    });
+    const merge = () =>
+      mergeEnvironmentLibraries(
+        [
+          { environmentId: "env_a", status: "connected", tracks: [remote] },
+          { environmentId: LOCAL_ENVIRONMENT_ID, status: "local", tracks: [local] },
+        ],
+        { primaryRemoteEnvId: "env_a" },
+      );
+
+    expect(merge().localDuplicateMap.get(remote.id)).toBe(local.id);
+
+    (local as { title: string }).title = "Different Local Title";
+    expect(merge().localDuplicateMap.size).toBe(0);
+
+    (local as { title: string }).title = "Cafe Del Mar";
+    expect(merge().localDuplicateMap.get(remote.id)).toBe(local.id);
+
+    (remote as { artist: string }).artist = "Other Artist";
+    expect(merge().localDuplicateMap.size).toBe(0);
+
+    (remote as { artist: string }).artist = "Energy 52";
+    (remote as { album: string }).album = "Other Album";
+    expect(merge().localDuplicateMap.size).toBe(0);
+
+    (remote as { album: string }).album = "Classics";
+    expect(merge().localDuplicateMap.get(remote.id)).toBe(local.id);
+  });
+
   it("skips local duplicate matching when there is no local library", () => {
     const remote = makeTrack("trk_remote", {
       title: "Song",

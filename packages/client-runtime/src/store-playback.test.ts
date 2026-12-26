@@ -6,6 +6,7 @@ import { makeStorage } from "./test-utils.ts";
 import {
   jsonResponse,
   makeAudioSnapshot,
+  makeCapabilitiesResponse,
   makeStatsResponse,
   makeSyncResponse,
   makeFakeAudio,
@@ -837,6 +838,133 @@ describe("GraceClientStore playback", () => {
     const firstSkip = events.find((e) => e.trackId === trackA.id && e.outcome === "skipped");
     expect(firstSkip?.skipSource).toBe("volume_key");
 
+    store.dispose();
+  });
+
+  it("buildAudioTrackRef preserves every stream, cover, and auth branch with one origin/api resolution", async () => {
+    const storage = makeStorage();
+    const audio = makeFakeAudio();
+    let metered = true;
+    const pinnedIds = new Set<string>(["trk_build_pinned"]);
+    const localDup: Track = {
+      ...sampleTrack,
+      id: "local_build_dup" as TrackId,
+      title: "Build Dup",
+      artist: "Build Artist",
+      album: "Build Album",
+      durationMs: 200_000,
+    };
+    const remoteTrack: Track = {
+      ...sampleTrack,
+      id: "trk_build_remote" as TrackId,
+      title: "Remote Build",
+      coverHash: "cov_build",
+    };
+    const remoteDup: Track = {
+      ...sampleTrack,
+      id: "trk_build_dup" as TrackId,
+      title: "Build Dup",
+      artist: "Build Artist",
+      album: "Build Album",
+      durationMs: 200_500,
+    };
+    const remotePinned: Track = {
+      ...sampleTrack,
+      id: "trk_build_pinned" as TrackId,
+      title: "Pinned Build",
+      coverHash: "cov_pin",
+    };
+
+    const store = new GraceClientStore({
+      storage,
+      audio: audio.host,
+      isNetworkMetered: () => metered,
+      offline: {
+        isTrackPinned: (id) => pinnedIds.has(id),
+        getLocalAudioUri: (id) => (pinnedIds.has(id) ? `file:///offline/${id}.flac` : null),
+        getLocalCoverUri: (id) => (pinnedIds.has(id) ? `file:///offline_covers/${id}.img` : null),
+        pinTrack: async (ref) => {
+          pinnedIds.add(ref.id);
+        },
+        unpinTrack: async (id) => {
+          pinnedIds.delete(id);
+        },
+        listPinnedTrackIds: () => [...pinnedIds],
+      },
+      fetch: async (url) => {
+        if (url.includes("/prewarm")) return jsonResponse({ ok: true });
+        if (url.endsWith("/api/capabilities")) {
+          return makeCapabilitiesResponse("env_home", "Home", {
+            acquisition: true,
+            sonicRadio: true,
+          });
+        }
+        if (url.includes("/api/sync?")) {
+          return makeSyncResponse([remoteTrack, remoteDup, remotePinned]);
+        }
+        if (url.includes("/api/favorites")) {
+          return jsonResponse({ trackIds: [remoteTrack.id], favoritedAtMs: {} });
+        }
+        if (url.includes("/api/history")) return jsonResponse({ entries: [] });
+        if (url.includes("/api/stats")) return makeStatsResponse({ trackCount: 3 });
+        return jsonResponse({}, 404);
+      },
+    });
+
+    store.setLocalTracks([localDup], (id) => `file:///local/${id}.flac`);
+    store.setLocalCoverResolver((id) => (id === localDup.id ? `file:///covers/${id}.jpg` : null));
+    store.setConnection({ serverUrl: "https://grace.c-137.me", token: "tok_build" });
+    await store.syncAll();
+
+    const remoteRef = store.buildAudioTrackRef(remoteTrack);
+    expect(remoteRef.streamUrl).toBe(
+      "https://grace.c-137.me/api/tracks/trk_build_remote/stream?format=opus&bitrate=128",
+    );
+    expect(remoteRef.coverUrl).toBe("https://grace.c-137.me/api/covers/cov_build?w=512");
+    expect(remoteRef.authHeader).toBe("Bearer tok_build");
+    expect(remoteRef.replayGainDb).toBe(-6.5);
+    expect(remoteRef.isFavorite).toBe(true);
+
+    const losslessRef = store.buildAudioTrackRef(remoteTrack, { forceLossless: true });
+    expect(losslessRef.streamUrl).toBe("https://grace.c-137.me/api/tracks/trk_build_remote/stream");
+
+    const localRef = store.buildAudioTrackRef(localDup);
+    expect(localRef.streamUrl).toBe("file:///local/local_build_dup.flac");
+    expect(localRef.coverUrl).toBe("file:///covers/local_build_dup.jpg");
+    expect(localRef.authHeader).toBeNull();
+
+    const dupRef = store.buildAudioTrackRef(remoteDup);
+    expect(dupRef.streamUrl).toBe("file:///local/local_build_dup.flac");
+    expect(dupRef.coverUrl).toBe("file:///covers/local_build_dup.jpg");
+    expect(dupRef.authHeader).toBe("Bearer tok_build");
+
+    const pinnedRef = store.buildAudioTrackRef(remotePinned);
+    expect(pinnedRef.streamUrl).toBe("file:///offline/trk_build_pinned.flac");
+    expect(pinnedRef.coverUrl).toBe("file:///offline_covers/trk_build_pinned.img?v=cov_pin");
+    expect(pinnedRef.authHeader).toBe("Bearer tok_build");
+
+    const onDemandTrack: Track = {
+      ...sampleTrack,
+      id: "od_yt_buildVid" as TrackId,
+      title: "On Demand",
+      coverHash: "https://img.example/cover.jpg",
+    };
+    const onDemandRef = store.buildAudioTrackRef(onDemandTrack);
+    expect(onDemandRef.streamUrl).toBe(
+      "https://grace.c-137.me/api/discovery/youtube/buildVid/stream",
+    );
+    expect(onDemandRef.coverUrl).toBe(
+      "https://grace.c-137.me/api/discovery/cover?url=https%3A%2F%2Fimg.example%2Fcover.jpg",
+    );
+    expect(store.buildAudioTrackRef(onDemandTrack, { forceLossless: true }).streamUrl).toBe(
+      "https://grace.c-137.me/api/discovery/youtube/buildVid/stream",
+    );
+
+    metered = false;
+    const unmeteredRef = store.buildAudioTrackRef(remoteTrack);
+    expect(unmeteredRef.streamUrl).toBe(
+      "https://grace.c-137.me/api/tracks/trk_build_remote/stream",
+    );
     store.dispose();
   });
 

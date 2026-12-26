@@ -467,6 +467,12 @@ class HybridGracePlatform : HybridGracePlatformSpec() {
     }
   }
 
+  private fun invalidateUnindexedAudioFlag() {
+    synchronized(offlineUnindexedFlagLock) {
+      offlineUnindexedFlagReady = false
+    }
+  }
+
   private fun ensureUnindexedAudioFlag() {
     if (offlineUnindexedFlagReady) return
     synchronized(offlineUnindexedFlagLock) {
@@ -538,7 +544,7 @@ class HybridGracePlatform : HybridGracePlatformSpec() {
           index[trackId] = fileName
         }
         localAudioUriCache.remove(trackId)
-        refreshUnindexedAudioFlag()
+        invalidateUnindexedAudioFlag()
         "file://${target.absolutePath}"
       } finally {
         if (tmp.exists()) tmp.delete()
@@ -561,7 +567,7 @@ class HybridGracePlatform : HybridGracePlatformSpec() {
       removeCoverName(coverName)
       File(offlineCoversDir(), "$base.cover.url").delete()
       File(offlineLyricsDir(), "$base.json").delete()
-      refreshUnindexedAudioFlag()
+      invalidateUnindexedAudioFlag()
     }
 
   override fun clearOfflineFiles(): Promise<Unit> =

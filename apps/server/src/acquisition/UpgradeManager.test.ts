@@ -1,5 +1,5 @@
 import type { Track, TrackId } from "@grace/contracts";
-import { describe, expect, it } from "bun:test";
+import { describe, expect, it, vi } from "bun:test";
 
 import {
   extractTransfersList,
@@ -872,5 +872,220 @@ describe("@grace/server/acquisition/UpgradeManager", () => {
     expect(migratedCalls).toEqual([{ targetId: "trk_sugarcoat", virtualId: "od_yt_Tc0cvOLYsus" }]);
     expect(job.status).toBe("ready");
     expect(job.upgradedTrack?.id).toBe(existingTrack.id);
+  });
+
+  it("uses adaptive backoff for fast-path search and transfer polling", async () => {
+    let searchPolls = 0;
+    let transferPolls = 0;
+    const filename = "Artist/Album/01 Fire.flac";
+    const acq = startStubServer((req) => {
+      const path = new URL(req.url).pathname;
+      if (req.method === "POST" && path === "/soulseek/searches") {
+        return Response.json({ id: "srch_fast" });
+      }
+      if (req.method === "GET" && path === "/soulseek/searches/srch_fast") {
+        searchPolls += 1;
+        if (searchPolls === 1) {
+          return Response.json({ isComplete: false, results: [] });
+        }
+        return Response.json({
+          isComplete: true,
+          results: [
+            {
+              username: "peer_fast",
+              filename,
+              size: 30_000_000,
+              bitrate: 900,
+              length: 200,
+              hasFreeUploadSlot: true,
+            },
+          ],
+        });
+      }
+      if (req.method === "GET" && path === "/soulseek/transfers") {
+        return Response.json([]);
+      }
+      if (req.method === "POST" && path === "/soulseek/transfers") {
+        return Response.json({
+          id: 241,
+          peer_username: "peer_fast",
+          filename,
+          status: "queued",
+          size: 30_000_000,
+          bytes_transferred: 0,
+        });
+      }
+      if (req.method === "GET" && path === "/soulseek/transfers/241") {
+        transferPolls += 1;
+        if (transferPolls === 1) {
+          return Response.json({
+            id: 241,
+            status: "transferring",
+            size: 30_000_000,
+            bytes_transferred: 15_000_000,
+          });
+        }
+        return Response.json({
+          id: 241,
+          status: "succeeded",
+          size: 30_000_000,
+          bytes_transferred: 30_000_000,
+        });
+      }
+      return Response.json({ error: "not found" }, { status: 404 });
+    });
+    const importer = startStubServer((req) => {
+      if (req.method === "POST" && new URL(req.url).pathname === "/import") {
+        return Response.json({ relativePath: "Artist/Album/01 Fire.flac" });
+      }
+      return Response.json({ error: "not found" }, { status: 404 });
+    });
+    const importedTrack = makeImportedTrack(
+      "trk_fast",
+      "Fire",
+      "Artist",
+      "Album",
+      200_000,
+      900,
+      30_000_000,
+    );
+    const setTimeoutSpy = vi.spyOn(globalThis, "setTimeout");
+    try {
+      const manager = await runUpgradeJob({
+        acq,
+        importer,
+        onImported: async () => importedTrack,
+        timing: {
+          stallZeroBytesTimeoutMs: 30_000,
+          stallActiveTimeoutMs: 45_000,
+          maxTransferDurationMs: 360_000,
+        },
+        request: {
+          trackId: "od_fast_backoff",
+          artist: "Artist",
+          title: "Fire",
+          album: "Album",
+          durationMs: 200_000,
+        },
+      });
+      expect(manager.get("od_fast_backoff")?.status).toBe("ready");
+      expect(searchPolls).toBe(2);
+      expect(transferPolls).toBe(3);
+      const delays = setTimeoutSpy.mock.calls
+        .map((call) => call[1])
+        .filter((ms): ms is number => typeof ms === "number");
+      expect(delays).toEqual([100, 100, 200]);
+    } finally {
+      setTimeoutSpy.mockRestore();
+    }
+  });
+
+  it("preserves the full search polling budget on the slow path", async () => {
+    let searchPolls = 0;
+    const acq = startStubServer((req) => {
+      const path = new URL(req.url).pathname;
+      if (req.method === "POST" && path === "/soulseek/searches") {
+        return Response.json({ id: "srch_slow" });
+      }
+      if (req.method === "GET" && path === "/soulseek/searches/srch_slow") {
+        searchPolls += 1;
+        return Response.json({ isComplete: false, results: [] });
+      }
+      if (req.method === "GET" && path === "/soulseek/transfers") {
+        return Response.json([]);
+      }
+      return Response.json({ error: "not found" }, { status: 404 });
+    });
+    const importer = startStubServer(() => Response.json({ error: "not found" }, { status: 404 }));
+    const setTimeoutSpy = vi.spyOn(globalThis, "setTimeout");
+    try {
+      const manager = new UpgradeManager(
+        acq.url,
+        importer.url,
+        async () => null,
+        async () => null,
+        { searchPollMs: 50 },
+      );
+      const job = await manager.startAndWait({
+        trackId: "od_slow_budget",
+        artist: "Artist",
+        title: "Fire",
+        album: "Album",
+        durationMs: 200_000,
+      });
+      expect(job.status).toBe("no_match");
+      expect(searchPolls).toBe(8);
+      const delays = setTimeoutSpy.mock.calls
+        .map((call) => call[1])
+        .filter((ms): ms is number => typeof ms === "number");
+      expect(delays).toHaveLength(7);
+      expect(delays.every((ms) => ms > 0 && ms <= 50)).toBe(true);
+    } finally {
+      setTimeoutSpy.mockRestore();
+      acq.close();
+      importer.close();
+    }
+  });
+
+  it("gathers results for the search poll window before breaking on strong lossless", async () => {
+    let searchPolls = 0;
+    const filename = "Artist/Album/01 Fire.flac";
+    const acq = startStubServer((req) => {
+      const path = new URL(req.url).pathname;
+      if (req.method === "POST" && path === "/soulseek/searches") {
+        return Response.json({ id: "srch_lossless" });
+      }
+      if (req.method === "GET" && path === "/soulseek/searches/srch_lossless") {
+        searchPolls += 1;
+        return Response.json({
+          isComplete: false,
+          results: [
+            {
+              username: "peer_lossless",
+              filename,
+              size: 30_000_000,
+              bitrate: 900,
+              length: 200,
+              hasFreeUploadSlot: true,
+            },
+          ],
+        });
+      }
+      if (req.method === "GET" && path === "/soulseek/transfers") {
+        return Response.json([]);
+      }
+      if (req.method === "POST" && path === "/soulseek/transfers") {
+        return Response.json({ error: "unavailable" }, { status: 500 });
+      }
+      return Response.json({ error: "not found" }, { status: 404 });
+    });
+    const importer = startStubServer(() => Response.json({ error: "not found" }, { status: 404 }));
+    const setTimeoutSpy = vi.spyOn(globalThis, "setTimeout");
+    try {
+      const manager = new UpgradeManager(
+        acq.url,
+        importer.url,
+        async () => null,
+        async () => null,
+        { searchPollMs: 100 },
+      );
+      const job = await manager.startAndWait({
+        trackId: "od_lossless_gather",
+        artist: "Artist",
+        title: "Fire",
+        album: "Album",
+        durationMs: 200_000,
+      });
+      expect(searchPolls).toBe(2);
+      expect(job.status).toBe("failed");
+      const delays = setTimeoutSpy.mock.calls
+        .map((call) => call[1])
+        .filter((ms): ms is number => typeof ms === "number");
+      expect(delays).toEqual([100]);
+    } finally {
+      setTimeoutSpy.mockRestore();
+      acq.close();
+      importer.close();
+    }
   });
 });

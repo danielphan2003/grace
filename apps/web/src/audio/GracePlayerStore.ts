@@ -4286,34 +4286,45 @@ export class GracePlayerStore {
     const api =
       (acqEnvId ? this.sessions.get(acqEnvId)?.api : undefined) ??
       this.getApiForCapability("acquisition");
-    const timer = window.setInterval(() => {
-      void (async () => {
-        try {
-          const job = await api.getOnDemandUpgradeStatus(trackId);
-          if (job === null) {
-            this.stopUpgradePoll(trackId);
-            return;
+    let delayMs = 200;
+    const arm = (): void => {
+      const timer = window.setTimeout(() => {
+        if (this.upgradePolls.get(trackId) !== timer) return;
+        void (async () => {
+          try {
+            const job = await api.getOnDemandUpgradeStatus(trackId);
+            if (this.upgradePolls.get(trackId) !== timer) return;
+            if (job === null) {
+              this.stopUpgradePoll(trackId);
+              return;
+            }
+            this.applyUpgradeJob(trackId, job);
+            if (
+              job.status !== "searching" &&
+              job.status !== "downloading" &&
+              job.status !== "importing"
+            ) {
+              this.stopUpgradePoll(trackId);
+              return;
+            }
+            delayMs = Math.min(3_000, delayMs * 2);
+            arm();
+          } catch {
+            if (this.upgradePolls.get(trackId) === timer) {
+              this.stopUpgradePoll(trackId);
+            }
           }
-          this.applyUpgradeJob(trackId, job);
-          if (
-            job.status !== "searching" &&
-            job.status !== "downloading" &&
-            job.status !== "importing"
-          ) {
-            this.stopUpgradePoll(trackId);
-          }
-        } catch {
-          this.stopUpgradePoll(trackId);
-        }
-      })();
-    }, 3_000);
-    this.upgradePolls.set(trackId, timer);
+        })();
+      }, delayMs);
+      this.upgradePolls.set(trackId, timer);
+    };
+    arm();
   }
 
   private stopUpgradePoll(trackId: TrackId): void {
     const timer = this.upgradePolls.get(trackId);
     if (timer !== undefined && typeof window !== "undefined") {
-      window.clearInterval(timer);
+      window.clearTimeout(timer);
       this.upgradePolls.delete(trackId);
     }
   }

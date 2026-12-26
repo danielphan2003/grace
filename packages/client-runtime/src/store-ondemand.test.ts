@@ -70,11 +70,11 @@ describe("GraceClientStore On Demand", () => {
       expect(store.getSnapshot().onDemand["od_up_1"]?.upgradeStatus).toBe("downloading");
       expect(store.getSnapshot().onDemand["od_up_1"]?.upgradeProgress).toBe(0.5);
 
-      await vi.advanceTimersByTimeAsync(2_100);
+      await vi.advanceTimersByTimeAsync(200);
       expect(store.getSnapshot().onDemand["od_up_1"]?.upgradeProgress).toBe(0.8);
 
       // Next poll gets 404 -> polling stops cleanly and status resets to no_match.
-      await vi.advanceTimersByTimeAsync(2_100);
+      await vi.advanceTimersByTimeAsync(400);
       expect(store.getSnapshot().onDemand["od_up_1"]?.upgradeStatus).toBe("no_match");
       const pollsAfter404 = pollCount;
       await vi.advanceTimersByTimeAsync(10_000);
@@ -201,5 +201,243 @@ describe("GraceClientStore On Demand", () => {
     expect(store.getSnapshot().pinnedTrackIds.has(upgradedTrack.id)).toBe(true);
     expect(store.getSnapshot().pinnedTrackIds.has(odTrack.id)).toBe(false);
     store.dispose();
+  });
+
+  it("backs off upgrade polling progressively from 200ms to the 2000ms cap", async () => {
+    vi.useFakeTimers();
+    const storage = makeStorage();
+    const audio = makeFakeAudio();
+    let pollCount = 0;
+
+    try {
+      const store = new GraceClientStore({
+        storage,
+        audio: audio.host,
+        fetch: async (url, init) => {
+          if (url.includes("/api/discovery/upgrade") && init?.method === "POST") {
+            return jsonResponse({ status: "downloading", progress: 0 });
+          }
+          if (url.includes("/api/discovery/upgrade/od_backoff")) {
+            pollCount += 1;
+            return jsonResponse({ status: "downloading", progress: pollCount / 20 });
+          }
+          return jsonResponse({}, 404);
+        },
+      });
+
+      store.setConnection({ serverUrl: "https://grace.c-137.me", token: "tok_backoff" });
+      const odTrack: Track = {
+        ...sampleTrack,
+        id: "od_backoff" as TrackId,
+        codec: "opus",
+        sizeBytes: 0,
+      };
+      await store.retryOnDemandUpgrade(odTrack);
+      expect(pollCount).toBe(0);
+
+      await vi.advanceTimersByTimeAsync(199);
+      expect(pollCount).toBe(0);
+      await vi.advanceTimersByTimeAsync(1);
+      expect(pollCount).toBe(1);
+      expect(store.getSnapshot().onDemand["od_backoff"]?.upgradeProgress).toBe(0.05);
+
+      await vi.advanceTimersByTimeAsync(399);
+      expect(pollCount).toBe(1);
+      await vi.advanceTimersByTimeAsync(1);
+      expect(pollCount).toBe(2);
+
+      await vi.advanceTimersByTimeAsync(799);
+      expect(pollCount).toBe(2);
+      await vi.advanceTimersByTimeAsync(1);
+      expect(pollCount).toBe(3);
+
+      await vi.advanceTimersByTimeAsync(1_599);
+      expect(pollCount).toBe(3);
+      await vi.advanceTimersByTimeAsync(1);
+      expect(pollCount).toBe(4);
+
+      await vi.advanceTimersByTimeAsync(1_999);
+      expect(pollCount).toBe(4);
+      await vi.advanceTimersByTimeAsync(1);
+      expect(pollCount).toBe(5);
+
+      await vi.advanceTimersByTimeAsync(1_999);
+      expect(pollCount).toBe(5);
+      await vi.advanceTimersByTimeAsync(1);
+      expect(pollCount).toBe(6);
+
+      store.dispose();
+      await vi.advanceTimersByTimeAsync(10_000);
+      expect(pollCount).toBe(6);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("does not overlap upgrade polling requests and waits for the response before re-arming", async () => {
+    vi.useFakeTimers();
+    const storage = makeStorage();
+    const audio = makeFakeAudio();
+    let pollCount = 0;
+    let resolveFirst!: (response: ReturnType<typeof jsonResponse>) => void;
+    const firstPoll = new Promise<ReturnType<typeof jsonResponse>>((resolve) => {
+      resolveFirst = resolve;
+    });
+
+    try {
+      const store = new GraceClientStore({
+        storage,
+        audio: audio.host,
+        fetch: async (url, init) => {
+          if (url.includes("/api/discovery/upgrade") && init?.method === "POST") {
+            return jsonResponse({ status: "downloading", progress: 0 });
+          }
+          if (url.includes("/api/discovery/upgrade/od_non_overlap")) {
+            pollCount += 1;
+            if (pollCount === 1) return firstPoll;
+            return jsonResponse({ status: "downloading", progress: 0.6 });
+          }
+          return jsonResponse({}, 404);
+        },
+      });
+
+      store.setConnection({ serverUrl: "https://grace.c-137.me", token: "tok_non_overlap" });
+      const odTrack: Track = {
+        ...sampleTrack,
+        id: "od_non_overlap" as TrackId,
+        codec: "opus",
+        sizeBytes: 0,
+      };
+      await store.retryOnDemandUpgrade(odTrack);
+
+      await vi.advanceTimersByTimeAsync(200);
+      expect(pollCount).toBe(1);
+      await vi.advanceTimersByTimeAsync(10_000);
+      expect(pollCount).toBe(1);
+
+      resolveFirst(jsonResponse({ status: "downloading", progress: 0.3 }));
+      await vi.advanceTimersByTimeAsync(0);
+      expect(store.getSnapshot().onDemand["od_non_overlap"]?.upgradeProgress).toBe(0.3);
+
+      await vi.advanceTimersByTimeAsync(399);
+      expect(pollCount).toBe(1);
+      await vi.advanceTimersByTimeAsync(1);
+      expect(pollCount).toBe(2);
+      expect(store.getSnapshot().onDemand["od_non_overlap"]?.upgradeProgress).toBe(0.6);
+
+      store.dispose();
+      await vi.advanceTimersByTimeAsync(10_000);
+      expect(pollCount).toBe(2);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("ignores stale upgrade poll responses after a retry replaces the poll generation", async () => {
+    vi.useFakeTimers();
+    const storage = makeStorage();
+    const audio = makeFakeAudio();
+    let pollCount = 0;
+    let resolveFirst!: (response: ReturnType<typeof jsonResponse>) => void;
+    const firstPoll = new Promise<ReturnType<typeof jsonResponse>>((resolve) => {
+      resolveFirst = resolve;
+    });
+
+    try {
+      const store = new GraceClientStore({
+        storage,
+        audio: audio.host,
+        fetch: async (url, init) => {
+          if (url.includes("/api/discovery/upgrade") && init?.method === "POST") {
+            return jsonResponse({ status: "downloading", progress: 0 });
+          }
+          if (url.includes("/api/discovery/upgrade/od_stale")) {
+            pollCount += 1;
+            if (pollCount === 1) return firstPoll;
+            return jsonResponse({ status: "downloading", progress: 0.5 });
+          }
+          return jsonResponse({}, 404);
+        },
+      });
+
+      store.setConnection({ serverUrl: "https://grace.c-137.me", token: "tok_stale" });
+      const odTrack: Track = {
+        ...sampleTrack,
+        id: "od_stale" as TrackId,
+        codec: "opus",
+        sizeBytes: 0,
+      };
+      await store.retryOnDemandUpgrade(odTrack);
+      await vi.advanceTimersByTimeAsync(200);
+      expect(pollCount).toBe(1);
+
+      await store.retryOnDemandUpgrade(odTrack);
+      await vi.advanceTimersByTimeAsync(200);
+      expect(pollCount).toBe(2);
+      expect(store.getSnapshot().onDemand["od_stale"]?.upgradeProgress).toBe(0.5);
+
+      resolveFirst(jsonResponse({ status: "downloading", progress: 0.9 }));
+      await vi.advanceTimersByTimeAsync(0);
+      expect(store.getSnapshot().onDemand["od_stale"]?.upgradeProgress).toBe(0.5);
+
+      await vi.advanceTimersByTimeAsync(400);
+      expect(pollCount).toBe(3);
+
+      store.dispose();
+      await vi.advanceTimersByTimeAsync(10_000);
+      expect(pollCount).toBe(3);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("stops upgrade polling after five consecutive status failures", async () => {
+    vi.useFakeTimers();
+    const storage = makeStorage();
+    const audio = makeFakeAudio();
+    let pollCount = 0;
+
+    try {
+      const store = new GraceClientStore({
+        storage,
+        audio: audio.host,
+        fetch: async (url, init) => {
+          if (url.includes("/api/discovery/upgrade") && init?.method === "POST") {
+            return jsonResponse({ status: "downloading", progress: 0 });
+          }
+          if (url.includes("/api/discovery/upgrade/od_errors")) {
+            pollCount += 1;
+            return jsonResponse({ error: "unavailable" }, 500);
+          }
+          return jsonResponse({}, 404);
+        },
+      });
+
+      store.setConnection({ serverUrl: "https://grace.c-137.me", token: "tok_errors" });
+      const odTrack: Track = {
+        ...sampleTrack,
+        id: "od_errors" as TrackId,
+        codec: "opus",
+        sizeBytes: 0,
+      };
+      await store.retryOnDemandUpgrade(odTrack);
+
+      await vi.advanceTimersByTimeAsync(200);
+      expect(pollCount).toBe(1);
+      await vi.advanceTimersByTimeAsync(400);
+      expect(pollCount).toBe(2);
+      await vi.advanceTimersByTimeAsync(800);
+      expect(pollCount).toBe(3);
+      await vi.advanceTimersByTimeAsync(1_600);
+      expect(pollCount).toBe(4);
+      await vi.advanceTimersByTimeAsync(2_000);
+      expect(pollCount).toBe(5);
+
+      await vi.advanceTimersByTimeAsync(20_000);
+      expect(pollCount).toBe(5);
+      store.dispose();
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });

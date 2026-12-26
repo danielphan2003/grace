@@ -395,4 +395,79 @@ describe("Grace Effect HttpClient adapter", () => {
         expect(rawArrayBufferCalls).toBe(1);
       }),
   );
+
+  it.effect(
+    "reads raw.text() directly for text and json, handles empty bodies, and supports arrayBuffer afterward",
+    () =>
+      Effect.gen(function* () {
+        const payload = { title: "Café", artist: "Björk", note: "🎵" };
+        const expectedText = JSON.stringify(payload);
+        const expectedBytes = utf8Encode(expectedText);
+        let rawTextCalls = 0;
+        let rawArrayBufferCalls = 0;
+        let rawJsonCalls = 0;
+
+        const host: GraceHttpHost = {
+          getConnection: () => ({ serverUrl: "https://grace.c-137.me", token: "tok_text" }),
+          fetch: async (url) => ({
+            ok: true,
+            status: 200,
+            headers: { "content-type": "application/json" },
+            json: async () => {
+              rawJsonCalls += 1;
+              return JSON.parse(expectedText) as unknown;
+            },
+            text: async () => {
+              rawTextCalls += 1;
+              return url.endsWith("/empty") ? "" : expectedText;
+            },
+            arrayBuffer: async () => {
+              rawArrayBufferCalls += 1;
+              throw new Error("arrayBuffer should not be called when text/json reads first");
+            },
+          }),
+        };
+
+        const response = yield* getGraceHttpClient(host).execute(
+          HttpClientRequest.get("https://grace.invalid/api/track"),
+        );
+
+        expect(yield* response.json).toEqual(payload);
+        expect(yield* response.text).toBe(expectedText);
+        const buf = yield* response.arrayBuffer;
+        expect(new Uint8Array(buf)).toEqual(expectedBytes);
+        expect(rawTextCalls).toBe(1);
+        expect(rawArrayBufferCalls).toBe(0);
+        expect(rawJsonCalls).toBe(0);
+
+        const emptyResponse = yield* getGraceHttpClient(host).execute(
+          HttpClientRequest.get("https://grace.invalid/api/empty"),
+        );
+        expect(yield* emptyResponse.json).toBeNull();
+        expect(yield* emptyResponse.text).toBe("");
+        expect(rawTextCalls).toBe(2);
+      }),
+  );
+
+  it.effect("falls back cleanly when raw.text and raw.arrayBuffer are absent", () =>
+    Effect.gen(function* () {
+      const payload = { ok: true, count: 3 };
+      const host: GraceHttpHost = {
+        getConnection: () => ({ serverUrl: "https://grace.c-137.me", token: "tok_json_only" }),
+        fetch: async () =>
+          ({
+            ok: true,
+            status: 200,
+            headers: { "content-type": "application/json" },
+            json: async () => payload,
+          }) as unknown as GraceHttpResponse,
+      };
+
+      const response = yield* getGraceHttpClient(host).execute(
+        HttpClientRequest.get("https://grace.invalid/api/fallback"),
+      );
+      expect(yield* response.text).toBe(JSON.stringify(payload));
+      expect(yield* response.json).toEqual(payload);
+    }),
+  );
 });

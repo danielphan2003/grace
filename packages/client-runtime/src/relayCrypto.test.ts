@@ -1,4 +1,4 @@
-import { describe, expect, it } from "vite-plus/test";
+import { describe, expect, it, vi } from "vite-plus/test";
 import {
   base64ToBytes,
   base64UrlToBytes,
@@ -454,5 +454,53 @@ describe("relayCrypto", () => {
     const v1Frame = encryptRelayFrame(encKey, payload, "res-chunk:0", nonce);
     const openedV1 = await decryptRelayFrameAsync(encKey, v1Frame, "res-chunk:0");
     expect(utf8Decode(openedV1)).toBe("hello hardware aes-256-gcm relay frame");
+  });
+
+  it("decodes chunked pure-JS UTF-8 identically across chunk boundaries and malformed inputs", async () => {
+    const savedDecoder = (globalThis as unknown as { TextDecoder?: unknown }).TextDecoder;
+    try {
+      vi.stubGlobal("TextDecoder", undefined);
+      vi.resetModules();
+      const pure = await import("./relayCrypto.ts");
+
+      expect(pure.utf8Decode(new Uint8Array(0))).toBe("");
+
+      // Place multi-byte sequences and a 4-byte emoji right across the 8192-unit flush boundary.
+      const chunkBoundaryText = `${"a".repeat(8191)}🎵é音楽${"b".repeat(8192)}🚀${"z".repeat(100)}`;
+      expect(pure.utf8Decode(utf8Encode(chunkBoundaryText))).toBe(chunkBoundaryText);
+
+      // Malformed UTF-8 sequences must decode to U+FFFD replacement characters matching the original decoder.
+      const cases: ReadonlyArray<readonly [Array<number>, string]> = [
+        // Overlong 2-byte encoding of ASCII '/' (0x2F)
+        [[0xc0, 0xaf], "\ufffd"],
+        // Overlong 3-byte encoding of U+007F
+        [[0xe0, 0x81, 0xbf], "\ufffd"],
+        // Overlong 4-byte encoding of U+FFFF
+        [[0xf0, 0x8f, 0xbf, 0xbf], "\ufffd"],
+        // UTF-16 lone high surrogate U+D800
+        [[0xed, 0xa0, 0x80], "\ufffd"],
+        // Code point above U+10FFFF (U+110000)
+        [[0xf4, 0x90, 0x80, 0x80], "\ufffd"],
+        // Truncated 2, 3, and 4-byte sequences
+        [[0xc2], "\ufffd"],
+        [[0xe2, 0x82], "\ufffd\ufffd"],
+        [[0xf0, 0x9f, 0x8e], "\ufffd\ufffd\ufffd"],
+        // Stray continuation and invalid lead bytes
+        [[0x80, 0xfe, 0xff], "\ufffd\ufffd\ufffd"],
+        // Valid byte immediately following a bad lead byte
+        [[0xc3, 0x41], "\ufffdA"],
+      ];
+
+      for (const [bytes, expected] of cases) {
+        expect(pure.utf8Decode(new Uint8Array(bytes))).toBe(expected);
+      }
+    } finally {
+      if (savedDecoder === undefined) {
+        vi.unstubAllGlobals();
+      } else {
+        vi.stubGlobal("TextDecoder", savedDecoder);
+      }
+      vi.resetModules();
+    }
   });
 });

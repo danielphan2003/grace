@@ -422,6 +422,17 @@ export class LibraryStore extends Context.Service<
       width: number,
       height: number,
     ) => Effect.Effect<void, LibraryStoreError>;
+    readonly setCoverDimensionsBatch: (
+      entries: ReadonlyArray<{
+        readonly hash: string;
+        readonly width: number;
+        readonly height: number;
+      }>,
+    ) => Effect.Effect<void, LibraryStoreError>;
+    readonly readCoverHeader: (
+      hash: string,
+      maxBytes?: number,
+    ) => Effect.Effect<Option.Option<Uint8Array>, LibraryStoreError>;
     readonly markCoverOptimizeAttempted: (hash: string) => Effect.Effect<void, LibraryStoreError>;
     readonly listOptimizableCoverHashes: (
       minBytes: number,
@@ -787,6 +798,53 @@ const readCoverFile = (dir: string, hash: string, mimeType: string): Uint8Array 
     } catch {
       // Continue searching known cover extensions.
     }
+  }
+  return undefined;
+};
+
+const COVER_HEADER_DEFAULT_BYTES = 16_384;
+
+const readCoverHeaderFromPath = (filePath: string, maxBytes: number): Uint8Array | undefined => {
+  let fd: number | undefined;
+  try {
+    fd = NodeFS.openSync(filePath, "r");
+    const buf = Buffer.allocUnsafe(maxBytes);
+    let offset = 0;
+    while (offset < maxBytes) {
+      const bytesRead = NodeFS.readSync(fd, buf, offset, maxBytes - offset, offset);
+      if (bytesRead <= 0) break;
+      offset += bytesRead;
+    }
+    return new Uint8Array(buf.buffer, buf.byteOffset, offset);
+  } catch {
+    return undefined;
+  } finally {
+    if (fd !== undefined) {
+      try {
+        NodeFS.closeSync(fd);
+      } catch {
+        // Ignore close errors.
+      }
+    }
+  }
+};
+
+const readCoverHeaderFile = (
+  dir: string,
+  hash: string,
+  mimeType: string,
+  maxBytes: number,
+): Uint8Array | undefined => {
+  const safe = safeCoverHash(hash);
+  if (safe.length === 0 || maxBytes <= 0) return undefined;
+  const primary = coverFilePath(dir, safe, mimeType);
+  const primaryData = readCoverHeaderFromPath(primary, maxBytes);
+  if (primaryData !== undefined) return primaryData;
+  const primaryExt = coverFileExt(mimeType);
+  for (const ext of KNOWN_COVER_EXTS) {
+    if (ext === primaryExt) continue;
+    const data = readCoverHeaderFromPath(NodePath.join(dir, `${safe}${ext}`), maxBytes);
+    if (data !== undefined) return data;
   }
   return undefined;
 };
@@ -2733,8 +2791,65 @@ const make = Effect.gen(function* () {
       SET width = ${width}, height = ${height}
       WHERE hash = ${hash}
     `;
-    yield* invalidateCoverCaches(hash);
+    coverMetaCache.delete(hash);
   }, storeError("LibraryStore.setCoverDimensions"));
+
+  const setCoverDimensionsBatch = Effect.fn("LibraryStore.setCoverDimensionsBatch")(function* (
+    entries: ReadonlyArray<{
+      readonly hash: string;
+      readonly width: number;
+      readonly height: number;
+    }>,
+  ) {
+    if (entries.length === 0) return;
+    yield* writer.withTransaction(
+      Effect.gen(function* () {
+        for (const entry of entries) {
+          yield* writer`
+            UPDATE covers
+            SET width = ${entry.width}, height = ${entry.height}
+            WHERE hash = ${entry.hash}
+          `;
+        }
+      }),
+    );
+    for (const entry of entries) {
+      coverMetaCache.delete(entry.hash);
+    }
+  }, storeError("LibraryStore.setCoverDimensionsBatch"));
+
+  const readCoverHeader = Effect.fn("LibraryStore.readCoverHeader")(function* (
+    hash: string,
+    maxBytes = COVER_HEADER_DEFAULT_BYTES,
+  ) {
+    const safeMaxBytes = Math.max(0, Math.floor(maxBytes));
+    if (safeMaxBytes === 0) return Option.none();
+    const rows = yield* reader<{
+      readonly mime_type: string;
+      readonly data_len: number;
+      readonly header: Uint8Array | null;
+    }>`
+      SELECT
+        mime_type,
+        length(data) AS data_len,
+        substr(data, 1, ${safeMaxBytes}) AS header
+      FROM covers
+      WHERE hash = ${hash}
+      LIMIT 1
+    `;
+    const row = rows[0];
+    if (row === undefined) return Option.none();
+    if (row.data_len > 0 && row.header !== null) {
+      return Option.some(row.header);
+    }
+    if (coversDir === undefined) {
+      return Option.none();
+    }
+    const header = yield* Effect.sync(() =>
+      readCoverHeaderFile(coversDir, hash, row.mime_type, safeMaxBytes),
+    );
+    return header === undefined ? Option.none() : Option.some(header);
+  }, storeError("LibraryStore.readCoverHeader"));
 
   const markCoverOptimizeAttempted = Effect.fn("LibraryStore.markCoverOptimizeAttempted")(
     function* (hash: string) {
@@ -6418,6 +6533,8 @@ const make = Effect.gen(function* () {
     upsertCover,
     replaceCover,
     setCoverDimensions,
+    setCoverDimensionsBatch,
+    readCoverHeader,
     markCoverOptimizeAttempted,
     listOptimizableCoverHashes,
     deleteOrphanedCovers,

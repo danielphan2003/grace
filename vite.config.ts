@@ -16,6 +16,11 @@ const sharedIgnorePatterns = [
 export default defineConfig({
   test: {
     environment: "node",
+    server: {
+      deps: {
+        inline: ["nitro-ui-renderer"],
+      },
+    },
     exclude: ["packages/providers/src/**/*.test.ts"],
     include: [
       "packages/*/src/**/*.test.ts",

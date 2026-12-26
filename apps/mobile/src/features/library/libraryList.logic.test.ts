@@ -5,20 +5,27 @@ import {
   type EnvironmentSummary,
 } from "@grace/client-runtime";
 import type { MemoryId, MusicMemory, Track, TrackId, UserId } from "@grace/contracts";
+import type { ListItem } from "nitro-ui-renderer";
 import { describe, expect, it } from "vite-plus/test";
 import {
   buildTrackMenuActions,
   chunkPairs,
   collectChangedTrackRowIds,
+  createLibraryListRowState,
   filterAlbumTracks,
   filterAndSortTracks,
   filterMemories,
   filterMemoriesByEnvironment,
   getFilterableEnvironments,
   groupAlbums,
+  type LibraryListRowState,
+  type LibraryListTypes,
+  type LibrarySuggestedCard,
+  reconcileLibraryListRows,
   sameTrackRowFlags,
   trackRowFlags,
   tracksByIdFor,
+  type TrackRowFlagInputs,
 } from "./libraryList.logic.ts";
 
 function makeTrack(overrides: Omit<Partial<Track>, "id"> & { readonly id: string }): Track {
@@ -448,5 +455,297 @@ describe("libraryList.logic", () => {
     expect(sameTrackRowFlags(flagsA, flagsB)).toBe(true);
     const flagsC = trackRowFlags(next, "t1" as TrackId);
     expect(sameTrackRowFlags(flagsA, flagsC)).toBe(false);
+  });
+
+  it("reconciles empty, structural, and flag-only transitions exactly like a full rebuild", () => {
+    const makeFlags = (overrides: Partial<TrackRowFlagInputs> = {}): TrackRowFlagInputs => ({
+      activeTrackId: overrides.activeTrackId ?? null,
+      isPlaying: overrides.isPlaying ?? false,
+      favoriteIds: overrides.favoriteIds ?? new Set<TrackId>(),
+      pinnedTrackIds: overrides.pinnedTrackIds ?? new Set<TrackId>(),
+      pinningTrackIds: overrides.pinningTrackIds ?? new Set<TrackId>(),
+      unavailableTrackIds: overrides.unavailableTrackIds ?? new Set<TrackId>(),
+    });
+    const makeMemory = (track: Track): MusicMemory => ({
+      id: "mem_1" as MemoryId,
+      userId: "user_1" as UserId,
+      trackId: track.id,
+      recognizedTitle: track.title,
+      recognizedArtist: track.artist,
+      heardAtMs: 1_000,
+      source: "playback",
+    });
+    const makeSuggestedCard = (track: Track, subtitle = "Suggested"): LibrarySuggestedCard => ({
+      title: "Suggested for now",
+      subtitle,
+      first: track,
+      second: track,
+    });
+    interface StructuralState {
+      readonly tracks: ReadonlyArray<Track>;
+      readonly filter: LibraryListTypes["top"]["filter"];
+      readonly suggestedCard: LibrarySuggestedCard | null;
+      readonly memory: MusicMemory | null;
+      readonly bottomSpacerHeight: number;
+      readonly themeKey: string;
+    }
+    const makeStructural = (
+      overrides: Partial<StructuralState> & Pick<StructuralState, "tracks" | "filter">,
+    ): StructuralState => ({
+      tracks: overrides.tracks,
+      filter: overrides.filter,
+      suggestedCard: overrides.suggestedCard ?? null,
+      memory: overrides.memory ?? null,
+      bottomSpacerHeight: overrides.bottomSpacerHeight ?? 20,
+      themeKey: overrides.themeKey ?? "theme",
+    });
+    const buildRows = (
+      structural: StructuralState,
+      rowFlags: TrackRowFlagInputs,
+    ): ReadonlyArray<ListItem<LibraryListTypes>> => {
+      const rows: Array<ListItem<LibraryListTypes>> = [
+        {
+          key: `top:${structural.filter}`,
+          type: "top",
+          data: { filter: structural.filter },
+        },
+      ];
+      if (structural.memory !== null) {
+        const linkedTrack =
+          structural.tracks.find((track) => track.id === structural.memory?.trackId) ?? null;
+        const isActive = linkedTrack !== null && linkedTrack.id === rowFlags.activeTrackId;
+        rows.push({
+          key: `mem:${structural.memory.id}`,
+          type: "memory",
+          data: {
+            memory: structural.memory,
+            linkedTrack,
+            isActive,
+            isPlaying: isActive && rowFlags.isPlaying,
+            isFavorite: linkedTrack !== null && rowFlags.favoriteIds.has(linkedTrack.id),
+            themeKey: structural.themeKey,
+          },
+        });
+      }
+      if (structural.suggestedCard !== null) {
+        rows.push({
+          key: "suggestions:1",
+          type: "suggestions",
+          data: {
+            title: structural.suggestedCard.title,
+            subtitle: structural.suggestedCard.subtitle,
+            first: structural.suggestedCard.first,
+            second: structural.suggestedCard.second,
+            themeKey: structural.themeKey,
+          },
+        });
+      }
+      for (let index = 0; index < structural.tracks.length; index += 1) {
+        const track = structural.tracks[index]!;
+        rows.push({
+          key: `trk:${track.id}`,
+          type: "track",
+          data: {
+            track,
+            index,
+            ...trackRowFlags(rowFlags, track.id),
+            themeKey: structural.themeKey,
+          },
+        });
+      }
+      rows.push({
+        key: "bottom-spacer",
+        type: "spacer",
+        data: { height: structural.bottomSpacerHeight },
+      });
+      return rows;
+    };
+
+    const t1 = makeTrack({ id: "t1", title: "Alpha" });
+    const t2 = makeTrack({ id: "t2", title: "Beta" });
+    const t3 = makeTrack({ id: "t3", title: "Gamma" });
+    const initialStructural = makeStructural({ tracks: [t1, t2, t3], filter: "Songs" });
+    const initialFlags = makeFlags({
+      activeTrackId: "t1",
+      favoriteIds: new Set<TrackId>(["t1" as TrackId]),
+    });
+    const initialItems = buildRows(initialStructural, initialFlags);
+    let state: LibraryListRowState = createLibraryListRowState({
+      baseItems: initialItems,
+      flags: initialFlags,
+      suggestedCard: initialStructural.suggestedCard,
+      bottomSpacerHeight: initialStructural.bottomSpacerHeight,
+      themeKey: initialStructural.themeKey,
+    });
+    let structural = initialStructural;
+    let baseItems = initialItems;
+
+    const apply = (
+      nextStructural: StructuralState,
+      nextFlags: TrackRowFlagInputs,
+      expectedKind: "replace" | "incremental",
+      options: { readonly rebuildBase?: boolean } = {},
+    ) => {
+      const rebuildBase = options.rebuildBase ?? true;
+      if (nextStructural !== structural && rebuildBase) {
+        baseItems = buildRows(nextStructural, nextFlags);
+      }
+      structural = nextStructural;
+      const previousRows = [...state.rowsIndex.rows];
+      const operation = reconcileLibraryListRows(state, {
+        baseItems,
+        flags: nextFlags,
+        suggestedCard: nextStructural.suggestedCard,
+        bottomSpacerHeight: nextStructural.bottomSpacerHeight,
+        themeKey: nextStructural.themeKey,
+      });
+      state = operation.state;
+      expect(operation.kind).toBe(expectedKind);
+      const expectedRows = buildRows(nextStructural, nextFlags);
+      if (operation.kind === "replace") {
+        expect(operation.items).toEqual(expectedRows);
+      } else {
+        expect(previousRows).toHaveLength(expectedRows.length);
+        const updatedIndices = operation.updates.map((update) => update.index);
+        expect(new Set(updatedIndices).size).toBe(updatedIndices.length);
+        for (const update of operation.updates) {
+          expect(update.item).toEqual(expectedRows[update.index]);
+          expect(JSON.stringify(update.item)).not.toBe(JSON.stringify(previousRows[update.index]));
+        }
+      }
+      expect(operation.state.rowsIndex.rows).toEqual(expectedRows);
+    };
+
+    // empty -> non-empty -> empty
+    const emptyStructural = makeStructural({ tracks: [], filter: "Songs" });
+    const emptyFlags = makeFlags();
+    const emptyItems = buildRows(emptyStructural, emptyFlags);
+    state = createLibraryListRowState({
+      baseItems: emptyItems,
+      flags: emptyFlags,
+      suggestedCard: null,
+      bottomSpacerHeight: 20,
+      themeKey: "theme",
+    });
+    structural = emptyStructural;
+    baseItems = emptyItems;
+    apply(emptyStructural, makeFlags({ activeTrackId: "t1" }), "incremental");
+    const populatedStructural = makeStructural({ tracks: [t1, t2], filter: "Songs" });
+    apply(populatedStructural, makeFlags({ activeTrackId: "t1" }), "replace");
+    apply(populatedStructural, makeFlags({ activeTrackId: "t2", isPlaying: true }), "incremental");
+    apply(
+      makeStructural({ tracks: [], filter: "Songs" }),
+      makeFlags({ activeTrackId: "t2" }),
+      "replace",
+    );
+
+    // Reset to the populated fixture for the remaining sequences.
+    structural = initialStructural;
+    baseItems = initialItems;
+    state = createLibraryListRowState({
+      baseItems: initialItems,
+      flags: initialFlags,
+      suggestedCard: initialStructural.suggestedCard,
+      bottomSpacerHeight: initialStructural.bottomSpacerHeight,
+      themeKey: initialStructural.themeKey,
+    });
+
+    // filter change simultaneously with favorite toggle
+    const favoritesStructural = makeStructural({ tracks: [t1], filter: "Favorites" });
+    apply(
+      favoritesStructural,
+      makeFlags({
+        activeTrackId: "t1",
+        favoriteIds: new Set<TrackId>(["t1" as TrackId, "t2" as TrackId]),
+      }),
+      "replace",
+    );
+
+    // rapid play/pause + track deletion + reorder
+    const songsStructural = makeStructural({ tracks: [t1, t2, t3], filter: "Songs" });
+    apply(songsStructural, initialFlags, "replace");
+    apply(songsStructural, makeFlags({ activeTrackId: "t2", isPlaying: true }), "incremental");
+    apply(songsStructural, makeFlags({ activeTrackId: "t2", isPlaying: false }), "incremental");
+    apply(songsStructural, makeFlags({ activeTrackId: "t2", isPlaying: true }), "incremental");
+    const deletedStructural = makeStructural({ tracks: [t1, t3], filter: "Songs" });
+    apply(deletedStructural, makeFlags({ activeTrackId: "t3", isPlaying: true }), "replace");
+    const reorderedStructural = makeStructural({ tracks: [t3, t1], filter: "Songs" });
+    apply(reorderedStructural, makeFlags({ activeTrackId: "t3", isPlaying: true }), "replace");
+    apply(reorderedStructural, makeFlags({ activeTrackId: "t3", isPlaying: false }), "incremental");
+    apply(reorderedStructural, makeFlags({ activeTrackId: "t1", isPlaying: true }), "incremental");
+
+    // pinned / pinning / unavailable / favorite / active / suggestion / spacer transitions
+    const richStructural = makeStructural({
+      tracks: [t1, t2],
+      filter: "Songs",
+      memory: makeMemory(t1),
+      suggestedCard: makeSuggestedCard(t2),
+      bottomSpacerHeight: 24,
+    });
+    const richBaseFlags = makeFlags();
+    const richBaseItems = buildRows(richStructural, richBaseFlags);
+    structural = richStructural;
+    baseItems = richBaseItems;
+    state = createLibraryListRowState({
+      baseItems: richBaseItems,
+      flags: richBaseFlags,
+      suggestedCard: richStructural.suggestedCard,
+      bottomSpacerHeight: richStructural.bottomSpacerHeight,
+      themeKey: richStructural.themeKey,
+    });
+    apply(
+      richStructural,
+      makeFlags({ pinnedTrackIds: new Set<TrackId>(["t1" as TrackId]) }),
+      "incremental",
+    );
+    apply(
+      richStructural,
+      makeFlags({
+        pinnedTrackIds: new Set<TrackId>(["t1" as TrackId]),
+        pinningTrackIds: new Set<TrackId>(["t2" as TrackId]),
+      }),
+      "incremental",
+    );
+    apply(
+      richStructural,
+      makeFlags({
+        pinnedTrackIds: new Set<TrackId>(["t1" as TrackId]),
+        pinningTrackIds: new Set<TrackId>(["t2" as TrackId]),
+        unavailableTrackIds: new Set<TrackId>(["t1" as TrackId]),
+      }),
+      "incremental",
+    );
+    apply(
+      richStructural,
+      makeFlags({
+        activeTrackId: "t1",
+        isPlaying: true,
+        pinnedTrackIds: new Set<TrackId>(["t1" as TrackId]),
+        pinningTrackIds: new Set<TrackId>(["t2" as TrackId]),
+        unavailableTrackIds: new Set<TrackId>(["t1" as TrackId]),
+        favoriteIds: new Set<TrackId>(["t1" as TrackId]),
+      }),
+      "incremental",
+    );
+    const updatedSuggestion = makeStructural({
+      tracks: [t1, t2],
+      filter: "Songs",
+      memory: makeMemory(t1),
+      suggestedCard: makeSuggestedCard(t2, "Updated"),
+      bottomSpacerHeight: 32,
+    });
+    apply(
+      updatedSuggestion,
+      makeFlags({
+        activeTrackId: "t1",
+        isPlaying: true,
+        pinnedTrackIds: new Set<TrackId>(["t1" as TrackId]),
+        pinningTrackIds: new Set<TrackId>(["t2" as TrackId]),
+        unavailableTrackIds: new Set<TrackId>(["t1" as TrackId]),
+        favoriteIds: new Set<TrackId>(["t1" as TrackId]),
+      }),
+      "incremental",
+      { rebuildBase: false },
+    );
   });
 });

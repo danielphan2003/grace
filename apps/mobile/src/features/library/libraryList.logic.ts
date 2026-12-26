@@ -6,6 +6,7 @@ import {
   type EnvironmentSummary,
 } from "@grace/client-runtime";
 import type { MusicMemory, Track, TrackId } from "@grace/contracts";
+import type { ListItem } from "nitro-ui-renderer";
 import type { LibraryFilter, LibrarySort } from "../../state/graceStore.ts";
 import type { NativeMenuAction } from "../../ui/uikit.ts";
 
@@ -116,6 +117,270 @@ export function collectChangedTrackRowIds(
   addSetDifference(previous.pinningTrackIds, next.pinningTrackIds, changed);
   addSetDifference(previous.unavailableTrackIds, next.unavailableTrackIds, changed);
   return [...changed];
+}
+
+export type LibraryListTypes = {
+  readonly top: {
+    readonly filter: LibraryFilter;
+  };
+  readonly shuffle: {
+    readonly filter: LibraryFilter;
+    readonly count: number;
+    readonly summary: string;
+    readonly first: Track;
+    readonly second: Track;
+    readonly themeKey: string;
+  };
+  readonly suggestions: {
+    readonly title: string;
+    readonly subtitle: string;
+    readonly first: Track;
+    readonly second: Track;
+    readonly themeKey: string;
+  };
+  readonly track: {
+    readonly track: Track;
+    readonly index: number;
+    readonly isActive: boolean;
+    readonly isPlaying: boolean;
+    readonly isFavorite: boolean;
+    readonly isPinned: boolean;
+    readonly isPinning: boolean;
+    readonly isUnavailable: boolean;
+    readonly themeKey: string;
+  };
+  readonly albumPair: {
+    readonly left: AlbumSummary;
+    readonly right: AlbumSummary | null;
+    readonly themeKey: string;
+  };
+  readonly memory: {
+    readonly memory: MusicMemory;
+    readonly linkedTrack: Track | null;
+    readonly isActive: boolean;
+    readonly isPlaying: boolean;
+    readonly isFavorite: boolean;
+    readonly themeKey: string;
+  };
+  readonly searchCatalog: {
+    readonly query: string;
+    readonly themeKey: string;
+  };
+  readonly empty: {
+    readonly title: string;
+    readonly subtitle: string;
+    readonly showOnboardingActions?: boolean;
+    readonly themeKey: string;
+  };
+  readonly spacer: {
+    readonly height: number;
+  };
+};
+
+export interface LibrarySuggestedCard {
+  readonly title: string;
+  readonly subtitle: string;
+  readonly first: Track;
+  readonly second: Track;
+}
+
+export interface LibraryListRowInput {
+  readonly baseItems: ReadonlyArray<ListItem<LibraryListTypes>>;
+  readonly flags: TrackRowFlagInputs;
+  readonly suggestedCard: LibrarySuggestedCard | null;
+  readonly bottomSpacerHeight: number;
+  readonly themeKey: string;
+}
+
+export interface LibraryRowUpdate {
+  readonly index: number;
+  readonly item: ListItem<LibraryListTypes>;
+}
+
+interface LibraryRowIndex {
+  readonly rows: Array<ListItem<LibraryListTypes>>;
+  readonly trackRowIndex: Map<string, number>;
+  readonly memoryRowIndices: Array<number>;
+  readonly suggestionRowIndex: number | null;
+  readonly spacerRowIndex: number | null;
+}
+
+export interface LibraryListRowState {
+  readonly baseItems: ReadonlyArray<ListItem<LibraryListTypes>>;
+  readonly rowsIndex: LibraryRowIndex;
+  readonly flags: TrackRowFlagInputs;
+}
+
+export type LibraryListRowOperation =
+  | {
+      readonly kind: "replace";
+      readonly items: ReadonlyArray<ListItem<LibraryListTypes>>;
+      readonly state: LibraryListRowState;
+    }
+  | {
+      readonly kind: "incremental";
+      readonly updates: ReadonlyArray<LibraryRowUpdate>;
+      readonly state: LibraryListRowState;
+    };
+
+function indexLibraryRows(items: ReadonlyArray<ListItem<LibraryListTypes>>): LibraryRowIndex {
+  const rows = [...items];
+  const trackRowIndex = new Map<string, number>();
+  const memoryRowIndices: Array<number> = [];
+  let suggestionRowIndex: number | null = null;
+  let spacerRowIndex: number | null = null;
+  for (let i = 0; i < rows.length; i += 1) {
+    const item = rows[i]!;
+    if (item.type === "track") {
+      trackRowIndex.set(item.data.track.id, i);
+    } else if (item.type === "memory") {
+      memoryRowIndices.push(i);
+    } else if (item.type === "suggestions") {
+      suggestionRowIndex = i;
+    } else if (item.type === "spacer") {
+      spacerRowIndex = i;
+    }
+  }
+  return { rows, trackRowIndex, memoryRowIndices, suggestionRowIndex, spacerRowIndex };
+}
+
+function applyLibraryRowFlagUpdates(
+  rowsIndex: LibraryRowIndex,
+  previousFlags: TrackRowFlagInputs,
+  nextFlags: TrackRowFlagInputs,
+  suggestedCard: LibrarySuggestedCard | null,
+  bottomSpacerHeight: number,
+  themeKey: string,
+): Array<LibraryRowUpdate> {
+  const updates: Array<LibraryRowUpdate> = [];
+  const changedTrackIds = collectChangedTrackRowIds(previousFlags, nextFlags);
+  for (const trackId of changedTrackIds) {
+    const index = rowsIndex.trackRowIndex.get(trackId);
+    if (index === undefined) continue;
+    const previousItem = rowsIndex.rows[index];
+    if (previousItem === undefined || previousItem.type !== "track") continue;
+    const nextRowFlags = trackRowFlags(nextFlags, previousItem.data.track.id);
+    if (sameTrackRowFlags(previousItem.data, nextRowFlags)) continue;
+    const nextItem: ListItem<LibraryListTypes> = {
+      ...previousItem,
+      data: { ...previousItem.data, ...nextRowFlags },
+    };
+    rowsIndex.rows[index] = nextItem;
+    updates.push({ index, item: nextItem });
+  }
+
+  const memoryFlagsChanged =
+    previousFlags.activeTrackId !== nextFlags.activeTrackId ||
+    previousFlags.isPlaying !== nextFlags.isPlaying ||
+    previousFlags.favoriteIds !== nextFlags.favoriteIds;
+  if (memoryFlagsChanged) {
+    for (const index of rowsIndex.memoryRowIndices) {
+      const previousItem = rowsIndex.rows[index];
+      if (previousItem === undefined || previousItem.type !== "memory") continue;
+      const linkedTrack = previousItem.data.linkedTrack;
+      const isActive = linkedTrack !== null && linkedTrack.id === nextFlags.activeTrackId;
+      const isPlaying = isActive && nextFlags.isPlaying;
+      const isFavorite = linkedTrack !== null && nextFlags.favoriteIds.has(linkedTrack.id);
+      if (
+        previousItem.data.isActive === isActive &&
+        previousItem.data.isPlaying === isPlaying &&
+        previousItem.data.isFavorite === isFavorite
+      ) {
+        continue;
+      }
+      const nextItem: ListItem<LibraryListTypes> = {
+        ...previousItem,
+        data: { ...previousItem.data, isActive, isPlaying, isFavorite },
+      };
+      rowsIndex.rows[index] = nextItem;
+      updates.push({ index, item: nextItem });
+    }
+  }
+
+  const suggestionIndex = rowsIndex.suggestionRowIndex;
+  if (suggestionIndex !== null && suggestedCard !== null) {
+    const previousItem = rowsIndex.rows[suggestionIndex];
+    if (previousItem !== undefined && previousItem.type === "suggestions") {
+      const data = previousItem.data;
+      if (
+        data.title !== suggestedCard.title ||
+        data.subtitle !== suggestedCard.subtitle ||
+        data.first !== suggestedCard.first ||
+        data.second !== suggestedCard.second ||
+        data.themeKey !== themeKey
+      ) {
+        const nextItem: ListItem<LibraryListTypes> = {
+          ...previousItem,
+          data: {
+            title: suggestedCard.title,
+            subtitle: suggestedCard.subtitle,
+            first: suggestedCard.first,
+            second: suggestedCard.second,
+            themeKey,
+          },
+        };
+        rowsIndex.rows[suggestionIndex] = nextItem;
+        updates.push({ index: suggestionIndex, item: nextItem });
+      }
+    }
+  }
+
+  const spacerIndex = rowsIndex.spacerRowIndex;
+  if (spacerIndex !== null) {
+    const previousItem = rowsIndex.rows[spacerIndex];
+    if (
+      previousItem !== undefined &&
+      previousItem.type === "spacer" &&
+      previousItem.data.height !== bottomSpacerHeight
+    ) {
+      const nextItem: ListItem<LibraryListTypes> = {
+        ...previousItem,
+        data: { height: bottomSpacerHeight },
+      };
+      rowsIndex.rows[spacerIndex] = nextItem;
+      updates.push({ index: spacerIndex, item: nextItem });
+    }
+  }
+
+  return updates;
+}
+
+export function createLibraryListRowState(input: LibraryListRowInput): LibraryListRowState {
+  return {
+    baseItems: input.baseItems,
+    rowsIndex: indexLibraryRows(input.baseItems),
+    flags: input.flags,
+  };
+}
+
+export function reconcileLibraryListRows(
+  previous: LibraryListRowState | null,
+  input: LibraryListRowInput,
+): LibraryListRowOperation {
+  if (previous === null || previous.baseItems !== input.baseItems) {
+    return {
+      kind: "replace",
+      items: input.baseItems,
+      state: createLibraryListRowState(input),
+    };
+  }
+  const updates = applyLibraryRowFlagUpdates(
+    previous.rowsIndex,
+    previous.flags,
+    input.flags,
+    input.suggestedCard,
+    input.bottomSpacerHeight,
+    input.themeKey,
+  );
+  return {
+    kind: "incremental",
+    updates,
+    state: {
+      baseItems: input.baseItems,
+      rowsIndex: previous.rowsIndex,
+      flags: input.flags,
+    },
+  };
 }
 
 export function totalDurationMs(tracks: ReadonlyArray<Track>): number {

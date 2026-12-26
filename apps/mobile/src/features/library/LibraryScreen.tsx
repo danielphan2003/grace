@@ -1,6 +1,6 @@
 import { memo, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { filterTracksByEnvironment, foldSearchText } from "@grace/client-runtime";
-import type { MusicMemory, Track } from "@grace/contracts";
+import type { Track } from "@grace/contracts";
 import {
   Image,
   List,
@@ -17,7 +17,6 @@ import {
   getGraceStore,
   LIBRARY_FILTERS,
   LIBRARY_SORTS,
-  type LibraryFilter,
   pickAndScanLocalAudioFolder,
   shallowEqualRecord,
   useActiveBlurredCover,
@@ -40,16 +39,17 @@ import { type NativeMenuAction, triggerHaptic } from "../../ui/uikit.ts";
 import { formatClock } from "../player/playerMotion.logic.ts";
 import { AlbumPairRow } from "./AlbumPairRow.tsx";
 import {
-  type AlbumSummary,
   albumDetailParams,
   chunkPairs,
-  collectChangedTrackRowIds,
+  createLibraryListRowState,
   filterAndSortTracks,
   filterMemoriesByEnvironment,
   formatSongCount,
   getFilterableEnvironments,
   groupAlbums,
-  sameTrackRowFlags,
+  type LibraryListRowState,
+  type LibraryListTypes,
+  reconcileLibraryListRows,
   totalDurationMs,
   trackRowFlags,
   type TrackRowFlagInputs,
@@ -78,95 +78,8 @@ function formatMemoryDate(heardAtMs: number): string {
   return memoryDateFormatter.format(heardAtMs);
 }
 
-type LibraryListTypes = {
-  readonly top: {
-    readonly filter: LibraryFilter;
-  };
-  readonly shuffle: {
-    readonly filter: LibraryFilter;
-    readonly count: number;
-    readonly summary: string;
-    readonly first: Track;
-    readonly second: Track;
-    readonly themeKey: string;
-  };
-  readonly suggestions: {
-    readonly title: string;
-    readonly subtitle: string;
-    readonly first: Track;
-    readonly second: Track;
-    readonly themeKey: string;
-  };
-  readonly track: {
-    readonly track: Track;
-    readonly index: number;
-    readonly isActive: boolean;
-    readonly isPlaying: boolean;
-    readonly isFavorite: boolean;
-    readonly isPinned: boolean;
-    readonly isPinning: boolean;
-    readonly isUnavailable: boolean;
-    readonly themeKey: string;
-  };
-  readonly albumPair: {
-    readonly left: AlbumSummary;
-    readonly right: AlbumSummary | null;
-    readonly themeKey: string;
-  };
-  readonly memory: {
-    readonly memory: MusicMemory;
-    readonly linkedTrack: Track | null;
-    readonly isActive: boolean;
-    readonly isPlaying: boolean;
-    readonly isFavorite: boolean;
-    readonly themeKey: string;
-  };
-  readonly searchCatalog: {
-    readonly query: string;
-    readonly themeKey: string;
-  };
-  readonly empty: {
-    readonly title: string;
-    readonly subtitle: string;
-    readonly showOnboardingActions?: boolean;
-    readonly themeKey: string;
-  };
-  readonly spacer: {
-    readonly height: number;
-  };
-};
-
 const EMPTY_STRING_SET: ReadonlySet<string> = new Set();
 const EMPTY_TRACKS: ReadonlyArray<Track> = [];
-
-interface LibraryRowIndex {
-  readonly rows: Array<ListItem<LibraryListTypes>>;
-  readonly trackRowIndex: Map<string, number>;
-  readonly memoryRowIndices: Array<number>;
-  readonly suggestionRowIndex: number | null;
-  readonly spacerRowIndex: number | null;
-}
-
-function indexLibraryRows(items: ReadonlyArray<ListItem<LibraryListTypes>>): LibraryRowIndex {
-  const rows = [...items];
-  const trackRowIndex = new Map<string, number>();
-  const memoryRowIndices: Array<number> = [];
-  let suggestionRowIndex: number | null = null;
-  let spacerRowIndex: number | null = null;
-  for (let i = 0; i < rows.length; i += 1) {
-    const item = rows[i]!;
-    if (item.type === "track") {
-      trackRowIndex.set(item.data.track.id, i);
-    } else if (item.type === "memory") {
-      memoryRowIndices.push(i);
-    } else if (item.type === "suggestions") {
-      suggestionRowIndex = i;
-    } else if (item.type === "spacer") {
-      spacerRowIndex = i;
-    }
-  }
-  return { rows, trackRowIndex, memoryRowIndices, suggestionRowIndex, spacerRowIndex };
-}
 
 function QueueCard(props: {
   readonly title: string;
@@ -319,6 +232,14 @@ export function LibraryScreen(props: { readonly navigation: RootNavigationProp }
   );
 
   const activeTrackId = state.activeTrackId;
+  const currentRowFlags: TrackRowFlagInputs = {
+    activeTrackId,
+    isPlaying: state.isPlaying,
+    favoriteIds: state.favoriteIds,
+    pinnedTrackIds: state.pinnedTrackIds,
+    pinningTrackIds: state.pinningTrackIds,
+    unavailableTrackIds: state.unavailableTrackIds,
+  };
   const envStateKey = state.environments.map((e) => `${e.id}:${e.status}`).join(",");
   const themeKey = `${theme.dark ? "d" : "l"}:${theme.primary}:${theme.secondaryContainer}:${envStateKey}`;
 
@@ -604,15 +525,7 @@ export function LibraryScreen(props: { readonly navigation: RootNavigationProp }
     themeKey,
   ]);
 
-  const rowsRef = useRef<LibraryRowIndex>({
-    rows: [],
-    trackRowIndex: new Map(),
-    memoryRowIndices: [],
-    suggestionRowIndex: null,
-    spacerRowIndex: null,
-  });
-  const lastBaseItemsRef = useRef<ReadonlyArray<ListItem<LibraryListTypes>> | null>(null);
-  const lastFlagsRef = useRef<TrackRowFlagInputs | null>(null);
+  const rowStateRef = useRef<LibraryListRowState | null>(null);
 
   const [dataSource] = useState(() => {
     const ds = new ListDataSource<LibraryListTypes>({
@@ -663,120 +576,33 @@ export function LibraryScreen(props: { readonly navigation: RootNavigationProp }
       },
     });
     ds.replaceData(listItems, false);
-    rowsRef.current = indexLibraryRows(listItems);
-    lastBaseItemsRef.current = listItems;
+    rowStateRef.current = createLibraryListRowState({
+      baseItems: listItems,
+      flags: currentRowFlags,
+      suggestedCard,
+      bottomSpacerHeight,
+      themeKey,
+    });
     return ds;
   });
 
   // oxlint-disable-next-line grace/no-unreasoned-state-sync -- synchronously updates virtualized Library ListDataSource before native paint to avoid tab-switch flicker
   useLayoutEffect(() => {
-    const nextFlags: TrackRowFlagInputs = {
-      activeTrackId,
-      isPlaying: state.isPlaying,
-      favoriteIds: state.favoriteIds,
-      pinnedTrackIds: state.pinnedTrackIds,
-      pinningTrackIds: state.pinningTrackIds,
-      unavailableTrackIds: state.unavailableTrackIds,
-    };
-    if (lastBaseItemsRef.current !== listItems) {
-      dataSource.replaceData(listItems, false);
-      rowsRef.current = indexLibraryRows(listItems);
-      lastBaseItemsRef.current = listItems;
-      lastFlagsRef.current = nextFlags;
+    const operation = reconcileLibraryListRows(rowStateRef.current, {
+      baseItems: listItems,
+      flags: currentRowFlags,
+      suggestedCard,
+      bottomSpacerHeight,
+      themeKey,
+    });
+    rowStateRef.current = operation.state;
+    if (operation.kind === "replace") {
+      dataSource.replaceData(operation.items, false);
       return;
     }
-
-    const currentRows = rowsRef.current;
-    const previousFlags = lastFlagsRef.current;
-    if (previousFlags !== null) {
-      const changedTrackIds = collectChangedTrackRowIds(previousFlags, nextFlags);
-      for (const trackId of changedTrackIds) {
-        const index = currentRows.trackRowIndex.get(trackId);
-        if (index === undefined) continue;
-        const previousItem = currentRows.rows[index];
-        if (previousItem === undefined || previousItem.type !== "track") continue;
-        const nextRowFlags = trackRowFlags(nextFlags, previousItem.data.track.id);
-        if (sameTrackRowFlags(previousItem.data, nextRowFlags)) continue;
-        const nextItem: ListItem<LibraryListTypes> = {
-          ...previousItem,
-          data: { ...previousItem.data, ...nextRowFlags },
-        };
-        dataSource.updateItem(index, nextItem);
-        currentRows.rows[index] = nextItem;
-      }
-      const memoryFlagsChanged =
-        previousFlags.activeTrackId !== nextFlags.activeTrackId ||
-        previousFlags.isPlaying !== nextFlags.isPlaying ||
-        previousFlags.favoriteIds !== nextFlags.favoriteIds;
-      if (memoryFlagsChanged) {
-        for (const index of currentRows.memoryRowIndices) {
-          const previousItem = currentRows.rows[index];
-          if (previousItem === undefined || previousItem.type !== "memory") continue;
-          const linkedTrack = previousItem.data.linkedTrack;
-          const isActive = linkedTrack !== null && linkedTrack.id === nextFlags.activeTrackId;
-          const isPlaying = isActive && nextFlags.isPlaying;
-          const isFavorite = linkedTrack !== null && nextFlags.favoriteIds.has(linkedTrack.id);
-          if (
-            previousItem.data.isActive === isActive &&
-            previousItem.data.isPlaying === isPlaying &&
-            previousItem.data.isFavorite === isFavorite
-          ) {
-            continue;
-          }
-          const nextItem: ListItem<LibraryListTypes> = {
-            ...previousItem,
-            data: { ...previousItem.data, isActive, isPlaying, isFavorite },
-          };
-          dataSource.updateItem(index, nextItem);
-          currentRows.rows[index] = nextItem;
-        }
-      }
+    for (const update of operation.updates) {
+      dataSource.updateItem(update.index, update.item);
     }
-
-    const suggestionIndex = currentRows.suggestionRowIndex;
-    if (suggestionIndex !== null && suggestedCard !== null) {
-      const previousItem = currentRows.rows[suggestionIndex];
-      if (previousItem !== undefined && previousItem.type === "suggestions") {
-        const data = previousItem.data;
-        if (
-          data.title !== suggestedCard.title ||
-          data.subtitle !== suggestedCard.subtitle ||
-          data.first !== suggestedCard.first ||
-          data.second !== suggestedCard.second ||
-          data.themeKey !== themeKey
-        ) {
-          const nextItem: ListItem<LibraryListTypes> = {
-            ...previousItem,
-            data: {
-              title: suggestedCard.title,
-              subtitle: suggestedCard.subtitle,
-              first: suggestedCard.first,
-              second: suggestedCard.second,
-              themeKey,
-            },
-          };
-          dataSource.updateItem(suggestionIndex, nextItem);
-          currentRows.rows[suggestionIndex] = nextItem;
-        }
-      }
-    }
-    const spacerIndex = currentRows.spacerRowIndex;
-    if (spacerIndex !== null) {
-      const previousItem = currentRows.rows[spacerIndex];
-      if (
-        previousItem !== undefined &&
-        previousItem.type === "spacer" &&
-        previousItem.data.height !== bottomSpacerHeight
-      ) {
-        const nextItem: ListItem<LibraryListTypes> = {
-          ...previousItem,
-          data: { height: bottomSpacerHeight },
-        };
-        dataSource.updateItem(spacerIndex, nextItem);
-        currentRows.rows[spacerIndex] = nextItem;
-      }
-    }
-    lastFlagsRef.current = nextFlags;
   }, [
     dataSource,
     listItems,

@@ -105,4 +105,65 @@ describe("native offline host pinned-set gating", () => {
     expect(host.getLocalAudioUri("trk_gone")).toBeNull();
     expect(mock.getGetLocalAudioUriCalls()).toBe(1);
   });
+
+  it("updates the fast-path set immediately for pin -> lookup -> unpin -> lookup", async () => {
+    const mock = makePlatform(["trk_existing"]);
+    const host = createNativeOfflineHost(mock.platform);
+    expect(host.isTrackPinned("trk_existing")).toBe(true);
+    expect(mock.getListPinnedCalls()).toBe(1);
+
+    await host.pinTrack(makeTrack("trk_new"));
+    expect(mock.getListPinnedCalls()).toBe(1);
+    expect(host.isTrackPinned("trk_new")).toBe(true);
+    expect(host.getLocalAudioUri("trk_new")).toBe("file:///offline/trk_new.audio");
+    expect(mock.getGetLocalAudioUriCalls()).toBe(1);
+
+    await host.unpinTrack("trk_new");
+    expect(mock.getListPinnedCalls()).toBe(1);
+    expect(host.isTrackPinned("trk_new")).toBe(false);
+    expect(host.getLocalAudioUri("trk_new")).toBeNull();
+    expect(mock.getGetLocalAudioUriCalls()).toBe(1);
+    expect(host.getLocalAudioUri("trk_existing")).toBe("file:///offline/trk_existing.audio");
+    expect(mock.getGetLocalAudioUriCalls()).toBe(2);
+
+    await host.clearAllPins?.();
+    expect(host.isTrackPinned("trk_existing")).toBe(false);
+    expect(host.getLocalAudioUri("trk_existing")).toBeNull();
+    expect(mock.getGetLocalAudioUriCalls()).toBe(2);
+  });
+
+  it("never returns stale null when a track is pinned before the cache was loaded", async () => {
+    const mock = makePlatform([]);
+    const host = createNativeOfflineHost(mock.platform);
+    await host.pinTrack(makeTrack("trk_fresh"));
+    expect(mock.getListPinnedCalls()).toBe(1);
+    expect(host.isTrackPinned("trk_fresh")).toBe(true);
+    expect(host.getLocalAudioUri("trk_fresh")).toBe("file:///offline/trk_fresh.audio");
+    expect(mock.getGetLocalAudioUriCalls()).toBe(1);
+
+    await host.unpinTrack("trk_fresh");
+    expect(host.isTrackPinned("trk_fresh")).toBe(false);
+    expect(host.getLocalAudioUri("trk_fresh")).toBeNull();
+    expect(mock.getGetLocalAudioUriCalls()).toBe(1);
+  });
+
+  it("does not cache a failed pin or unpin", async () => {
+    const mock = makePlatform(["trk_keep"]);
+    const host = createNativeOfflineHost(mock.platform);
+    expect(host.isTrackPinned("trk_keep")).toBe(true);
+    const failingPlatform: NativeOfflinePlatform = {
+      ...mock.platform,
+      pinTrack: async () => {
+        throw new Error("download failed");
+      },
+      unpinTrack: async () => {
+        throw new Error("unpin failed");
+      },
+    };
+    const failingHost = createNativeOfflineHost(failingPlatform);
+    await expect(failingHost.pinTrack(makeTrack("trk_failed"))).rejects.toThrow("download failed");
+    expect(failingHost.isTrackPinned("trk_failed")).toBe(false);
+    await expect(failingHost.unpinTrack("trk_keep")).rejects.toThrow("unpin failed");
+    expect(failingHost.isTrackPinned("trk_keep")).toBe(true);
+  });
 });

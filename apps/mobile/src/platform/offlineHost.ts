@@ -14,12 +14,12 @@ export interface NativeOfflinePlatform {
 
 export function createNativeOfflineHost(platform: NativeOfflinePlatform): GraceOfflineHost {
   let pinnedTrackIds: Set<string> | null = null;
-  const ensurePinnedTrackIds = (): Set<string> => {
-    if (pinnedTrackIds === null) {
-      pinnedTrackIds = new Set(platform.listPinnedTrackIds());
-    }
-    return pinnedTrackIds;
+  const refreshPinnedTrackIds = (): Set<string> => {
+    const refreshed = new Set(platform.listPinnedTrackIds());
+    pinnedTrackIds = refreshed;
+    return refreshed;
   };
+  const ensurePinnedTrackIds = (): Set<string> => pinnedTrackIds ?? refreshPinnedTrackIds();
 
   return {
     isTrackPinned: (trackId) => ensurePinnedTrackIds().has(trackId),
@@ -38,11 +38,11 @@ export function createNativeOfflineHost(platform: NativeOfflinePlatform): GraceO
     saveLocalLyrics: (trackId, json) => platform.saveLocalLyrics(trackId, json),
     pinTrack: async (track) => {
       await platform.pinTrack(track.id, track.streamUrl, track.authHeader ?? "");
-      pinnedTrackIds?.add(track.id);
+      (pinnedTrackIds ?? refreshPinnedTrackIds()).add(track.id);
     },
     unpinTrack: async (trackId) => {
       await platform.unpinTrack(trackId);
-      pinnedTrackIds?.delete(trackId);
+      (pinnedTrackIds ?? refreshPinnedTrackIds()).delete(trackId);
     },
     clearAllPins: async () => {
       await platform.clearOfflineFiles();

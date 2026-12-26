@@ -1020,7 +1020,8 @@ class HybridGracePlatform : HybridGracePlatformSpec() {
       override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, String>?): Boolean =
         size > HASH_CACHE_MAX_ENTRIES
     }
-    private val sha256Digest = ThreadLocal.withInitial { MessageDigest.getInstance("SHA-256") }
+    private val sha256Digest: ThreadLocal<MessageDigest> =
+      ThreadLocal.withInitial<MessageDigest> { MessageDigest.getInstance("SHA-256") }
     private val legacyMigrationLock = Any()
     private val folderListLock = Any()
     private val folderPickLock = Any()
@@ -1160,10 +1161,9 @@ class HybridGracePlatform : HybridGracePlatformSpec() {
       synchronized(hashBaseNameCache) {
         hashBaseNameCache[trackId]?.let { return it }
       }
-      val digest = sha256Digest.get().run {
-        reset()
-        digest(trackId.toByteArray(Charsets.UTF_8))
-      }
+      val md = sha256Digest.get() ?: MessageDigest.getInstance("SHA-256")
+      md.reset()
+      val digest = md.digest(trackId.toByteArray(Charsets.UTF_8))
       val result = bytesToLowerHex(digest, 16)
       synchronized(hashBaseNameCache) {
         hashBaseNameCache[trackId] = result

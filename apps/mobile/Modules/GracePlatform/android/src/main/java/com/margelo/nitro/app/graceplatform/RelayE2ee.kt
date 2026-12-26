@@ -57,8 +57,10 @@ object RelayE2eeRegistry {
   private const val ENVIRONMENTS_KEY = "grace.environments.v1"
 
   private val random = SecureRandom()
-  private val encryptCipher = ThreadLocal.withInitial { Cipher.getInstance("AES/GCM/NoPadding") }
-  private val decryptCipher = ThreadLocal.withInitial { Cipher.getInstance("AES/GCM/NoPadding") }
+  private val encryptCipher: ThreadLocal<Cipher> =
+    ThreadLocal.withInitial<Cipher> { Cipher.getInstance("AES/GCM/NoPadding") }
+  private val decryptCipher: ThreadLocal<Cipher> =
+    ThreadLocal.withInitial<Cipher> { Cipher.getInstance("AES/GCM/NoPadding") }
 
   data class DerivedRelayConfig(
     val nodeId: String,
@@ -154,7 +156,7 @@ object RelayE2eeRegistry {
   fun encryptFrame(encKey: ByteArray, plaintext: ByteArray, context: String): ByteArray {
     val nonce = ByteArray(NONCE_BYTES)
     random.nextBytes(nonce)
-    val cipher = encryptCipher.get()
+    val cipher = encryptCipher.get() ?: Cipher.getInstance("AES/GCM/NoPadding")
     cipher.init(
       Cipher.ENCRYPT_MODE,
       SecretKeySpec(encKey, "AES"),
@@ -171,7 +173,12 @@ object RelayE2eeRegistry {
 
   @Throws(IOException::class)
   fun decryptFrame(encKey: ByteArray, frame: ByteArray, context: String): ByteArray =
-    decryptFrameWithCipher(decryptCipher.get(), SecretKeySpec(encKey, "AES"), frame, context)
+    decryptFrameWithCipher(
+      decryptCipher.get() ?: Cipher.getInstance("AES/GCM/NoPadding"),
+      SecretKeySpec(encKey, "AES"),
+      frame,
+      context,
+    )
 
   @Throws(IOException::class)
   internal fun decryptFrameWithCipher(

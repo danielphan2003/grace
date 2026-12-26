@@ -162,4 +162,52 @@ describe("GraceClientStore clearUpcomingQueue", () => {
 
     store.dispose();
   });
+
+  it("keeps queueIndex aligned with snapshot.currentIndex when duplicate tracks exist", () => {
+    const { storage } = makeConnectedStorage();
+    const fake = makeFakeAudio();
+    const updateCalls: Array<{ readonly ids: string[]; readonly index: number }> = [];
+    const host: GraceAudioHost = {
+      ...fake.host,
+      updateUpcomingQueue: (tracks, currentIndex) => {
+        updateCalls.push({ ids: tracks.map((t) => t.id), index: currentIndex });
+      },
+    };
+    const store = new GraceClientStore({
+      storage,
+      audio: host,
+      fetch: makeQueueFetch([]),
+    });
+    const trackA: Track = { ...sampleTrack, id: "dup_a" as TrackId, title: "Track A" };
+    const trackB: Track = { ...sampleTrack, id: "dup_b" as TrackId, title: "Track B" };
+    const trackC: Track = { ...sampleTrack, id: "dup_c" as TrackId, title: "Track C" };
+    const trackX: Track = { ...sampleTrack, id: "dup_x" as TrackId, title: "Queued Next" };
+
+    store.playQueue([trackA, trackB, trackA, trackC], 1, "Songs", true);
+    fake.emitSnapshot({
+      isPlaying: true,
+      isBuffering: false,
+      positionMs: 12_000,
+      durationMs: trackA.durationMs,
+      currentIndex: 2,
+      activeTrackId: trackA.id,
+      error: null,
+    });
+
+    expect(store.getSnapshot().queueIndex).toBe(2);
+    expect(store.getSnapshot().currentTrack?.id).toBe(trackA.id);
+
+    store.playNext(trackX);
+    expect(store.getSnapshot().queue.map((t) => t.id)).toEqual([
+      "dup_a",
+      "dup_b",
+      "dup_a",
+      "dup_x",
+      "dup_c",
+    ]);
+    expect(store.getSnapshot().queueIndex).toBe(2);
+    expect(updateCalls).toEqual([{ ids: ["dup_a", "dup_b", "dup_a", "dup_x", "dup_c"], index: 2 }]);
+
+    store.dispose();
+  });
 });

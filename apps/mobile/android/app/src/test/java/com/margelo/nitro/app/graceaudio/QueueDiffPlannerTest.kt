@@ -2,6 +2,7 @@ package com.margelo.nitro.app.graceaudio
 
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertSame
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
@@ -27,16 +28,41 @@ class QueueDiffPlannerTest {
 
   private fun tracks(vararg ids: String): List<QueueTrackSnapshot> = ids.map(::snap)
 
+  private fun applyPlan(
+    old: List<QueueTrackSnapshot>,
+    new: List<QueueTrackSnapshot>,
+    plan: QueueDiffPlan,
+  ): MutableList<QueueTrackSnapshot> {
+    val simulated = old.toMutableList()
+    if (plan.afterActive.oldStart < plan.afterActive.oldEnd) {
+      simulated.subList(plan.afterActive.oldStart, plan.afterActive.oldEnd).clear()
+    }
+    if (plan.afterActive.newStart < plan.afterActive.newEnd) {
+      simulated.addAll(
+        plan.afterActive.oldStart,
+        new.subList(plan.afterActive.newStart, plan.afterActive.newEnd),
+      )
+    }
+    if (plan.beforeActive.oldStart < plan.beforeActive.oldEnd) {
+      simulated.subList(plan.beforeActive.oldStart, plan.beforeActive.oldEnd).clear()
+    }
+    if (plan.beforeActive.newStart < plan.beforeActive.newEnd) {
+      simulated.addAll(
+        plan.beforeActive.oldStart,
+        new.subList(plan.beforeActive.newStart, plan.beforeActive.newEnd),
+      )
+    }
+    return simulated
+  }
+
   @Test
   fun identicalQueueProducesZeroOps() {
     val old = tracks("a", "b", "c", "d")
     val plan = QueueDiffPlanner.plan(old, old, playerItemCount = 4, activeOldIndex = 1, activeNewIndex = 1)
     assertTrue(plan.incremental)
     assertTrue(plan.isNoOp)
-    assertEquals(4, plan.oldStart)
-    assertEquals(4, plan.oldEnd)
-    assertEquals(4, plan.newStart)
-    assertEquals(4, plan.newEnd)
+    assertTrue(plan.beforeActive.isNoOp)
+    assertTrue(plan.afterActive.isNoOp)
   }
 
   @Test
@@ -61,10 +87,8 @@ class QueueDiffPlannerTest {
     val new = tracks("a", "b", "c", "d")
     val plan = QueueDiffPlanner.plan(old, new, playerItemCount = 3, activeOldIndex = 1, activeNewIndex = 1)
     assertTrue(plan.incremental)
-    assertEquals(3, plan.oldStart)
-    assertEquals(3, plan.oldEnd)
-    assertEquals(3, plan.newStart)
-    assertEquals(4, plan.newEnd)
+    assertTrue(plan.beforeActive.isNoOp)
+    assertEquals(QueueRangeOp(oldStart = 3, oldEnd = 3, newStart = 3, newEnd = 4), plan.afterActive)
     assertFalse(plan.isNoOp)
   }
 
@@ -74,10 +98,8 @@ class QueueDiffPlannerTest {
     val new = tracks("a", "b", "x", "c")
     val plan = QueueDiffPlanner.plan(old, new, playerItemCount = 3, activeOldIndex = 1, activeNewIndex = 1)
     assertTrue(plan.incremental)
-    assertEquals(2, plan.oldStart)
-    assertEquals(2, plan.oldEnd)
-    assertEquals(2, plan.newStart)
-    assertEquals(3, plan.newEnd)
+    assertTrue(plan.beforeActive.isNoOp)
+    assertEquals(QueueRangeOp(oldStart = 2, oldEnd = 2, newStart = 2, newEnd = 3), plan.afterActive)
   }
 
   @Test
@@ -86,10 +108,8 @@ class QueueDiffPlannerTest {
     val new = tracks("b", "c", "d")
     val plan = QueueDiffPlanner.plan(old, new, playerItemCount = 4, activeOldIndex = 2, activeNewIndex = 1)
     assertTrue(plan.incremental)
-    assertEquals(0, plan.oldStart)
-    assertEquals(1, plan.oldEnd)
-    assertEquals(0, plan.newStart)
-    assertEquals(0, plan.newEnd)
+    assertTrue(plan.afterActive.isNoOp)
+    assertEquals(QueueRangeOp(oldStart = 0, oldEnd = 1, newStart = 0, newEnd = 0), plan.beforeActive)
   }
 
   @Test
@@ -98,10 +118,8 @@ class QueueDiffPlannerTest {
     val new = tracks("a", "b", "d")
     val plan = QueueDiffPlanner.plan(old, new, playerItemCount = 4, activeOldIndex = 1, activeNewIndex = 1)
     assertTrue(plan.incremental)
-    assertEquals(2, plan.oldStart)
-    assertEquals(3, plan.oldEnd)
-    assertEquals(2, plan.newStart)
-    assertEquals(2, plan.newEnd)
+    assertTrue(plan.beforeActive.isNoOp)
+    assertEquals(QueueRangeOp(oldStart = 2, oldEnd = 3, newStart = 2, newEnd = 2), plan.afterActive)
   }
 
   @Test
@@ -110,18 +128,45 @@ class QueueDiffPlannerTest {
     val new = tracks("a", "d", "c", "b")
     val plan = QueueDiffPlanner.plan(old, new, playerItemCount = 4, activeOldIndex = 0, activeNewIndex = 0)
     assertTrue(plan.incremental)
-    assertEquals(1, plan.oldStart)
-    assertEquals(4, plan.oldEnd)
-    assertEquals(1, plan.newStart)
-    assertEquals(4, plan.newEnd)
+    assertTrue(plan.beforeActive.isNoOp)
+    assertEquals(QueueRangeOp(oldStart = 1, oldEnd = 4, newStart = 1, newEnd = 4), plan.afterActive)
   }
 
   @Test
-  fun shuffleWithActiveInsideChangedRangeFallsBack() {
+  fun simultaneousChangesBeforeAndAfterActivePreserveLiveItem() {
+    val old = listOf(
+      snap("a", streamUrl = "https://example.test/stream/a"),
+      snap("b", streamUrl = "https://example.test/stream/b"),
+      snap("c"),
+    )
+    val new = listOf(
+      snap("a", streamUrl = "file:///offline/a.flac"),
+      snap("b", streamUrl = "file:///offline/b.flac"),
+      snap("x"),
+      snap("c"),
+    )
+    val activeItem = old[1]
+    val plan = QueueDiffPlanner.plan(old, new, playerItemCount = 3, activeOldIndex = 1, activeNewIndex = 1)
+    assertTrue(plan.incremental)
+    assertEquals(QueueRangeOp(oldStart = 0, oldEnd = 1, newStart = 0, newEnd = 1), plan.beforeActive)
+    assertEquals(QueueRangeOp(oldStart = 2, oldEnd = 2, newStart = 2, newEnd = 3), plan.afterActive)
+
+    val simulated = applyPlan(old, new, plan)
+    assertEquals(listOf("a", "b", "x", "c"), simulated.map { it.id })
+    assertEquals("file:///offline/a.flac", simulated[0].streamUrl)
+    assertSame("Active MediaItem must remain untouched during playNext", activeItem, simulated[1])
+  }
+
+  @Test
+  fun reorderAroundActivePreservesLiveItem() {
     val old = tracks("a", "b", "c", "d")
     val new = tracks("d", "b", "a", "c")
+    val activeItem = old[1]
     val plan = QueueDiffPlanner.plan(old, new, playerItemCount = 4, activeOldIndex = 1, activeNewIndex = 1)
-    assertFalse(plan.incremental)
+    assertTrue(plan.incremental)
+    val simulated = applyPlan(old, new, plan)
+    assertEquals(listOf("d", "b", "a", "c"), simulated.map { it.id })
+    assertSame(activeItem, simulated[1])
   }
 
   @Test
@@ -130,14 +175,12 @@ class QueueDiffPlannerTest {
     val new = tracks("x", "a", "b", "c", "d")
     val plan = QueueDiffPlanner.plan(old, new, playerItemCount = 4, activeOldIndex = 1, activeNewIndex = 2)
     assertTrue(plan.incremental)
-    assertEquals(0, plan.oldStart)
-    assertEquals(0, plan.oldEnd)
-    assertEquals(0, plan.newStart)
-    assertEquals(1, plan.newEnd)
+    assertTrue(plan.afterActive.isNoOp)
+    assertEquals(QueueRangeOp(oldStart = 0, oldEnd = 0, newStart = 0, newEnd = 1), plan.beforeActive)
   }
 
   @Test
-  fun activeIndexShiftMismatchFallsBack() {
+  fun activeIdMismatchFallsBack() {
     val old = tracks("a", "b", "c", "d")
     val new = tracks("x", "a", "b", "c", "d")
     val plan = QueueDiffPlanner.plan(old, new, playerItemCount = 4, activeOldIndex = 1, activeNewIndex = 1)
@@ -153,7 +196,7 @@ class QueueDiffPlannerTest {
   }
 
   @Test
-  fun changedMetadataOrAuthHeaderInUpcomingRangeTriggersMiddleDiff() {
+  fun changedMetadataOrAuthHeaderInUpcomingRangeTriggersAfterActiveDiff() {
     val old = tracks("a", "b", "c")
     val new = listOf(
       snap("a"),
@@ -162,18 +205,21 @@ class QueueDiffPlannerTest {
     )
     val plan = QueueDiffPlanner.plan(old, new, playerItemCount = 3, activeOldIndex = 0, activeNewIndex = 0)
     assertTrue(plan.incremental)
-    assertEquals(1, plan.oldStart)
-    assertEquals(2, plan.oldEnd)
-    assertEquals(1, plan.newStart)
-    assertEquals(2, plan.newEnd)
+    assertTrue(plan.beforeActive.isNoOp)
+    assertEquals(QueueRangeOp(oldStart = 1, oldEnd = 2, newStart = 1, newEnd = 2), plan.afterActive)
   }
 
   @Test
-  fun changedActiveMetadataFallsBack() {
+  fun changedActiveStreamOrCoverUrlDoesNotRebuildQueue() {
     val old = tracks("a", "b", "c")
-    val new = listOf(snap("a"), snap("b", title = "Renamed"), snap("c"))
+    val new = listOf(
+      snap("a"),
+      snap("b", streamUrl = "file:///offline/b.flac", coverUrl = "file:///offline/b.jpg"),
+      snap("c"),
+    )
     val plan = QueueDiffPlanner.plan(old, new, playerItemCount = 3, activeOldIndex = 1, activeNewIndex = 1)
-    assertFalse(plan.incremental)
+    assertTrue(plan.incremental)
+    assertTrue(plan.isNoOp)
   }
 
   @Test
@@ -186,7 +232,7 @@ class QueueDiffPlannerTest {
   }
 
   @Test
-  fun eachMediaItemFieldChangeIsDetected() {
+  fun eachNonActiveMediaItemFieldChangeIsDetected() {
     val base = snap("a")
     val variants = listOf(
       base.copy(id = "other"),
@@ -202,15 +248,13 @@ class QueueDiffPlannerTest {
       val new = listOf(variant, snap("b"))
       val plan = QueueDiffPlanner.plan(old, new, playerItemCount = 2, activeOldIndex = 1, activeNewIndex = 1)
       assertTrue("Expected field change to trigger diff: $variant", plan.incremental)
-      assertEquals(0, plan.oldStart)
-      assertEquals(1, plan.oldEnd)
-      assertEquals(0, plan.newStart)
-      assertEquals(1, plan.newEnd)
+      assertTrue(plan.afterActive.isNoOp)
+      assertEquals(QueueRangeOp(oldStart = 0, oldEnd = 1, newStart = 0, newEnd = 1), plan.beforeActive)
     }
   }
 
   @Test
-  fun applyingPlanOperationsReconstructsNewQueueAndPreservesActiveItem() {
+  fun applyingPlanOperationsReconstructsNewQueueAndPreservesActiveItemIdentity() {
     data class Case(
       val oldIds: List<String>,
       val newIds: List<String>,
@@ -224,10 +268,13 @@ class QueueDiffPlannerTest {
       Case(listOf("a", "b", "c", "d"), listOf("a", "b", "d"), 1, 1),
       Case(listOf("a", "b", "c", "d"), listOf("x", "a", "b", "c", "d"), 1, 2),
       Case(listOf("a", "b", "c", "d"), listOf("a", "d", "c", "b"), 0, 0),
+      Case(listOf("x", "a", "b", "c"), listOf("a", "b", "y", "c"), 1, 0),
+      Case(listOf("a", "b", "c"), listOf("p", "q", "b", "r", "c"), 1, 2),
     )
     for (case in cases) {
       val old = case.oldIds.map(::snap)
       val new = case.newIds.map(::snap)
+      val activeInstance = old[case.activeOld]
       val plan = QueueDiffPlanner.plan(
         old,
         new,
@@ -236,13 +283,9 @@ class QueueDiffPlannerTest {
         activeNewIndex = case.activeNew,
       )
       assertTrue(plan.incremental)
-      val simulated = old.toMutableList()
-      if (plan.oldStart < plan.oldEnd) {
-        simulated.subList(plan.oldStart, plan.oldEnd).clear()
-      }
-      simulated.addAll(plan.newStart, new.subList(plan.newStart, plan.newEnd))
+      val simulated = applyPlan(old, new, plan)
       assertEquals(case.newIds, simulated.map { it.id })
-      assertEquals(case.newIds[case.activeNew], simulated[case.activeNew].id)
+      assertSame(activeInstance, simulated[case.activeNew])
     }
   }
 }

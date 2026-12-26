@@ -15,26 +15,71 @@ data class QueueTrackSnapshot(
 )
 
 /**
- * Result of planning an incremental ExoPlayer queue update.
- * When [incremental] is false the caller must fall back to a full queue rebuild.
+ * A single splice range inside the queue: remove `[oldStart, oldEnd)` and insert
+ * `newTracks[newStart, newEnd)` at `oldStart`.
  */
-data class QueueDiffPlan(
-  val incremental: Boolean,
+data class QueueRangeOp(
   val oldStart: Int = 0,
   val oldEnd: Int = 0,
   val newStart: Int = 0,
   val newEnd: Int = 0,
 ) {
   val isNoOp: Boolean
-    get() = incremental && oldStart == oldEnd && newStart == newEnd
+    get() = oldStart == oldEnd && newStart == newEnd
 }
 
 /**
- * Pure queue diff planner for [GraceAudioController.updateUpcomingQueue].
- * Keeps the active MediaItem untouched by only removing and inserting the changed middle
- * range when the active item is preserved inside the common prefix or suffix.
+ * Result of planning an incremental ExoPlayer queue update around the live active item.
+ * Apply [afterActive] first (while the active item is still at `activeOldIndex`) and
+ * [beforeActive] second so the currently playing MediaItem is never torn down or restarted.
+ * When [incremental] is false the caller must fall back to a full queue rebuild.
+ */
+data class QueueDiffPlan(
+  val incremental: Boolean,
+  val afterActive: QueueRangeOp = QueueRangeOp(),
+  val beforeActive: QueueRangeOp = QueueRangeOp(),
+) {
+  val isNoOp: Boolean
+    get() = incremental && afterActive.isNoOp && beforeActive.isNoOp
+}
+
+/**
+ * Pure two-sided queue diff planner for [GraceAudioController.updateUpcomingQueue].
+ * Diffs items strictly before and strictly after the active MediaItem independently so
+ * background URL/pin updates or simultaneous prefix/suffix edits never interrupt playback.
  */
 object QueueDiffPlanner {
+  private fun diffSlice(
+    oldTracks: List<QueueTrackSnapshot>,
+    oldFrom: Int,
+    oldTo: Int,
+    newTracks: List<QueueTrackSnapshot>,
+    newFrom: Int,
+    newTo: Int,
+  ): QueueRangeOp {
+    val minLen = minOf(oldTo - oldFrom, newTo - newFrom)
+    var prefix = 0
+    while (prefix < minLen && oldTracks[oldFrom + prefix] == newTracks[newFrom + prefix]) {
+      prefix += 1
+    }
+    var oldEnd = oldTo
+    var newEnd = newTo
+    while (
+      oldEnd > oldFrom + prefix &&
+      newEnd > newFrom + prefix &&
+      oldTracks[oldEnd - 1] == newTracks[newEnd - 1]
+    ) {
+      oldEnd -= 1
+      newEnd -= 1
+    }
+    return QueueRangeOp(
+      oldStart = oldFrom + prefix,
+      oldEnd = oldEnd,
+      newStart = newFrom + prefix,
+      newEnd = newEnd,
+    )
+  }
+
   fun plan(
     oldTracks: List<QueueTrackSnapshot>,
     newTracks: List<QueueTrackSnapshot>,
@@ -45,43 +90,35 @@ object QueueDiffPlanner {
     val fallback = QueueDiffPlan(incremental = false)
     if (playerItemCount != oldTracks.size) return fallback
     if (oldTracks.isEmpty() && newTracks.isEmpty()) {
-      return QueueDiffPlan(incremental = true, oldStart = 0, oldEnd = 0, newStart = 0, newEnd = 0)
+      return QueueDiffPlan(incremental = true)
     }
     if (oldTracks.isEmpty() || newTracks.isEmpty()) return fallback
     if (activeOldIndex !in oldTracks.indices || activeNewIndex !in newTracks.indices) {
       return fallback
     }
+    if (oldTracks[activeOldIndex].id != newTracks[activeNewIndex].id) return fallback
 
-    var prefix = 0
-    val minSize = minOf(oldTracks.size, newTracks.size)
-    while (prefix < minSize && oldTracks[prefix] == newTracks[prefix]) {
-      prefix += 1
-    }
-    var oldEnd = oldTracks.size
-    var newEnd = newTracks.size
-    while (oldEnd > prefix && newEnd > prefix && oldTracks[oldEnd - 1] == newTracks[newEnd - 1]) {
-      oldEnd -= 1
-      newEnd -= 1
-    }
-
-    val activeInChangedOld = activeOldIndex >= prefix && activeOldIndex < oldEnd
-    val activeInChangedNew = activeNewIndex >= prefix && activeNewIndex < newEnd
-    if (activeInChangedOld || activeInChangedNew) return fallback
-
-    val expectedNewActive = if (activeOldIndex < prefix) {
-      activeOldIndex
-    } else {
-      activeOldIndex + (newTracks.size - oldTracks.size)
-    }
-    if (activeNewIndex != expectedNewActive) return fallback
-    if (oldTracks[activeOldIndex] != newTracks[activeNewIndex]) return fallback
+    val afterActive = diffSlice(
+      oldTracks = oldTracks,
+      oldFrom = activeOldIndex + 1,
+      oldTo = oldTracks.size,
+      newTracks = newTracks,
+      newFrom = activeNewIndex + 1,
+      newTo = newTracks.size,
+    )
+    val beforeActive = diffSlice(
+      oldTracks = oldTracks,
+      oldFrom = 0,
+      oldTo = activeOldIndex,
+      newTracks = newTracks,
+      newFrom = 0,
+      newTo = activeNewIndex,
+    )
 
     return QueueDiffPlan(
       incremental = true,
-      oldStart = prefix,
-      oldEnd = oldEnd,
-      newStart = prefix,
-      newEnd = newEnd,
+      afterActive = afterActive,
+      beforeActive = beforeActive,
     )
   }
 }

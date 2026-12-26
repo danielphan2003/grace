@@ -1260,13 +1260,23 @@ object GraceAudioController {
           activeId == target.id &&
           oldTracks[activeIdx].id == activeId
       if (activeMatches && plan.incremental) {
-        val newChanged = nextTracks.subList(plan.newStart, plan.newEnd)
-        registerTrackAuthHeaders(newChanged)
-        if (plan.oldStart < plan.oldEnd) {
-          p.removeMediaItems(plan.oldStart, plan.oldEnd)
+        val afterChanged = nextTracks.subList(plan.afterActive.newStart, plan.afterActive.newEnd)
+        val beforeChanged = nextTracks.subList(plan.beforeActive.newStart, plan.beforeActive.newEnd)
+        registerTrackAuthHeaders(afterChanged)
+        registerTrackAuthHeaders(beforeChanged)
+        // Apply edits strictly after the active MediaItem first (using pre-shift indices), then
+        // strictly before it, so the currently playing MediaItem is never torn down or restarted.
+        if (plan.afterActive.oldStart < plan.afterActive.oldEnd) {
+          p.removeMediaItems(plan.afterActive.oldStart, plan.afterActive.oldEnd)
         }
-        if (newChanged.isNotEmpty()) {
-          p.addMediaItems(plan.newStart, newChanged.map(::buildMediaItem))
+        if (afterChanged.isNotEmpty()) {
+          p.addMediaItems(plan.afterActive.oldStart, afterChanged.map(::buildMediaItem))
+        }
+        if (plan.beforeActive.oldStart < plan.beforeActive.oldEnd) {
+          p.removeMediaItems(plan.beforeActive.oldStart, plan.beforeActive.oldEnd)
+        }
+        if (beforeChanged.isNotEmpty()) {
+          p.addMediaItems(plan.beforeActive.oldStart, beforeChanged.map(::buildMediaItem))
         }
         replaceCurrentTracks(nextTracks)
         applyReplayGain()

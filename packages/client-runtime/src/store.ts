@@ -1848,7 +1848,12 @@ export class GraceClientStore {
     }
 
     if (snapshot.activeTrackId && snapshot.activeTrackId !== prevTrackId) {
-      const idx = this.state.queue.findIndex((t) => t.id === snapshot.activeTrackId);
+      const idx =
+        snapshot.currentIndex >= 0 &&
+        snapshot.currentIndex < this.state.queue.length &&
+        this.state.queue[snapshot.currentIndex]?.id === snapshot.activeTrackId
+          ? snapshot.currentIndex
+          : this.state.queue.findIndex((t) => t.id === snapshot.activeTrackId);
       if (idx >= 0) {
         nextIndex = idx;
         nextTrack = this.state.queue[idx] ?? null;

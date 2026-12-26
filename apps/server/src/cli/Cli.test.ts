@@ -115,6 +115,75 @@ describe("grace CLI, NodeConfig, and ServiceManager", () => {
     expect(() => Cli.parseCliArgs(["approve"])).toThrow(/Usage: grace approve <CODE>/u);
   });
 
+  test("parses version, help, token, pair, and relay variants and rejects invalid input", () => {
+    expect(Cli.parseCliArgs(["version"])).toEqual({ _tag: "Version" });
+    expect(Cli.parseCliArgs(["-v"])).toEqual({ _tag: "Version" });
+    expect(Cli.parseCliArgs(["help"])).toEqual({ _tag: "Help" });
+    expect(Cli.parseCliArgs(["--help"])).toEqual({ _tag: "Help" });
+    expect(Cli.parseCliArgs(["serve", "-h"])).toEqual({ _tag: "Help" });
+    expect(Cli.parseCliArgs(["token", "create", "--help"])).toEqual({ _tag: "Help" });
+
+    expect(
+      Cli.parseCliArgs([
+        "token",
+        "create",
+        "--data-dir",
+        "/var/grace",
+        "--user",
+        "alice",
+        "--name",
+        "Alice",
+        "--role",
+        "member",
+        "--label",
+        "Laptop",
+      ]),
+    ).toEqual({
+      _tag: "TokenCreate",
+      dataDir: "/var/grace",
+      username: "alice",
+      displayName: "Alice",
+      role: "member",
+      label: "Laptop",
+    });
+
+    expect(
+      Cli.parseCliArgs([
+        "pair",
+        "--data-dir",
+        "/var/grace",
+        "--user",
+        "alice",
+        "--origin",
+        "https://grace.example.com/",
+      ]),
+    ).toEqual({
+      _tag: "Pair",
+      dataDir: "/var/grace",
+      username: "alice",
+      displayName: "alice",
+      role: "admin",
+      origin: "https://grace.example.com",
+    });
+
+    expect(Cli.parseCliArgs(["relay", "--host", "0.0.0.0", "--port", "4000"])).toEqual({
+      _tag: "Relay",
+      host: "0.0.0.0",
+      port: 4000,
+    });
+
+    expect(() => Cli.parseCliArgs(["bogus"])).toThrow(/Unknown command: bogus/u);
+    expect(() => Cli.parseCliArgs(["--nope"])).toThrow(/Unknown option for serve: --nope/u);
+    expect(() => Cli.parseCliArgs(["serve", "--port"])).toThrow(/Missing value for --port/u);
+    expect(() => Cli.parseCliArgs(["serve", "--port", "70000"])).toThrow(/Invalid --port/u);
+    expect(() => Cli.parseCliArgs(["serve", "--role", "owner"])).toThrow(/Invalid --role/u);
+    expect(() => Cli.parseCliArgs(["serve", "--relay", "ftp://bad"])).toThrow(/Invalid --relay/u);
+    expect(() => Cli.parseCliArgs(["connect", "--bogus"])).toThrow(
+      /Unknown option for connect: --bogus/u,
+    );
+    expect(() => Cli.parseCliArgs(["token", "delete"])).toThrow(/Unknown token subcommand/u);
+  });
+
   it("persists NodeConfig with 0700 dir and 0600 file permissions", () => {
     withTempDir("grace-node-cfg-", (tmpDir) => {
       const dataDir = NodePath.join(tmpDir, "state");

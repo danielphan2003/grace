@@ -1219,10 +1219,9 @@ export const getArtistDetail = Effect.fn("GraceOperations.getArtistDetail")(func
   const now = yield* Clock.currentTimeMillis;
   const cacheKey = artistName.toLowerCase();
 
-  const [cachedOpt, localTracks, allArtists] = yield* Effect.all([
+  const [cachedOpt, localTracks] = yield* Effect.all([
     store.getArtistMetadataCache(cacheKey),
     store.listTracksByArtist(artistName),
-    store.listArtists(),
   ]);
 
   let external: ExternalArtistCachePayload | undefined;
@@ -1284,8 +1283,6 @@ export const getArtistDetail = Effect.fn("GraceOperations.getArtistDetail")(func
       }
     }
   }
-
-  const localArtistSet = new Set(allArtists.map((a) => a.name.trim().toLowerCase()));
 
   const topSongs: ArtistTopSong[] = [];
   if (external && external.topSongs.length > 0) {
@@ -1350,6 +1347,12 @@ export const getArtistDetail = Effect.fn("GraceOperations.getArtistDetail")(func
       libraryAlbumKey: localAlbum.title,
     });
   }
+
+  const similarArtistNames = (external?.similarArtists ?? []).map((sim) => sim.name);
+  const localArtistSet: ReadonlySet<string> =
+    similarArtistNames.length > 0
+      ? yield* store.findExistingArtists(similarArtistNames)
+      : new Set<string>();
 
   const similarArtists: SimilarArtistSummary[] = [];
   for (const sim of external?.similarArtists ?? []) {

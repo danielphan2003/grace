@@ -1242,4 +1242,192 @@ describe("@grace/server/library/LibraryStore performance paths", () => {
         expect(duplicatePhysical._tag).toBe("Failure");
       }).pipe(Effect.provide(testServicesLayer)),
   );
+
+  it.effect(
+    "listTracksByArtist preserves exact parity using artist lookup indexes and avoids full scans",
+    () =>
+      Effect.gen(function* () {
+        const store = yield* LibraryStore.LibraryStore;
+        const sql = yield* SqlClient.SqlClient;
+
+        yield* store.upsertTrack({
+          track: makeTrack("trk_la_1", {
+            title: "Solo B",
+            artist: "Art",
+            album: "Beta",
+            discNumber: 1,
+            trackNumber: 2,
+          }),
+          filePath: "la/1.flac",
+        });
+        yield* store.upsertTrack({
+          track: makeTrack("trk_la_2", {
+            title: "Solo A",
+            artist: "  art  ",
+            album: "Alpha",
+            discNumber: 1,
+            trackNumber: 1,
+          }),
+          filePath: "la/2.flac",
+        });
+        yield* store.upsertTrack({
+          track: makeTrack("trk_la_3", {
+            title: "Collab",
+            artist: "Artist One, Art",
+            artists: ["Artist One", "Art"],
+            album: "Alpha",
+            discNumber: 2,
+            trackNumber: 1,
+          }),
+          filePath: "la/3.flac",
+        });
+        yield* store.upsertTrack({
+          track: makeTrack("trk_la_4", {
+            title: "Substring Trap",
+            artist: "Artist One",
+            album: "Alpha",
+            discNumber: 1,
+            trackNumber: 3,
+          }),
+          filePath: "la/4.flac",
+        });
+        yield* store.upsertTrack({
+          track: makeTrack("trk_la_5", {
+            title: "Combined Comma Name",
+            artist: "A, B",
+            album: "Gamma",
+            discNumber: 1,
+            trackNumber: 1,
+          }),
+          filePath: "la/5.flac",
+        });
+        yield* store.upsertTrack({
+          track: makeTrack("trk_la_6", {
+            title: "Smart Trap",
+            artist: "Smart",
+            artists: ["Smart", "Earth"],
+            album: "Gamma",
+            discNumber: 1,
+            trackNumber: 2,
+          }),
+          filePath: "la/6.flac",
+        });
+        yield* store.upsertTrack({
+          track: makeTrack("trk_la_7", {
+            title: "Title Z",
+            artist: "Art",
+            album: "Beta",
+            discNumber: 1,
+            trackNumber: 2,
+          }),
+          filePath: "la/7.flac",
+        });
+        yield* store.upsertTrack({
+          track: makeTrack("trk_la_8", {
+            title: "Padded Collab",
+            artist: "Other,   ArT  ",
+            artists: ["Other", "  ArT  "],
+            album: "Alpha",
+            discNumber: 1,
+            trackNumber: 4,
+          }),
+          filePath: "la/8.flac",
+        });
+
+        // Case-insensitive, whitespace-trimmed, multi-artist collab, substring traps excluded, sort order preserved.
+        const artTracks = yield* store.listTracksByArtist("  aRt  ");
+        expect(artTracks.map((t) => String(t.id))).toEqual([
+          "trk_la_2",
+          "trk_la_8",
+          "trk_la_3",
+          "trk_la_1",
+          "trk_la_7",
+        ]);
+
+        // Combined comma artist string matches as a whole, not split on commas.
+        const combinedTracks = yield* store.listTracksByArtist("a, b");
+        expect(combinedTracks.map((t) => String(t.id))).toEqual(["trk_la_5"]);
+        expect(yield* store.listTracksByArtist("a")).toEqual([]);
+        expect(yield* store.listTracksByArtist("b")).toEqual([]);
+
+        // Display name of collab matches via LOWER(artist).
+        const collabDisplay = yield* store.listTracksByArtist("artist one, art");
+        expect(collabDisplay.map((t) => String(t.id))).toEqual(["trk_la_3"]);
+
+        // Collaborator lookup matches via track_artists.
+        const artistOne = yield* store.listTracksByArtist("ARTIST ONE");
+        expect(artistOne.map((t) => String(t.id))).toEqual(["trk_la_4", "trk_la_3"]);
+
+        // Missing, empty, and whitespace-only inputs.
+        expect(yield* store.listTracksByArtist("Does Not Exist")).toEqual([]);
+        expect(yield* store.listTracksByArtist("")).toEqual([]);
+        expect(yield* store.listTracksByArtist("   \t  ")).toEqual([]);
+
+        // Query plan must use both lower(artist) indexes without scanning tracks.
+        const plan = yield* sql<{ readonly detail: string }>`
+          EXPLAIN QUERY PLAN
+          SELECT id FROM (
+            SELECT id AS matched_id FROM tracks WHERE LOWER(artist) = 'art'
+            UNION
+            SELECT track_id AS matched_id FROM track_artists WHERE LOWER(artist) = 'art'
+          ) matched
+          CROSS JOIN tracks ON tracks.id = matched.matched_id
+          ORDER BY album ASC, disc_number ASC, track_number ASC, title ASC
+        `;
+        const planText = plan.map((row) => row.detail).join("\n");
+        expect(planText).toContain("idx_tracks_lower_artist");
+        expect(planText).toContain("idx_track_artists_lower_artist");
+        expect(planText).not.toContain("SCAN tracks");
+      }).pipe(Effect.provide(testServicesLayer)),
+  );
+
+  it.effect(
+    "findExistingArtists matches case-insensitively, handles empty and chunked lists, and uses covering index",
+    () =>
+      Effect.gen(function* () {
+        const store = yield* LibraryStore.LibraryStore;
+        const sql = yield* SqlClient.SqlClient;
+
+        yield* store.upsertTrack({
+          track: makeTrack("trk_fa_1", { artist: "Alpha Artist", album: "One" }),
+          filePath: "fa/1.flac",
+        });
+        yield* store.upsertTrack({
+          track: makeTrack("trk_fa_2", {
+            artist: "Beta, Gamma",
+            artists: ["Beta", "Gamma"],
+            album: "Two",
+          }),
+          filePath: "fa/2.flac",
+        });
+
+        expect((yield* store.findExistingArtists([])).size).toBe(0);
+        expect((yield* store.findExistingArtists(["", "   "])).size).toBe(0);
+
+        const found = yield* store.findExistingArtists([
+          "  alpha artist  ",
+          "ALPHA ARTIST",
+          "gamma",
+          "Missing Artist",
+          "",
+        ]);
+        expect(found).toEqual(new Set(["alpha artist", "gamma"]));
+
+        // Verify chunking across >500 inputs.
+        const many = Array.from({ length: 550 }, (_, idx) => `Missing ${idx}`);
+        many[525] = "BeTa";
+        const foundMany = yield* store.findExistingArtists(many);
+        expect(foundMany).toEqual(new Set(["beta"]));
+
+        const plan = yield* sql<{ readonly detail: string }>`
+          EXPLAIN QUERY PLAN
+          SELECT DISTINCT LOWER(artist) AS lower_name
+          FROM artist_summary
+          WHERE LOWER(artist) IN ('alpha artist', 'gamma')
+        `;
+        const planText = plan.map((row) => row.detail).join("\n");
+        expect(planText).toContain("idx_artist_summary_lower_artist");
+        expect(planText).not.toContain("SCAN artist_summary");
+      }).pipe(Effect.provide(testServicesLayer)),
+  );
 });

@@ -450,6 +450,9 @@ export class LibraryStore extends Context.Service<
       userId?: UserId,
     ) => Effect.Effect<SyncDeltaResponse, LibraryStoreError>;
     readonly listArtists: () => Effect.Effect<ReadonlyArray<ArtistSummary>, LibraryStoreError>;
+    readonly findExistingArtists: (
+      names: ReadonlyArray<string>,
+    ) => Effect.Effect<ReadonlySet<string>, LibraryStoreError>;
     readonly listAlbums: (
       artist?: string,
       limit?: number,
@@ -883,6 +886,11 @@ const ArtistRow = Schema.Struct({
   cover_hash: Schema.NullOr(Schema.String),
 });
 const decodeArtistRows = Schema.decodeUnknownEffect(Schema.Array(ArtistRow));
+
+const LowerArtistNameRow = Schema.Struct({
+  lower_name: Schema.String,
+});
+const decodeLowerArtistNameRows = Schema.decodeUnknownEffect(Schema.Array(LowerArtistNameRow));
 
 const AlbumRow = Schema.Struct({
   name: Schema.String,
@@ -3120,6 +3128,30 @@ const make = Effect.gen(function* () {
     }));
   }, storeError("LibraryStore.listArtists"));
 
+  const findExistingArtists = Effect.fn("LibraryStore.findExistingArtists")(function* (
+    names: ReadonlyArray<string>,
+  ) {
+    const normalized = Array.from(
+      new Set(names.map((name) => name.trim().toLowerCase()).filter((name) => name.length > 0)),
+    );
+    const existing = new Set<string>();
+    if (normalized.length === 0) return existing;
+    for (const chunk of chunked(normalized, ID_QUERY_CHUNK)) {
+      if (chunk.length === 0) continue;
+      const placeholders = chunk.map(() => "?").join(", ");
+      const rows = yield* reader
+        .unsafe(
+          `SELECT DISTINCT LOWER(artist) AS lower_name FROM artist_summary WHERE LOWER(artist) IN (${placeholders})`,
+          chunk,
+        )
+        .pipe(Effect.flatMap(decodeLowerArtistNameRows));
+      for (const row of rows) {
+        existing.add(row.lower_name);
+      }
+    }
+    return existing;
+  }, storeError("LibraryStore.findExistingArtists"));
+
   const listAlbums = Effect.fn("LibraryStore.listAlbums")(function* (
     artist?: string,
     limit = 100,
@@ -3221,18 +3253,17 @@ const make = Effect.gen(function* () {
     if (target.length === 0) return [];
     const rows = yield* reader
       .unsafe(
-        `SELECT ${TRACK_COLUMNS} FROM tracks WHERE LOWER(artist) = ? OR (artists_json IS NOT NULL AND INSTR(LOWER(artists_json), ?) > 0) ORDER BY album ASC, disc_number ASC, track_number ASC, title ASC`,
+        `SELECT ${TRACK_COLUMNS} FROM (
+           SELECT id AS matched_id FROM tracks WHERE LOWER(artist) = ?
+           UNION
+           SELECT track_id AS matched_id FROM track_artists WHERE LOWER(artist) = ?
+         ) matched
+         CROSS JOIN tracks ON tracks.id = matched.matched_id
+         ORDER BY album ASC, disc_number ASC, track_number ASC, title ASC`,
         [target, target],
       )
       .pipe(Effect.flatMap(decodeTrackRows));
-    return rows
-      .map(rowToTrack)
-      .filter(
-        (track) =>
-          track.artist.trim().toLowerCase() === target ||
-          (track.artists !== undefined &&
-            track.artists.some((name) => name.trim().toLowerCase() === target)),
-      );
+    return rows.map(rowToTrack);
   }, storeError("LibraryStore.listTracksByArtist"));
 
   const getArtistMetadataCache = Effect.fn("LibraryStore.getArtistMetadataCache")(function* (
@@ -6401,6 +6432,7 @@ const make = Effect.gen(function* () {
     getGlobalSyncCursor,
     syncDelta,
     listArtists,
+    findExistingArtists,
     listAlbums,
     findTrackByTitleArtist,
     listTracksByAlbum,

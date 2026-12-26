@@ -121,7 +121,10 @@ describe("@grace/server/persistence/Sqlite", () => {
             'idx_play_events_track',
             'idx_listening_history_track',
             'idx_tracks_cover_hash',
-            'idx_lyrics_cache_missing_text'
+            'idx_lyrics_cache_missing_text',
+            'idx_tracks_lower_artist',
+            'idx_track_artists_lower_artist',
+            'idx_artist_summary_lower_artist'
           )
         `;
         expect(new Set(indexes.map((row) => row.name))).toEqual(
@@ -133,6 +136,9 @@ describe("@grace/server/persistence/Sqlite", () => {
             "idx_listening_history_track",
             "idx_tracks_cover_hash",
             "idx_lyrics_cache_missing_text",
+            "idx_tracks_lower_artist",
+            "idx_track_artists_lower_artist",
+            "idx_artist_summary_lower_artist",
           ]),
         );
         const partialIndexes = yield* writer<{
@@ -298,6 +304,73 @@ describe("@grace/server/persistence/Sqlite", () => {
             const detail = plans[indexName].map((row) => row.detail).join("\n");
             expect(detail, `${indexName} plan:\n${detail}`).toContain(indexName);
           }
+        }).pipe(Effect.provide(sqliteLayer));
+      }).pipe(Effect.provide(baseLayer)),
+  );
+
+  it.effect(
+    "migration 028 installs artist lookup indexes used by EXPLAIN QUERY PLAN with ANALYZE",
+    () =>
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const dir = yield* fs.makeTempDirectoryScoped({ prefix: "grace-artist-idx-test-" });
+        const dbPath = path.join(dir, "grace.sqlite");
+
+        const sqliteLayer = Sqlite.makeLayer(bunDriver, {
+          filename: dbPath,
+          backgroundMaintenance: false,
+        }).pipe(Layer.provide(baseLayer));
+
+        yield* Effect.gen(function* () {
+          const writer = yield* SqlClient.SqlClient;
+          for (let i = 0; i < 40; i++) {
+            const id = `trk_idx_${i}`;
+            const artist = `Artist ${i}`;
+            yield* writer`
+              INSERT INTO tracks (
+                id, title, artist, artists_json, album, duration_ms, size_bytes, codec,
+                has_lyrics, file_path, updated_at_ms
+              ) VALUES (
+                ${id}, ${`Track ${i}`}, ${artist}, ${JSON.stringify([artist])}, ${`Album ${i}`},
+                180000, 1000000, 'flac', 0, ${`idx/${i}.flac`}, ${i}
+              )
+            `;
+            yield* writer`
+              INSERT INTO track_artists (track_id, artist, position)
+              VALUES (${id}, ${artist}, 0)
+            `;
+            yield* writer`
+              INSERT INTO artist_summary (artist, album_count, track_count, cover_hash)
+              VALUES (${artist}, 1, 1, NULL)
+            `;
+          }
+          yield* writer`ANALYZE`;
+
+          const tracksByArtistPlan = yield* writer<{ readonly detail: string }>`
+            EXPLAIN QUERY PLAN
+            SELECT id FROM (
+              SELECT id AS matched_id FROM tracks WHERE LOWER(artist) = 'artist 7'
+              UNION
+              SELECT track_id AS matched_id FROM track_artists WHERE LOWER(artist) = 'artist 7'
+            ) matched
+            CROSS JOIN tracks ON tracks.id = matched.matched_id
+            ORDER BY album ASC, disc_number ASC, track_number ASC, title ASC
+          `;
+          const tracksByArtistText = tracksByArtistPlan.map((row) => row.detail).join("\n");
+          expect(tracksByArtistText).toContain("idx_tracks_lower_artist");
+          expect(tracksByArtistText).toContain("idx_track_artists_lower_artist");
+          expect(tracksByArtistText).not.toContain("SCAN tracks");
+
+          const existingArtistsPlan = yield* writer<{ readonly detail: string }>`
+            EXPLAIN QUERY PLAN
+            SELECT DISTINCT LOWER(artist) AS lower_name
+            FROM artist_summary
+            WHERE LOWER(artist) IN ('artist 7', 'artist 19')
+          `;
+          const existingArtistsText = existingArtistsPlan.map((row) => row.detail).join("\n");
+          expect(existingArtistsText).toContain("idx_artist_summary_lower_artist");
+          expect(existingArtistsText).not.toContain("SCAN artist_summary");
         }).pipe(Effect.provide(sqliteLayer));
       }).pipe(Effect.provide(baseLayer)),
   );

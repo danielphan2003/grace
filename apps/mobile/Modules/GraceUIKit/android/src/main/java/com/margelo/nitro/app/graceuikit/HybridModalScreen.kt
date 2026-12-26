@@ -17,6 +17,7 @@ import android.view.ViewOutlineProvider
 import android.view.WindowManager
 import android.widget.FrameLayout
 import androidx.activity.ComponentDialog
+import androidx.core.graphics.Insets
 import androidx.core.view.ViewCompat
 import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsAnimationCompat
@@ -285,6 +286,12 @@ class GraceSheetModalFragment : BottomSheetDialogFragment(), ThemeRefreshable {
     contentContainer.setPadding(0, overlap, 0, 0)
   }
 
+  private fun consumeImeInsets(insets: WindowInsetsCompat): WindowInsetsCompat {
+    return WindowInsetsCompat.Builder(insets)
+      .setInsets(WindowInsetsCompat.Type.ime(), Insets.NONE)
+      .build()
+  }
+
   private fun applyImeInsets(imeBottom: Int) {
     val clampedIme = imeBottom.coerceAtLeast(0)
     val previousIme = lastImeBottomPx
@@ -446,7 +453,9 @@ class GraceSheetModalFragment : BottomSheetDialogFragment(), ThemeRefreshable {
       if (topInset > 0) cachedTopInsetPx = topInset
       val imeBottom = insets.getInsets(WindowInsetsCompat.Type.ime()).bottom
       applyImeInsets(imeBottom)
-      insets
+      // rootContainer owns the sheet's IME padding; strip IME from child dispatch so nested
+      // keyboard-inset hosts inside ScrollPage never double-pad sheet content.
+      consumeImeInsets(insets)
     }
     ViewCompat.setWindowInsetsAnimationCallback(
       root,
@@ -454,7 +463,7 @@ class GraceSheetModalFragment : BottomSheetDialogFragment(), ThemeRefreshable {
         override fun onProgress(
           insets: WindowInsetsCompat,
           runningAnimations: MutableList<WindowInsetsAnimationCompat>,
-        ): WindowInsetsCompat = insets
+        ): WindowInsetsCompat = consumeImeInsets(insets)
 
         override fun onEnd(animation: WindowInsetsAnimationCompat) {
           if (animation.typeMask and WindowInsetsCompat.Type.ime() == 0) return

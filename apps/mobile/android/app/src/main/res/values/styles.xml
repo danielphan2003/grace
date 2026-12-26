@@ -1,5 +1,17 @@
 <resources>
+  <style name="GraceBottomSheetStyle" parent="Widget.Material3.BottomSheet.Modal">
+    <item name="paddingBottomSystemWindowInsets">false</item>
+    <item name="paddingLeftSystemWindowInsets">false</item>
+    <item name="paddingRightSystemWindowInsets">false</item>
+    <item name="paddingTopSystemWindowInsets">false</item>
+    <item name="marginLeftSystemWindowInsets">false</item>
+    <item name="marginRightSystemWindowInsets">false</item>
+    <item name="marginTopSystemWindowInsets">false</item>
+    <item name="gestureInsetBottomIgnored">true</item>
+  </style>
+
   <style name="GraceBottomSheetDialogTheme" parent="ThemeOverlay.Material3.BottomSheetDialog">
+    <item name="bottomSheetStyle">@style/GraceBottomSheetStyle</item>
     <item name="enableEdgeToEdge">true</item>
     <item name="android:windowIsFloating">false</item>
     <item name="android:statusBarColor">@android:color/transparent</item>

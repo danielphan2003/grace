@@ -195,6 +195,7 @@ kt_android_library(
         ":nitro_runtime_res",
     ],
     deps = [
+        ":fbjni",
         "@maven//:androidx_activity_activity",
         "@maven//:androidx_annotation_annotation",
         "@maven//:androidx_appcompat_appcompat",
@@ -209,7 +210,6 @@ kt_android_library(
         "@maven//:androidx_recyclerview_recyclerview",
         "@maven//:androidx_swiperefreshlayout_swiperefreshlayout",
         "@maven//:androidx_transition_transition",
-        ":fbjni",
         "@maven//:com_facebook_soloader_nativeloader",
         "@maven//:com_facebook_yoga_proguard_annotations",
         "@maven//:com_google_android_material_material",
@@ -244,8 +244,8 @@ android_binary(
         "applicationId": "me.c137.grace",
         "minSdkVersion": "28",
         "targetSdkVersion": "36",
-        "versionCode": "26122507",
-        "versionName": "0.5.45",
+        "versionCode": "26122508",
+        "versionName": "0.5.46",
     },
     nocompress_extensions = [".js"],
     proguard_specs = [

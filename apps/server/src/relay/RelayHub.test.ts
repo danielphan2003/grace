@@ -97,11 +97,12 @@ describe("RelayHub backpressure", () => {
       hub.handleNodeMessage(node, JSON.stringify({ type: "http_end", reqId: healthy.reqId }));
       const received = yield* healthy.tunnel.rest.pipe(Stream.runCollect);
       expect(received).toHaveLength(2);
+      // Settled short responses do not emit redundant http_ack control traffic.
       expect(
         controlMessages.some(
           (message) => message.includes("http_ack") && message.includes(healthy.reqId),
         ),
-      ).toBe(true);
+      ).toBe(false);
 
       // Dropping a tunnel stream cancels the in-flight node request.
       const dropped = yield* openTunnel();
@@ -160,11 +161,18 @@ describe("RelayHub backpressure", () => {
 
       const chunkBytes = 128 * 1024;
       const frameCount = 40;
-      for (let index = 0; index < frameCount; index += 1) {
-        const chunk = new Uint8Array(chunkBytes).fill((index % 251) + 1);
-        hub.handleNodeMessage(node, encodeRelayBinaryFrame(BIN_OP_HTTP_FRAME, reqId, chunk));
-      }
-      hub.handleNodeMessage(node, JSON.stringify({ type: "http_end", reqId }));
+      let sentFrames = 0;
+      const sendNextBatch = (count: number) => {
+        for (let i = 0; i < count && sentFrames < frameCount; i += 1) {
+          const chunk = new Uint8Array(chunkBytes).fill((sentFrames % 251) + 1);
+          hub.handleNodeMessage(node, encodeRelayBinaryFrame(BIN_OP_HTTP_FRAME, reqId, chunk));
+          sentFrames += 1;
+        }
+        if (sentFrames === frameCount) {
+          hub.handleNodeMessage(node, JSON.stringify({ type: "http_end", reqId }));
+        }
+      };
+      sendNextBatch(16);
 
       let receivedFrames = 0;
       let receivedBytes = 0;
@@ -181,15 +189,21 @@ describe("RelayHub backpressure", () => {
             expect(payload[payload.byteLength - 1]).toBe(expectedByte);
             receivedFrames += 1;
             receivedBytes += payload.byteLength;
+            if (receivedFrames % 4 === 0 && sentFrames < frameCount) {
+              sendNextBatch(4);
+            }
             yield* Effect.yieldNow;
           }),
         ),
       );
       expect(receivedFrames).toBe(frameCount);
       expect(receivedBytes).toBe(frameCount * chunkBytes);
-      expect(controlMessages.filter((message) => message.includes("http_ack")).length).toBe(
-        frameCount,
-      );
+      const ackMessages = controlMessages
+        .map((message) => JSON.parse(message) as { type?: string; frames?: number })
+        .filter((msg) => msg.type === "http_ack");
+      expect(ackMessages.length).toBeGreaterThanOrEqual(6);
+      expect(ackMessages.length).toBeLessThan(frameCount);
+      expect(ackMessages.every((msg) => msg.frames === 4)).toBe(true);
     }).pipe(Effect.provide(RelayServer.layer)),
   );
 

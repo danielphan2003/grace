@@ -43,10 +43,11 @@ const MAX_TUNNEL_REQUEST_BYTES = 16 * 1024 * 1024;
 // 64 frames at 128 KB each bounds a single slow tunnel to 8 MB while absorbing
 // bursts from legacy nodes that do not implement http_ack flow control.
 const HTTP_TUNNEL_QUEUE_CAPACITY = 64;
+const HTTP_ACK_BATCH_FRAMES = 4;
 const TUNNEL_DRAIN_CHECK_INTERVAL_MS = 5_000;
 const TUNNEL_DRAIN_TIMEOUT_MS = 30_000;
-const NODE_OUTBOUND_QUEUE_CAPACITY = 32;
-const CLIENT_OUTBOUND_QUEUE_CAPACITY = 32;
+const NODE_OUTBOUND_QUEUE_CAPACITY = 256;
+const CLIENT_OUTBOUND_QUEUE_CAPACITY = 256;
 const REQUEST_IDLE_TIMEOUT_MS = 60_000;
 const MAX_NODE_ID_LENGTH = 128;
 
@@ -529,12 +530,19 @@ const makeHub = Effect.sync(() => {
     const firstFrame = yield* Deferred.await(firstFrameDeferred).pipe(
       Effect.onInterrupt(() => Effect.sync(() => entry.cleanup())),
     );
+    let unackedConsumed = 0;
     const rest = Stream.fromQueue(queue).pipe(
       Stream.takeWhile((item): item is Uint8Array => item !== TUNNEL_END),
       Stream.tap(() =>
         Effect.sync(() => {
           entry.noteConsumed();
-          notifyNodeAck(node, reqId, 1);
+          if (!entry.settled) {
+            unackedConsumed += 1;
+            if (unackedConsumed >= HTTP_ACK_BATCH_FRAMES) {
+              notifyNodeAck(node, reqId, unackedConsumed);
+              unackedConsumed = 0;
+            }
+          }
           if (entry.endPending && Queue.offerUnsafe(queue, TUNNEL_END)) {
             entry.endPending = false;
           }

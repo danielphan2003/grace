@@ -628,6 +628,7 @@ export class OpfsAudioCache {
   }
   private async trim(incoming = 0) {
     let bytes = this.getCachedBytes() + incoming;
+    if (bytes <= this.maxCacheBytes) return;
     const expired: string[] = [];
     for (const entry of [...this.records.values()].sort(
       (a, b) => a.lastUsedAtMs - b.lastUsedAtMs,

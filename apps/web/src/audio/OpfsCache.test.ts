@@ -547,3 +547,136 @@ describe("OpfsAudioCache cover reference index", () => {
     }
   });
 });
+
+const makeBuffer = (byteLength: number, fillByte: number): ArrayBuffer => {
+  const bytes = new Uint8Array(byteLength);
+  bytes.fill(fillByte);
+  return bytes.buffer;
+};
+
+describe("OpfsAudioCache trim", () => {
+  it("skips sorting and eviction when under or exactly at quota", async () => {
+    const cache = new OpfsAudioCache(100);
+    const sortSpy = vi.spyOn(Array.prototype, "sort");
+    try {
+      await cache.write("trk_1", makeBuffer(30, 1));
+      await cache.write("trk_2", makeBuffer(30, 2));
+      await cache.write("trk_3", makeBuffer(40, 3));
+
+      expect(sortSpy).not.toHaveBeenCalled();
+      expect(cache.getCachedBytes()).toBe(100);
+      expect(cache.getCachedCount()).toBe(3);
+      expect(cache.isCached("trk_1" as TrackId)).toBe(true);
+      expect(cache.isCached("trk_2" as TrackId)).toBe(true);
+      expect(cache.isCached("trk_3" as TrackId)).toBe(true);
+
+      // Replacing an existing entry while staying at quota still skips sorting.
+      await cache.write("trk_1", makeBuffer(30, 9));
+      expect(sortSpy).not.toHaveBeenCalled();
+      expect(cache.getCachedBytes()).toBe(100);
+      expect(cache.getCachedCount()).toBe(3);
+      expect((await cache.read("trk_1" as TrackId))?.byteLength).toBe(30);
+    } finally {
+      sortSpy.mockRestore();
+      cache.dispose();
+    }
+  });
+
+  it("evicts oldest transient records in exact LRU order when over quota while preserving pinned records", async () => {
+    installFakeBroadcastChannel();
+    const env = createMockCaches();
+    vi.stubGlobal("caches", env.caches);
+    vi.stubGlobal("fetch", env.fetchMock);
+    vi.useFakeTimers();
+
+    const pinned = makeTrack("trk_pinned");
+    env.seedPinned(pinned);
+
+    const cache = new OpfsAudioCache(100);
+    const sortSpy = vi.spyOn(Array.prototype, "sort");
+    try {
+      vi.setSystemTime(1_000);
+      await cache.write("trk_1", makeBuffer(40, 1));
+      vi.setSystemTime(2_000);
+      await cache.write("trk_2", makeBuffer(40, 2));
+      vi.setSystemTime(3_000);
+      await cache.write("trk_3", makeBuffer(20, 3));
+
+      expect(sortSpy).not.toHaveBeenCalled();
+      expect(cache.getCachedBytes()).toBe(100);
+
+      // Touch trk_1 so eviction order becomes trk_2 (2000), trk_3 (3000), trk_1 (4000).
+      vi.setSystemTime(4_000);
+      expect((await cache.read("trk_1" as TrackId))?.byteLength).toBe(40);
+
+      vi.setSystemTime(5_000);
+      await cache.write("trk_4", makeBuffer(50, 4));
+
+      // Incoming 50B over 100B cap requires evicting trk_2 (40B) and trk_3 (20B) -> 90B left.
+      expect(sortSpy).toHaveBeenCalledTimes(1);
+      expect(cache.isCached("trk_2" as TrackId)).toBe(false);
+      expect(cache.isCached("trk_3" as TrackId)).toBe(false);
+      expect(cache.isCached("trk_1" as TrackId)).toBe(true);
+      expect(cache.isCached("trk_4" as TrackId)).toBe(true);
+      expect(cache.getCachedBytes()).toBe(90);
+      expect(cache.getCachedCount()).toBe(2);
+
+      // Pinned entry lives in Cache Storage and remains intact.
+      expect(env.pinAudio.has(pinAudioPath(pinned.id))).toBe(true);
+      expect((await cache.read(pinned.id))?.byteLength).toBe(4);
+    } finally {
+      sortSpy.mockRestore();
+      vi.useRealTimers();
+      cache.dispose();
+    }
+  });
+
+  it("skips sorting during hydrate() when cached bytes are within quota", async () => {
+    const indexEntries = [
+      { cacheKey: "trk_a", trackId: "trk_a", sizeBytes: 40, lastUsedAtMs: 1_000 },
+      { cacheKey: "trk_b", trackId: "trk_b", sizeBytes: 60, lastUsedAtMs: 2_000 },
+    ];
+    const files = new Map<string, string>([
+      ["cache-index.json", JSON.stringify(indexEntries)],
+      ["trk_a.bin", "a"],
+      ["trk_b.bin", "b"],
+    ]);
+    const dir = {
+      getFileHandle: async (name: string) => ({
+        kind: "file",
+        getFile: async () => ({
+          size: files.get(name)?.length ?? 0,
+          lastModified: 1_000,
+          text: async () => files.get(name) ?? "",
+        }),
+      }),
+      entries: async function* () {
+        for (const name of files.keys()) {
+          yield [name, { kind: "file" }] as const;
+        }
+      },
+      removeEntry: async (name: string) => {
+        files.delete(name);
+      },
+    };
+    vi.stubGlobal("navigator", {
+      storage: {
+        getDirectory: async () => ({
+          getDirectoryHandle: async () => dir,
+        }),
+      },
+    });
+
+    const cache = new OpfsAudioCache(100);
+    const sortSpy = vi.spyOn(Array.prototype, "sort");
+    try {
+      await cache.hydrate();
+      expect(sortSpy).not.toHaveBeenCalled();
+      expect(cache.getCachedBytes()).toBe(100);
+      expect(cache.getCachedCount()).toBe(2);
+    } finally {
+      sortSpy.mockRestore();
+      cache.dispose();
+    }
+  });
+});

@@ -76,10 +76,6 @@ type RpcServiceUnion =
   | LosslessUpgrader.LosslessUpgrader
   | ServerConfig.ServerConfig;
 
-const decodeWsServerMessageJson = Schema.decodeUnknownEffect(
-  Schema.fromJsonString(WsServerMessage),
-);
-
 const decodeDiscoverCatalogSearch = Schema.decodeUnknownOption(OnDemandCatalogSearchResponse);
 const decodeDiscoverYoutubeSearch = Schema.decodeUnknownOption(OnDemandYoutubeSearchResponse);
 const decodeDiscoverYoutubeMatch = Schema.decodeUnknownOption(OnDemandMatchResponse);
@@ -119,7 +115,7 @@ const makeRpcHandlers = (
     "sync.subscribe": () =>
       Stream.unwrap(
         Effect.gen(function* () {
-          const liveStream = yield* hub.subscribeForUser(user.id);
+          const liveStream = yield* hub.subscribeMessagesForUser(user.id);
           const [syncCursor, queue, playlists] = yield* Effect.all([
             store.getUserSyncCursor(user.id),
             store.getQueue(user.id),
@@ -133,12 +129,7 @@ const makeRpcHandlers = (
             environmentId: store.environmentId,
             capabilities,
           });
-          const events = liveStream.pipe(
-            Stream.mapEffect((encoded) =>
-              decodeWsServerMessageJson(encoded).pipe(Effect.mapError(toGraceRpcError)),
-            ),
-            Stream.mapError(toGraceRpcError),
-          );
+          const events = liveStream.pipe(Stream.mapError(toGraceRpcError));
           return Stream.concat(Stream.make(hello), events);
         }).pipe(Effect.mapError(toGraceRpcError)),
       ),

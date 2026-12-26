@@ -347,4 +347,52 @@ describe("Grace Effect HttpClient adapter", () => {
       expect(calls[2]).toContain("durationMs=0");
     }),
   );
+
+  it.effect(
+    "decodes text, json, and arrayBuffer consistently from a single raw read while isolating buffer mutations",
+    () =>
+      Effect.gen(function* () {
+        const payload = { title: "Café", artist: "Björk", note: "🎵" };
+        const expectedText = JSON.stringify(payload);
+        const expectedBytes = utf8Encode(expectedText);
+        let rawArrayBufferCalls = 0;
+
+        const host: GraceHttpHost = {
+          getConnection: () => ({ serverUrl: "https://grace.c-137.me", token: "tok_buf" }),
+          fetch: async () => ({
+            ok: true,
+            status: 200,
+            headers: { "content-type": "application/json" },
+            json: async () => {
+              throw new Error("should read via arrayBuffer");
+            },
+            text: async () => {
+              throw new Error("should read via arrayBuffer");
+            },
+            arrayBuffer: async () => {
+              rawArrayBufferCalls += 1;
+              const buffer = new ArrayBuffer(expectedBytes.length);
+              new Uint8Array(buffer).set(expectedBytes);
+              return buffer;
+            },
+          }),
+        };
+
+        const response = yield* getGraceHttpClient(host).execute(
+          HttpClientRequest.get("https://grace.invalid/api/track"),
+        );
+
+        const firstBuf = yield* response.arrayBuffer;
+        expect(new Uint8Array(firstBuf)).toEqual(expectedBytes);
+        // Mutating caller-owned ArrayBuffer must not affect cached bytes or subsequent reads.
+        new Uint8Array(firstBuf).fill(0x58);
+
+        const secondBuf = yield* response.arrayBuffer;
+        expect(new Uint8Array(secondBuf)).toEqual(expectedBytes);
+        expect(yield* response.text).toBe(expectedText);
+        expect(yield* response.text).toBe(expectedText);
+        expect(yield* response.json).toEqual(payload);
+        expect(rawArrayBufferCalls).toBe(1);
+      }),
+  );
 });

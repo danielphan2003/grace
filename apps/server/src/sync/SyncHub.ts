@@ -21,8 +21,6 @@ import type * as Scope from "effect/Scope";
 
 const SUBSCRIBER_QUEUE_CAPACITY = 256;
 
-const encodeWsServerMessage = Schema.encodeEffect(Schema.fromJsonString(WsServerMessage));
-
 export class SlowConsumerError extends Schema.TaggedError<SlowConsumerError>()(
   "SlowConsumerError",
   {},
@@ -32,10 +30,17 @@ export class SlowConsumerError extends Schema.TaggedError<SlowConsumerError>()(
   }
 }
 
-interface SyncSubscriber {
-  readonly userId: UserId;
-  readonly queue: Queue.Queue<string, Cause.Done | SlowConsumerError>;
-}
+type SyncSubscriber =
+  | {
+      readonly kind: "encoded";
+      readonly userId: UserId;
+      readonly queue: Queue.Queue<string, Cause.Done | SlowConsumerError>;
+    }
+  | {
+      readonly kind: "message";
+      readonly userId: UserId;
+      readonly queue: Queue.Queue<WsServerMessage, Cause.Done | SlowConsumerError>;
+    };
 
 export class SyncHub extends Context.Service<
   SyncHub,
@@ -69,6 +74,9 @@ export class SyncHub extends Context.Service<
     readonly subscribeForUser: (
       userId: UserId,
     ) => Effect.Effect<Stream.Stream<string, SlowConsumerError>, never, Scope.Scope>;
+    readonly subscribeMessagesForUser: (
+      userId: UserId,
+    ) => Effect.Effect<Stream.Stream<WsServerMessage, SlowConsumerError>, never, Scope.Scope>;
   }
 >()("@grace/server/sync/SyncHub") {}
 
@@ -76,41 +84,73 @@ const make = Effect.sync(() => {
   const subscribers = new Map<number, SyncSubscriber>();
   let nextSubscriberId = 0;
 
-  // Shared encode-once fanout helper covered by each publish span.
-  const publishEncoded = Effect.fnUntraced(function* (
-    userId: UserId | undefined,
-    message: WsServerMessage,
-  ) {
-    const encoded = yield* encodeWsServerMessage(message).pipe(Effect.orDie);
-    for (const [id, subscriber] of subscribers) {
-      if (userId !== undefined && subscriber.userId !== userId) continue;
-      if (!Queue.offerUnsafe(subscriber.queue, encoded)) {
-        subscribers.delete(id);
-        Queue.failCauseUnsafe(subscriber.queue, Cause.fail(new SlowConsumerError()));
-        Queue.shutdownUnsafe(subscriber.queue);
-      }
+  const hasSubscriberForUser = (userId: UserId | undefined): boolean => {
+    if (subscribers.size === 0) return false;
+    if (userId === undefined) return true;
+    for (const subscriber of subscribers.values()) {
+      if (subscriber.userId === userId) return true;
     }
-  });
+    return false;
+  };
+
+  const offerOrDrop = <T>(
+    id: number,
+    queue: Queue.Queue<T, Cause.Done | SlowConsumerError>,
+    item: T,
+  ): void => {
+    if (!Queue.offerUnsafe(queue, item)) {
+      subscribers.delete(id);
+      Queue.failCauseUnsafe(queue, Cause.fail(new SlowConsumerError()));
+      Queue.shutdownUnsafe(queue);
+    }
+  };
+
+  // Short-circuits when no subscriber matches userId; encodes JSON at most once for raw WS listeners.
+  const publishMessage = (
+    userId: UserId | undefined,
+    makeMessage: () => WsServerMessage,
+  ): Effect.Effect<void> =>
+    Effect.sync(() => {
+      if (!hasSubscriberForUser(userId)) return;
+      const message = makeMessage();
+      let encoded: string | undefined;
+      for (const [id, subscriber] of subscribers) {
+        if (userId !== undefined && subscriber.userId !== userId) continue;
+        if (subscriber.kind === "message") {
+          offerOrDrop(id, subscriber.queue, message);
+        } else {
+          if (encoded === undefined) {
+            // @effect-diagnostics-next-line preferSchemaOverJson:off -- WsServerMessage uses pure JSON values; SyncHub.test.ts asserts byte-for-byte parity with Schema.fromJsonString.
+            encoded = JSON.stringify(message);
+          }
+          offerOrDrop(id, subscriber.queue, encoded);
+        }
+      }
+    });
 
   const publishQueue = Effect.fn("SyncHub.publishQueue")(function* (queue: PlaybackQueueState) {
-    yield* publishEncoded(queue.userId, WsServerMessage.cases.QueueUpdated.make({ queue }));
+    yield* publishMessage(queue.userId, () => WsServerMessage.cases.QueueUpdated.make({ queue }));
   });
 
   const publishQueueState = Effect.fn("SyncHub.publishQueueState")(function* (
     state: PlaybackQueueStatePatch,
   ) {
-    yield* publishEncoded(state.userId, WsServerMessage.cases.QueueStateUpdated.make({ state }));
+    yield* publishMessage(state.userId, () =>
+      WsServerMessage.cases.QueueStateUpdated.make({ state }),
+    );
   });
 
   const publishLibrary = Effect.fn("SyncHub.publishLibrary")(function* (syncCursor: SyncCursor) {
-    yield* publishEncoded(undefined, WsServerMessage.cases.LibraryUpdated.make({ syncCursor }));
+    yield* publishMessage(undefined, () =>
+      WsServerMessage.cases.LibraryUpdated.make({ syncCursor }),
+    );
   });
 
   const publishPlaylists = Effect.fn("SyncHub.publishPlaylists")(function* (
     userId: UserId,
     playlists: readonly LibraryPlaylist[],
   ) {
-    yield* publishEncoded(userId, WsServerMessage.cases.PlaylistsUpdated.make({ playlists }));
+    yield* publishMessage(userId, () => WsServerMessage.cases.PlaylistsUpdated.make({ playlists }));
   });
 
   const publishFavorites = Effect.fn("SyncHub.publishFavorites")(function* (
@@ -118,8 +158,7 @@ const make = Effect.sync(() => {
     trackIds: ReadonlyArray<TrackId>,
     favoritedAtMs?: Readonly<Record<string, number>>,
   ) {
-    yield* publishEncoded(
-      userId,
+    yield* publishMessage(userId, () =>
       WsServerMessage.cases.FavoritesUpdated.make({
         trackIds,
         ...(favoritedAtMs && { favoritedAtMs }),
@@ -133,8 +172,7 @@ const make = Effect.sync(() => {
     favorite: boolean,
     updatedAtMs: number,
   ) {
-    yield* publishEncoded(
-      userId,
+    yield* publishMessage(userId, () =>
       WsServerMessage.cases.FavoriteToggled.make({ trackId, favorite, updatedAtMs }),
     );
   });
@@ -143,28 +181,28 @@ const make = Effect.sync(() => {
     userId: UserId,
     entry: ListeningHistoryEntry,
   ) {
-    yield* publishEncoded(userId, WsServerMessage.cases.HistoryUpdated.make({ entry }));
+    yield* publishMessage(userId, () => WsServerMessage.cases.HistoryUpdated.make({ entry }));
   });
 
   const publishMemoryRecorded = Effect.fn("SyncHub.publishMemoryRecorded")(function* (
     userId: UserId,
     memory: MusicMemory,
   ) {
-    yield* publishEncoded(userId, WsServerMessage.cases.MemoryRecorded.make({ memory }));
+    yield* publishMessage(userId, () => WsServerMessage.cases.MemoryRecorded.make({ memory }));
   });
 
   const publishMemoryDeleted = Effect.fn("SyncHub.publishMemoryDeleted")(function* (
     userId: UserId,
     memoryId: MemoryId,
   ) {
-    yield* publishEncoded(userId, WsServerMessage.cases.MemoryDeleted.make({ memoryId }));
+    yield* publishMessage(userId, () => WsServerMessage.cases.MemoryDeleted.make({ memoryId }));
   });
 
   const publishMemoriesUpdated = Effect.fn("SyncHub.publishMemoriesUpdated")(function* (
     userId: UserId,
     memories: ReadonlyArray<MusicMemory>,
   ) {
-    yield* publishEncoded(userId, WsServerMessage.cases.MemoriesUpdated.make({ memories }));
+    yield* publishMessage(userId, () => WsServerMessage.cases.MemoriesUpdated.make({ memories }));
   });
 
   const subscribeForUser = Effect.fn("SyncHub.subscribeForUser")(function* (userId: UserId) {
@@ -173,7 +211,25 @@ const make = Effect.sync(() => {
     const queue = yield* Queue.bounded<string, Cause.Done | SlowConsumerError>(
       SUBSCRIBER_QUEUE_CAPACITY,
     );
-    subscribers.set(id, { userId, queue });
+    subscribers.set(id, { kind: "encoded", userId, queue });
+    yield* Effect.addFinalizer(() =>
+      Effect.sync(() => {
+        subscribers.delete(id);
+        Queue.shutdownUnsafe(queue);
+      }),
+    );
+    return Stream.fromQueue(queue);
+  });
+
+  const subscribeMessagesForUser = Effect.fn("SyncHub.subscribeMessagesForUser")(function* (
+    userId: UserId,
+  ) {
+    const id = nextSubscriberId;
+    nextSubscriberId += 1;
+    const queue = yield* Queue.bounded<WsServerMessage, Cause.Done | SlowConsumerError>(
+      SUBSCRIBER_QUEUE_CAPACITY,
+    );
+    subscribers.set(id, { kind: "message", userId, queue });
     yield* Effect.addFinalizer(() =>
       Effect.sync(() => {
         subscribers.delete(id);
@@ -199,6 +255,7 @@ const make = Effect.sync(() => {
     publishMemoriesUpdated,
     streamForUser,
     subscribeForUser,
+    subscribeMessagesForUser,
   });
 });
 

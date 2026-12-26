@@ -269,9 +269,7 @@ class GraceHttpClientResponse
     this.bytesPromise = (async () => {
       if (typeof this.raw.arrayBuffer === "function") {
         const buffer = await this.raw.arrayBuffer();
-        const copy = new Uint8Array(buffer.byteLength);
-        copy.set(new Uint8Array(buffer));
-        return copy;
+        return new Uint8Array(buffer);
       }
       if (typeof this.raw.text === "function") {
         const text = await this.raw.text();
@@ -300,9 +298,10 @@ class GraceHttpClientResponse
 
   get text(): Effect.Effect<string, HttpClientError.HttpClientError> {
     if (this.textEffect === null) {
-      this.textEffect = Effect.map(this.arrayBuffer, (buffer) =>
-        utf8Decode(new Uint8Array(buffer)),
-      );
+      this.textEffect = Effect.tryPromise({
+        try: async () => utf8Decode(await this.loadBytes()),
+        catch: (cause) => this.decodeError(cause),
+      });
     }
     return this.textEffect;
   }

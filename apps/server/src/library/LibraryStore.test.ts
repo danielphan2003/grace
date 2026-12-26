@@ -5,6 +5,7 @@ import {
   type YoutubeMusicExport,
   decodeMutationEnvelope,
 } from "@grace/contracts";
+import * as Clock from "effect/Clock";
 import * as Effect from "effect/Effect";
 import * as Option from "effect/Option";
 import * as SqlClient from "effect/sql/SqlClient";
@@ -355,6 +356,369 @@ describe("@grace/server/library/LibraryStore performance paths", () => {
         expect(afterMutation).not.toBe(afterDelete);
         expect(afterMutation.totalPlays).toBe(3);
       }).pipe(Effect.provide(testServicesLayer)),
+  );
+
+  it.effect("getListeningStats matches exact SQL aggregations across edge cases and ranges", () =>
+    Effect.gen(function* () {
+      const store = yield* LibraryStore.LibraryStore;
+      const sql = yield* SqlClient.SqlClient;
+      const user = yield* store.upsertUser({
+        username: "stats-parity",
+        displayName: "Stats Parity",
+        role: "member",
+      });
+
+      // Empty user baseline
+      const emptyStats = yield* store.getListeningStats(user.id, "all", 0);
+      expect(emptyStats.totalPlays).toBe(0);
+      expect(emptyStats.totalDurationMs).toBe(0);
+      expect(emptyStats.uniqueTracks).toBe(0);
+      expect(emptyStats.uniqueArtists).toBe(0);
+      expect(emptyStats.topTracks).toEqual([]);
+      expect(emptyStats.topArtists).toEqual([]);
+      expect(emptyStats.topAlbums).toEqual([]);
+
+      // TestClock starts at 0, so advance past all relative ages before seeding events.
+      yield* TestClock.adjust("500 days");
+      const now = yield* Clock.currentTimeMillis;
+      const dayMs = 86_400_000;
+
+      // Tracks in library with covers, mixed-case artists, ties
+      yield* store.upsertTrack({
+        track: makeTrack("trk_p_alpha", {
+          title: "Beta Tie",
+          artist: "Alpha",
+          album: "First Album",
+          coverHash: "cov_alpha",
+          durationMs: 180_000,
+        }),
+        filePath: "p-alpha.flac",
+      });
+      yield* store.upsertTrack({
+        track: makeTrack("trk_p_alpha_lower", {
+          title: "Alpha Tie",
+          artist: "alpha",
+          album: "Second Album",
+          coverHash: "cov_alpha_lower",
+          durationMs: 180_000,
+        }),
+        filePath: "p-alpha-lower.flac",
+      });
+      yield* store.upsertTrack({
+        track: makeTrack("trk_p_spaces", {
+          title: "Spaced Song",
+          artist: "  Alpha  ",
+          album: "   ",
+          coverHash: "cov_spaced",
+          durationMs: 120_000,
+        }),
+        filePath: "p-spaces.flac",
+      });
+      yield* store.upsertTrack({
+        track: makeTrack("trk_p_no_artist", {
+          title: "No Artist Song",
+          artist: "   ",
+          album: "Orphan Album",
+          durationMs: 150_000,
+        }),
+        filePath: "p-no-artist.flac",
+      });
+      yield* store.upsertTrack({
+        track: makeTrack("trk_p_nonascii", {
+          title: "Cafe Song",
+          artist: "Café",
+          album: "Bistro",
+          coverHash: "cov_cafe",
+          durationMs: 200_000,
+        }),
+        filePath: "p-cafe.flac",
+      });
+      yield* store.upsertTrack({
+        track: makeTrack("trk_p_nonascii_upper", {
+          title: "CAFE SONG",
+          artist: "CAFÉ",
+          album: "Bistro",
+          durationMs: 200_000,
+        }),
+        filePath: "p-cafe-upper.flac",
+      });
+
+      const insertEvent = (
+        trackId: string | null,
+        title: string,
+        artist: string,
+        album: string,
+        durationMs: number,
+        ageDays: number,
+      ) =>
+        sql.unsafe(
+          `INSERT INTO play_events (user_id, track_id, title, artist, album, duration_ms, played_at_ms, position_ms, source)
+             VALUES (?, ?, ?, ?, ?, ?, ?, 0, 'grace')`,
+          [user.id, trackId, title, artist, album, durationMs, now - ageDays * dayMs],
+        );
+
+      // Recent (<= 7d): ties in play_count and duration_ms
+      yield* insertEvent("trk_p_alpha", "Old Alpha", "OldArtist", "OldAlbum", 180_000, 1);
+      yield* insertEvent("trk_p_alpha", "Old Alpha", "OldArtist", "OldAlbum", 180_000, 2);
+      yield* insertEvent("trk_p_alpha_lower", "Alpha Tie", "alpha", "Second Album", 180_000, 1);
+      yield* insertEvent("trk_p_alpha_lower", "Alpha Tie", "alpha", "Second Album", 180_000, 3);
+      yield* insertEvent("trk_p_spaces", "Spaced Song", "  Alpha  ", "   ", 120_000, 2);
+      yield* insertEvent("trk_p_no_artist", "No Artist Song", "   ", "Orphan Album", 150_000, 4);
+
+      // Null track_id with same (artist, title) across two different albums
+      yield* insertEvent(null, "Ghost Track", "Ghost", "Ghost Album A", 100_000, 1);
+      yield* insertEvent(null, "Ghost Track", "Ghost", "Ghost Album B", 110_000, 2);
+      // Null track_id with empty/whitespace artist & tab-only artist
+      yield* insertEvent(null, "Empty Art", "", "Valid Album", 90_000, 3);
+      yield* insertEvent(null, "Tab Art", "\t", "\t", 95_000, 4);
+
+      // Orphan (deleted) track_id spanning two different (artist, album) snapshots
+      yield* insertEvent(
+        "trk_p_orphan",
+        "Deleted Title",
+        "Deleted Artist A",
+        "Deleted Album A",
+        140_000,
+        10,
+      );
+      yield* insertEvent(
+        "trk_p_orphan",
+        "Deleted Title",
+        "Deleted Artist B",
+        "Deleted Album B",
+        160_000,
+        12,
+      );
+
+      // Non-ASCII artist casing (SQLite LOWER only lowers ASCII A-Z)
+      yield* insertEvent("trk_p_nonascii", "Cafe Song", "Café", "Bistro", 200_000, 100);
+      yield* insertEvent("trk_p_nonascii_upper", "CAFE SONG", "CAFÉ", "Bistro", 200_000, 400);
+
+      const assertParity = (range: "7d" | "30d" | "90d" | "365d" | "all", tzOffsetMin: number) =>
+        Effect.gen(function* () {
+          const sinceMs =
+            range === "7d"
+              ? now - 7 * dayMs
+              : range === "30d"
+                ? now - 30 * dayMs
+                : range === "90d"
+                  ? now - 90 * dayMs
+                  : range === "365d"
+                    ? now - 365 * dayMs
+                    : 0;
+
+          const totalsRows = yield* sql<{
+            total_plays: number;
+            total_duration_ms: number;
+            unique_tracks: number;
+            unique_artists: number;
+          }>`
+              SELECT
+                COUNT(*) AS total_plays,
+                COALESCE(SUM(duration_ms), 0) AS total_duration_ms,
+                COUNT(DISTINCT COALESCE(track_id, artist || char(0) || title)) AS unique_tracks,
+                COUNT(DISTINCT CASE WHEN TRIM(artist) <> '' THEN LOWER(TRIM(artist)) END) AS unique_artists
+              FROM play_events
+              WHERE user_id = ${user.id} AND played_at_ms >= ${sinceMs}
+            `;
+          const topTrackRows = yield* sql<{
+            track_id: string | null;
+            title: string;
+            artist: string;
+            album: string;
+            cover_hash: string | null;
+            play_count: number;
+            duration_ms: number;
+          }>`
+              SELECT
+                p.track_id,
+                COALESCE(t.title, p.title) AS title,
+                COALESCE(t.artist, p.artist) AS artist,
+                COALESCE(t.album, p.album) AS album,
+                t.cover_hash,
+                COUNT(*) AS play_count,
+                COALESCE(SUM(p.duration_ms), 0) AS duration_ms
+              FROM play_events p
+              LEFT JOIN tracks t ON t.id = p.track_id
+              WHERE p.user_id = ${user.id} AND p.played_at_ms >= ${sinceMs}
+              GROUP BY COALESCE(p.track_id, p.artist || char(0) || p.title)
+              ORDER BY play_count DESC, duration_ms DESC, title ASC
+              LIMIT 10
+            `;
+          const topArtistRows = yield* sql<{
+            artist: string;
+            cover_hash: string | null;
+            play_count: number;
+            duration_ms: number;
+            unique_tracks: number;
+          }>`
+              SELECT
+                COALESCE(t.artist, p.artist) AS artist,
+                a.cover_hash,
+                COUNT(*) AS play_count,
+                COALESCE(SUM(p.duration_ms), 0) AS duration_ms,
+                COUNT(DISTINCT COALESCE(p.track_id, p.title)) AS unique_tracks
+              FROM play_events p
+              LEFT JOIN tracks t ON t.id = p.track_id
+              LEFT JOIN artist_summary a ON a.artist = COALESCE(t.artist, p.artist)
+              WHERE p.user_id = ${user.id}
+                AND p.played_at_ms >= ${sinceMs}
+                AND TRIM(COALESCE(t.artist, p.artist)) <> ''
+              GROUP BY COALESCE(t.artist, p.artist)
+              ORDER BY play_count DESC, duration_ms DESC, artist ASC
+              LIMIT 10
+            `;
+          const topAlbumRows = yield* sql<{
+            album: string;
+            artist: string;
+            cover_hash: string | null;
+            play_count: number;
+            duration_ms: number;
+          }>`
+              SELECT
+                COALESCE(t.album, p.album) AS album,
+                COALESCE(t.artist, p.artist) AS artist,
+                a.cover_hash,
+                COUNT(*) AS play_count,
+                COALESCE(SUM(p.duration_ms), 0) AS duration_ms
+              FROM play_events p
+              LEFT JOIN tracks t ON t.id = p.track_id
+              LEFT JOIN album_summary a
+                ON a.artist = COALESCE(t.artist, p.artist)
+                AND a.album = COALESCE(t.album, p.album)
+              WHERE p.user_id = ${user.id}
+                AND p.played_at_ms >= ${sinceMs}
+                AND TRIM(COALESCE(t.album, p.album)) <> ''
+              GROUP BY COALESCE(t.artist, p.artist), COALESCE(t.album, p.album)
+              ORDER BY play_count DESC, duration_ms DESC, album ASC
+              LIMIT 10
+            `;
+
+          const actual = yield* store.getListeningStats(user.id, range, tzOffsetMin);
+          const totals = totalsRows[0]!;
+          expect(actual.totalPlays).toBe(totals.total_plays);
+          expect(actual.totalDurationMs).toBe(totals.total_duration_ms);
+          expect(actual.uniqueTracks).toBe(totals.unique_tracks);
+          expect(actual.uniqueArtists).toBe(totals.unique_artists);
+          expect(actual.topTracks).toEqual(
+            topTrackRows.map((row) => {
+              const entry: {
+                trackId?: TrackId;
+                title: string;
+                artist: string;
+                album: string;
+                coverHash?: string;
+                playCount: number;
+                durationMs: number;
+              } = {
+                title: row.title,
+                artist: row.artist,
+                album: row.album,
+                playCount: row.play_count,
+                durationMs: row.duration_ms,
+              };
+              if (row.track_id !== null) entry.trackId = TrackId.make(row.track_id);
+              if (row.cover_hash !== null) entry.coverHash = row.cover_hash;
+              return entry;
+            }),
+          );
+          expect(actual.topArtists).toEqual(
+            topArtistRows.map((row) => {
+              const entry: {
+                artist: string;
+                coverHash?: string;
+                playCount: number;
+                durationMs: number;
+                uniqueTracks: number;
+              } = {
+                artist: row.artist,
+                playCount: row.play_count,
+                durationMs: row.duration_ms,
+                uniqueTracks: row.unique_tracks,
+              };
+              if (row.cover_hash !== null) entry.coverHash = row.cover_hash;
+              return entry;
+            }),
+          );
+          expect(actual.topAlbums).toEqual(
+            topAlbumRows.map((row) => {
+              const entry: {
+                album: string;
+                artist: string;
+                coverHash?: string;
+                playCount: number;
+                durationMs: number;
+              } = {
+                album: row.album,
+                artist: row.artist,
+                playCount: row.play_count,
+                durationMs: row.duration_ms,
+              };
+              if (row.cover_hash !== null) entry.coverHash = row.cover_hash;
+              return entry;
+            }),
+          );
+        });
+
+      for (const range of ["7d", "30d", "90d", "365d", "all"] as const) {
+        yield* assertParity(range, 0);
+      }
+
+      // Also exercise the full-tracks-scan branch (>= 2000 distinct track_ids)
+      const bulkUser = yield* store.upsertUser({
+        username: "stats-parity-bulk",
+        displayName: "Stats Parity Bulk",
+        role: "member",
+      });
+      yield* sql.withTransaction(
+        Effect.gen(function* () {
+          for (let i = 0; i < 2050; i += 1) {
+            const id = `trk_bulk_${i}`;
+            yield* sql.unsafe(
+              `INSERT INTO tracks (id, title, artist, album, duration_ms, size_bytes, codec, cover_hash, file_path, updated_at_ms)
+                 VALUES (?, ?, ?, ?, 100000, 1000, 'flac', ?, ?, ?)`,
+              [
+                id,
+                `Bulk ${i}`,
+                `Bulk Artist ${i % 50}`,
+                `Bulk Album ${i % 100}`,
+                `cov_b_${i % 100}`,
+                `b_${i}.flac`,
+                now,
+              ],
+            );
+            yield* sql.unsafe(
+              `INSERT INTO play_events (user_id, track_id, title, artist, album, duration_ms, played_at_ms, position_ms, source)
+                 VALUES (?, ?, ?, ?, ?, 100000, ?, 0, 'grace')`,
+              [
+                bulkUser.id,
+                id,
+                `Bulk ${i}`,
+                `Bulk Artist ${i % 50}`,
+                `Bulk Album ${i % 100}`,
+                now - (i % 10) * 1000,
+              ],
+            );
+          }
+          yield* sql.unsafe(
+            `INSERT OR REPLACE INTO album_summary (artist, album, track_count, duration_ms, cover_hash)
+               SELECT artist, album, COUNT(*), SUM(duration_ms), MIN(cover_hash) FROM tracks WHERE id LIKE 'trk_bulk_%' GROUP BY artist, album`,
+          );
+          yield* sql.unsafe(
+            `INSERT OR REPLACE INTO artist_summary (artist, album_count, track_count, cover_hash)
+               SELECT artist, COUNT(*), SUM(track_count), MIN(cover_hash) FROM album_summary WHERE artist LIKE 'Bulk Artist %' GROUP BY artist`,
+          );
+        }),
+      );
+      const bulkStats = yield* store.getListeningStats(bulkUser.id, "all", 0);
+      expect(bulkStats.totalPlays).toBe(2050);
+      expect(bulkStats.uniqueTracks).toBe(2050);
+      expect(bulkStats.uniqueArtists).toBe(50);
+      expect(bulkStats.topTracks).toHaveLength(10);
+      expect(bulkStats.topArtists).toHaveLength(10);
+      expect(bulkStats.topAlbums).toHaveLength(10);
+      expect(bulkStats.topArtists[0]?.playCount).toBe(41);
+    }).pipe(Effect.provide(testServicesLayer)),
   );
 
   it.effect(

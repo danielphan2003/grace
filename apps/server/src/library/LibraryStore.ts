@@ -114,12 +114,18 @@ export interface TrackIndexEntry {
   readonly audioUpdatedAtMs: number | undefined;
 }
 
-export interface UpdatePlaybackStateResult {
-  readonly applied: boolean;
-  readonly queue: PlaybackQueueState;
-  readonly statePatch: PlaybackQueueStatePatch;
-  readonly cursor: SyncCursor;
-}
+export type UpdatePlaybackStateResult =
+  | {
+      readonly applied: true;
+      readonly statePatch: PlaybackQueueStatePatch;
+      readonly cursor: SyncCursor;
+    }
+  | {
+      readonly applied: false;
+      readonly queue: PlaybackQueueState;
+      readonly statePatch: PlaybackQueueStatePatch;
+      readonly cursor: SyncCursor;
+    };
 
 export interface CoverAsset {
   readonly hash: string;
@@ -931,6 +937,17 @@ const QueueRow = Schema.Struct({
 });
 const decodeQueueRows = Schema.decodeUnknownEffect(Schema.Array(QueueRow));
 
+const QueueStateRow = Schema.Struct({
+  user_id: Schema.String,
+  current_index: Schema.Int,
+  position_ms: Schema.Int,
+  is_playing: Schema.Int,
+  revision: Schema.Int,
+  membership_revision: Schema.Int,
+  updated_at_ms: Schema.Int,
+});
+const decodeQueueStateRows = Schema.decodeUnknownEffect(Schema.Array(QueueStateRow));
+
 const QueueRevisionRow = Schema.Struct({
   revision: Schema.Int,
   membership_revision: Schema.Int,
@@ -1428,6 +1445,8 @@ const make = Effect.gen(function* () {
       }
     | undefined = undefined;
   let catalogCountsGeneration = 0;
+  let cachedSongCatalog: Map<string, TrackId> | undefined = undefined;
+  let cachedSongCatalogGen = -1;
   let cachedMemoryCount: number | undefined = undefined;
   let memoryCountGeneration = 0;
   let userMutationEpoch = 0;
@@ -1502,6 +1521,8 @@ const make = Effect.gen(function* () {
   const invalidateCatalogCounts = () => {
     catalogCountsGeneration += 1;
     cachedCatalogCounts = undefined;
+    cachedSongCatalog = undefined;
+    cachedSongCatalogGen = -1;
     cachedHistoryMlPriors.clear();
     invalidateStats();
   };
@@ -1872,6 +1893,17 @@ const make = Effect.gen(function* () {
       WHERE user_id = ${userId}
       LIMIT 1
     `.pipe(Effect.flatMap(decodeQueueRows));
+    return rows[0];
+  });
+
+  // Untraced helper: reads playback queue state without loading track_ids_json.
+  const readQueueStateRow = Effect.fnUntraced(function* (sql: SqlClient.SqlClient, userId: UserId) {
+    const rows = yield* sql`
+      SELECT user_id, current_index, position_ms, is_playing, revision, membership_revision, updated_at_ms
+      FROM playback_queues
+      WHERE user_id = ${userId}
+      LIMIT 1
+    `.pipe(Effect.flatMap(decodeQueueStateRows));
     return rows[0];
   });
 
@@ -3602,13 +3634,15 @@ const make = Effect.gen(function* () {
     input: UpdatePlaybackStateInput,
     now: number,
   ) {
-    const row = yield* readQueueRow(writer, userId);
+    const stateRow = yield* readQueueStateRow(writer, userId);
     if (
-      row === undefined ||
-      (row.membership_revision !== input.baseRevision && row.revision !== input.baseRevision)
+      stateRow === undefined ||
+      (stateRow.membership_revision !== input.baseRevision &&
+        stateRow.revision !== input.baseRevision)
     ) {
+      const fullRow = stateRow !== undefined ? yield* readQueueRow(writer, userId) : undefined;
       const existingOrDefault =
-        row !== undefined ? yield* queueRowToState(row) : defaultQueueState(userId);
+        fullRow !== undefined ? yield* queueRowToState(fullRow) : defaultQueueState(userId);
       const maxCursor = yield* readMaxSyncCursor(writer, userId);
       return {
         applied: false,
@@ -3618,7 +3652,7 @@ const make = Effect.gen(function* () {
       } satisfies UpdatePlaybackStateResult;
     }
 
-    const nextRevision = row.revision + 1;
+    const nextRevision = stateRow.revision + 1;
     yield* writer`
       UPDATE playback_queues
       SET
@@ -3629,18 +3663,15 @@ const make = Effect.gen(function* () {
         updated_at_ms = ${now}
       WHERE user_id = ${userId}
     `;
-    const trackIds = yield* decodeTrackIdsJson(row.track_ids_json);
-    const saved = PlaybackQueueState.make({
-      userId: UserId.make(row.user_id),
-      trackIds,
+    const statePatch = PlaybackQueueStatePatch.make({
+      userId: UserId.make(stateRow.user_id),
       currentIndex: input.currentIndex,
       positionMs: input.positionMs,
       isPlaying: input.isPlaying,
       revision: nextRevision,
-      membershipRevision: row.membership_revision,
+      membershipRevision: stateRow.membership_revision,
       updatedAtMs: now,
     });
-    const statePatch = toQueueStatePatch(saved);
     const payload = yield* encodeQueueStatePatchJson(statePatch);
     yield* writer`
       DELETE FROM sync_events
@@ -3654,7 +3685,6 @@ const make = Effect.gen(function* () {
     `.pipe(Effect.flatMap(decodeCursorRows));
     return {
       applied: true,
-      queue: saved,
       statePatch,
       cursor: SyncCursor.make(cursorRows[0]?.cursor ?? 0),
     } satisfies UpdatePlaybackStateResult;
@@ -3686,7 +3716,18 @@ const make = Effect.gen(function* () {
     return result;
   }, storeError("LibraryStore.updatePlaybackState"));
 
-  const songCatalog = Effect.fn("LibraryStore.songCatalog")(function* (sql: SqlClient.SqlClient) {
+  const songCatalog = Effect.fn("LibraryStore.songCatalog")(function* (
+    sql: SqlClient.SqlClient,
+    cacheable = sql === reader,
+  ) {
+    if (
+      cacheable &&
+      cachedSongCatalog !== undefined &&
+      cachedSongCatalogGen === catalogCountsGeneration
+    ) {
+      return cachedSongCatalog;
+    }
+    const generationBefore = catalogCountsGeneration;
     const rows = yield* sql<{
       id: string;
       artist: string;
@@ -3696,6 +3737,10 @@ const make = Effect.gen(function* () {
     for (const row of rows) {
       const key = ShazamImport.songKey(row.artist, row.title);
       if (!catalog.has(key)) catalog.set(key, TrackId.make(row.id));
+    }
+    if (cacheable && catalogCountsGeneration === generationBefore) {
+      cachedSongCatalog = catalog;
+      cachedSongCatalogGen = generationBefore;
     }
     return catalog;
   });
@@ -3720,6 +3765,8 @@ const make = Effect.gen(function* () {
     return id ? yield* getTrack(id) : Option.none<Track>();
   }, storeError("LibraryStore.matchSong"));
 
+  const SHAZAM_INSERT_CHUNK_SIZE = 100;
+
   const importShazam = Effect.fn("LibraryStore.importShazam")(function* (
     userId: UserId,
     data: ReturnType<typeof ShazamImport.parseShazam>,
@@ -3727,7 +3774,7 @@ const make = Effect.gen(function* () {
   ) {
     const sql = commit ? writer : reader;
     const run = Effect.gen(function* () {
-      const catalog = yield* songCatalog(sql);
+      const catalog = yield* songCatalog(sql, !commit);
       const rows = yield* sql<{
         id: string;
       }>`SELECT id FROM music_memories WHERE user_id = ${userId}`;
@@ -3737,6 +3784,16 @@ const make = Effect.gen(function* () {
       let imported = 0;
       let matched = 0;
       let withLocation = 0;
+      const toInsert: Array<{
+        readonly id: MemoryId;
+        readonly user_id: UserId;
+        readonly track_id: TrackId | null;
+        readonly recognized_title: string;
+        readonly recognized_artist: string;
+        readonly heard_at_ms: number;
+        readonly place_label: string | null;
+        readonly source: "listen";
+      }> = [];
       for (const listen of data.listens) {
         const id = ShazamImport.memoryId(userId, listen);
         const trackId = catalog.get(listen.key);
@@ -3747,17 +3804,38 @@ const make = Effect.gen(function* () {
           continue;
         }
         if (!commit) continue;
-        const inserted = yield* writer`
-          INSERT INTO music_memories (id,user_id,track_id,recognized_title,recognized_artist,heard_at_ms,place_label,source)
-          VALUES (${id},${userId},${trackId ?? null},${listen.title},${listen.artist},${listen.heardAtMs},${listen.placeLabel ?? null},'listen')
-          ON CONFLICT(id) DO NOTHING RETURNING id
-        `;
-        if (!inserted.length) {
-          existing++;
-          continue;
+        toInsert.push({
+          id,
+          user_id: userId,
+          track_id: trackId ?? null,
+          recognized_title: listen.title,
+          recognized_artist: listen.artist,
+          heard_at_ms: listen.heardAtMs,
+          place_label: listen.placeLabel ?? null,
+          source: "listen",
+        });
+      }
+      if (commit && toInsert.length > 0) {
+        for (let i = 0; i < toInsert.length; i += SHAZAM_INSERT_CHUNK_SIZE) {
+          const memoryBatch = toInsert.slice(i, i + SHAZAM_INSERT_CHUNK_SIZE);
+          if (!Arr.isArrayNonEmpty(memoryBatch)) continue;
+          const insertedRows = yield* writer<{ readonly id: string }>`
+            INSERT INTO music_memories ${writer.insert(memoryBatch)}
+            ON CONFLICT(id) DO NOTHING
+            RETURNING id
+          `;
+          existing += memoryBatch.length - insertedRows.length;
+          if (insertedRows.length === 0) continue;
+          imported += insertedRows.length;
+          const syncBatch = insertedRows.map((row) => ({
+            event_tag: "MemoryRecorded",
+            entity_id: row.id,
+            user_id: userId,
+            created_at_ms: now,
+          }));
+          if (!Arr.isArrayNonEmpty(syncBatch)) continue;
+          yield* writer`INSERT INTO sync_events ${writer.insert(syncBatch)}`;
         }
-        yield* writer`INSERT INTO sync_events (event_tag,entity_id,user_id,created_at_ms) VALUES ('MemoryRecorded',${id},${userId},${now})`;
-        imported++;
       }
       return {
         rows: data.rows,
@@ -6127,11 +6205,12 @@ const make = Effect.gen(function* () {
                 mutationId: envelope.mutationId,
                 applied: result.applied,
                 cursor: result.cursor,
-                queueRevision: result.queue.revision,
+                queueRevision: result.statePatch.revision,
                 queueMembershipRevision: result.statePatch.membershipRevision,
               }),
-              queue: result.queue,
-              ...(result.applied ? { queueStatePatch: result.statePatch } : {}),
+              ...(result.applied
+                ? { queueStatePatch: result.statePatch }
+                : { queue: result.queue }),
             } satisfies AppliedMutationResult;
           }
           const result = yield* replaceQueueTx(userId, queueMutation.input, now);

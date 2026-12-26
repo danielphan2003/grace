@@ -943,6 +943,7 @@ export const saveOnDemandTrack = Effect.fn("GraceOperations.saveOnDemandTrack")(
           mimeType: optimized.mimeType,
           data: optimized.data,
           sizeBytes: optimized.data.byteLength,
+          optimizeAttempted: optimized.attempted,
         });
       }
       coverHash = hash;

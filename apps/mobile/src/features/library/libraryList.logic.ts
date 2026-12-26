@@ -517,6 +517,31 @@ export function tracksByIdFor(tracks: ReadonlyArray<Track>): ReadonlyMap<TrackId
   return byId;
 }
 
+export function createMemoryTrackResolver(
+  tracks: ReadonlyArray<Track>,
+): (memory: MusicMemory) => Track | null {
+  const byId = tracksByIdFor(tracks);
+  let bySignature: Map<string, Track> | null = null;
+  const ensureBySignature = (): Map<string, Track> => {
+    if (bySignature !== null) return bySignature;
+    bySignature = new Map<string, Track>();
+    for (let i = 0; i < tracks.length; i += 1) {
+      const track = tracks[i]!;
+      const sig = `${foldSearchText(track.title)}\0${foldSearchText(track.artist)}`;
+      if (!bySignature.has(sig)) bySignature.set(sig, track);
+    }
+    return bySignature;
+  };
+  return (memory) => {
+    if (memory.trackId !== undefined) {
+      const direct = byId.get(memory.trackId);
+      if (direct !== undefined) return direct;
+    }
+    const sig = `${foldSearchText(memory.recognizedTitle)}\0${foldSearchText(memory.recognizedArtist)}`;
+    return ensureBySignature().get(sig) ?? null;
+  };
+}
+
 interface CachedAlbumGroup {
   readonly key: string;
   readonly album: string;

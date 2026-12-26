@@ -1,5 +1,5 @@
 import { memo, useLayoutEffect, useMemo, useRef, useState } from "react";
-import { filterTracksByEnvironment, foldSearchText } from "@grace/client-runtime";
+import { filterTracksByEnvironment } from "@grace/client-runtime";
 import type { Track } from "@grace/contracts";
 import {
   Image,
@@ -42,6 +42,7 @@ import {
   albumDetailParams,
   chunkPairs,
   createLibraryListRowState,
+  createMemoryTrackResolver,
   filterAndSortTracks,
   filterMemoriesByEnvironment,
   formatSongCount,
@@ -397,20 +398,9 @@ export function LibraryScreen(props: { readonly navigation: RootNavigationProp }
           },
         });
       } else {
-        const tracksById = new Map<string, Track>();
-        const tracksBySignature = new Map<string, Track>();
-        for (const track of state.tracks) {
-          tracksById.set(track.id, track);
-          const sig = `${foldSearchText(track.title)}\0${foldSearchText(track.artist)}`;
-          if (!tracksBySignature.has(sig)) tracksBySignature.set(sig, track);
-        }
+        const resolveMemoryTrack = createMemoryTrackResolver(state.tracks);
         for (const memory of visibleMemories) {
-          const linkedTrack =
-            (memory.trackId !== undefined ? tracksById.get(memory.trackId) : undefined) ??
-            tracksBySignature.get(
-              `${foldSearchText(memory.recognizedTitle)}\0${foldSearchText(memory.recognizedArtist)}`,
-            ) ??
-            null;
+          const linkedTrack = resolveMemoryTrack(memory);
           const isActive = linkedTrack !== null && linkedTrack.id === activeTrackId;
           rows.push({
             key: `mem:${memory.id}`,

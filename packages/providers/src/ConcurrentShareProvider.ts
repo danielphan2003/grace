@@ -15,13 +15,29 @@ const SEPARATOR = "\\";
 const DEFAULT_MAX_DEPTH = 32;
 const DEFAULT_CONCURRENCY = 16;
 
-class Semaphore {
+export class Semaphore {
   private active = 0;
-  private readonly waiters: Array<() => void> = [];
+  private readonly waiters: Array<(() => void) | undefined> = [];
+  private head = 0;
   private readonly limit: number;
 
   constructor(limit: number) {
     this.limit = limit;
+  }
+
+  private dequeue(): (() => void) | undefined {
+    if (this.head >= this.waiters.length) return undefined;
+    const next = this.waiters[this.head];
+    this.waiters[this.head] = undefined;
+    this.head += 1;
+    if (this.head === this.waiters.length) {
+      this.waiters.length = 0;
+      this.head = 0;
+    } else if (this.head >= 64 && this.head * 2 >= this.waiters.length) {
+      this.waiters.splice(0, this.head);
+      this.head = 0;
+    }
+    return next;
   }
 
   async use<T>(task: () => Promise<T>): Promise<T> {
@@ -35,7 +51,7 @@ class Semaphore {
     try {
       return await task();
     } finally {
-      const next = this.waiters.shift();
+      const next = this.dequeue();
       if (next !== undefined) next();
       else this.active -= 1;
     }

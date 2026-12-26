@@ -12,7 +12,7 @@ import {
   type ShareEntry,
   type ShareProvider,
 } from "slsk-client";
-import { createConcurrentShareProvider } from "./ConcurrentShareProvider.ts";
+import { createConcurrentShareProvider, Semaphore } from "./ConcurrentShareProvider.ts";
 
 const collect = async (provider: ShareProvider): Promise<ShareEntry[]> => {
   const entries: ShareEntry[] = [];
@@ -194,5 +194,41 @@ describe("concurrent Soulseek share provider", () => {
       expect(concurrent).toEqual(base);
       expect(concurrent).toEqual([]);
     });
+  });
+
+  test("Semaphore preserves FIFO order, concurrency bounds, compaction, and rejection release", async () => {
+    const semaphore = new Semaphore(3);
+    let active = 0;
+    let maxActive = 0;
+    const order: Array<number> = [];
+    let releaseGate!: () => void;
+    const gate = new Promise<void>((resolve) => {
+      releaseGate = resolve;
+    });
+
+    const jobs = Array.from({ length: 180 }, (_, index) =>
+      semaphore
+        .use(async () => {
+          active += 1;
+          maxActive = Math.max(maxActive, active);
+          order.push(index);
+          try {
+            if (index < 3) await gate;
+            if (index === 5) throw new Error("task failure");
+            return index;
+          } finally {
+            active -= 1;
+          }
+        })
+        .catch(() => -1),
+    );
+
+    releaseGate();
+    const results = await Promise.all(jobs);
+    expect(maxActive).toBe(3);
+    expect(active).toBe(0);
+    expect(order).toEqual(Array.from({ length: 180 }, (_, i) => i));
+    expect(results[5]).toBe(-1);
+    expect(results[179]).toBe(179);
   });
 });

@@ -9,6 +9,7 @@ import * as SqlClient from "effect/sql/SqlClient";
 
 import { describe, expect, it } from "../testing/effectTest.ts";
 import * as Migrations from "./Migrations.ts";
+import Migration0025 from "./Migrations/025_CoverOptimizeAttemptedAndPartialIndexes.ts";
 import * as Sqlite from "./Sqlite.ts";
 
 const bunDriver: Sqlite.SqliteDriver = {
@@ -185,5 +186,119 @@ describe("@grace/server/persistence/Sqlite", () => {
       expect(after).toBeGreaterThan(0);
       expect(after).toBeGreaterThanOrEqual(before);
     }).pipe(Effect.provide(baseLayer)),
+  );
+
+  it.effect(
+    "applies migration 25 idempotently on top of migration 24 and uses all partial indexes",
+    () =>
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const dir = yield* fs.makeTempDirectoryScoped({ prefix: "grace-m25-test-" });
+        const dbPath = path.join(dir, "grace.sqlite");
+
+        const sqliteLayer = Sqlite.makeLayer(bunDriver, {
+          filename: dbPath,
+          backgroundMaintenance: false,
+        }).pipe(Layer.provide(baseLayer));
+
+        yield* Effect.gen(function* () {
+          const writer = yield* SqlClient.SqlClient;
+
+          const applied = yield* writer<{ readonly migration_id: number; readonly name: string }>`
+          SELECT migration_id, name
+          FROM effect_sql_migrations
+          WHERE migration_id IN (24, 25)
+          ORDER BY migration_id ASC
+        `;
+          expect(applied.map((row) => [row.migration_id, row.name])).toEqual([
+            [24, "ArtistAlbumMetadataCache"],
+            [25, "CoverOptimizeAttemptedAndPartialIndexes"],
+          ]);
+
+          // Re-running migration 25 directly must be idempotent.
+          yield* Migration0025;
+
+          const coverCols = yield* writer<{ readonly name: string }>`PRAGMA table_info(covers)`;
+          expect(coverCols.filter((col) => col.name === "optimize_attempted")).toHaveLength(1);
+
+          const expectedIndexes = [
+            "idx_lyrics_cache_legacy_json",
+            "idx_covers_legacy_blob",
+            "idx_tracks_virtual_youtube_cov",
+            "idx_tracks_cover_propagate",
+            "idx_covers_optimizable_size",
+          ] as const;
+
+          const created = yield* writer<{ readonly name: string }>`
+          SELECT name FROM sqlite_schema
+          WHERE type = 'index' AND name IN (
+            'idx_lyrics_cache_legacy_json',
+            'idx_covers_legacy_blob',
+            'idx_tracks_virtual_youtube_cov',
+            'idx_tracks_cover_propagate',
+            'idx_covers_optimizable_size'
+          )
+        `;
+          expect(new Set(created.map((row) => row.name))).toEqual(new Set(expectedIndexes));
+
+          const plans = {
+            idx_lyrics_cache_legacy_json: yield* writer<{ readonly detail: string }>`
+            EXPLAIN QUERY PLAN
+            SELECT track_id, document_json
+            FROM lyrics_cache
+            WHERE document_zblob IS NULL AND length(document_json) > 0
+            LIMIT 100
+          `,
+            idx_covers_legacy_blob: yield* writer<{ readonly detail: string }>`
+            EXPLAIN QUERY PLAN
+            SELECT hash, mime_type, data, size_bytes
+            FROM covers
+            WHERE length(data) > 0
+            LIMIT 50
+          `,
+            idx_tracks_virtual_youtube_cov: yield* writer<{ readonly detail: string }>`
+            EXPLAIN QUERY PLAN
+            SELECT id, title, artist, album, duration_ms
+            FROM tracks
+            WHERE id LIKE 'od_%' AND file_path LIKE 'youtube://%'
+            ORDER BY id
+          `,
+            idx_tracks_cover_propagate: yield* writer<{ readonly detail: string }>`
+            EXPLAIN QUERY PLAN
+            SELECT
+              t.id,
+              CASE
+                WHEN LOWER(TRIM(t.album)) IN ('', 'unknown album', 'singles', 'single') THEN NULL
+                ELSE a.cover_hash
+              END AS target_cover_hash
+            FROM tracks t
+            LEFT JOIN album_summary a ON a.artist = t.artist AND a.album = t.album
+            WHERE (t.cover_hash IS NULL OR t.cover_inherited = 1)
+              AND t.cover_hash IS NOT (
+                CASE
+                  WHEN LOWER(TRIM(t.album)) IN ('', 'unknown album', 'singles', 'single') THEN NULL
+                  ELSE a.cover_hash
+                END
+              )
+            ORDER BY t.id ASC
+          `,
+            idx_covers_optimizable_size: yield* writer<{ readonly detail: string }>`
+            EXPLAIN QUERY PLAN
+            SELECT hash FROM covers
+            WHERE mime_type NOT IN ('image/webp', 'image/avif')
+              AND size_bytes > 1024
+              AND optimize_attempted = 0
+            ORDER BY size_bytes DESC, hash ASC
+            LIMIT 250
+          `,
+          };
+
+          for (const indexName of expectedIndexes) {
+            const detail = plans[indexName].map((row) => row.detail).join("\n");
+            expect(detail, `${indexName} plan:\n${detail}`).toContain(indexName);
+          }
+        }).pipe(Effect.provide(sqliteLayer));
+      }).pipe(Effect.provide(baseLayer)),
   );
 });

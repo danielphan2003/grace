@@ -1495,4 +1495,50 @@ describe("@grace/server/scanner", () => {
     expect(batched.triggers.at(-1)).toBeNull();
     batched.handle?.close();
   });
+
+  it("readXmlAttr matches regex semantics across edge cases", () => {
+    const decodeXmlEntities = (raw: string): string =>
+      raw
+        .replaceAll("&lt;", "<")
+        .replaceAll("&gt;", ">")
+        .replaceAll("&quot;", '"')
+        .replaceAll("&apos;", "'")
+        .replaceAll("&amp;", "&");
+    const refReadXmlAttr = (attrs: string, name: string): string | undefined => {
+      const escaped = name.replace(/[.*+?^${}()|[\]\\]/gu, "\\$&");
+      const match = new RegExp(`(?:^|\\s)${escaped}\\s*=\\s*"([^"]*)"`, "u").exec(attrs);
+      return match?.[1] !== undefined ? decodeXmlEntities(match[1]) : undefined;
+    };
+
+    const cases: ReadonlyArray<readonly [string, string]> = [
+      ['begin="00:01.00"', "begin"],
+      ['  begin = "00:02.00"  ', "begin"],
+      ['\tbegin\t=\n"00:03.00"', "begin"],
+      ['\u00a0begin="nbsp"\u3000end="ideographic"', "begin"],
+      ['\u00a0begin="nbsp"\u3000end="ideographic"', "end"],
+      ['data-begin="1s" begin="2s"', "begin"],
+      ['data-begin="1s"', "begin"],
+      ['beginx="1s" begin="2s"', "begin"],
+      ['title=\'begin="fake"\' begin="2s"', "begin"],
+      ['title=\'foo begin="fake"\' begin="2s"', "begin"],
+      ['a="begin=\\"x\\"" begin="2s"', "begin"],
+      ['a="foo begin=\\"x\\"" begin="2s"', "begin"],
+      ['begin=""', "begin"],
+      ['begin=unquoted begin="2s"', "begin"],
+      ['begin="unclosed', "begin"],
+      ['begin="first" begin="second"', "begin"],
+      ['begin="1"end="2"', "end"],
+      ['text="a&amp;b &lt;c&gt; &quot;d&quot; &apos;e&apos;"', "text"],
+      ['foo.bar="literal"', "foo.bar"],
+      ['fooxbar="wrong"', "foo.bar"],
+      ['begin  begin="ok"', "begin"],
+      ['="emptyName"', ""],
+      ['ttm:role="x-bg" ttm:agent="v2" itunes:key="L1"', "ttm:role"],
+      ['ttm:role="x-bg" ttm:agent="v2" itunes:key="L1"', "missing"],
+    ];
+
+    for (const [attrs, name] of cases) {
+      expect(LyricsParser.readXmlAttr(attrs, name)).toBe(refReadXmlAttr(attrs, name));
+    }
+  });
 });

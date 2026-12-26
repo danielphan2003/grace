@@ -7,6 +7,7 @@ import * as LyricsParser from "../scanner/LyricsParser.ts";
 import {
   cleanTitle,
   decryptKrc,
+  fixSpaces,
   lookupBestLyrics,
   decryptQrc,
   decryptQrcBytes,
@@ -14,6 +15,7 @@ import {
   resetBetterLyricsThrottleForTest,
   sameSong,
   stripCjkSubtitle,
+  uncensor,
   unwatermark,
 } from "./LyricsFetcher.ts";
 
@@ -682,5 +684,169 @@ describe("@grace/server/acquisition/LyricsFetcher", () => {
         expect(parsed.lines[4]?.romanization).toBe("doushite na no");
       },
     );
+  });
+
+  it("fixSpaces and uncensor preserve exact parity across timed, untimed, eLRC, Unicode, and censored inputs", () => {
+    interface RefLine {
+      readonly start: number;
+      readonly end: number;
+      readonly text: string;
+      readonly cues: Array<{ readonly start: number; readonly end: number; readonly word: string }>;
+    }
+    type RefLyrics = ReadonlyArray<RefLine> | string | null;
+
+    const parseStampMs = (mins: string, secs: string): number =>
+      Math.round(
+        (Number.parseInt(mins, 10) * 60 + Number.parseFloat(secs.replace(":", "."))) * 1_000,
+      );
+    const parseTtmlClockMs = (raw: string): number => {
+      const parts = raw.trim().split(":");
+      if (parts.length === 3) {
+        return Math.round(
+          (Number.parseInt(parts[0]!, 10) * 3_600 +
+            Number.parseInt(parts[1]!, 10) * 60 +
+            Number.parseFloat(parts[2]!)) *
+            1_000,
+        );
+      }
+      if (parts.length === 2) {
+        return Math.round(
+          (Number.parseInt(parts[0]!, 10) * 60 + Number.parseFloat(parts[1]!)) * 1_000,
+        );
+      }
+      return Math.round(Number.parseFloat(raw) * 1_000);
+    };
+    const isTimedRef = (ref: RefLyrics): boolean =>
+      Array.isArray(ref) && ref.some((l) => l.start > 0);
+    const STAMP_RE = /[[<](\d+):(\d+(?:[.:]\d+)?)[\]>]|\bbegin="([^"]+)"/gu;
+    const JOIN_RE = new RegExp(
+      String.raw`(?<=[A-Za-z\u00c0-\u024f'])(<\d+:\d+[.:]\d+>|<\/span><span\b[^>]*>)(?=[A-Za-z\u00c0-\u024f])`,
+      "gu",
+    );
+    const refFixSpaces = (text: string, reference: RefLyrics): string => {
+      const joins = [...text.matchAll(JOIN_RE)];
+      if (joins.length === 0 || !reference) return text;
+      const stamps: Array<readonly [number, number]> = [];
+      for (const m of text.matchAll(STAMP_RE)) {
+        const ms = m[3] ? parseTtmlClockMs(m[3]) : parseStampMs(m[1]!, m[2]!);
+        stamps.push([m.index ?? 0, ms]);
+      }
+      const timed = isTimedRef(reference);
+      let out = "";
+      let last = 0;
+      for (const m of joins) {
+        const pos = m.index ?? 0;
+        const left = /[A-Za-z\u00c0-\u024f']+$/u.exec(text.slice(0, pos));
+        const right = /^[A-Za-z\u00c0-\u024f']+/u.exec(text.slice(pos + m[0].length));
+        if (!left || !right) continue;
+        let ms: number | null = null;
+        for (const [p, t] of stamps) {
+          if (p < pos) ms = t;
+          else break;
+        }
+        const near =
+          timed && Array.isArray(reference) && ms !== null
+            ? reference
+                .filter((l) => l.start - 2_000 <= ms! && ms! <= l.end + 2_000)
+                .map((l) => l.text)
+                .join(" ")
+            : typeof reference === "string"
+              ? reference
+              : reference.map((l) => l.text).join("\n");
+        const seen = (near.replaceAll("’", "'").match(/[A-Za-z\u00c0-\u024f']+/gu) ?? []).map((w) =>
+          w.toLowerCase(),
+        );
+        const a = left[0].toLowerCase();
+        const b = right[0].toLowerCase();
+        if (seen.includes(a + b)) continue;
+        let adjacent = false;
+        for (let i = 0; i + 1 < seen.length; i++) {
+          if (seen[i] === a && seen[i + 1] === b) {
+            adjacent = true;
+            break;
+          }
+        }
+        if (!adjacent) continue;
+        const at = pos + (m[1]!.startsWith("</span>") ? "</span>".length : 0);
+        out += `${text.slice(last, at)} `;
+        last = at;
+      }
+      return out + text.slice(last);
+    };
+
+    const timedRef: ReadonlyArray<RefLine> = [
+      { start: 10_000, end: 12_000, text: "I wanna hold you tight", cues: [] },
+      { start: 12_100, end: 14_000, text: "Some one or someone else", cues: [] },
+      { start: 14_500, end: 16_000, text: "...", cues: [] }, // punctuation-only line between two real lines
+      { start: 16_100, end: 18_000, text: "Café résumé naïve don’t stop", cues: [] },
+      { start: 50_000, end: 52_000, text: "Far away later", cues: [] },
+      { start: 11_000, end: 13_000, text: "Out of order overlap", cues: [] },
+    ];
+    const untimedArrayRef: ReadonlyArray<RefLine> = [
+      { start: 0, end: 0, text: "Hello world tonight", cues: [] },
+      { start: 0, end: 0, text: "", cues: [] },
+      { start: 0, end: 0, text: "Don’t break apart", cues: [] },
+      { start: 0, end: 0, text: "Über cool café", cues: [] },
+    ];
+    const untimedStringRef =
+      "Hello world tonight\nDon't stop believing\nSome one\nSomeone\nCafé résumé";
+
+    const ttmlInput = [
+      "<tt><body><div>",
+      // Before first stamp (currentMs === null)
+      "<p><span>Hello</span><span>world</span></p>",
+      '<p begin="00:10.000" end="00:12.000"><span begin="00:10.000" end="00:10.500">I</span><span begin="00:10.500" end="00:11.000">wan</span><span begin="00:11.000" end="00:11.500">na</span><span begin="00:11.500" end="00:11.800">hold</span><span begin="00:11.800" end="00:12.000">you</span></p>',
+      // Compound word "someone" present in reference -> must NOT insert space between "some" and "one"
+      '<p begin="00:12.200" end="00:14.000"><span begin="00:12.200" end="00:12.800">some</span><span begin="00:12.800" end="00:13.200">one</span><span begin="00:13.200" end="00:13.500">else</span></p>',
+      // Cross-line adjacency across punctuation-only line ("else" -> "Café"), Unicode + apostrophe
+      '<p begin="00:15.900" end="00:18.000"><span begin="00:15.900" end="00:16.500">else</span><span begin="00:16.500" end="00:17.000">Café</span><span begin="00:17.000" end="00:17.300">résumé</span><span begin="00:17.300" end="00:17.600">don\'t</span><span begin="00:17.600" end="00:18.000">stop</span></p>',
+      // Exact window gap (no active lines at 30s)
+      '<p begin="00:30.000" end="00:32.000"><span begin="00:30.000" end="00:31.000">Far</span><span begin="00:31.000" end="00:32.000">away</span></p>',
+      // Later window
+      '<p begin="00:50.500" end="00:52.000"><span begin="00:50.500" end="00:51.000">Far</span><span begin="00:51.000" end="00:51.500">away</span><span begin="00:51.500" end="00:52.000">later</span></p>',
+      "</div></body></tt>",
+    ].join("\n");
+
+    const elrcInput = [
+      "[00:10.00]<00:10.00>I<00:10.20>wanna<00:10.50>hold<00:10.80>you<00:11.00>tight",
+      "[00:16.10]<00:16.10>Café<00:16.40>résumé<00:16.80>naïve<00:17.20>don't<00:17.50>stop",
+      "[00:50.00]<00:50.00>Far<00:50:40>away<00:50.80>later",
+    ].join("\n");
+
+    const noJoins = "<p><span>Hello</span> <span>world</span></p>";
+
+    for (const input of [ttmlInput, elrcInput, noJoins, ""]) {
+      for (const ref of [timedRef, untimedArrayRef, untimedStringRef, null, "", []]) {
+        expect(fixSpaces(input, ref)).toBe(refFixSpaces(input, ref));
+      }
+    }
+
+    // Specific behavioral checks for fixSpaces
+    expect(fixSpaces(elrcInput, timedRef)).toContain(
+      "[00:10.00]<00:10.00>I <00:10.20>wanna <00:10.50>hold <00:10.80>you <00:11.00>tight",
+    );
+    expect(fixSpaces(ttmlInput, timedRef)).toContain(
+      'some</span><span begin="00:12.800" end="00:13.200">one</span>',
+    );
+    expect(fixSpaces(ttmlInput, timedRef)).toContain('else</span> <span begin="00:16.500"');
+
+    // uncensor fast path (no asterisk) and censored cases
+    expect(uncensor(ttmlInput, timedRef)).toBe(ttmlInput);
+    expect(uncensor(elrcInput, timedRef)).toBe(elrcInput);
+    expect(uncensor("", timedRef)).toBe("");
+    expect(uncensor("f**k this sh*t", null)).toBe("fuck this shit");
+    expect(
+      uncensor("[00:10.00]what the f**k", [
+        { start: 10_000, end: 12_000, text: "what the fuck", cues: [] },
+      ]),
+    ).toBe("[00:10.00]what the fuck");
+    expect(
+      uncensor("[00:10.00]my h**rt aches", [
+        { start: 10_000, end: 12_000, text: "my heart aches", cues: [] },
+      ]),
+    ).toBe("[00:10.00]my heart aches");
+    expect(
+      uncensor("[00:10.00]lone *", [{ start: 10_000, end: 12_000, text: "lone star", cues: [] }]),
+    ).toBe("[00:10.00]lone *");
   });
 });

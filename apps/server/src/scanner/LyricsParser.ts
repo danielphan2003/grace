@@ -562,7 +562,10 @@ const isTitleArtistHeader = (
   );
 };
 
-const cleanLyricsDocument = (
+const HAN_CHAR_RE = /[\u3400-\u4dbf\u4e00-\u9fff]/u;
+const ROMANIZABLE_SCRIPT_RE = /[\uac00-\ud7a3\u3040-\u30ff\u3400-\u4dbf\u4e00-\u9fff]/u;
+
+export const cleanLyricsDocument = (
   doc: LyricsDocument,
   options: LyricsParseOptions | undefined,
 ): LyricsDocument => {
@@ -583,38 +586,54 @@ const cleanLyricsDocument = (
     return true;
   });
   const missingIndices: Array<number> = [];
+  const missingTexts: Array<string> = [];
   for (let i = 0; i < filtered.length; i += 1) {
     const line = filtered[i]!;
-    if (line.romanization === undefined || line.romanization.length === 0) {
+    if (
+      (line.romanization === undefined || line.romanization.length === 0) &&
+      ROMANIZABLE_SCRIPT_RE.test(line.text)
+    ) {
       missingIndices.push(i);
+      missingTexts.push(line.text);
     }
   }
   if (missingIndices.length === 0) {
     return LyricsDocument.make({ ...doc, lines: filtered });
   }
   const allTexts = filtered.map((line) => line.text);
-  const fallbackAll = romanizeLyricLines(
-    allTexts,
-    doc.language !== undefined ? { language: doc.language } : undefined,
-  );
-  const cleaned = filtered.map((line, index) => {
-    if (line.romanization !== undefined && line.romanization.length > 0) {
-      return line;
-    }
-    const fallbackRomanization = fallbackAll[index];
-    if (fallbackRomanization === undefined) return line;
-    return LyricLine.make({
-      ...line,
+  const japaneseDoc = isJapaneseLyricDocument(allTexts, doc.language);
+  const romanized =
+    !japaneseDoc && isJapaneseLyricDocument(missingTexts, doc.language)
+      ? (() => {
+          const allRomanized = romanizeLyricLines(
+            allTexts,
+            doc.language !== undefined ? { language: doc.language } : undefined,
+          );
+          return missingIndices.map((idx) => allRomanized[idx]);
+        })()
+      : romanizeLyricLines(
+          missingTexts,
+          japaneseDoc
+            ? { language: "ja" }
+            : doc.language !== undefined
+              ? { language: doc.language }
+              : undefined,
+        );
+  const cleaned = filtered.slice();
+  for (let j = 0; j < missingIndices.length; j += 1) {
+    const fallbackRomanization = romanized[j];
+    if (fallbackRomanization === undefined) continue;
+    const idx = missingIndices[j]!;
+    cleaned[idx] = LyricLine.make({
+      ...cleaned[idx]!,
       romanization: fallbackRomanization,
     });
-  });
+  }
   return LyricsDocument.make({
     ...doc,
     lines: cleaned,
   });
 };
-
-const HAN_CHAR_RE = /[\u3400-\u4dbf\u4e00-\u9fff]/u;
 
 /**
  * Upgrades previously cached Japanese lyrics documents whose Kanji lines were
@@ -625,28 +644,32 @@ export const backfillMissingRomanizations = (doc: LyricsDocument): LyricsDocumen
   if (!isJapaneseKanjiRomanizerAvailable() || doc.lines.length === 0) return null;
   const allTexts = doc.lines.map((line) => line.text);
   if (!isJapaneseLyricDocument(allTexts, doc.language)) return null;
-  const needsBackfill = doc.lines.some(
-    (line) =>
-      (line.romanization === undefined || line.romanization.length === 0) &&
-      HAN_CHAR_RE.test(line.text),
-  );
-  if (!needsBackfill) return null;
+  let hasMissingHan = false;
+  const missingIndices: Array<number> = [];
+  const missingTexts: Array<string> = [];
+  for (let i = 0; i < doc.lines.length; i += 1) {
+    const line = doc.lines[i]!;
+    if (line.romanization !== undefined && line.romanization.length > 0) continue;
+    if (!ROMANIZABLE_SCRIPT_RE.test(line.text)) continue;
+    if (!hasMissingHan && HAN_CHAR_RE.test(line.text)) hasMissingHan = true;
+    missingIndices.push(i);
+    missingTexts.push(line.text);
+  }
+  if (!hasMissingHan) return null;
 
-  const romanized = romanizeLyricLines(
-    allTexts,
-    doc.language !== undefined ? { language: doc.language } : undefined,
-  );
+  const romanized = romanizeLyricLines(missingTexts, { language: "ja" });
   let changed = false;
-  const updatedLines = doc.lines.map((line, index) => {
-    if (line.romanization !== undefined && line.romanization.length > 0) return line;
-    const next = romanized[index];
-    if (next === undefined) return line;
+  const updatedLines = doc.lines.slice();
+  for (let j = 0; j < missingIndices.length; j += 1) {
+    const next = romanized[j];
+    if (next === undefined) continue;
+    const idx = missingIndices[j]!;
     changed = true;
-    return LyricLine.make({
-      ...line,
+    updatedLines[idx] = LyricLine.make({
+      ...updatedLines[idx]!,
       romanization: next,
     });
-  });
+  }
   if (!changed) return null;
   return LyricsDocument.make({
     ...doc,

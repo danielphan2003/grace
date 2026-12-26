@@ -850,4 +850,128 @@ describe("@grace/server/acquisition/LosslessUpgrader", () => {
         }).pipe(Effect.provide(makeTestServicesLayer({ acquisitionUrl: url, importUrl: url })));
       }),
   );
+
+  it.effect("computes capped exponential backoff for no_match and failed track upgrades", () =>
+    Effect.sync(() => {
+      const hour = 60 * 60_000;
+      const day = 24 * hour;
+      expect(LosslessUpgrader.computeTrackUpgradeRetryCooldownMs("no_match", 1)).toBe(6 * hour);
+      expect(LosslessUpgrader.computeTrackUpgradeRetryCooldownMs("no_match", 2)).toBe(12 * hour);
+      expect(LosslessUpgrader.computeTrackUpgradeRetryCooldownMs("no_match", 3)).toBe(24 * hour);
+      expect(LosslessUpgrader.computeTrackUpgradeRetryCooldownMs("no_match", 10)).toBe(7 * day);
+
+      expect(LosslessUpgrader.computeTrackUpgradeRetryCooldownMs("failed", 1)).toBe(1 * hour);
+      expect(LosslessUpgrader.computeTrackUpgradeRetryCooldownMs("failed", 2)).toBe(2 * hour);
+      expect(LosslessUpgrader.computeTrackUpgradeRetryCooldownMs("failed", 3)).toBe(4 * hour);
+      expect(LosslessUpgrader.computeTrackUpgradeRetryCooldownMs("failed", 10)).toBe(24 * hour);
+    }),
+  );
+
+  it.live(
+    "prioritizes favorites then recent plays and persists track_upgrade_state across restarts",
+    () =>
+      Effect.gen(function* () {
+        const searchedQueries: Array<string> = [];
+        const server = yield* Effect.acquireRelease(
+          Effect.sync(() =>
+            Bun.serve({
+              hostname: "127.0.0.1",
+              port: 0,
+              async fetch(req) {
+                if (req.method === "POST") {
+                  const body = (await req.json()) as { readonly query?: string };
+                  if (body.query) searchedQueries.push(body.query);
+                  return Response.json({ id: `s-${searchedQueries.length}` });
+                }
+                return Response.json({ isComplete: true, results: [] });
+              },
+            }),
+          ),
+          (srv) => Effect.promise(() => srv.stop(true)),
+        );
+        const url = Option.some(server.url.href);
+
+        yield* Effect.gen(function* () {
+          const store = yield* LibraryStore.LibraryStore;
+          const sql = yield* SqlClient.SqlClient;
+          const upgrader = yield* LosslessUpgrader.LosslessUpgrader;
+
+          const user = yield* store.upsertUser({
+            username: "danie",
+            displayName: "Daniel",
+            role: "admin",
+          });
+
+          const backlogId = TrackId.make("od_001_backlog");
+          const recentId = TrackId.make("od_002_recent");
+          const favoriteId = TrackId.make("od_003_favorite");
+
+          for (const [id, title] of [
+            [backlogId, "Alpha Backlog Song"],
+            [recentId, "Beta Recent Song"],
+            [favoriteId, "Gamma Favorite Song"],
+          ] as const) {
+            yield* store.upsertTrack({
+              track: Track.make({
+                id,
+                title,
+                artist: "Test Artist",
+                artists: ["Test Artist"],
+                album: "Test Album",
+                durationMs: 180_000,
+                sizeBytes: 0,
+                bitrateKbps: 160,
+                codec: "opus",
+                hasLyrics: false,
+                updatedAtMs: 1_700_000_000_000,
+              }),
+              filePath: `youtube://${id}`,
+            });
+          }
+
+          yield* store.setFavorite(user.id, favoriteId, true);
+          yield* sql`
+            INSERT INTO play_events (user_id, track_id, title, artist, album, duration_ms, played_at_ms)
+            VALUES (${user.id}, ${recentId}, 'Beta Recent Song', 'Test Artist', 'Test Album', 180000, 1750000000000)
+          `;
+
+          const firstSweep = yield* upgrader.sweepSavedOnDemand(2);
+          expect(firstSweep).toEqual({ checked: 2, upgraded: 0 });
+
+          // Favorite must be checked first, then recent play; backlog stays unattempted.
+          expect(searchedQueries[0]).toContain("Gamma Favorite Song");
+          expect(searchedQueries.some((q) => q.includes("Beta Recent Song"))).toBe(true);
+          expect(searchedQueries.some((q) => q.includes("Alpha Backlog Song"))).toBe(false);
+
+          const states = yield* sql<{
+            readonly track_id: string;
+            readonly status: string;
+            readonly attempt_count: number;
+            readonly last_attempted_at: number;
+            readonly next_retry_at: number;
+          }>`
+            SELECT track_id, status, attempt_count, last_attempted_at, next_retry_at
+            FROM track_upgrade_state
+            ORDER BY track_id ASC
+          `;
+          expect(states).toHaveLength(2);
+          expect(states.map((s) => s.track_id)).toEqual([recentId, favoriteId]);
+          expect(states.every((s) => s.status === "no_match" && s.attempt_count === 1)).toBe(true);
+          expect(
+            states.every((s) => s.next_retry_at - s.last_attempted_at === 6 * 60 * 60_000),
+          ).toBe(true);
+
+          // Simulate a service restart by constructing a fresh LosslessUpgrader layer
+          // (empty in-memory cooldown map) against the same persisted SQLite database.
+          searchedQueries.length = 0;
+          yield* Effect.gen(function* () {
+            const restartedUpgrader = yield* LosslessUpgrader.LosslessUpgrader;
+            const secondSweep = yield* restartedUpgrader.sweepSavedOnDemand(2);
+            expect(secondSweep).toEqual({ checked: 1, upgraded: 0 });
+            expect(searchedQueries.length).toBeGreaterThan(0);
+            expect(searchedQueries.every((q) => q.includes("Alpha Backlog Song"))).toBe(true);
+          }).pipe(Effect.provide(LosslessUpgrader.layer));
+        }).pipe(Effect.provide(makeTestServicesLayer({ acquisitionUrl: url, importUrl: url })));
+      }),
+  );
 });

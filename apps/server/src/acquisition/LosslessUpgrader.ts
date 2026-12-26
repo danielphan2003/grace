@@ -32,8 +32,20 @@ import {
 } from "./UpgradeManager.ts";
 
 const NO_MATCH_COOLDOWN_MS = 6 * 60 * 60_000;
+const MAX_NO_MATCH_COOLDOWN_MS = 7 * 24 * 60 * 60_000;
 const FAILED_COOLDOWN_MS = 60 * 60_000;
-const DEFAULT_SWEEP_LIMIT = 10;
+const MAX_FAILED_COOLDOWN_MS = 24 * 60 * 60_000;
+const DEFAULT_SWEEP_LIMIT = 25;
+
+export const computeTrackUpgradeRetryCooldownMs = (
+  status: "no_match" | "failed",
+  attemptCount: number,
+): number => {
+  const exponent = Math.max(0, Math.min(10, Math.floor(attemptCount) - 1));
+  const base = status === "no_match" ? NO_MATCH_COOLDOWN_MS : FAILED_COOLDOWN_MS;
+  const max = status === "no_match" ? MAX_NO_MATCH_COOLDOWN_MS : MAX_FAILED_COOLDOWN_MS;
+  return Math.min(max, base * 2 ** exponent);
+};
 
 export const makePeerHistory = (sql: SqlClient.SqlClient): PeerHistory => ({
   load: async () => {
@@ -112,6 +124,60 @@ export const layer = Layer.effect(
     const cooldownUntil = LyricsEnricher.createCooldownTracker();
     const setCooldown = cooldownUntil.set;
 
+    const getPersistedRetryState = Effect.fnUntraced(function* (trackId: string) {
+      const rows = yield* sql<{
+        readonly attempt_count: number;
+        readonly next_retry_at: number;
+        readonly status: string;
+      }>`
+        SELECT attempt_count, next_retry_at, status
+        FROM track_upgrade_state
+        WHERE track_id = ${trackId}
+      `.pipe(Effect.orElseSucceed(() => []));
+      return rows[0];
+    });
+
+    const recordTrackUpgradeOutcome = Effect.fnUntraced(function* (
+      trackId: string,
+      status: "no_match" | "failed",
+      now: number,
+      lastError?: string,
+    ) {
+      const previous = yield* getPersistedRetryState(trackId);
+      const nextAttemptCount = (previous?.attempt_count ?? 0) + 1;
+      const cooldownMs = computeTrackUpgradeRetryCooldownMs(status, nextAttemptCount);
+      const nextRetryAt = now + cooldownMs;
+      setCooldown(trackId, cooldownMs);
+      yield* sql`
+        INSERT INTO track_upgrade_state (
+          track_id, status, attempt_count, last_attempted_at, next_retry_at, last_error
+        )
+        VALUES (
+          ${trackId}, ${status}, ${nextAttemptCount}, ${now}, ${nextRetryAt}, ${lastError ?? null}
+        )
+        ON CONFLICT(track_id) DO UPDATE SET
+          status = excluded.status,
+          attempt_count = excluded.attempt_count,
+          last_attempted_at = excluded.last_attempted_at,
+          next_retry_at = excluded.next_retry_at,
+          last_error = excluded.last_error
+      `.pipe(
+        Effect.asVoid,
+        Effect.orElseSucceed(() => undefined),
+      );
+    });
+
+    const clearTrackUpgradeState = Effect.fnUntraced(function* (trackId: string) {
+      cooldownUntil.delete(trackId);
+      yield* sql`
+        DELETE FROM track_upgrade_state
+        WHERE track_id = ${trackId}
+      `.pipe(
+        Effect.asVoid,
+        Effect.orElseSucceed(() => undefined),
+      );
+    });
+
     const migrateVirtualTrackToLibrary = Effect.fn("LosslessUpgrader.migrateVirtualTrackToLibrary")(
       function* (virtualTrackId: string, targetTrackId: TrackId, initialCursor?: SyncCursor) {
         let latestCursor = initialCursor;
@@ -125,7 +191,7 @@ export const layer = Layer.effect(
             const swapped = yield* store.transferFavoritesAndRemoveTrack(virtualId, targetTrackId);
             latestCursor = swapped.cursor;
             migrated = true;
-            cooldownUntil.delete(virtualId);
+            yield* clearTrackUpgradeState(virtualId);
             for (const updated of swapped.updatedFavorites) {
               yield* hub.publishFavorites(updated.userId, updated.trackIds);
             }
@@ -382,6 +448,15 @@ export const layer = Layer.effect(
       if (until !== undefined && now < until) {
         return false;
       }
+      const persisted = yield* getPersistedRetryState(track.id);
+      if (
+        persisted !== undefined &&
+        persisted.status !== "upgraded" &&
+        now < persisted.next_retry_at
+      ) {
+        setCooldown(track.id, persisted.next_retry_at - now);
+        return false;
+      }
       const job = yield* Effect.tryPromise({
         try: () =>
           manager.startAndWait({
@@ -393,18 +468,19 @@ export const layer = Layer.effect(
           }),
         catch: () => null,
       }).pipe(Effect.orElseSucceed(() => null));
+      const completedAt = yield* Clock.currentTimeMillis;
       if (job === null) {
-        setCooldown(track.id, FAILED_COOLDOWN_MS);
+        yield* recordTrackUpgradeOutcome(track.id, "failed", completedAt, "upgrade request failed");
         return false;
       }
       if (job.status === "ready") {
-        cooldownUntil.delete(track.id);
+        yield* clearTrackUpgradeState(track.id);
         return true;
       }
       if (job.status === "no_match") {
-        setCooldown(track.id, NO_MATCH_COOLDOWN_MS);
+        yield* recordTrackUpgradeOutcome(track.id, "no_match", completedAt, job.error);
       } else if (job.status === "failed") {
-        setCooldown(track.id, FAILED_COOLDOWN_MS);
+        yield* recordTrackUpgradeOutcome(track.id, "failed", completedAt, job.error);
       }
       return false;
     });
@@ -507,12 +583,41 @@ export const layer = Layer.effect(
       limit = DEFAULT_SWEEP_LIMIT,
     ) {
       const reconciled = yield* reconcileSavedOnDemandMatches();
-      if (manager === undefined) {
+      if (manager === undefined || limit <= 0) {
         return { checked: reconciled.merged, upgraded: reconciled.merged };
       }
-      const indexResult = yield* store.listTrackIndex().pipe(
+      const now = yield* Clock.currentTimeMillis;
+      const candidateResult = yield* sql<{ readonly id: string }>`
+        SELECT t.id
+        FROM tracks t
+        LEFT JOIN track_upgrade_state s ON s.track_id = t.id
+        LEFT JOIN (
+          SELECT track_id, MAX(created_at_ms) AS fav_at
+          FROM favorite_tracks
+          GROUP BY track_id
+        ) fav ON fav.track_id = t.id
+        LEFT JOIN (
+          SELECT track_id, MAX(played_at_ms) AS played_at
+          FROM play_events
+          WHERE track_id IS NOT NULL
+          GROUP BY track_id
+        ) played ON played.track_id = t.id
+        WHERE t.id LIKE 'od_%'
+          AND t.file_path LIKE 'youtube://%'
+          AND (s.track_id IS NULL OR (s.status <> 'upgraded' AND s.next_retry_at <= ${now}))
+        ORDER BY
+          CASE WHEN fav.fav_at IS NOT NULL THEN 0 ELSE 1 END ASC,
+          CASE WHEN played.played_at IS NOT NULL THEN 0 ELSE 1 END ASC,
+          CASE WHEN s.track_id IS NULL THEN 0 ELSE 1 END ASC,
+          COALESCE(played.played_at, 0) DESC,
+          COALESCE(fav.fav_at, 0) DESC,
+          COALESCE(s.last_attempted_at, 0) ASC,
+          t.updated_at_ms DESC,
+          t.id ASC
+        LIMIT ${limit}
+      `.pipe(
         Effect.tapError((error) =>
-          Effect.logWarning("LosslessUpgrader sweep could not list tracks").pipe(
+          Effect.logWarning("LosslessUpgrader sweep could not query eligible tracks").pipe(
             Effect.annotateLogs({
               error: error instanceof Error ? error.message : "Unknown error",
             }),
@@ -520,22 +625,18 @@ export const layer = Layer.effect(
         ),
         Effect.option,
       );
-      if (Option.isNone(indexResult)) {
+      if (Option.isNone(candidateResult)) {
         return { checked: reconciled.merged, upgraded: reconciled.merged, failed: 1 };
       }
-      const index = indexResult.value;
-      const now = yield* Clock.currentTimeMillis;
       let checked = reconciled.merged;
       let upgraded = reconciled.merged;
-      let soulseekChecked = 0;
-      for (const entry of index) {
-        if (soulseekChecked >= limit) break;
-        if (!entry.id.startsWith("od_") || !entry.filePath.startsWith("youtube://")) continue;
-        const until = cooldownUntil.get(entry.id);
+      for (const candidate of candidateResult.value) {
+        const until = cooldownUntil.get(candidate.id);
         if (until !== undefined && now < until) continue;
-        const trackOpt = yield* store.getTrack(entry.id).pipe(Effect.orElseSucceed(Option.none));
+        const trackOpt = yield* store
+          .getTrack(TrackId.make(candidate.id))
+          .pipe(Effect.orElseSucceed(Option.none));
         if (Option.isNone(trackOpt)) continue;
-        soulseekChecked += 1;
         checked += 1;
         const ok = yield* upgradeSavedTrack(trackOpt.value);
         if (ok) upgraded += 1;

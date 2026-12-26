@@ -97,7 +97,7 @@ const backgroundScanLayer = Layer.effectDiscard(
             Effect.andThen(losslessUpgrader.sweepLibraryAlbums()),
             logBackgroundFailure("Background lossless upgrade sweep failed"),
             Effect.delay(Duration.seconds(15)),
-            Effect.repeat(Schedule.spaced(Duration.hours(3))),
+            Effect.repeat(Schedule.spaced(Duration.minutes(30))),
           ),
       );
     }

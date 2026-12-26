@@ -44,6 +44,7 @@ patchedDependencies:
   nitro-ui-navigation@0.6.1: patches/nitro-ui-navigation@0.6.1.patch
   nitro-ui-renderer@0.6.1: patches/nitro-ui-renderer@0.6.1.patch
   nitro-ui-runtime@0.6.1: patches/nitro-ui-runtime@0.6.1.patch
+  slsk-client@2.0.2: patches/slsk-client@2.0.2.patch
 
 permissions:
   nitro-ui-cli:

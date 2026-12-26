@@ -663,4 +663,156 @@ describe("@grace/lyrics-alignment", () => {
     expect(assembleAlignedPcmSamples([new Uint8Array([1, 2, 3])]).length).toBe(0);
     expect(assembleAlignedPcmSamples([new Uint8Array([1, 2]), new Uint8Array([3])]).length).toBe(0);
   });
+
+  it("matches downmixToMono + resampleMonoLinear bit-for-bit across rates, channels, and edge cases", () => {
+    const refResample = (
+      audio: { samples: Float32Array; sampleRate: number; channels: number },
+      targetSampleRate: number,
+    ) => {
+      const mono = audio.channels === 1 ? audio : downmixToMono(audio);
+      if (mono.sampleRate === targetSampleRate || mono.samples.length === 0) {
+        return mono;
+      }
+      const ratio = mono.sampleRate / targetSampleRate;
+      const targetLength = Math.max(1, Math.round(mono.samples.length / ratio));
+      const out = new Float32Array(targetLength);
+      const lastIdx = mono.samples.length - 1;
+      for (let i = 0; i < targetLength; i += 1) {
+        const srcPos = i * ratio;
+        const idx = Math.floor(srcPos);
+        const frac = srcPos - idx;
+        const a = mono.samples[Math.min(idx, lastIdx)] ?? 0;
+        const b = mono.samples[Math.min(idx + 1, lastIdx)] ?? a;
+        out[i] = a + (b - a) * frac;
+      }
+      return { samples: out, sampleRate: targetSampleRate, channels: 1 };
+    };
+
+    const asBits = (arr: Float32Array) =>
+      Array.from(new Uint32Array(arr.buffer, arr.byteOffset, arr.length));
+
+    const specialValues = [
+      -0,
+      -0,
+      0,
+      0,
+      0.33333334,
+      0.6666667,
+      1e-40,
+      -1e-40,
+      0.99999994,
+      -0.99999994,
+      0.12345679,
+      -0.7654321,
+      1e-7,
+      1 - 1e-7,
+    ];
+    const pseudoSamples = (len: number) => {
+      const out = new Float32Array(len);
+      for (let i = 0; i < len; i += 1) {
+        if (i < specialValues.length) {
+          out[i] = specialValues[i]!;
+        } else {
+          out[i] = Math.sin(i * 0.37) * 0.9 + Math.cos(i * 1.13) * 0.1;
+        }
+      }
+      return out;
+    };
+
+    const cases = [
+      { channels: 1, sampleRate: 44_100, target: 16_000, len: 257 },
+      { channels: 1, sampleRate: 16_000, target: 16_000, len: 32 },
+      { channels: 1, sampleRate: 44_100, target: 16_000, len: 0 },
+      { channels: 2, sampleRate: 44_100, target: 16_000, len: 0 },
+      { channels: 2, sampleRate: 44_100, target: 16_000, len: 1 }, // odd length (0 frames)
+      { channels: 2, sampleRate: 44_100, target: 16_000, len: 2 }, // 1 frame
+      { channels: 2, sampleRate: 44_100, target: 16_000, len: 3 }, // odd length (1 frame)
+      { channels: 2, sampleRate: 44_100, target: 16_000, len: 4 }, // 2 frames
+      { channels: 2, sampleRate: 44_100, target: 16_000, len: 441 * 2 },
+      { channels: 2, sampleRate: 48_000, target: 16_000, len: 480 * 2 },
+      { channels: 2, sampleRate: 16_000, target: 16_000, len: 100 * 2 },
+      { channels: 2, sampleRate: 16_000, target: 44_100, len: 80 * 2 }, // upsample
+      { channels: 3, sampleRate: 44_100, target: 16_000, len: 5 }, // odd length (1 frame)
+      { channels: 3, sampleRate: 44_100, target: 16_000, len: 300 * 3 },
+      { channels: 4, sampleRate: 48_000, target: 16_000, len: 200 * 4 },
+    ];
+
+    for (const c of cases) {
+      const audio = {
+        samples: pseudoSamples(c.len),
+        sampleRate: c.sampleRate,
+        channels: c.channels,
+      };
+      const expected = refResample(audio, c.target);
+      const actual = resampleMonoLinear(audio, c.target);
+      expect(actual.channels).toBe(expected.channels);
+      expect(actual.sampleRate).toBe(expected.sampleRate);
+      expect(actual.samples.length).toBe(expected.samples.length);
+      expect(asBits(actual.samples)).toEqual(asBits(expected.samples));
+    }
+  });
+
+  it("uses separator.separateVocalsMono directly when provided by the FFI session", async () => {
+    let separateCalls = 0;
+    let separateMonoCalls = 0;
+    let observedTargetRate = 0;
+
+    const fakeLib: AudioCppFfiLibrary = {
+      abiVersion: "0.7.0",
+      buildVersion: "test-build",
+      loadAligner: (_modelPath, { backend }) => ({
+        backend,
+        align: ({ text }) =>
+          text.split(" ").map((word, idx) => ({
+            word,
+            startSeconds: 1 + idx * 0.3,
+            endSeconds: 1.25 + idx * 0.3,
+            confidence: 0.9,
+          })),
+        dispose: () => {},
+      }),
+      loadSeparator: (_modelPath, { backend }) => ({
+        backend,
+        separateVocals: (audio) => {
+          separateCalls += 1;
+          return audio;
+        },
+        separateVocalsMono: (audio, targetSampleRate) => {
+          separateMonoCalls += 1;
+          observedTargetRate = targetSampleRate;
+          return resampleMonoLinear(audio, targetSampleRate);
+        },
+        dispose: () => {},
+      }),
+      dispose: () => {},
+    };
+
+    const engine = createAlignmentWorkerEngine(
+      () => fakeLib,
+      async (_audioPath, { sampleRate, channels }) => ({
+        samples: new Float32Array(sampleRate * 5 * channels),
+        sampleRate,
+        channels,
+      }),
+    );
+
+    const res = await engine.handleRequest({
+      version: ALIGNMENT_WORKER_PROTOCOL_VERSION,
+      requestId: "req-fused-vocals",
+      type: "alignTrack",
+      libraryPath: "/fake/libaudiocpp.so",
+      mmsModelPath: "/fake/mms.gguf",
+      htdemucsModelPath: "/fake/htdemucs.gguf",
+      audioPath: "/fake/song.flac",
+      lines: [{ startMs: 1_000, endMs: 3_000, text: "hello world" }],
+      backend: "cpu",
+      threads: 1,
+      separateVocals: true,
+    });
+
+    expect(res.response.type).toBe("aligned");
+    expect(separateCalls).toBe(0);
+    expect(separateMonoCalls).toBe(1);
+    expect(observedTargetRate).toBe(16_000);
+  });
 });

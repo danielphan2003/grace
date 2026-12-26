@@ -1,0 +1,215 @@
+diff --git a/dist/utils/message.js b/dist/utils/message.js
+index 47688ff8..32576592 100644
+--- a/dist/utils/message.js
++++ b/dist/utils/message.js
+@@ -1,19 +1,51 @@
+ "use strict";
+ Object.defineProperty(exports, "__esModule", { value: true });
+ class Message {
+-    data;
++    _buf;
++    _start;
++    _length;
+     pointer = 0;
+     writable;
+     constructor(buffer) {
+         if (buffer) {
+-            this.data = buffer;
++            this._buf = buffer;
++            this._start = 0;
++            this._length = buffer.length;
+             this.writable = false;
+         }
+         else {
+-            this.data = Buffer.alloc(0);
++            this._buf = Buffer.allocUnsafe(0);
++            this._start = 4;
++            this._length = 0;
+             this.writable = true;
+         }
+     }
++    get data() {
++        if (this._start === 0 && this._length === this._buf.length) {
++            return this._buf;
++        }
++        return this._buf.subarray(this._start, this._start + this._length);
++    }
++    set data(val) {
++        this._buf = val;
++        this._start = 0;
++        this._length = val.length;
++    }
++    _ensure(extra) {
++        const required = this._start + this._length + extra;
++        if (required <= this._buf.length) {
++            return;
++        }
++        let nextCap = this._buf.length > 0 ? this._buf.length : 64;
++        while (nextCap < required) {
++            nextCap *= 2;
++        }
++        const next = Buffer.allocUnsafe(nextCap);
++        if (this._length > 0) {
++            this._buf.copy(next, this._start, this._start, this._start + this._length);
++        }
++        this._buf = next;
++    }
+     int8(val) {
+         return this.writable ? this.write8(val) : this.read8();
+     }
+@@ -32,65 +64,70 @@ class Message {
+             : this.readRawHexStr(val);
+     }
+     size() {
+-        return this.data.length;
++        return this._length;
+     }
+     /** Number of bytes left to read after the current pointer */
+     remaining() {
+-        return Math.max(this.data.length - this.pointer, 0);
++        return Math.max(this._length - this.pointer, 0);
+     }
+     seek(val) {
+         this.pointer += val;
+     }
+     write8(val) {
+-        const b = Buffer.alloc(1);
+-        b.writeUInt8(val, 0);
+-        this.data = Buffer.concat([this.data, b]);
++        this._ensure(1);
++        this._buf.writeUInt8(val, this._start + this._length);
++        this._length += 1;
+         this.pointer += 1;
+         return this;
+     }
+     write32(val) {
+-        const b = Buffer.alloc(4);
+-        b.writeUInt32LE(val, 0);
+-        this.data = Buffer.concat([this.data, b]);
++        this._ensure(4);
++        this._buf.writeUInt32LE(val, this._start + this._length);
++        this._length += 4;
+         this.pointer += 4;
+         return this;
+     }
+     write64(val) {
+-        const b = Buffer.alloc(8);
+-        b.writeBigUInt64LE(BigInt(val), 0);
+-        this.data = Buffer.concat([this.data, b]);
++        const big = BigInt(val);
++        this._ensure(8);
++        this._buf.writeBigUInt64LE(big, this._start + this._length);
++        this._length += 8;
+         this.pointer += 8;
+         return this;
+     }
+     writeStr(val) {
+-        // convert to buff
+-        let b = Buffer.from(val, 'utf8');
+-        const s = Buffer.alloc(4);
+-        s.writeUInt32LE(b.length, 0);
+-        // write length
+-        b = Buffer.concat([s, b]);
+-        // write text
+-        this.data = Buffer.concat([this.data, b]);
++        const byteLen = Buffer.byteLength(val, 'utf8');
++        this._ensure(4 + byteLen);
++        const pos = this._start + this._length;
++        this._buf.writeUInt32LE(byteLen, pos);
++        if (byteLen > 0) {
++            this._buf.write(val, pos + 4, byteLen, 'utf8');
++        }
++        this._length += 4 + byteLen;
+         return this;
+     }
+     writeRawHexStr(val) {
+         const b = Buffer.from(val, 'hex');
+-        this.data = Buffer.concat([this.data, b]);
++        this._ensure(b.length);
++        b.copy(this._buf, this._start + this._length);
++        this._length += b.length;
+         this.pointer += b.length;
+         return this;
+     }
+     writeBuffer(buff) {
+-        this.data = Buffer.concat([this.data, buff]);
++        this._ensure(buff.length);
++        buff.copy(this._buf, this._start + this._length);
++        this._length += buff.length;
+         this.pointer += buff.length;
+         return this;
+     }
+     read8() {
+-        const val = this.data.readUInt8(this.pointer);
++        const val = this._buf.readUInt8(this._start + this.pointer);
+         this.pointer += 1;
+         return val;
+     }
+     read32() {
+-        const val = this.data.readUInt32LE(this.pointer);
++        const val = this._buf.readUInt32LE(this._start + this.pointer);
+         this.pointer += 4;
+         return val;
+     }
+@@ -98,34 +135,52 @@ class Message {
+         return Number(this.read64Big());
+     }
+     read64Big() {
+-        const val = this.data.readBigUInt64LE(this.pointer);
++        const val = this._buf.readBigUInt64LE(this._start + this.pointer);
+         this.pointer += 8;
+         return val;
+     }
+     readStr() {
+-        const size = this.data.readUInt32LE(this.pointer);
++        const size = this._buf.readUInt32LE(this._start + this.pointer);
+         this.pointer += 4;
+-        const str = this.data.toString('utf8', this.pointer, this.pointer + size);
++        const offset = this._start + this.pointer;
++        const str = this._buf.toString('utf8', offset, offset + size);
+         this.pointer += size;
+         return str;
+     }
+     /** Reads `size` raw bytes, for the fields the protocol sends as a length followed by bytes */
+     readBuffer(size) {
+-        const buff = this.data.subarray(this.pointer, this.pointer + size);
++        const offset = this._start + this.pointer;
++        const buff = this._buf.subarray(offset, offset + size);
+         this.pointer += buff.length;
+         return buff;
+     }
+     readRawHexStr(size) {
+-        const str = this.data.toString('hex', this.pointer, this.pointer + size);
++        const offset = this._start + this.pointer;
++        const str = this._buf.toString('hex', offset, offset + size);
+         this.pointer += size;
+         return str;
+     }
+     getBuff() {
+-        const b = Buffer.alloc(4);
+-        b.writeUInt32LE(this.data.length, 0);
+-        this.data = Buffer.concat([b, this.data]);
++        if (this._start === 4) {
++            if (this._buf.length < 4) {
++                this._buf = Buffer.allocUnsafe(4);
++            }
++            this._buf.writeUInt32LE(this._length, 0);
++            this._start = 0;
++            this._length += 4;
++            this.writable = false;
++            return this._buf.subarray(0, this._length);
++        }
++        const framed = Buffer.allocUnsafe(4 + this._length);
++        framed.writeUInt32LE(this._length, 0);
++        if (this._length > 0) {
++            this._buf.copy(framed, 4, this._start, this._start + this._length);
++        }
++        this._buf = framed;
++        this._start = 0;
++        this._length = framed.length;
+         this.writable = false;
+-        return this.data;
++        return this._buf;
+     }
+ }
+ exports.default = Message;

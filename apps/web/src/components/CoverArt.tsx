@@ -9,6 +9,27 @@ import {
   subscribeCoverUrls,
 } from "../audio/webHost.ts";
 
+const FALLBACK_SVG_CACHE_LIMIT = 500;
+const fallbackSvgCache = new Map<string, string>();
+
+function fallbackCoverSrc(track: Track | undefined): string {
+  const input: { album: string; artist?: string; title?: string } = track ?? { album: "Grace" };
+  const key = `${input.album}\0${input.artist ?? ""}\0${input.title ?? ""}`;
+  const cached = fallbackSvgCache.get(key);
+  if (cached !== undefined) {
+    fallbackSvgCache.delete(key);
+    fallbackSvgCache.set(key, cached);
+    return cached;
+  }
+  const src = `data:image/svg+xml;charset=utf-8,${encodeURIComponent(renderCoverArtSvg(input))}`;
+  if (fallbackSvgCache.size >= FALLBACK_SVG_CACHE_LIMIT) {
+    const oldest = fallbackSvgCache.keys().next().value;
+    if (oldest !== undefined) fallbackSvgCache.delete(oldest);
+  }
+  fallbackSvgCache.set(key, src);
+  return src;
+}
+
 export function DiscoveryCover({
   artworkUrl,
   envId,
@@ -55,11 +76,10 @@ export function CoverArt({
   const original = Boolean(coverKey && coverKey !== failed);
   const src =
     original && hash
-      ? (resolvedRemoteOrLocal ??
-        `data:image/svg+xml;charset=utf-8,${encodeURIComponent(renderCoverArtSvg(track ?? { album: "Grace" }))}`)
+      ? (resolvedRemoteOrLocal ?? fallbackCoverSrc(track))
       : original && onDemandUrl
         ? onDemandUrl
-        : `data:image/svg+xml;charset=utf-8,${encodeURIComponent(renderCoverArtSvg(track ?? { album: "Grace" }))}`;
+        : fallbackCoverSrc(track);
   const thumbFallback =
     large && original && resolvedThumb
       ? {

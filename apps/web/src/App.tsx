@@ -1,26 +1,51 @@
 // @effect-diagnostics globalTimers:off -- debounces server lyric-search requests in the web UI.
 import type { MusicMemory, Track, TrackId } from "@grace/contracts";
 import { Check, X } from "lucide-react";
-import { useEffect, useRef, useState, useSyncExternalStore } from "react";
+import { lazy, Suspense, useEffect, useRef, useState, useSyncExternalStore } from "react";
 import { gracePlayerStore as player } from "./audio/GracePlayerStore.ts";
 import { completePairHashIfPresent } from "./audio/webAuth.ts";
 import { resolveDiscoveryCoverSrc, subscribeCoverUrls } from "./audio/webHost.ts";
-import { scheduleOnDemandSearch } from "./components/ExternalDiscovery.tsx";
 import { Library, filters, sorts, type Filter, type Sort } from "./components/Library.tsx";
 import { Listen, type Layer } from "./components/Listen.tsx";
-import { ListeningStats, loadListeningStats } from "./components/ListeningStats.tsx";
 import { Menu, type MenuAnchor } from "./components/Menu.tsx";
 import { usePalette } from "./components/Palette.ts";
-import { PairMobile, loadMobileTokens } from "./components/PairMobile.tsx";
-import { RefetchMetadataModal } from "./components/RefetchMetadataModal.tsx";
-import {
-  MemoryActions,
-  MemoryComposer,
-  OfflinePolicyPicker,
-  Settings,
-  SongActions,
-} from "./components/Settings.tsx";
 import { getMobileViewportSnapshot, subscribeMobileViewport } from "./lib/viewport.ts";
+
+const loadSettings = () => import("./components/Settings.tsx");
+const Settings = lazy(() => loadSettings().then((module) => ({ default: module.Settings })));
+const OfflinePolicyPicker = lazy(() =>
+  loadSettings().then((module) => ({ default: module.OfflinePolicyPicker })),
+);
+const MemoryActions = lazy(() =>
+  loadSettings().then((module) => ({ default: module.MemoryActions })),
+);
+const MemoryComposer = lazy(() =>
+  loadSettings().then((module) => ({ default: module.MemoryComposer })),
+);
+const SongActions = lazy(() => loadSettings().then((module) => ({ default: module.SongActions })));
+const loadListeningStatsModule = () => import("./components/ListeningStats.tsx");
+const ListeningStats = lazy(() =>
+  loadListeningStatsModule().then((module) => ({ default: module.ListeningStats })),
+);
+const loadPairMobile = () => import("./components/PairMobile.tsx");
+const PairMobile = lazy(() => loadPairMobile().then((module) => ({ default: module.PairMobile })));
+const RefetchMetadataModal = lazy(() =>
+  import("./components/RefetchMetadataModal.tsx").then((module) => ({
+    default: module.RefetchMetadataModal,
+  })),
+);
+let externalDiscoveryModule: Promise<typeof import("./components/ExternalDiscovery.tsx")> | null =
+  null;
+const loadExternalDiscovery = () => {
+  externalDiscoveryModule ??= import("./components/ExternalDiscovery.tsx");
+  return externalDiscoveryModule;
+};
+function scheduleOnDemandSearch(query: string): void {
+  if (!query.trim() && externalDiscoveryModule === null) return;
+  void loadExternalDiscovery()
+    .then((module) => module.scheduleOnDemandSearch(query))
+    .catch(() => undefined);
+}
 
 interface Navigation {
   graceV2: true;
@@ -60,10 +85,17 @@ function writePreference(key: string, value: string): void {
 function syncNavigationSideEffects(next: Navigation): void {
   const isMobile = getMobileViewportSnapshot();
   player.setLyricsVisible((!isMobile || next.full) && next.layer === "Lyrics");
-  if (next.tab === "Memories" && !next.group && !next.search && !next.query.trim()) {
+  const snapshot = player.getSnapshot();
+  if (
+    next.tab === "Memories" &&
+    !next.group &&
+    !next.search &&
+    !next.query.trim() &&
+    (snapshot.memories.length === 0 || snapshot.localTrackCount > 0)
+  ) {
     player.ensureMemoriesLoaded();
   }
-  if (player.getSnapshot().remoteCapabilities.onDemand) {
+  if (snapshot.remoteCapabilities.onDemand) {
     scheduleOnDemandSearch(next.query);
   } else {
     scheduleOnDemandSearch("");
@@ -366,75 +398,81 @@ export function App() {
                             : "Settings"
           }
         >
-          {panel.kind === "settings" ? (
-            <Settings
-              state={state}
-              focusEnvironments={Boolean(panel.focusEnvironments)}
-              pair={() => {
-                loadMobileTokens();
-                setPanel({ kind: "pair", anchor: panel.anchor });
-              }}
-              onOfflinePolicy={() => setPanel({ kind: "offline", anchor: panel.anchor })}
-              onStats={() => {
-                loadListeningStats();
-                setPanel({ kind: "stats", anchor: panel.anchor });
-              }}
-            />
-          ) : panel.kind === "offline" ? (
-            <OfflinePolicyPicker state={state} close={close} />
-          ) : panel.kind === "stats" ? (
-            <ListeningStats
-              state={state}
-              close={close}
-              onBack={() => setPanel({ kind: "settings", anchor: panel.anchor })}
-            />
-          ) : panel.kind === "pair" ? (
-            <PairMobile />
-          ) : panel.kind === "memory" ? (
-            <MemoryComposer track={panel.track} close={close} />
-          ) : panel.kind === "memoryActions" ? (
-            <MemoryActions
-              state={state}
-              memory={panel.memory}
-              track={panel.track}
-              close={close}
-              onGroup={openGroup}
-              onSearch={(searchQuery) => {
-                close();
-                change({ search: true, query: searchQuery, selection: [], group: null });
-              }}
-            />
-          ) : panel.kind === "metadata" ? (
-            <RefetchMetadataModal track={panel.track} close={close} />
-          ) : panel.kind === "song" ? (
-            <SongActions
-              state={state}
-              track={panel.track}
-              close={close}
-              onGroup={openGroup}
-              onMemory={(item) => setPanel({ kind: "memory", track: item, anchor: panel.anchor })}
-              onRefetchMetadata={(item) =>
-                setPanel({ kind: "metadata", track: item, anchor: panel.anchor })
-              }
-              select={panel.selectable ? () => toggle(panel.track.id) : undefined}
-            />
-          ) : (
-            sorts.map((value) => (
-              <div key={value}>
-                {value === "Newest" && <h2>Date added</h2>}
-                {value === "Title" && <h2>A to Z</h2>}
-                <button
-                  className="menu-item"
-                  aria-pressed={sort === value}
-                  onClick={() => selectSort(value)}
-                >
-                  {value}
-                  {value === "Newest" || value === "Oldest" ? " first" : ""}
-                  {sort === value && <Check />}
-                </button>
-              </div>
-            ))
-          )}
+          <Suspense fallback={null}>
+            {panel.kind === "settings" ? (
+              <Settings
+                state={state}
+                focusEnvironments={Boolean(panel.focusEnvironments)}
+                pair={() => {
+                  void loadPairMobile()
+                    .then((module) => module.loadMobileTokens())
+                    .catch(() => undefined);
+                  setPanel({ kind: "pair", anchor: panel.anchor });
+                }}
+                onOfflinePolicy={() => setPanel({ kind: "offline", anchor: panel.anchor })}
+                onStats={() => {
+                  void loadListeningStatsModule()
+                    .then((module) => module.loadListeningStats())
+                    .catch(() => undefined);
+                  setPanel({ kind: "stats", anchor: panel.anchor });
+                }}
+              />
+            ) : panel.kind === "offline" ? (
+              <OfflinePolicyPicker state={state} close={close} />
+            ) : panel.kind === "stats" ? (
+              <ListeningStats
+                state={state}
+                close={close}
+                onBack={() => setPanel({ kind: "settings", anchor: panel.anchor })}
+              />
+            ) : panel.kind === "pair" ? (
+              <PairMobile />
+            ) : panel.kind === "memory" ? (
+              <MemoryComposer track={panel.track} close={close} />
+            ) : panel.kind === "memoryActions" ? (
+              <MemoryActions
+                state={state}
+                memory={panel.memory}
+                track={panel.track}
+                close={close}
+                onGroup={openGroup}
+                onSearch={(searchQuery) => {
+                  close();
+                  change({ search: true, query: searchQuery, selection: [], group: null });
+                }}
+              />
+            ) : panel.kind === "metadata" ? (
+              <RefetchMetadataModal track={panel.track} close={close} />
+            ) : panel.kind === "song" ? (
+              <SongActions
+                state={state}
+                track={panel.track}
+                close={close}
+                onGroup={openGroup}
+                onMemory={(item) => setPanel({ kind: "memory", track: item, anchor: panel.anchor })}
+                onRefetchMetadata={(item) =>
+                  setPanel({ kind: "metadata", track: item, anchor: panel.anchor })
+                }
+                select={panel.selectable ? () => toggle(panel.track.id) : undefined}
+              />
+            ) : (
+              sorts.map((value) => (
+                <div key={value}>
+                  {value === "Newest" && <h2>Date added</h2>}
+                  {value === "Title" && <h2>A to Z</h2>}
+                  <button
+                    className="menu-item"
+                    aria-pressed={sort === value}
+                    onClick={() => selectSort(value)}
+                  >
+                    {value}
+                    {value === "Newest" || value === "Oldest" ? " first" : ""}
+                    {sort === value && <Check />}
+                  </button>
+                </div>
+              ))
+            )}
+          </Suspense>
         </Menu>
       )}
     </main>

@@ -868,6 +868,9 @@ svg {
   pointer-events: auto;
   overflow: hidden;
   touch-action: pinch-zoom;
+  /* The player skin covers the library; a backdrop blur re-rasters it every scroll frame. */
+  -webkit-backdrop-filter: none;
+  backdrop-filter: none;
 }
 .player:not(.minimized) .skin {
   background: var(--mist);
@@ -900,7 +903,9 @@ svg {
     color-mix(in srgb, var(--base) 60%, transparent) 99%
   );
 }
-.minimized .skin,
+.minimized .skin {
+  --fill: color-mix(in srgb, var(--surface) 76%, var(--tint) 10%);
+}
 .pop,
 .status {
   --fill: color-mix(in srgb, var(--surface) 76%, var(--tint) 10%);
@@ -3135,9 +3140,7 @@ svg {
 .memories-list {
   min-width: 0;
 }
-.memories-items {
-  display: grid;
-  grid-template-columns: minmax(0, 1fr);
+.memories-list .items {
   gap: 10px;
   padding-top: 6px;
   min-width: 0;

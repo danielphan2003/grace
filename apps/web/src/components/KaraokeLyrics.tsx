@@ -5,7 +5,7 @@ import {
 } from "@grace/client-runtime";
 import type { LyricLine, LyricWord } from "@grace/contracts";
 import { Check, Languages, RefreshCw, Search } from "lucide-react";
-import { Fragment, useEffect, useRef, useState, useSyncExternalStore } from "react";
+import { Fragment, memo, useEffect, useRef, useState, useSyncExternalStore } from "react";
 import { gracePlayerStore as player, type GracePlayerState } from "../audio/GracePlayerStore.ts";
 import { LyricsSearchModal } from "./LyricsSearchModal.tsx";
 
@@ -16,7 +16,7 @@ const wordGap = (previous: LyricWord, next: LyricWord): string => {
   if (next.spaceBefore !== undefined) return next.spaceBefore ? " " : "";
   return legacyGap(previous, next);
 };
-function Line({
+const Line = memo(function Line({
   line,
   prefs,
   active,
@@ -63,7 +63,7 @@ function Line({
         })()}
     </>
   );
-}
+});
 export function KaraokeLyrics({ state }: { state: GracePlayerState }) {
   const lyricClock = useSyncExternalStore(player.lyricsClock, player.getClockSnapshot);
   const {

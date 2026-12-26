@@ -452,12 +452,19 @@ const removeStorageKey = (storageKey: string): void => {
   }
 };
 
-const buildSearchIndex = (tracks: ReadonlyArray<Track>): ReadonlyMap<TrackId, string> => {
-  const index = new Map<TrackId, string>();
+const buildTrackIndexes = (
+  tracks: ReadonlyArray<Track>,
+): {
+  readonly searchIndex: ReadonlyMap<TrackId, string>;
+  readonly tracksById: ReadonlyMap<TrackId, Track>;
+} => {
+  const searchIndex = new Map<TrackId, string>();
+  const tracksById = new Map<TrackId, Track>();
   for (const track of tracks) {
-    index.set(track.id, foldSearchText(`${track.title} ${track.album} ${track.artist}`));
+    tracksById.set(track.id, track);
+    searchIndex.set(track.id, foldSearchText(`${track.title} ${track.album} ${track.artist}`));
   }
-  return index;
+  return { searchIndex, tracksById };
 };
 
 interface PersistedSleepTimer {
@@ -662,7 +669,7 @@ export class GracePlayerStore {
   private readonly historyPositions = new Map<TrackId, number>();
   private pairingPollTimer: ReturnType<typeof setInterval> | null = null;
   private pairingPollGeneration = 0;
-  private cachedSearchIndexState: {
+  private cachedCatalogMergeState: {
     readonly localTracks: ReadonlyArray<Track>;
     readonly primaryRemoteEnvId: EnvironmentId | null;
     readonly pinned: ReadonlySet<TrackId>;
@@ -670,11 +677,22 @@ export class GracePlayerStore {
       readonly [EnvironmentId, EnvironmentConnectionStatus, ReadonlyArray<Track>]
     >;
     readonly tracks: ReadonlyArray<Track>;
-    readonly searchIndex: ReadonlyMap<TrackId, string>;
     readonly trackOrigins: ReadonlyMap<TrackId, TrackOrigin>;
-    readonly localDuplicateMap: ReadonlyMap<TrackId, TrackId>;
     readonly trackEnvironments: ReadonlyMap<TrackId, EnvironmentId>;
+    readonly localDuplicateMap: ReadonlyMap<TrackId, TrackId>;
     readonly unavailableTrackIds: ReadonlySet<TrackId>;
+    readonly searchIndex: ReadonlyMap<TrackId, string>;
+    readonly tracksById: ReadonlyMap<TrackId, Track>;
+  } | null = null;
+  private cachedSuggestionsState: {
+    readonly tracks: ReadonlyArray<Track>;
+    readonly favoriteIds: ReadonlySet<TrackId>;
+    readonly favoriteAddedAtMs: ReadonlyMap<TrackId, number>;
+    readonly currentTrackId: TrackId | null;
+    readonly telemetryRevision: number;
+    readonly mlSettings: PlaybackMlSettings;
+    readonly limit: number;
+    readonly suggestions: ReadonlyArray<TrackSuggestion<Track>>;
   } | null = null;
   private state: GracePlayerState;
 
@@ -2943,37 +2961,41 @@ export class GracePlayerStore {
     }
 
     const sessionSig = slices.slice(1).map((s) => [s.environmentId, s.status, s.tracks] as const);
-    const prevSearch = this.cachedSearchIndexState;
-    const reusable =
-      prevSearch !== null &&
-      prevSearch.localTracks === this.localTracks &&
-      prevSearch.primaryRemoteEnvId === primaryRemoteEnvId &&
-      prevSearch.pinned === this.state.pinned &&
-      prevSearch.sessionSig.length === sessionSig.length &&
-      prevSearch.sessionSig.every(
+    const cached = this.cachedCatalogMergeState;
+    const canReuseCatalog =
+      cached !== null &&
+      cached.localTracks === this.localTracks &&
+      cached.primaryRemoteEnvId === primaryRemoteEnvId &&
+      cached.pinned === this.state.pinned &&
+      cached.sessionSig.length === sessionSig.length &&
+      cached.sessionSig.every(
         (entry, idx) =>
           entry[0] === sessionSig[idx]![0] &&
           entry[1] === sessionSig[idx]![1] &&
           entry[2] === sessionSig[idx]![2],
-      )
-        ? prevSearch
-        : null;
+      );
+
     let finalTracks: ReadonlyArray<Track>;
+    let trackOrigins: ReadonlyMap<TrackId, TrackOrigin>;
+    let trackEnvironments: ReadonlyMap<TrackId, EnvironmentId>;
+    let localDuplicateMap: ReadonlyMap<TrackId, TrackId>;
+    let unavailableTrackIds: ReadonlySet<TrackId>;
     let searchIndex: ReadonlyMap<TrackId, string>;
+    let tracksById: ReadonlyMap<TrackId, Track>;
     let mergedFavorites: {
       readonly favoriteIds: Set<TrackId>;
       readonly favoriteAddedAtMs: Map<TrackId, number>;
     };
     let mergedMemories: ReadonlyArray<MusicMemory>;
-    let trackEnvironments: ReadonlyMap<TrackId, EnvironmentId>;
-    let unavailableTrackIds: ReadonlySet<TrackId>;
-    if (reusable !== null) {
-      finalTracks = reusable.tracks;
-      searchIndex = reusable.searchIndex;
-      this.trackOrigins = reusable.trackOrigins;
-      this.localDuplicateMap = reusable.localDuplicateMap;
-      trackEnvironments = reusable.trackEnvironments;
-      unavailableTrackIds = reusable.unavailableTrackIds;
+
+    if (canReuseCatalog) {
+      finalTracks = cached.tracks;
+      trackOrigins = cached.trackOrigins;
+      trackEnvironments = cached.trackEnvironments;
+      localDuplicateMap = cached.localDuplicateMap;
+      unavailableTrackIds = cached.unavailableTrackIds;
+      searchIndex = cached.searchIndex;
+      tracksById = cached.tracksById;
       mergedFavorites = this.computeMergedFavorites(primaryRemoteEnvId);
       mergedMemories = this.computeMergedMemories();
     } else {
@@ -2981,30 +3003,36 @@ export class GracePlayerStore {
         primaryRemoteEnvId,
         pinnedTrackIds: this.state.pinned,
       });
-      this.trackOrigins = merged.trackOrigins;
-      this.localDuplicateMap = merged.localDuplicateMap;
-      trackEnvironments = merged.trackEnvironments;
-      unavailableTrackIds = merged.unavailableTrackIds;
       finalTracks = merged.tracks;
-      searchIndex = buildSearchIndex(merged.tracks);
+      trackOrigins = merged.trackOrigins;
+      trackEnvironments = merged.trackEnvironments;
+      localDuplicateMap = merged.localDuplicateMap;
+      unavailableTrackIds = merged.unavailableTrackIds;
       mergedFavorites = {
         favoriteIds: new Set(merged.favoriteIds),
         favoriteAddedAtMs: new Map(merged.favoriteAddedAtMs),
       };
       mergedMemories = merged.memories;
-      this.cachedSearchIndexState = {
+      const indexes = buildTrackIndexes(finalTracks);
+      searchIndex = indexes.searchIndex;
+      tracksById = indexes.tracksById;
+      this.cachedCatalogMergeState = {
         localTracks: this.localTracks,
         primaryRemoteEnvId,
         pinned: this.state.pinned,
         sessionSig,
         tracks: finalTracks,
-        searchIndex,
-        trackOrigins: merged.trackOrigins,
-        localDuplicateMap: merged.localDuplicateMap,
+        trackOrigins,
         trackEnvironments,
+        localDuplicateMap,
         unavailableTrackIds,
+        searchIndex,
+        tracksById,
       };
     }
+
+    this.trackOrigins = trackOrigins;
+    this.localDuplicateMap = localDuplicateMap;
 
     // Preserve unsaved virtual On-Demand optimistic favorites when not in catalog yet.
     const mergedFavIds = new Set(mergedFavorites.favoriteIds);
@@ -3036,6 +3064,7 @@ export class GracePlayerStore {
     const remoteCapabilities = this.computeMergedRemoteCapabilities();
     const remoteStatus = this.computeLegacyRemoteStatus(primarySession);
     const wsStatus = this.computeGlobalWsStatus();
+
     const currentFilter = this.state.environmentFilter;
     const validFilter =
       currentFilter === "all" ||
@@ -3071,8 +3100,8 @@ export class GracePlayerStore {
       ...extraPatch,
     });
 
-    if (reusable === null) {
-      this.reconcileQueueWithCatalog(finalTracks);
+    if (!canReuseCatalog) {
+      this.reconcileQueueWithCatalog(tracksById);
       void this.reconcileCachedRevisions(finalTracks);
     }
     if (this.state.offlinePolicy !== "custom") {
@@ -3080,11 +3109,10 @@ export class GracePlayerStore {
     }
   }
 
-  private reconcileQueueWithCatalog(tracks: ReadonlyArray<Track>): void {
+  private reconcileQueueWithCatalog(trackById: ReadonlyMap<TrackId, Track>): void {
     const queue = this.state.queue;
     if (queue.length === 0) {
       if (this.unshuffledQueue !== null && this.unshuffledQueue.length > 0) {
-        const trackById = new Map(tracks.map((track) => [track.id, track]));
         const nextUnshuffled = this.unshuffledQueue
           .map((track) => trackById.get(track.id))
           .filter((track): track is Track => track !== undefined);
@@ -3093,7 +3121,6 @@ export class GracePlayerStore {
       return;
     }
 
-    const trackById = new Map(tracks.map((track) => [track.id, track]));
     const nextQueue: Array<Track> = [];
     let mappedIndex = -1;
     let queueChanged = false;
@@ -3535,14 +3562,41 @@ export class GracePlayerStore {
   }
 
   getSuggestions(limit = 8): ReadonlyArray<TrackSuggestion<Track>> {
+    const { tracks, favoriteIds, favoriteAddedAtMs, mlSettings } = this.state;
+    const currentTrackId = this.state.currentTrack?.id ?? null;
+    const telemetryRevision = this.telemetry.getRevision();
+    const cached = this.cachedSuggestionsState;
+    if (
+      cached !== null &&
+      cached.tracks === tracks &&
+      cached.favoriteIds === favoriteIds &&
+      cached.favoriteAddedAtMs === favoriteAddedAtMs &&
+      cached.currentTrackId === currentTrackId &&
+      cached.telemetryRevision === telemetryRevision &&
+      cached.mlSettings === mlSettings &&
+      cached.limit === limit
+    ) {
+      return cached.suggestions;
+    }
     const exclude = new Set<TrackId>();
-    if (this.state.currentTrack) exclude.add(this.state.currentTrack.id);
-    return this.telemetry.suggestTracks(this.state.tracks, {
+    if (currentTrackId !== null) exclude.add(currentTrackId);
+    const suggestions = this.telemetry.suggestTracks(tracks, {
       limit,
       excludeTrackIds: exclude,
-      favoriteIds: this.state.favoriteIds,
-      favoriteAddedAtMs: this.state.favoriteAddedAtMs,
+      favoriteIds,
+      favoriteAddedAtMs,
     });
+    this.cachedSuggestionsState = {
+      tracks,
+      favoriteIds,
+      favoriteAddedAtMs,
+      currentTrackId,
+      telemetryRevision,
+      mlSettings,
+      limit,
+      suggestions,
+    };
+    return suggestions;
   }
 
   async playSuggestions(startIndex = 0): Promise<void> {

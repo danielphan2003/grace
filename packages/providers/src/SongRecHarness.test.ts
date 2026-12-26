@@ -33,6 +33,45 @@ const song = (title: string, artist: string): RecognizedSong => ({
   providerId: "shazam",
 });
 
+function buildPcmWav(samples: readonly number[], sampleRate = 44100, channels = 1): Uint8Array {
+  const dataBytes = samples.length * 2;
+  const bytes = new Uint8Array(44 + dataBytes);
+  const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+  const writeAscii = (offset: number, value: string): void => {
+    for (let i = 0; i < value.length; i++) {
+      view.setUint8(offset + i, value.charCodeAt(i));
+    }
+  };
+  writeAscii(0, "RIFF");
+  view.setUint32(4, 36 + dataBytes, true);
+  writeAscii(8, "WAVE");
+  writeAscii(12, "fmt ");
+  view.setUint32(16, 16, true);
+  view.setUint16(20, 1, true);
+  view.setUint16(22, channels, true);
+  view.setUint32(24, sampleRate, true);
+  view.setUint32(28, sampleRate * channels * 2, true);
+  view.setUint16(32, channels * 2, true);
+  view.setUint16(34, 16, true);
+  writeAscii(36, "data");
+  view.setUint32(40, dataBytes, true);
+  for (let i = 0; i < samples.length; i++) {
+    view.setInt16(44 + i * 2, samples[i]!, true);
+  }
+  return bytes;
+}
+
+function decodePcmSamplesViaDataView(bytes: Uint8Array): Int16Array {
+  const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+  const dataBytes = view.getUint32(40, true);
+  const sampleCount = Math.floor(dataBytes / 2);
+  const samples = new Int16Array(sampleCount);
+  for (let i = 0; i < sampleCount; i++) {
+    samples[i] = view.getInt16(44 + i * 2, true);
+  }
+  return samples;
+}
+
 function hasMp4Ftyp(bytes: Uint8Array): boolean {
   if (bytes.byteLength < 12) return false;
   return (
@@ -93,6 +132,42 @@ afterAll(async () => {
   if (tempDir) {
     await NodeFSP.rm(tempDir, { recursive: true, force: true });
   }
+});
+
+test("parsePcmWav bulk-copies exact little-endian samples from Uint8Array, Buffer, and odd-offset subarray", () => {
+  const samples: number[] = [-32768, 32767, 0, -1, 1, 12345, -23456, 30000, -30000];
+  for (let i = 0; i < 2048; i++) {
+    samples.push(((i * 7919) % 65536) - 32768);
+  }
+  const wav = buildPcmWav(samples, 44100, 2);
+  const expected = decodePcmSamplesViaDataView(wav);
+  expect(Array.from(expected)).toEqual(samples);
+
+  const parsedUint8 = parsePcmWav(wav);
+  expect(Array.from(parsedUint8.samples)).toEqual(Array.from(expected));
+  expect(parsedUint8.sampleRate).toBe(44100);
+  expect(parsedUint8.channels).toBe(2);
+
+  const nodeBuffer = Buffer.from(wav);
+  const parsedBuffer = parsePcmWav(nodeBuffer);
+  expect(Array.from(parsedBuffer.samples)).toEqual(Array.from(expected));
+
+  const padded = new Uint8Array(wav.byteLength + 5);
+  padded.set(wav, 5);
+  const oddSubarray = padded.subarray(5);
+  expect(oddSubarray.byteOffset % 2).toBe(1);
+  const parsedSubarray = parsePcmWav(oddSubarray);
+  expect(Array.from(parsedSubarray.samples)).toEqual(Array.from(expected));
+
+  const originalFirstSample = parsedUint8.samples[0];
+  expect(parsedUint8.samples.buffer).not.toBe(wav.buffer);
+  wav.fill(0);
+  expect(parsedUint8.samples[0]).toBe(originalFirstSample);
+  expect(Array.from(parsedUint8.samples)).toEqual(Array.from(expected));
+
+  const inputBeforeMutation = Uint8Array.from(padded);
+  parsedUint8.samples[0] = 22222;
+  expect(Uint8Array.from(padded)).toEqual(inputBeforeMutation);
 });
 
 test("internal audio profiles match WAV format, duration, attenuation, fade-in, clipping, and silence", async () => {

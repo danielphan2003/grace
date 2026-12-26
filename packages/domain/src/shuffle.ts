@@ -178,6 +178,43 @@ export function applyTieredShuffle<T extends ShuffleTrackLike>(
 
   for (let tierIdx = 0; tierIdx < tiers.length; tierIdx += 1) {
     const tier = tiers[tierIdx]!;
+
+    if (tier.order === "random" && tier.withinWeeks === null) {
+      const candidates: Array<T> = [];
+      let unclaimedCount = 0;
+      if (tier.source === "favorites") {
+        for (const track of tracks) {
+          if (claimed.has(track.id)) continue;
+          unclaimedCount += 1;
+          if (options.favoriteIds.has(track.id)) candidates.push(track);
+        }
+      } else {
+        for (const track of tracks) {
+          if (claimed.has(track.id)) continue;
+          candidates.push(track);
+        }
+        unclaimedCount = candidates.length;
+      }
+      if (candidates.length === 0) continue;
+
+      const shuffled = weightedDeterministicShuffle(
+        candidates,
+        options.seed + (tierIdx + 1) * 7919,
+        skipMap,
+        shuffleMap,
+        tasteMap,
+      );
+      if (candidates.length === unclaimedCount) {
+        for (const track of shuffled) ordered.push(track);
+        return ordered;
+      }
+      for (const track of shuffled) {
+        claimed.add(track.id);
+        ordered.push(track);
+      }
+      continue;
+    }
+
     const candidates: Array<{
       readonly track: T;
       readonly ts: number | null;

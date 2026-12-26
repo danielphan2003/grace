@@ -1,17 +1,164 @@
 import { TrackId } from "@grace/contracts";
 import { describe, expect, it } from "vite-plus/test";
+import { deterministicShuffle } from "./playback.ts";
 import {
   applyTieredShuffle,
   DEFAULT_SHUFFLE_CONFIG,
+  DEFAULT_SHUFFLE_TIERS,
   getIsoWeekInfo,
   sanitizeShuffleConfig,
   type ShuffleConfig,
+  type ShuffleTrackLike,
+  type TieredShuffleOptions,
 } from "./shuffle.ts";
 
 const track = (id: string, updatedAtMs = 1_000) => ({
   id: TrackId.make(id),
   updatedAtMs,
 });
+
+function legacyWeightedDeterministicShuffle<T extends ShuffleTrackLike>(
+  tracks: ReadonlyArray<T>,
+  seed: number,
+  skipScoreByTrackId?: ReadonlyMap<TrackId, number>,
+  shuffleScoreByTrackId?: ReadonlyMap<TrackId, number>,
+  tasteBoostByTrackId?: ReadonlyMap<TrackId, number>,
+): Array<T> {
+  if (
+    tracks.length <= 1 ||
+    ((!skipScoreByTrackId || skipScoreByTrackId.size === 0) &&
+      (!shuffleScoreByTrackId || shuffleScoreByTrackId.size === 0) &&
+      (!tasteBoostByTrackId || tasteBoostByTrackId.size === 0))
+  ) {
+    return deterministicShuffle(tracks, seed);
+  }
+  let state = seed >>> 0 || 0x9e3779b9;
+  const nextU = (): number => {
+    state = (Math.imul(state, 1_664_525) + 1_013_904_223) >>> 0;
+    return (state + 0.5) / 4_294_967_296;
+  };
+  const keyed = tracks.map((track) => {
+    const pSkip = skipScoreByTrackId?.get(track.id) ?? 0.25;
+    const shuffleQuality = shuffleScoreByTrackId?.get(track.id);
+    const taste = tasteBoostByTrackId?.get(track.id) ?? 0;
+    const qualityTerm = shuffleQuality !== undefined ? (shuffleQuality - 0.5) * 0.75 : 0;
+    const weight = Math.max(0.12, Math.min(2.2, 1 - 0.72 * pSkip + qualityTerm + 0.4 * taste));
+    const key = Math.log(nextU()) / weight;
+    return { track, key };
+  });
+  keyed.sort((a, b) => b.key - a.key);
+  return keyed.map((entry) => entry.track);
+}
+
+function legacyApplyTieredShuffle<T extends ShuffleTrackLike>(
+  tracks: ReadonlyArray<T>,
+  options: TieredShuffleOptions,
+): Array<T> {
+  if (tracks.length <= 1) return [...tracks];
+  if (options.ignoreTiering === true) {
+    return deterministicShuffle(tracks, options.seed);
+  }
+  const useSmartWeights = options.config.smartSkipAvoidance !== false;
+  const skipMap = useSmartWeights ? options.skipScoreByTrackId : undefined;
+  const shuffleMap = useSmartWeights ? options.shuffleScoreByTrackId : undefined;
+  const tasteMap = useSmartWeights ? options.tasteBoostByTrackId : undefined;
+
+  if (options.config.mode === "classic") {
+    return legacyWeightedDeterministicShuffle(tracks, options.seed, skipMap, shuffleMap, tasteMap);
+  }
+
+  const tiers = options.config.tiers.length > 0 ? options.config.tiers : DEFAULT_SHUFFLE_TIERS;
+  const currentWeekSerial = getIsoWeekInfo(options.nowMs).weekSerial;
+  const claimed = new Set<TrackId>();
+  const ordered: Array<T> = [];
+
+  for (let tierIdx = 0; tierIdx < tiers.length; tierIdx += 1) {
+    const tier = tiers[tierIdx]!;
+    const candidates: Array<{
+      readonly track: T;
+      readonly ts: number | null;
+      readonly weekSerial: number;
+    }> = [];
+
+    for (const item of tracks) {
+      if (claimed.has(item.id)) continue;
+
+      if (tier.source === "favorites") {
+        if (!options.favoriteIds.has(item.id)) continue;
+        const favTs = options.favoriteAddedAtMs.get(item.id) ?? null;
+        if (tier.withinWeeks !== null) {
+          if (favTs === null) continue;
+          const favWeek = getIsoWeekInfo(favTs).weekSerial;
+          const weekDiff = currentWeekSerial - favWeek;
+          if (weekDiff > tier.withinWeeks) continue;
+          candidates.push({ track: item, ts: favTs, weekSerial: favWeek });
+        } else {
+          const favWeek = favTs !== null ? getIsoWeekInfo(favTs).weekSerial : -1;
+          candidates.push({ track: item, ts: favTs, weekSerial: favWeek });
+        }
+      } else {
+        const trackTs = item.updatedAtMs;
+        const trackWeek = getIsoWeekInfo(trackTs).weekSerial;
+        if (tier.withinWeeks !== null) {
+          const weekDiff = currentWeekSerial - trackWeek;
+          if (weekDiff > tier.withinWeeks) continue;
+        }
+        candidates.push({ track: item, ts: trackTs, weekSerial: trackWeek });
+      }
+    }
+
+    if (candidates.length === 0) continue;
+
+    if (tier.order === "recent") {
+      candidates.sort((a, b) => {
+        if (b.weekSerial !== a.weekSerial) return b.weekSerial - a.weekSerial;
+        const tsA = a.ts ?? -1;
+        const tsB = b.ts ?? -1;
+        if (tsB !== tsA) return tsB - tsA;
+        return a.track.id < b.track.id ? -1 : a.track.id > b.track.id ? 1 : 0;
+      });
+      for (const item of candidates) {
+        claimed.add(item.track.id);
+        ordered.push(item.track);
+      }
+    } else {
+      const shuffled = legacyWeightedDeterministicShuffle(
+        candidates.map((c) => c.track),
+        options.seed + (tierIdx + 1) * 7919,
+        skipMap,
+        shuffleMap,
+        tasteMap,
+      );
+      for (const item of shuffled) {
+        claimed.add(item.id);
+        ordered.push(item);
+      }
+    }
+  }
+
+  const remaining = tracks.filter((t) => !claimed.has(t.id));
+  if (remaining.length > 0) {
+    ordered.push(
+      ...legacyWeightedDeterministicShuffle(
+        remaining,
+        options.seed + 99_991,
+        skipMap,
+        shuffleMap,
+        tasteMap,
+      ),
+    );
+  }
+
+  return ordered;
+}
+
+function makeRng(seed: number): () => number {
+  let state = seed >>> 0;
+  return () => {
+    state = (Math.imul(state, 1_664_525) + 1_013_904_223) >>> 0;
+    return state / 4_294_967_296;
+  };
+}
 
 describe("shuffle", () => {
   it("computes stable ISO-8601 week numbers across year boundaries", () => {
@@ -176,5 +323,106 @@ describe("shuffle", () => {
         .map((t) => t.id)
         .sort(),
     ).toEqual([libA.id, libB.id]);
+  });
+
+  it("matches legacy tiered shuffle ordering exactly across configs, seeds, and smart weights", () => {
+    const nowMs = Date.UTC(2026, 11, 23, 12, 0, 0);
+    const rng = makeRng(20_261_223);
+    const tracks = Array.from({ length: 80 }, (_, i) => ({
+      id: TrackId.make(`t_${String(i).padStart(3, "0")}`),
+      updatedAtMs: nowMs - Math.floor(rng() * 20 * 7 * 86_400_000),
+    }));
+    const favoriteIds = new Set<TrackId>();
+    const favoriteAddedAtMs = new Map<TrackId, number>();
+    const skipScoreByTrackId = new Map<TrackId, number>();
+    const shuffleScoreByTrackId = new Map<TrackId, number>();
+    const tasteBoostByTrackId = new Map<TrackId, number>();
+    for (const item of tracks) {
+      if (rng() < 0.3) favoriteIds.add(item.id);
+      if (rng() < 0.75) {
+        favoriteAddedAtMs.set(item.id, nowMs - Math.floor(rng() * 12 * 7 * 86_400_000));
+      }
+      if (rng() < 0.5) skipScoreByTrackId.set(item.id, rng());
+      if (rng() < 0.5) shuffleScoreByTrackId.set(item.id, rng());
+      if (rng() < 0.5) tasteBoostByTrackId.set(item.id, rng());
+    }
+
+    const configs: ReadonlyArray<ShuffleConfig> = [
+      { mode: "tiered", tiers: DEFAULT_SHUFFLE_TIERS },
+      { mode: "tiered", tiers: DEFAULT_SHUFFLE_TIERS, smartSkipAvoidance: false },
+      {
+        mode: "tiered",
+        tiers: [
+          { id: "fav_recent_1w", source: "favorites", order: "recent", withinWeeks: 1 },
+          { id: "fav_random_2w", source: "favorites", order: "random", withinWeeks: 2 },
+          { id: "lib_random_all", source: "library", order: "random", withinWeeks: null },
+        ],
+      },
+      {
+        mode: "tiered",
+        tiers: [{ id: "lib_recent_4w", source: "library", order: "recent", withinWeeks: 4 }],
+      },
+      {
+        mode: "tiered",
+        tiers: [{ id: "fav_random_all", source: "favorites", order: "random", withinWeeks: null }],
+      },
+      {
+        mode: "tiered",
+        tiers: [{ id: "fav_recent_all", source: "favorites", order: "recent", withinWeeks: null }],
+      },
+      {
+        mode: "tiered",
+        tiers: [
+          { id: "lib_random_6w", source: "library", order: "random", withinWeeks: 6 },
+          { id: "fav_recent_3w", source: "favorites", order: "recent", withinWeeks: 3 },
+        ],
+      },
+      { mode: "classic", tiers: DEFAULT_SHUFFLE_TIERS },
+    ];
+
+    for (const config of configs) {
+      for (const seed of [1, 7, 42, 12_345, 0x7fffffff]) {
+        const options = {
+          config,
+          favoriteIds,
+          favoriteAddedAtMs,
+          seed,
+          nowMs,
+          skipScoreByTrackId,
+          shuffleScoreByTrackId,
+          tasteBoostByTrackId,
+        };
+        const actual = applyTieredShuffle(tracks, options);
+        const legacy = legacyApplyTieredShuffle(tracks, options);
+        expect(actual.map((item) => item.id)).toEqual(legacy.map((item) => item.id));
+        expect(actual.every((item, index) => item === legacy[index])).toBe(true);
+
+        const plainOptions = { config, favoriteIds, favoriteAddedAtMs, seed, nowMs };
+        const actualPlain = applyTieredShuffle(tracks, plainOptions);
+        const legacyPlain = legacyApplyTieredShuffle(tracks, plainOptions);
+        expect(actualPlain.map((item) => item.id)).toEqual(legacyPlain.map((item) => item.id));
+      }
+    }
+
+    const allFavoriteOptions = {
+      config: {
+        mode: "tiered" as const,
+        tiers: [
+          {
+            id: "fav_random_all",
+            source: "favorites" as const,
+            order: "random" as const,
+            withinWeeks: null,
+          },
+        ],
+      },
+      favoriteIds: new Set(tracks.map((item) => item.id)),
+      favoriteAddedAtMs: new Map(tracks.slice(0, 10).map((item) => [item.id, item.updatedAtMs])),
+      seed: 99,
+      nowMs,
+    };
+    const allFavorites = applyTieredShuffle(tracks, allFavoriteOptions);
+    const legacyAllFavorites = legacyApplyTieredShuffle(tracks, allFavoriteOptions);
+    expect(allFavorites.map((item) => item.id)).toEqual(legacyAllFavorites.map((item) => item.id));
   });
 });

@@ -253,7 +253,12 @@ function buildWavFile(sampleRate = 48_000, bitsPerSample = 24, channels = 2, dat
   return concatBytes(utf8.encode("RIFF"), uint32LE(riffBody.length), riffBody);
 }
 
-function createFakeFile(name: string, bytes: Uint8Array | string, type = ""): File {
+function createFakeFile(
+  name: string,
+  bytes: Uint8Array | string,
+  type = "",
+  lastModified = FIXED_NOW_MS,
+): File {
   const rawBytes = typeof bytes === "string" ? utf8.encode(bytes) : bytes;
   const ab = rawBytes.buffer.slice(
     rawBytes.byteOffset,
@@ -263,7 +268,7 @@ function createFakeFile(name: string, bytes: Uint8Array | string, type = ""): Fi
     name,
     type,
     size: rawBytes.byteLength,
-    lastModified: FIXED_NOW_MS,
+    lastModified,
     arrayBuffer: async () => ab.slice(0),
     text: async () => (typeof bytes === "string" ? bytes : new TextDecoder().decode(rawBytes)),
   } as unknown as File;
@@ -945,5 +950,216 @@ describe("LocalLibrary storage and import", () => {
     } finally {
       digestSpy.mockRestore();
     }
+
+  it("skips unchanged files on re-import and picks up newly added sidecar lyrics", async () => {
+    vi.stubGlobal("indexedDB", new MemoryIndexedDbFactory());
+    const lib = new LocalLibrary();
+    const flacBytes = buildFlacFile({ comments: ["TITLE=Starlight"] });
+    const flacFile = createFakeFile("01 - Starlight.flac", flacBytes, "audio/flac");
+    const arrayBufferSpy = vi.spyOn(flacFile, "arrayBuffer");
+
+    const first = await lib.importFiles([flacFile], FIXED_NOW_MS);
+    expect(arrayBufferSpy).toHaveBeenCalledTimes(1);
+    const trackId = first.importedTracks[0]!.id;
+    expect(first.importedTracks[0]?.hasLyrics).toBe(false);
+
+    const lrcFile = createFakeFile("01 - Starlight.lrc", "[00:02.00]Far away\n");
+    const withLyrics = await lib.importFiles([flacFile, lrcFile], FIXED_NOW_MS + 5_000);
+    expect(arrayBufferSpy).toHaveBeenCalledTimes(1);
+    expect(withLyrics.importedTracks).toHaveLength(1);
+    expect(withLyrics.importedTracks[0]?.id).toBe(trackId);
+    expect(withLyrics.importedTracks[0]?.hasLyrics).toBe(true);
+    expect(withLyrics.importedTracks[0]?.lyricsFormat).toBe("lrc");
+    expect(withLyrics.updatedLyricsCount).toBe(1);
+    expect((await lib.readLyrics(trackId))?.lines[0]?.text).toBe("Far away");
+
+    const again = await lib.importFiles([flacFile, lrcFile], FIXED_NOW_MS + 10_000);
+    expect(arrayBufferSpy).toHaveBeenCalledTimes(1);
+    expect(again.importedTracks[0]?.hasLyrics).toBe(true);
+    expect(again.updatedLyricsCount).toBe(0);
+
+    const reloaded = new LocalLibrary();
+    const loaded = await reloaded.loadTracks();
+    expect(loaded[0]?.hasLyrics).toBe(true);
+    expect((await reloaded.readLyrics(trackId))?.lines[0]?.text).toBe("Far away");
+  });
+
+  it("re-imports files when lastModified or size changes, or when lastModified is zero", async () => {
+    vi.stubGlobal("indexedDB", new MemoryIndexedDbFactory());
+    const lib = new LocalLibrary();
+    const flacBytes = buildFlacFile({ comments: ["TITLE=Version One"] });
+    const original = createFakeFile("track.flac", flacBytes, "audio/flac");
+    const originalSpy = vi.spyOn(original, "arrayBuffer");
+
+    const first = await lib.importFiles([original], FIXED_NOW_MS);
+    expect(originalSpy).toHaveBeenCalledTimes(1);
+    expect(first.importedTracks[0]?.updatedAtMs).toBe(FIXED_NOW_MS);
+
+    const sameSize = createFakeFile("track.flac", flacBytes, "audio/flac", FIXED_NOW_MS + 1_000);
+    const sameSizeSpy = vi.spyOn(sameSize, "arrayBuffer");
+    const second = await lib.importFiles([sameSize], FIXED_NOW_MS + 2_000);
+    expect(sameSizeSpy).toHaveBeenCalledTimes(1);
+    expect(second.importedTracks[0]?.updatedAtMs).toBe(FIXED_NOW_MS + 1_000);
+
+    const biggerBytes = buildFlacFile({ comments: ["TITLE=Version Two", "ARTIST=Longer"] });
+    const bigger = createFakeFile("track.flac", biggerBytes, "audio/flac", FIXED_NOW_MS + 1_000);
+    const biggerSpy = vi.spyOn(bigger, "arrayBuffer");
+    const third = await lib.importFiles([bigger], FIXED_NOW_MS + 3_000);
+    expect(biggerSpy).toHaveBeenCalledTimes(1);
+    expect(third.importedTracks[0]?.updatedAtMs).toBe(FIXED_NOW_MS + 1_000);
+
+    const zeroMtime = createFakeFile("track.flac", biggerBytes, "audio/flac", 0);
+    const zeroSpy = vi.spyOn(zeroMtime, "arrayBuffer");
+    const fourth = await lib.importFiles([zeroMtime], FIXED_NOW_MS + 4_000);
+    expect(zeroSpy).toHaveBeenCalledTimes(1);
+    expect(fourth.importedTracks[0]?.updatedAtMs).toBe(FIXED_NOW_MS + 4_000);
+  });
+
+  it("keeps audio only in IndexedDB when available and falls back to memoryAudio on IDB failure", async () => {
+    vi.stubGlobal("navigator", {});
+    vi.stubGlobal("indexedDB", new MemoryIndexedDbFactory());
+    const lib = new LocalLibrary();
+    const bytes = buildFlacFile({ comments: ["TITLE=IDB Only"] });
+    const track = (await lib.importFiles([createFakeFile("idb.flac", bytes)], FIXED_NOW_MS))
+      .importedTracks[0]!;
+    const memoryAudio = (lib as unknown as { readonly memoryAudio: Map<string, unknown> })
+      .memoryAudio;
+    expect(memoryAudio.size).toBe(0);
+    const stored = await lib.readAudioBlob(track.id);
+    expect(stored).not.toBeNull();
+    expect(new Uint8Array(await stored!.arrayBuffer())).toEqual(bytes);
+
+    vi.stubGlobal("indexedDB", undefined);
+    const fallbackLib = new LocalLibrary();
+    const fallbackTrack = (
+      await fallbackLib.importFiles([createFakeFile("fallback.flac", bytes)], FIXED_NOW_MS)
+    ).importedTracks[0]!;
+    const fallbackMemory = (
+      fallbackLib as unknown as { readonly memoryAudio: Map<string, unknown> }
+    ).memoryAudio;
+    expect(fallbackMemory.size).toBe(1);
+    const fallbackBlob = await fallbackLib.readAudioBlob(fallbackTrack.id);
+    expect(fallbackBlob).not.toBeNull();
+    expect(new Uint8Array(await fallbackBlob!.arrayBuffer())).toEqual(bytes);
+  });
+
+  it("bounds local cover cache by entry count and revokes evicted object URLs", async () => {
+    vi.stubGlobal("indexedDB", new MemoryIndexedDbFactory());
+    let seq = 0;
+    const createObjectURL = vi.fn(() => `blob:local-${++seq}`);
+    const revokeObjectURL = vi.fn();
+    vi.stubGlobal("URL", { createObjectURL, revokeObjectURL });
+    const lib = new LocalLibrary();
+    const files = Array.from({ length: 257 }, (_, index) => {
+      const cover = new Uint8Array([0x89, 0x50, 0x4e, 0x47, index & 0xff, (index >> 8) & 0xff]);
+      const bytes = buildFlacFile({ comments: [`TITLE=Track ${index}`], coverBytes: cover });
+      return createFakeFile(`track-${index}.flac`, bytes, "audio/flac");
+    });
+
+    const result = await lib.importFiles(files, FIXED_NOW_MS);
+    expect(result.importedTracks).toHaveLength(257);
+    expect(createObjectURL).toHaveBeenCalledTimes(257);
+    expect(revokeObjectURL).toHaveBeenCalledTimes(1);
+    expect(revokeObjectURL).toHaveBeenCalledWith("blob:local-1");
+    expect(lib.getCoverObjectUrl(result.importedTracks[0]?.coverHash)).toBeUndefined();
+    expect(lib.getCoverObjectUrl(result.importedTracks[256]?.coverHash)).toBe("blob:local-257");
+    const internal = lib as unknown as { readonly coverCacheBytes: number };
+    expect(internal.coverCacheBytes).toBeLessThanOrEqual(16 * 1024 * 1024);
+  });
+
+  it("bounds local cover cache by retained byte size", async () => {
+    vi.stubGlobal("indexedDB", new MemoryIndexedDbFactory());
+    let seq = 0;
+    const createObjectURL = vi.fn(() => `blob:big-${++seq}`);
+    const revokeObjectURL = vi.fn();
+    vi.stubGlobal("URL", { createObjectURL, revokeObjectURL });
+    const lib = new LocalLibrary();
+    const files = Array.from({ length: 17 }, (_, index) => {
+      const cover = new Uint8Array(1024 * 1024);
+      cover[0] = index;
+      cover[1] = 0x89;
+      const bytes = buildFlacFile({ coverBytes: cover });
+      return createFakeFile(`big-${index}.flac`, bytes, "audio/flac");
+    });
+
+    const result = await lib.importFiles(files, FIXED_NOW_MS);
+    expect(result.importedTracks).toHaveLength(17);
+    expect(revokeObjectURL).toHaveBeenCalledTimes(1);
+    expect(revokeObjectURL).toHaveBeenCalledWith("blob:big-1");
+    expect(lib.getCoverObjectUrl(result.importedTracks[0]?.coverHash)).toBeUndefined();
+    expect(lib.getCoverObjectUrl(result.importedTracks[16]?.coverHash)).toBe("blob:big-17");
+    const internal = lib as unknown as {
+      readonly coverCacheBytes: number;
+      readonly coverUrlCacheBytes: number;
+    };
+    expect(internal.coverCacheBytes).toBeLessThanOrEqual(16 * 1024 * 1024);
+    expect(internal.coverUrlCacheBytes).toBeLessThanOrEqual(16 * 1024 * 1024);
+  });
+
+  it("pre-filters unsupported files and reads supported files with bounded concurrency in order", async () => {
+    const deferred = () => {
+      let resolve!: () => void;
+      const promise = new Promise<void>((r) => {
+        resolve = r;
+      });
+      return { promise, resolve };
+    };
+    const makeHandle = (name: string, getFile: () => Promise<File>) => ({
+      kind: "file" as const,
+      name,
+      getFile,
+    });
+    const unsupportedGetFile = vi.fn(async () => createFakeFile("notes.txt", "ignore"));
+    const gate = deferred();
+    const started = deferred();
+    let active = 0;
+    let maxActive = 0;
+    const audioFiles = Array.from({ length: 40 }, (_, index) => {
+      const name = `track-${String(index).padStart(2, "0")}.flac`;
+      const handle = makeHandle(name, async () => {
+        active += 1;
+        if (active > maxActive) maxActive = active;
+        if (active === 16) started.resolve();
+        await gate.promise;
+        active -= 1;
+        return createFakeFile(name, "abc", "audio/flac");
+      });
+      return { name, handle };
+    });
+    const albumDir = {
+      kind: "directory" as const,
+      name: "Album",
+      async *entries() {
+        yield [
+          "nested.flac",
+          makeHandle("nested.flac", async () => createFakeFile("nested.flac", "abc", "audio/flac")),
+        ] as const;
+      },
+    };
+    const rootDir = {
+      kind: "directory" as const,
+      name: "Music",
+      async *entries() {
+        yield ["notes.txt", makeHandle("notes.txt", unsupportedGetFile)] as const;
+        yield ["ignored.jpg", makeHandle("ignored.jpg", unsupportedGetFile)] as const;
+        for (const { name, handle } of audioFiles) yield [name, handle] as const;
+        yield ["Album", albumDir] as const;
+      },
+    };
+    vi.stubGlobal("window", { showDirectoryPicker: async () => rootDir });
+
+    const pickPromise = pickLocalDirectoryFiles();
+    await started.promise;
+    expect(maxActive).toBe(16);
+    gate.resolve();
+    const picked = await pickPromise;
+
+    expect(unsupportedGetFile).not.toHaveBeenCalled();
+    expect(picked).toHaveLength(41);
+    expect(picked?.map((item) => item.relativePath)).toEqual([
+      ...audioFiles.map((file) => `Music/${file.name}`),
+      "Music/Album/nested.flac",
+    ]);
+    expect(maxActive).toBeLessThanOrEqual(16);
   });
 });

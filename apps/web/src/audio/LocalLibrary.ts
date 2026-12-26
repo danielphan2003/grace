@@ -26,6 +26,11 @@ const STORE_META = "meta";
 
 const OPFS_AUDIO_DIR = "grace-local-audio-v1";
 
+const COVER_CACHE_MAX_ENTRIES = 256;
+const COVER_CACHE_MAX_BYTES = 16 * 1024 * 1024;
+const DIRECTORY_WALK_CONCURRENCY = 16;
+const GET_FILE_CONCURRENCY = 16;
+
 const META_KEY_FAVORITES = "local_favorites";
 const META_KEY_MEMORIES = "local_memories";
 const META_KEY_HISTORY = "local_history";
@@ -107,6 +112,11 @@ interface StoredCoverRecord {
   readonly hash: string;
   readonly mimeType: string;
   readonly bytes: ArrayBuffer;
+}
+
+interface CoverUrlCacheEntry {
+  readonly url: string;
+  readonly bytes: number;
 }
 
 interface StoredAudioBlobRecord {
@@ -1503,39 +1513,111 @@ export const supportsDirectoryPicker = (): boolean =>
   typeof window !== "undefined" &&
   typeof (window as unknown as DirectoryPickerWindow).showDirectoryPicker === "function";
 
+const createBoundedRunner = (limit: number): (<T>(task: () => Promise<T>) => Promise<T>) => {
+  let active = 0;
+  const waiting: Array<() => void> = [];
+  const acquire = (): Promise<void> => {
+    if (active < limit) {
+      active += 1;
+      return Promise.resolve();
+    }
+    return new Promise<void>((resolve) => {
+      waiting.push(() => {
+        active += 1;
+        resolve();
+      });
+    });
+  };
+  const release = (): void => {
+    const next = waiting.shift();
+    if (next !== undefined) next();
+    else active -= 1;
+  };
+  return async <T>(task: () => Promise<T>): Promise<T> => {
+    await acquire();
+    try {
+      return await task();
+    } finally {
+      release();
+    }
+  };
+};
+
+const directoryListRunner = createBoundedRunner(DIRECTORY_WALK_CONCURRENCY);
+
+interface CollectedDirectoryFile {
+  readonly handle: FileSystemFileHandle;
+  readonly rel: string;
+}
+
+type DirectoryEntryPlan =
+  | { readonly kind: "file"; readonly handle: FileSystemFileHandle; readonly rel: string }
+  | {
+      readonly kind: "directory";
+      readonly handle: FileSystemDirectoryHandle;
+      readonly rel: string;
+    };
+
 const collectDirectoryFiles = async (
   dir: FileSystemDirectoryHandle,
   prefix: string,
-  out: Array<LocalFileInput>,
-): Promise<void> => {
+): Promise<Array<CollectedDirectoryFile>> => {
   const entriesFn = (
     dir as FileSystemDirectoryHandle & {
       entries?: () => AsyncIterable<[string, FileSystemHandle]>;
     }
   ).entries;
-  if (typeof entriesFn !== "function") return;
-  for await (const [name, handle] of entriesFn.call(dir)) {
-    const rel = prefix ? `${prefix}/${name}` : name;
-    if (handle.kind === "file") {
-      try {
-        const file = await (handle as FileSystemFileHandle).getFile();
-        out.push({ file, relativePath: rel });
-      } catch {
-        // Skip unreadable files.
+  if (typeof entriesFn !== "function") return [];
+  const plan = await directoryListRunner(async () => {
+    const entries: Array<DirectoryEntryPlan> = [];
+    for await (const [name, handle] of entriesFn.call(dir)) {
+      const rel = prefix ? `${prefix}/${name}` : name;
+      if (handle.kind === "file") {
+        const ext = fileExtension(name);
+        if (SUPPORTED_AUDIO_EXTENSIONS.has(ext) || SUPPORTED_LYRICS_EXTENSIONS.has(ext)) {
+          entries.push({ kind: "file", handle: handle as FileSystemFileHandle, rel });
+        }
+      } else if (handle.kind === "directory") {
+        entries.push({ kind: "directory", handle: handle as FileSystemDirectoryHandle, rel });
       }
-    } else if (handle.kind === "directory") {
-      await collectDirectoryFiles(handle as FileSystemDirectoryHandle, rel, out);
     }
-  }
+    return entries;
+  });
+  const nested = await Promise.all(
+    plan.map(async (entry) =>
+      entry.kind === "file"
+        ? [{ handle: entry.handle, rel: entry.rel }]
+        : await collectDirectoryFiles(entry.handle, entry.rel),
+    ),
+  );
+  const out: Array<CollectedDirectoryFile> = [];
+  for (const part of nested) out.push(...part);
+  return out;
 };
 
 export const pickLocalDirectoryFiles = async (): Promise<ReadonlyArray<LocalFileInput> | null> => {
   if (!supportsDirectoryPicker()) return null;
   const picker = (window as unknown as DirectoryPickerWindow).showDirectoryPicker!;
   const root = await picker({ mode: "read" });
-  const collected: Array<LocalFileInput> = [];
-  await collectDirectoryFiles(root, root.name || "", collected);
-  return collected;
+  const collected = await collectDirectoryFiles(root, root.name || "");
+  const filesByIndex = new Array<LocalFileInput | undefined>(collected.length);
+  let nextIndex = 0;
+  const readFiles = async (): Promise<void> => {
+    while (nextIndex < collected.length) {
+      const index = nextIndex;
+      nextIndex += 1;
+      const entry = collected[index]!;
+      try {
+        const file = await entry.handle.getFile();
+        filesByIndex[index] = { file, relativePath: entry.rel };
+      } catch {
+        // Skip unreadable files.
+      }
+    }
+  };
+  const workerCount = Math.min(GET_FILE_CONCURRENCY, collected.length);
+  await Promise.all(Array.from({ length: workerCount }, () => readFiles()));
+  return filesByIndex.filter((item): item is LocalFileInput => item !== undefined);
 };
 
 const fileExtension = (name: string): string => {
@@ -1551,6 +1633,13 @@ const stripExtension = (pathOrName: string): string => {
 };
 
 const normalizeMatchKey = (value: string): string => value.normalize("NFC").toLowerCase().trim();
+
+const fileSkipKey = (
+  dirBaseKey: string,
+  fileName: string,
+  sizeBytes: number,
+  updatedAtMs: number,
+): string => `${dirBaseKey}\0${fileName}\0${sizeBytes}\0${updatedAtMs}`;
 
 const audioMimeForCodec = (codec: AudioCodec, fileType?: string): string => {
   if (fileType && fileType.startsWith("audio/")) return fileType;
@@ -1606,7 +1695,9 @@ export class LocalLibrary {
   >();
   private metaFlushTimer: ReturnType<typeof setTimeout> | undefined;
   private metaFlushChain: Promise<void> = Promise.resolve();
-  private readonly coverUrlCache = new Map<string, string>();
+  private readonly coverUrlCache = new Map<string, CoverUrlCacheEntry>();
+  private coverCacheBytes = 0;
+  private coverUrlCacheBytes = 0;
   private opfsDirPromise: Promise<FileSystemDirectoryHandle | null> | null = null;
 
   private openDb(): Promise<IDBDatabase | null> {
@@ -1825,9 +1916,76 @@ export class LocalLibrary {
     return `${trackId.replace(/[^a-zA-Z0-9_-]/gu, "_")}.bin`;
   }
 
+  private revokeCoverUrl(hash: string): void {
+    const entry = this.coverUrlCache.get(hash);
+    if (entry === undefined) return;
+    this.coverUrlCache.delete(hash);
+    this.coverUrlCacheBytes -= entry.bytes;
+    if (typeof URL !== "undefined" && typeof URL.revokeObjectURL === "function") {
+      URL.revokeObjectURL(entry.url);
+    }
+  }
+
+  private evictCoverUrlCache(): void {
+    while (
+      this.coverUrlCache.size > COVER_CACHE_MAX_ENTRIES ||
+      this.coverUrlCacheBytes > COVER_CACHE_MAX_BYTES
+    ) {
+      const oldest = this.coverUrlCache.keys().next().value;
+      if (oldest === undefined) break;
+      this.revokeCoverUrl(oldest);
+    }
+  }
+
+  private evictMemoryCovers(): void {
+    while (
+      this.memoryCovers.size > COVER_CACHE_MAX_ENTRIES ||
+      this.coverCacheBytes > COVER_CACHE_MAX_BYTES
+    ) {
+      const oldest = this.memoryCovers.entries().next().value;
+      if (oldest === undefined) break;
+      const [hash, record] = oldest;
+      this.memoryCovers.delete(hash);
+      this.coverCacheBytes -= record.bytes.byteLength;
+      this.revokeCoverUrl(hash);
+    }
+  }
+
+  private touchMemoryCover(hash: string): StoredCoverRecord | undefined {
+    const record = this.memoryCovers.get(hash);
+    if (record === undefined) return undefined;
+    this.memoryCovers.delete(hash);
+    this.memoryCovers.set(hash, record);
+    return record;
+  }
+
+  private setMemoryCover(record: StoredCoverRecord): void {
+    const existing = this.memoryCovers.get(record.hash);
+    if (existing !== undefined) {
+      this.memoryCovers.delete(record.hash);
+      this.coverCacheBytes -= existing.bytes.byteLength;
+      if (existing.bytes !== record.bytes) this.revokeCoverUrl(record.hash);
+    }
+    this.memoryCovers.set(record.hash, record);
+    this.coverCacheBytes += record.bytes.byteLength;
+    this.evictMemoryCovers();
+  }
+
+  private rememberCover(record: StoredCoverRecord): void {
+    this.setMemoryCover(record);
+    if (this.memoryCovers.has(record.hash)) {
+      this.cacheCoverObjectUrl(record.hash, record.mimeType, record.bytes);
+    }
+  }
+
   private cacheCoverObjectUrl(hash: string, mimeType: string, bytes: ArrayBuffer): void {
+    const existing = this.coverUrlCache.get(hash);
+    if (existing !== undefined) {
+      this.coverUrlCache.delete(hash);
+      this.coverUrlCache.set(hash, existing);
+      return;
+    }
     if (
-      this.coverUrlCache.has(hash) ||
       typeof URL === "undefined" ||
       typeof URL.createObjectURL !== "function" ||
       typeof Blob === "undefined"
@@ -1836,7 +1994,10 @@ export class LocalLibrary {
     }
     try {
       const url = URL.createObjectURL(new Blob([bytes], { type: mimeType }));
-      this.coverUrlCache.set(hash, url);
+      const entry: CoverUrlCacheEntry = { url, bytes: bytes.byteLength };
+      this.coverUrlCache.set(hash, entry);
+      this.coverUrlCacheBytes += entry.bytes;
+      this.evictCoverUrlCache();
     } catch {
       // Ignore environments without Blob/URL support.
     }
@@ -1844,7 +2005,12 @@ export class LocalLibrary {
 
   getCoverObjectUrl(coverHash: string | undefined): string | undefined {
     if (!coverHash) return undefined;
-    return this.coverUrlCache.get(coverHash);
+    const entry = this.coverUrlCache.get(coverHash);
+    if (entry === undefined) return undefined;
+    this.coverUrlCache.delete(coverHash);
+    this.coverUrlCache.set(coverHash, entry);
+    this.touchMemoryCover(coverHash);
+    return entry.url;
   }
 
   private async storeAudioBytes(
@@ -1860,14 +2026,24 @@ export class LocalLibrary {
         const writable = await handle.createWritable();
         await writable.write(buffer);
         await writable.close();
+        this.memoryAudio.delete(trackId);
         return;
       } catch {
         // Fall through to IndexedDB Blob storage when OPFS write is unavailable.
       }
     }
     const record: StoredAudioBlobRecord = { trackId, mimeType, bytes: buffer };
-    this.memoryAudio.set(trackId, record);
-    pendingWrites.push({ storeName: STORE_AUDIO_BLOBS, value: record });
+    let persisted = false;
+    try {
+      persisted = await this.idbPut(STORE_AUDIO_BLOBS, record);
+    } catch {
+      persisted = false;
+    }
+    if (persisted) {
+      this.memoryAudio.delete(trackId);
+    } else {
+      this.memoryAudio.set(trackId, record);
+    }
   }
 
   async readAudioBlob(trackId: TrackId): Promise<Blob | null> {
@@ -1899,15 +2075,14 @@ export class LocalLibrary {
   }
 
   async readCoverBlob(coverHash: string): Promise<Blob | null> {
-    const mem = this.memoryCovers.get(coverHash);
+    const mem = this.touchMemoryCover(coverHash);
     if (mem !== undefined) {
       this.cacheCoverObjectUrl(coverHash, mem.mimeType, mem.bytes);
       return new Blob([mem.bytes], { type: mem.mimeType });
     }
     const idb = await this.idbGet<StoredCoverRecord>(STORE_COVERS, coverHash);
     if (idb !== null) {
-      this.memoryCovers.set(coverHash, idb);
-      this.cacheCoverObjectUrl(coverHash, idb.mimeType, idb.bytes);
+      this.rememberCover(idb);
       return new Blob([idb.bytes], { type: idb.mimeType });
     }
     return null;
@@ -2008,9 +2183,65 @@ export class LocalLibrary {
     const matchedLyricsKeys = new Set<string>();
     const pendingWrites: Array<PendingIdbWrite> = [];
     const queuedCoverHashes = new Set<string>();
+    const existingByKey = new Map<string, LocalTrackRecord>();
+    for (const record of this.memoryTracks.values()) {
+      existingByKey.set(
+        fileSkipKey(
+          record.dirBaseKey,
+          record.fileName,
+          record.track.sizeBytes,
+          record.track.updatedAtMs,
+        ),
+        record,
+      );
+    }
+    let updatedLyricsCount = 0;
 
     for (let idx = 0; idx < audioItems.length; idx += 1) {
       const item = audioItems[idx]!;
+      const sidecar =
+        lyricsByDirBase.get(item.dirBaseKey) ?? lyricsByBase.get(item.baseKey) ?? null;
+      const existingRecord =
+        item.file.lastModified > 0
+          ? existingByKey.get(
+              fileSkipKey(item.dirBaseKey, item.file.name, item.file.size, item.file.lastModified),
+            )
+          : undefined;
+      if (existingRecord !== undefined) {
+        if (sidecar !== null) {
+          matchedLyricsKeys.add(item.dirBaseKey);
+          matchedLyricsKeys.add(item.baseKey);
+          matchedLyricsKeys.add(existingRecord.dirBaseKey);
+          matchedLyricsKeys.add(existingRecord.baseKey);
+        }
+        let existingTrack = existingRecord.track;
+        if (!existingTrack.hasLyrics && sidecar !== null) {
+          const rawLyrics = await sidecar.file.text();
+          const lyricsDoc = parseLocalLyricsDocument(existingTrack.id, rawLyrics, sidecar.ext);
+          if (lyricsDoc !== null) {
+            this.memoryLyrics.set(existingTrack.id, lyricsDoc);
+            await this.idbPut(STORE_LYRICS, {
+              trackId: existingTrack.id,
+              document: lyricsDoc,
+            });
+            existingTrack = {
+              ...existingTrack,
+              hasLyrics: true,
+              lyricsFormat: lyricsDoc.format,
+            };
+            const updatedRecord: LocalTrackRecord = {
+              ...existingRecord,
+              track: existingTrack,
+            };
+            this.memoryTracks.set(existingTrack.id, updatedRecord);
+            await this.idbPut(STORE_TRACKS, { id: existingTrack.id, ...updatedRecord });
+            updatedLyricsCount += 1;
+          }
+        }
+        importedTracks.push(existingTrack);
+        continue;
+      }
+
       const arrayBuffer = await item.file.arrayBuffer();
       const bytes = new Uint8Array(arrayBuffer);
       const trackHash = await sha256Hex(bytes);
@@ -2028,20 +2259,20 @@ export class LocalLibrary {
             meta.cover.data.byteOffset,
             meta.cover.data.byteOffset + meta.cover.data.byteLength,
           ) as ArrayBuffer;
+          const coverRecord: StoredCoverRecord = {
+            hash: coverHash,
+            mimeType: meta.cover.mimeType,
+            bytes: covBytes,
+          };
+          this.rememberCover(coverRecord);
           pendingWrites.push({
             storeName: STORE_COVERS,
-            value: {
-              hash: coverHash,
-              mimeType: meta.cover.mimeType,
-              bytes: covBytes,
-            } satisfies StoredCoverRecord,
+            value: coverRecord,
           });
         }
       }
 
       let lyricsDoc: LyricsDocument | null = null;
-      const sidecar =
-        lyricsByDirBase.get(item.dirBaseKey) ?? lyricsByBase.get(item.baseKey) ?? null;
       if (sidecar !== null) {
         matchedLyricsKeys.add(item.dirBaseKey);
         matchedLyricsKeys.add(item.baseKey);
@@ -2104,11 +2335,19 @@ export class LocalLibrary {
         addedAtMs: nowMs + idx,
       };
       this.memoryTracks.set(trackId, trackRecord);
+      existingByKey.set(
+        fileSkipKey(
+          trackRecord.dirBaseKey,
+          trackRecord.fileName,
+          track.sizeBytes,
+          track.updatedAtMs,
+        ),
+        trackRecord,
+      );
       pendingWrites.push({ storeName: STORE_TRACKS, value: { id: trackId, ...trackRecord } });
       importedTracks.push(track);
     }
 
-    let updatedLyricsCount = 0;
     if (lyricsByBase.size > 0 && this.memoryTracks.size > 0) {
       for (const record of this.memoryTracks.values()) {
         if (matchedLyricsKeys.has(record.dirBaseKey) || matchedLyricsKeys.has(record.baseKey)) {
@@ -2167,12 +2406,12 @@ export class LocalLibrary {
         (rec) => rec.track.coverHash === removedCoverHash,
       );
       if (!stillUsed) {
-        this.memoryCovers.delete(removedCoverHash);
-        const objUrl = this.coverUrlCache.get(removedCoverHash);
-        if (objUrl && typeof URL !== "undefined" && typeof URL.revokeObjectURL === "function") {
-          URL.revokeObjectURL(objUrl);
+        const removedCover = this.memoryCovers.get(removedCoverHash);
+        if (removedCover !== undefined) {
+          this.memoryCovers.delete(removedCoverHash);
+          this.coverCacheBytes -= removedCover.bytes.byteLength;
         }
-        this.coverUrlCache.delete(removedCoverHash);
+        this.revokeCoverUrl(removedCoverHash);
         await this.idbDelete(STORE_COVERS, removedCoverHash);
       }
     }

@@ -1337,11 +1337,16 @@ const pipeWebBodyToResponse = async (
   }
 };
 
-const proxyDirectYoutubeStream = async (
+export const proxyDirectYoutubeStream = async (
   id: string,
   request: NodeHttp.IncomingMessage,
   response: NodeHttp.ServerResponse,
+  deps: {
+    readonly getYoutube?: () => Promise<YoutubeProvider>;
+    readonly fetch?: (input: string | URL | Request, init?: RequestInit) => Promise<Response>;
+  } = {},
 ): Promise<boolean> => {
+  const fetchFn = deps.fetch ?? fetch;
   const skipped = new Set<string>();
   const clientAbort = new AbortController();
   const onClientClose = (): void => {
@@ -1354,7 +1359,7 @@ const proxyDirectYoutubeStream = async (
   try {
     let youtube: YoutubeProvider;
     try {
-      youtube = await getYoutube();
+      youtube = await (deps.getYoutube ?? getYoutube)();
     } catch {
       return clientAbort.signal.aborted;
     }
@@ -1388,22 +1393,50 @@ const proxyDirectYoutubeStream = async (
 
         const firstSliceEnd = Math.min(range.end, range.start + YT_FIRST_CHUNK_BYTES - 1);
 
+        const attemptAbort = new AbortController();
+        const attemptSignal = AbortSignal.any([
+          clientAbort.signal,
+          attemptAbort.signal,
+          AbortSignal.timeout(15_000),
+        ]);
+        const fetchHeaders = {
+          "user-agent": resolved.userAgent,
+          accept: "*/*",
+        };
+        const firstSlicePromise = fetchFn(resolved.url, {
+          redirect: "error",
+          headers: {
+            ...fetchHeaders,
+            range: `bytes=${range.start}-${firstSliceEnd}`,
+          },
+          signal: attemptSignal,
+        }).then(
+          (res) => ({ ok: true as const, response: res }),
+          () => ({ ok: false as const }),
+        );
+        const cancelFirstSlice = async (): Promise<void> => {
+          attemptAbort.abort();
+          const stale = await firstSlicePromise;
+          if (stale.ok) {
+            await stale.response.body?.cancel().catch(() => {});
+          }
+        };
+
         // googlevideo client URLs can be capped to a leading window (the iOS client stops at
-        // 1 MiB). Probe the tail of the requested range before sending headers so we never
-        // commit to a URL that truncates mid-response or switch to another client's
-        // container and byte length halfway through.
+        // 1 MiB). Probe the tail of the requested range in parallel with the first chunk before
+        // sending headers so we never commit to a URL that truncates mid-response or switch to
+        // another client's container and byte length halfway through.
         const probeStart = Math.max(range.start, range.end - YT_RANGE_PROBE_BYTES + 1);
         if (probeStart > firstSliceEnd) {
           let probeOk = false;
           try {
-            const probe = await fetch(resolved.url, {
+            const probe = await fetchFn(resolved.url, {
               redirect: "error",
               headers: {
-                "user-agent": resolved.userAgent,
-                accept: "*/*",
+                ...fetchHeaders,
                 range: `bytes=${probeStart}-${range.end}`,
               },
-              signal: AbortSignal.any([clientAbort.signal, AbortSignal.timeout(15_000)]),
+              signal: attemptSignal,
             });
             const probeRange = (probe.headers.get("content-range") ?? "").toLowerCase();
             probeOk =
@@ -1412,30 +1445,26 @@ const proxyDirectYoutubeStream = async (
               probeRange.startsWith(`bytes ${probeStart}-`);
             void probe.body?.cancel().catch(() => {});
           } catch {
-            if (clientAbort.signal.aborted) return true;
+            if (clientAbort.signal.aborted) {
+              void cancelFirstSlice();
+              return true;
+            }
           }
           if (!probeOk) {
+            await cancelFirstSlice();
+            if (clientAbort.signal.aborted) return true;
             skipped.add(resolved.clientName);
             continue;
           }
         }
 
-        let firstUpstream: Response;
-        try {
-          firstUpstream = await fetch(resolved.url, {
-            redirect: "error",
-            headers: {
-              "user-agent": resolved.userAgent,
-              accept: "*/*",
-              range: `bytes=${range.start}-${firstSliceEnd}`,
-            },
-            signal: AbortSignal.any([clientAbort.signal, AbortSignal.timeout(15_000)]),
-          });
-        } catch {
+        const firstResult = await firstSlicePromise;
+        if (!firstResult.ok) {
           if (clientAbort.signal.aborted) return true;
           skipped.add(resolved.clientName);
           continue;
         }
+        const firstUpstream = firstResult.response;
 
         if (
           firstUpstream.status === 403 ||
@@ -1479,7 +1508,7 @@ const proxyDirectYoutubeStream = async (
           const sliceEnd = Math.min(range.end, offset + YT_STREAM_CHUNK_BYTES - 1);
           try {
             const fetchSlice = () =>
-              fetch(resolved.url, {
+              fetchFn(resolved.url, {
                 redirect: "error",
                 headers: {
                   "user-agent": resolved.userAgent,
@@ -1530,7 +1559,7 @@ const proxyDirectYoutubeStream = async (
         headers.range = request.headers.range;
       }
       try {
-        const upstream = await fetch(resolved.url, {
+        const upstream = await fetchFn(resolved.url, {
           redirect: "error",
           headers,
           signal: AbortSignal.any([clientAbort.signal, AbortSignal.timeout(30_000)]),

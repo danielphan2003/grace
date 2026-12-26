@@ -14,6 +14,7 @@ import {
   createAcquisitionServer,
   matchYoutubeForSongWithSearch,
   primaryArtistCredit,
+  proxyDirectYoutubeStream,
   scoreYoutubeCandidate,
   statDiskYoutubeAudio,
 } from "./AcquisitionServer.ts";
@@ -326,5 +327,436 @@ describe("@grace/server/acquisition/AcquisitionServer YouTube disk cache", () =>
       0,
     );
     expect(rightSongNonTopic).toBeGreaterThan(wrongSongTopic);
+  });
+});
+
+describe("@grace/server/acquisition/AcquisitionServer proxyDirectYoutubeStream", () => {
+  const TOTAL_SIZE = 1_600_000;
+  const FIRST_CHUNK = 512 * 1024;
+  const PROBE_BYTES = 64 * 1024;
+  const PROBE_START = TOTAL_SIZE - PROBE_BYTES;
+  const EXPIRES_AT = 1_900_000_000_000;
+
+  const makePayload = (size: number): Uint8Array<ArrayBuffer> => {
+    const out = new Uint8Array(size);
+    for (let i = 0; i < size; i += 1) out[i] = (i * 31 + 7) & 0xff;
+    return out;
+  };
+
+  const makeDeferred = <T>() => {
+    let resolve!: (value: T) => void;
+    let reject!: (reason?: unknown) => void;
+    const promise = new Promise<T>((res, rej) => {
+      resolve = res;
+      reject = rej;
+    });
+    return { promise, resolve, reject };
+  };
+
+  const makeTrackedBody = (slice: Uint8Array, onCancel?: () => void) =>
+    new ReadableStream<Uint8Array>({
+      start(controller) {
+        if (slice.byteLength > 0) controller.enqueue(slice);
+        controller.close();
+      },
+      cancel() {
+        onCancel?.();
+      },
+    });
+
+  const makeMockProvider = (
+    streams: ReadonlyArray<{
+      readonly url: string;
+      readonly contentLength: number;
+      readonly contentType: string;
+      readonly codec: string;
+      readonly clientName: "IOS" | "ANDROID_VR";
+      readonly userAgent: string;
+      readonly expiresAt: number;
+    }>,
+  ) =>
+    ({
+      stream: async (_id: string, skipped: ReadonlySet<string>) =>
+        streams.find((entry) => !skipped.has(entry.clientName)) ?? null,
+    }) as never;
+
+  const runProxy = async (
+    deps: Parameters<typeof proxyDirectYoutubeStream>[3],
+    rangeHeader?: string,
+  ) => {
+    const server = NodeHttp.createServer((request, response) => {
+      void proxyDirectYoutubeStream(VIDEO_ID, request, response, deps).then((handled) => {
+        if (!handled && !response.writableEnded) {
+          response.writeHead(404);
+          response.end();
+        }
+      });
+    });
+    const url = await listenLoopbackServer(server);
+    try {
+      const headers = rangeHeader !== undefined ? { range: rangeHeader } : undefined;
+      const res = await fetch(url, { headers });
+      const body = new Uint8Array(await res.arrayBuffer());
+      return { res, body };
+    } finally {
+      const closed = closeLoopbackServer(server);
+      server.closeAllConnections();
+      await closed;
+    }
+  };
+
+  it("dispatches tail probe and first chunk concurrently and streams exact multi-chunk payload", async () => {
+    const payload = makePayload(TOTAL_SIZE);
+    const seenRanges: Array<string> = [];
+    const bothStarted = makeDeferred<void>();
+    const probeResponse = makeDeferred<Response>();
+    const firstChunkResponse = makeDeferred<Response>();
+    let probeCancelled = false;
+
+    const mockFetch: (
+      input: string | URL | Request,
+      init?: RequestInit,
+    ) => Promise<Response> = async (input, init) => {
+      const range = new Headers(init?.headers).get("range") ?? "";
+      seenRanges.push(range);
+      expect(String(input)).toBe("https://rr1.googlevideo.com/good");
+      if (range === `bytes=${PROBE_START}-${TOTAL_SIZE - 1}`) {
+        if (seenRanges.length === 2) bothStarted.resolve();
+        await bothStarted.promise;
+        return probeResponse.promise;
+      }
+      if (range === `bytes=0-${FIRST_CHUNK - 1}`) {
+        if (seenRanges.length === 2) bothStarted.resolve();
+        await bothStarted.promise;
+        return firstChunkResponse.promise;
+      }
+      const match = /^bytes=(\d+)-(\d+)$/.exec(range);
+      if (match === null) throw new Error(`unexpected range: ${range}`);
+      const start = Number(match[1]);
+      const end = Number(match[2]);
+      return new Response(makeTrackedBody(payload.slice(start, end + 1)), {
+        status: 206,
+        headers: { "content-range": `bytes ${start}-${end}/${TOTAL_SIZE}` },
+      });
+    };
+
+    const proxyPromise = runProxy({
+      getYoutube: async () =>
+        makeMockProvider([
+          {
+            url: "https://rr1.googlevideo.com/good",
+            contentLength: TOTAL_SIZE,
+            contentType: "audio/webm",
+            codec: "opus",
+            clientName: "ANDROID_VR",
+            userAgent: "test-agent",
+            expiresAt: EXPIRES_AT,
+          },
+        ]),
+      fetch: mockFetch,
+    });
+
+    // Resolves ONLY if both probe and first slice are dispatched before either completes.
+    await bothStarted.promise;
+    expect(seenRanges).toContain(`bytes=${PROBE_START}-${TOTAL_SIZE - 1}`);
+    expect(seenRanges).toContain(`bytes=0-${FIRST_CHUNK - 1}`);
+
+    probeResponse.resolve(
+      new Response(
+        makeTrackedBody(payload.slice(PROBE_START), () => {
+          probeCancelled = true;
+        }),
+        {
+          status: 206,
+          headers: { "content-range": `bytes ${PROBE_START}-${TOTAL_SIZE - 1}/${TOTAL_SIZE}` },
+        },
+      ),
+    );
+    firstChunkResponse.resolve(
+      new Response(makeTrackedBody(payload.slice(0, FIRST_CHUNK)), {
+        status: 206,
+        headers: { "content-range": `bytes 0-${FIRST_CHUNK - 1}/${TOTAL_SIZE}` },
+      }),
+    );
+
+    const { res, body } = await proxyPromise;
+    expect(res.status).toBe(200);
+    expect(res.headers.get("content-type")).toBe("audio/webm");
+    expect(res.headers.get("content-length")).toBe(String(TOTAL_SIZE));
+    expect(res.headers.get("x-grace-audio-codec")).toBe("opus");
+    expect(res.headers.get("x-grace-youtube-client")).toBe("ANDROID_VR");
+    expect(body).toEqual(payload);
+    expect(probeCancelled).toBe(true);
+  });
+
+  it("cancels and aborts in-flight first chunk when probe fails and falls back to next client", async () => {
+    const payload = makePayload(TOTAL_SIZE);
+    let firstBodyCancelled = false;
+    let firstSignalAborted = false;
+    const seenUrls: Array<string> = [];
+
+    const mockFetch: (
+      input: string | URL | Request,
+      init?: RequestInit,
+    ) => Promise<Response> = async (input, init) => {
+      const url = String(input);
+      seenUrls.push(url);
+      const range = new Headers(init?.headers).get("range") ?? "";
+      const match = /^bytes=(\d+)-(\d+)$/.exec(range);
+      if (match === null) throw new Error(`unexpected range: ${range}`);
+      const start = Number(match[1]);
+      const end = Number(match[2]);
+
+      if (url.endsWith("/capped-ios")) {
+        if (range === `bytes=0-${FIRST_CHUNK - 1}`) {
+          init?.signal?.addEventListener("abort", () => {
+            firstSignalAborted = true;
+          });
+          return new Response(
+            makeTrackedBody(payload.slice(0, FIRST_CHUNK), () => {
+              firstBodyCancelled = true;
+            }),
+            {
+              status: 206,
+              headers: { "content-range": `bytes 0-${FIRST_CHUNK - 1}/${TOTAL_SIZE}` },
+            },
+          );
+        }
+        return new Response("forbidden", { status: 403 });
+      }
+
+      return new Response(makeTrackedBody(payload.slice(start, end + 1)), {
+        status: 206,
+        headers: { "content-range": `bytes ${start}-${end}/${TOTAL_SIZE}` },
+      });
+    };
+
+    const { res, body } = await runProxy({
+      getYoutube: async () =>
+        makeMockProvider([
+          {
+            url: "https://rr1.googlevideo.com/capped-ios",
+            contentLength: TOTAL_SIZE,
+            contentType: "audio/mp4",
+            codec: "aac",
+            clientName: "IOS",
+            userAgent: "ios-agent",
+            expiresAt: EXPIRES_AT,
+          },
+          {
+            url: "https://rr2.googlevideo.com/good-vr",
+            contentLength: TOTAL_SIZE,
+            contentType: "audio/webm",
+            codec: "opus",
+            clientName: "ANDROID_VR",
+            userAgent: "vr-agent",
+            expiresAt: EXPIRES_AT,
+          },
+        ]),
+      fetch: mockFetch,
+    });
+
+    expect(firstSignalAborted).toBe(true);
+    expect(firstBodyCancelled).toBe(true);
+    expect(seenUrls.some((u) => u.endsWith("/capped-ios"))).toBe(true);
+    expect(res.status).toBe(200);
+    expect(res.headers.get("x-grace-youtube-client")).toBe("ANDROID_VR");
+    expect(res.headers.get("x-grace-audio-codec")).toBe("opus");
+    expect(body).toEqual(payload);
+  });
+
+  it("handles first chunk rejection and 403 without unhandled rejections and falls back", async () => {
+    const payload = makePayload(TOTAL_SIZE);
+    let errorBodyCancelled = false;
+
+    const mockFetch: (
+      input: string | URL | Request,
+      init?: RequestInit,
+    ) => Promise<Response> = async (input, init) => {
+      const url = String(input);
+      const range = new Headers(init?.headers).get("range") ?? "";
+      const match = /^bytes=(\d+)-(\d+)$/.exec(range);
+      if (match === null) throw new Error(`unexpected range: ${range}`);
+      const start = Number(match[1]);
+      const end = Number(match[2]);
+
+      if (url.endsWith("/reject-first") && start === 0) {
+        throw new Error("simulated network reset");
+      }
+      if (url.endsWith("/403-first") && start === 0) {
+        return new Response(
+          makeTrackedBody(new Uint8Array([1, 2, 3]), () => {
+            errorBodyCancelled = true;
+          }),
+          { status: 403 },
+        );
+      }
+      return new Response(makeTrackedBody(payload.slice(start, end + 1)), {
+        status: 206,
+        headers: { "content-range": `bytes ${start}-${end}/${TOTAL_SIZE}` },
+      });
+    };
+
+    const { res, body } = await runProxy(
+      {
+        getYoutube: async () =>
+          makeMockProvider([
+            {
+              url: "https://rr1.googlevideo.com/reject-first",
+              contentLength: TOTAL_SIZE,
+              contentType: "audio/mp4",
+              codec: "aac",
+              clientName: "IOS",
+              userAgent: "ios-agent",
+              expiresAt: EXPIRES_AT,
+            },
+            {
+              url: "https://rr2.googlevideo.com/403-first",
+              contentLength: TOTAL_SIZE,
+              contentType: "audio/webm",
+              codec: "opus",
+              clientName: "ANDROID_VR",
+              userAgent: "vr-agent",
+              expiresAt: EXPIRES_AT,
+            },
+          ]),
+        fetch: mockFetch,
+      },
+      `bytes=0-${TOTAL_SIZE - 1}`,
+    );
+
+    expect(errorBodyCancelled).toBe(true);
+    expect(res.status).toBe(404);
+    expect(body.byteLength).toBe(0);
+  });
+
+  it("skips tail probe when requested range fits within first chunk plus probe window", async () => {
+    const smallTotal = 400 * 1024;
+    const payload = makePayload(smallTotal);
+    const seenRanges: Array<string> = [];
+
+    const mockFetch: (
+      input: string | URL | Request,
+      init?: RequestInit,
+    ) => Promise<Response> = async (_input, init) => {
+      const range = new Headers(init?.headers).get("range") ?? "";
+      seenRanges.push(range);
+      return new Response(makeTrackedBody(payload), {
+        status: 206,
+        headers: { "content-range": `bytes 0-${smallTotal - 1}/${smallTotal}` },
+      });
+    };
+
+    const { res, body } = await runProxy({
+      getYoutube: async () =>
+        makeMockProvider([
+          {
+            url: "https://rr1.googlevideo.com/small",
+            contentLength: smallTotal,
+            contentType: "audio/webm",
+            codec: "opus",
+            clientName: "ANDROID_VR",
+            userAgent: "vr-agent",
+            expiresAt: EXPIRES_AT,
+          },
+        ]),
+      fetch: mockFetch,
+    });
+
+    expect(seenRanges).toEqual([`bytes=0-${smallTotal - 1}`]);
+    expect(res.status).toBe(200);
+    expect(body).toEqual(payload);
+  });
+
+  it("handles probe throw when first chunk rejects without unhandled rejections", async () => {
+    const mockFetch: (
+      input: string | URL | Request,
+      init?: RequestInit,
+    ) => Promise<Response> = async () => {
+      throw new Error("simulated network down");
+    };
+
+    const { res, body } = await runProxy({
+      getYoutube: async () =>
+        makeMockProvider([
+          {
+            url: "https://rr1.googlevideo.com/down",
+            contentLength: TOTAL_SIZE,
+            contentType: "audio/webm",
+            codec: "opus",
+            clientName: "ANDROID_VR",
+            userAgent: "vr-agent",
+            expiresAt: EXPIRES_AT,
+          },
+        ]),
+      fetch: mockFetch,
+    });
+
+    expect(res.status).toBe(404);
+    expect(body.byteLength).toBe(0);
+  });
+
+  it("cancels rejected 403 first chunk body and falls back to healthy client", async () => {
+    const payload = makePayload(TOTAL_SIZE);
+    let errorBodyCancelled = false;
+
+    const mockFetch: (
+      input: string | URL | Request,
+      init?: RequestInit,
+    ) => Promise<Response> = async (input, init) => {
+      const url = String(input);
+      const range = new Headers(init?.headers).get("range") ?? "";
+      const match = /^bytes=(\d+)-(\d+)$/.exec(range);
+      if (match === null) throw new Error(`unexpected range: ${range}`);
+      const start = Number(match[1]);
+      const end = Number(match[2]);
+
+      if (url.endsWith("/403-first") && start === 0) {
+        return new Response(
+          makeTrackedBody(new Uint8Array([1, 2, 3]), () => {
+            errorBodyCancelled = true;
+          }),
+          { status: 403 },
+        );
+      }
+      return new Response(makeTrackedBody(payload.slice(start, end + 1)), {
+        status: 206,
+        headers: { "content-range": `bytes ${start}-${end}/${TOTAL_SIZE}` },
+      });
+    };
+
+    const { res, body } = await runProxy(
+      {
+        getYoutube: async () =>
+          makeMockProvider([
+            {
+              url: "https://rr1.googlevideo.com/403-first",
+              contentLength: TOTAL_SIZE,
+              contentType: "audio/mp4",
+              codec: "aac",
+              clientName: "IOS",
+              userAgent: "ios-agent",
+              expiresAt: EXPIRES_AT,
+            },
+            {
+              url: "https://rr2.googlevideo.com/healthy",
+              contentLength: TOTAL_SIZE,
+              contentType: "audio/webm",
+              codec: "opus",
+              clientName: "ANDROID_VR",
+              userAgent: "vr-agent",
+              expiresAt: EXPIRES_AT,
+            },
+          ]),
+        fetch: mockFetch,
+      },
+      `bytes=0-${TOTAL_SIZE - 1}`,
+    );
+
+    expect(errorBodyCancelled).toBe(true);
+    expect(res.status).toBe(206);
+    expect(res.headers.get("content-range")).toBe(`bytes 0-${TOTAL_SIZE - 1}/${TOTAL_SIZE}`);
+    expect(res.headers.get("x-grace-youtube-client")).toBe("ANDROID_VR");
+    expect(body).toEqual(payload);
   });
 });

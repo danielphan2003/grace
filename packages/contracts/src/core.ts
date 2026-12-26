@@ -321,12 +321,22 @@ export const TrackMetadataCurrent = Schema.Struct({
   trackNumber: Schema.optionalKey(Schema.Int),
   discNumber: Schema.optionalKey(Schema.Int),
   coverHash: Schema.optionalKey(Schema.NonEmptyString),
+  coverWidth: Schema.optionalKey(Schema.Int),
+  coverHeight: Schema.optionalKey(Schema.Int),
   isCompilation: Schema.Boolean,
   compilationReason: Schema.optionalKey(Schema.NonEmptyString),
   metadataVerifiedAt: Schema.optionalKey(Schema.Int),
   metadataSource: Schema.optionalKey(Schema.NonEmptyString),
 });
 export interface TrackMetadataCurrent extends Schema.Schema.Type<typeof TrackMetadataCurrent> {}
+
+export const CoverUpgradeStatus = Schema.Struct({
+  lowResCount: Schema.Int.pipe(Schema.check(Schema.isGreaterThanOrEqualTo(0))),
+  upgradedCount: Schema.Int.pipe(Schema.check(Schema.isGreaterThanOrEqualTo(0))),
+  running: Schema.Boolean,
+  lastRunAtMs: Schema.optionalKey(Schema.Int),
+});
+export interface CoverUpgradeStatus extends Schema.Schema.Type<typeof CoverUpgradeStatus> {}
 
 export const TrackMetadataCandidatesRequest = Schema.Struct({
   query: Schema.optionalKey(Schema.String),

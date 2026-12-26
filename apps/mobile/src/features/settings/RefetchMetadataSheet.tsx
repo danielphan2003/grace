@@ -176,6 +176,20 @@ export function RefetchMetadataSheet(props: {
   const currentHasCover = response
     ? Boolean(response.current.coverHash)
     : Boolean(track?.coverHash);
+  const currentCoverWidth = response?.current.coverWidth;
+  const currentCoverHeight = response?.current.coverHeight;
+  const currentCoverMinPx =
+    currentCoverWidth !== undefined && currentCoverHeight !== undefined
+      ? Math.min(currentCoverWidth, currentCoverHeight)
+      : null;
+  const currentCoverLowRes = currentCoverMinPx !== null && currentCoverMinPx < 600;
+  const currentCoverLabel = !currentHasCover
+    ? "No cover art"
+    : currentCoverWidth !== undefined && currentCoverHeight !== undefined
+      ? currentCoverLowRes
+        ? `Low-res cover (${currentCoverWidth}x${currentCoverHeight})`
+        : `Cover art (${currentCoverWidth}x${currentCoverHeight})`
+      : "Cover art present";
 
   return (
     <ScrollPage
@@ -238,17 +252,29 @@ export function RefetchMetadataSheet(props: {
             </View>
             <View layout={{ flexDirection: "row", alignItems: "center", gap: 6, marginTop: 2 }}>
               <MaterialIcon
-                name={currentHasCover ? "check" : "error_outline"}
+                name={!currentHasCover || currentCoverLowRes ? "error_outline" : "check"}
                 size={14}
-                color={currentHasCover ? theme.primary : theme.onErrorContainer}
+                color={
+                  !currentHasCover
+                    ? theme.onErrorContainer
+                    : currentCoverLowRes
+                      ? theme.tertiary
+                      : theme.primary
+                }
               />
               <Text
                 fontSize={12}
                 fontWeight="medium"
-                color={currentHasCover ? theme.primary : theme.onErrorContainer}
+                color={
+                  !currentHasCover
+                    ? theme.onErrorContainer
+                    : currentCoverLowRes
+                      ? theme.tertiary
+                      : theme.primary
+                }
                 numberOfLines={1}
               >
-                {currentHasCover ? "Cover art present" : "No cover art"}
+                {currentCoverLabel}
               </Text>
             </View>
           </View>

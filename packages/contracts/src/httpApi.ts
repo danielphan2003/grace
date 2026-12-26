@@ -10,6 +10,7 @@ import {
   ApplyTrackLyricsResponse,
   ApplyTrackMetadataRequest,
   ApplyTrackMetadataResponse,
+  CoverUpgradeStatus,
   ArtistDetailResponse,
   CreateMusicMemoryInput,
   DeviceCodeApproveResponse,
@@ -454,6 +455,18 @@ export class GraceLibraryHttpApi extends HttpApiGroup.make("library")
         GraceHttpNotFoundError,
         GraceHttpInternalError,
       ],
+    }),
+  )
+  .add(
+    HttpApiEndpoint.get("coverUpgradeStatus", "/api/library/cover-upgrades", {
+      success: CoverUpgradeStatus,
+      error: [...AuthReadErrors, GraceHttpForbiddenError],
+    }),
+  )
+  .add(
+    HttpApiEndpoint.post("triggerCoverUpgrade", "/api/library/cover-upgrades/run", {
+      success: CoverUpgradeStatus,
+      error: [...AuthReadErrors, GraceHttpForbiddenError],
     }),
   )
   .add(

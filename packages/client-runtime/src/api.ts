@@ -5,6 +5,7 @@ import type {
   ApplyTrackMetadataRequest,
   ApplyTrackMetadataResponse,
   ArtistDetailResponse,
+  CoverUpgradeStatus,
   CreateMusicMemoryInput,
   FederatedGlobalModelResponse,
   FederatedModelUpdateInput,
@@ -1036,6 +1037,33 @@ export class GraceApiClient {
       async () => {
         const { system } = this.clients();
         return this.run(system.scan(), { label: "Scan failed" });
+      },
+      { allowFallbackOnError: false },
+    );
+  }
+
+  async getCoverUpgradeStatus(): Promise<CoverUpgradeStatus> {
+    return this.rpcFirst(
+      (client) => client["library.coverUpgradeStatus"](),
+      async () => {
+        const { library } = this.clients();
+        return this.run(library.coverUpgradeStatus(), {
+          label: "Could not load cover art status",
+          invalidMessage: "Invalid cover upgrade status response",
+        });
+      },
+    );
+  }
+
+  async triggerCoverUpgrade(): Promise<CoverUpgradeStatus> {
+    return this.rpcFirst(
+      (client) => client["library.triggerCoverUpgrade"](),
+      async () => {
+        const { library } = this.clients();
+        return this.run(library.triggerCoverUpgrade(), {
+          label: "Could not start cover art upgrade",
+          invalidMessage: "Invalid cover upgrade status response",
+        });
       },
       { allowFallbackOnError: false },
     );

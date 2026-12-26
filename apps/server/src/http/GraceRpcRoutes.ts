@@ -23,6 +23,7 @@ import * as HttpServerRequest from "effect/http/HttpServerRequest";
 import * as RpcSerialization from "effect/rpc/RpcSerialization";
 import * as RpcServer from "effect/rpc/RpcServer";
 
+import * as CoverUpgrader from "../acquisition/CoverUpgrader.ts";
 import * as LosslessUpgrader from "../acquisition/LosslessUpgrader.ts";
 import * as LyricsEnricher from "../acquisition/LyricsEnricher.ts";
 import * as AuthService from "../auth/AuthService.ts";
@@ -41,6 +42,7 @@ import {
   discoveryLyrics,
   discoveryYoutubeMatch,
   discoveryYoutubeSearch,
+  getCoverUpgradeStatus,
   getOnDemandUpgradeStatus,
   getPlaybackQueue,
   listMemories,
@@ -58,6 +60,7 @@ import {
   trackLyrics,
   trackLyricsCandidates,
   trackMetadataCandidates,
+  triggerCoverUpgrade,
   updatePlaybackState,
   updateProviderEnvironment,
   type AcquisitionJsonResult,
@@ -74,6 +77,7 @@ type RpcServiceUnion =
   | LibraryScanner.LibraryScanner
   | LyricsEnricher.LyricsEnricher
   | LosslessUpgrader.LosslessUpgrader
+  | CoverUpgrader.CoverUpgrader
   | ServerConfig.ServerConfig;
 
 const decodeDiscoverCatalogSearch = Schema.decodeUnknownOption(OnDemandCatalogSearchResponse);
@@ -183,6 +187,12 @@ const makeRpcHandlers = (
           Effect.mapError(toGraceRpcError),
         ),
       ),
+
+    "library.coverUpgradeStatus": () =>
+      provide(getCoverUpgradeStatus(user).pipe(Effect.mapError(toGraceRpcError))),
+
+    "library.triggerCoverUpgrade": () =>
+      provide(triggerCoverUpgrade(user).pipe(Effect.mapError(toGraceRpcError))),
 
     "library.similar": (payload: {
       readonly trackId: Parameters<typeof similarTracks>[1];

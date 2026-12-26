@@ -1144,6 +1144,8 @@ describe("GraceWsRpcGroup", () => {
     "lyrics.apply",
     "library.search",
     "library.stats",
+    "library.coverUpgradeStatus",
+    "library.triggerCoverUpgrade",
     "library.similar",
     "library.scan",
     "library.setFavorite",

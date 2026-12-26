@@ -6,6 +6,7 @@ import type {
   ApplyTrackMetadataRequest,
   ApplyTrackMetadataResponse,
   ArtistDetailResponse,
+  CoverUpgradeStatus,
   EnvironmentCapabilities,
   EnvironmentFeatures,
   LibraryPlaylist,
@@ -4983,6 +4984,18 @@ export class GraceClientStore {
     const summary = await cap.api.triggerScan();
     void this.syncEnvironment(cap.envId);
     return summary;
+  }
+
+  async getCoverUpgradeStatus(): Promise<CoverUpgradeStatus | null> {
+    const api = this.getApiForCapability("streaming") ?? (this.connection ? this.api : null);
+    if (!api) return null;
+    return api.getCoverUpgradeStatus();
+  }
+
+  async triggerCoverUpgrade(): Promise<CoverUpgradeStatus | null> {
+    const api = this.getApiForCapability("streaming") ?? (this.connection ? this.api : null);
+    if (!api) return null;
+    return api.triggerCoverUpgrade();
   }
 
   async clearOfflinePins(): Promise<void> {

@@ -43,6 +43,7 @@ import * as Effect from "effect/Effect";
 import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
 
+import * as CoverUpgrader from "../acquisition/CoverUpgrader.ts";
 import * as LosslessUpgrader from "../acquisition/LosslessUpgrader.ts";
 import * as LyricsEnricher from "../acquisition/LyricsEnricher.ts";
 import { detectCompilation } from "../acquisition/MetadataResolver.ts";
@@ -612,6 +613,11 @@ export const trackMetadataCandidates = Effect.fn("GraceOperations.trackMetadataC
     const youtubeVideoId = extractYoutubeVideoId(filePath);
     const verificationOpt = yield* store.getTrackMetadataVerification(trackId);
     const verification = Option.getOrUndefined(verificationOpt);
+    const coverMetaOpt =
+      track.coverHash !== undefined
+        ? yield* store.getCoverMeta(track.coverHash).pipe(Effect.orElseSucceed(Option.none))
+        : Option.none();
+    const coverMeta = Option.getOrUndefined(coverMetaOpt);
     const currentDetection = detectCompilation({
       album: track.album,
       artist: track.artist,
@@ -682,6 +688,12 @@ export const trackMetadataCandidates = Effect.fn("GraceOperations.trackMetadataC
         ...(track.trackNumber !== undefined ? { trackNumber: track.trackNumber } : {}),
         ...(track.discNumber !== undefined ? { discNumber: track.discNumber } : {}),
         ...(track.coverHash !== undefined ? { coverHash: track.coverHash } : {}),
+        ...(coverMeta?.width !== undefined && coverMeta.width > 0
+          ? { coverWidth: coverMeta.width }
+          : {}),
+        ...(coverMeta?.height !== undefined && coverMeta.height > 0
+          ? { coverHeight: coverMeta.height }
+          : {}),
         isCompilation: currentDetection.isCompilation,
         ...(currentDetection.reason !== null ? { compilationReason: currentDetection.reason } : {}),
         ...(verification?.metadataVerifiedAt != null
@@ -1424,4 +1436,22 @@ export const getAlbumMetadata = Effect.fn("GraceOperations.getAlbumMetadata")(fu
     ...(external?.coverUrl !== undefined ? { coverUrl: external.coverUrl } : {}),
     ...(fetchedAtMs !== undefined ? { fetchedAtMs } : {}),
   });
+});
+
+export const getCoverUpgradeStatus = Effect.fn("GraceOperations.getCoverUpgradeStatus")(function* (
+  user: UserIdentity,
+) {
+  const auth = yield* AuthService.AuthService;
+  yield* auth.requireAdmin(user);
+  const upgrader = yield* CoverUpgrader.CoverUpgrader;
+  return yield* upgrader.status();
+});
+
+export const triggerCoverUpgrade = Effect.fn("GraceOperations.triggerCoverUpgrade")(function* (
+  user: UserIdentity,
+) {
+  const auth = yield* AuthService.AuthService;
+  yield* auth.requireAdmin(user);
+  const upgrader = yield* CoverUpgrader.CoverUpgrader;
+  return yield* upgrader.triggerSweep();
 });

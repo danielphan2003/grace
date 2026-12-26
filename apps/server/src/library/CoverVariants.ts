@@ -20,6 +20,146 @@ export const COVER_VARIANT_MEMORY_CACHE_MAX_BYTES = 64 * 1024 * 1024;
 const COVER_VARIANT_TOUCH_THROTTLE_MS = 5 * 60 * 1_000;
 export const CANONICAL_COVER_OPTIMIZE_MIN_BYTES = 16 * 1024;
 export const CANONICAL_COVER_MAX_WIDTH = 1024 as const;
+export const LOW_RES_COVER_MIN_PX = 600 as const;
+
+export interface CoverDimensions {
+  readonly width: number;
+  readonly height: number;
+}
+
+const readU16BE = (b: Uint8Array, i: number): number => ((b[i] ?? 0) << 8) | (b[i + 1] ?? 0);
+const readU16LE = (b: Uint8Array, i: number): number => (b[i] ?? 0) | ((b[i + 1] ?? 0) << 8);
+const readU24LE = (b: Uint8Array, i: number): number =>
+  (b[i] ?? 0) | ((b[i + 1] ?? 0) << 8) | ((b[i + 2] ?? 0) << 16);
+const readU32BE = (b: Uint8Array, i: number): number =>
+  (((b[i] ?? 0) << 24) | ((b[i + 1] ?? 0) << 16) | ((b[i + 2] ?? 0) << 8) | (b[i + 3] ?? 0)) >>> 0;
+
+/**
+ * Pure-TypeScript image dimension reader for PNG, JPEG, WebP (VP8/VP8L/VP8X),
+ * and AVIF/HEIF (ISOBMFF `ispe` box). Returns undefined when unrecognized.
+ */
+export const readCoverDimensions = (bytes: Uint8Array): CoverDimensions | undefined => {
+  const len = bytes.byteLength;
+  if (len < 12) return undefined;
+
+  // PNG: 8-byte signature + IHDR chunk width/height at offsets 16..23
+  if (
+    len >= 24 &&
+    bytes[0] === 0x89 &&
+    bytes[1] === 0x50 &&
+    bytes[2] === 0x4e &&
+    bytes[3] === 0x47
+  ) {
+    const width = readU32BE(bytes, 16);
+    const height = readU32BE(bytes, 20);
+    return width > 0 && height > 0 ? { width, height } : undefined;
+  }
+
+  // WebP: RIFF....WEBP + VP8X / VP8L / VP8
+  if (
+    len >= 30 &&
+    bytes[0] === 0x52 &&
+    bytes[1] === 0x49 &&
+    bytes[2] === 0x46 &&
+    bytes[3] === 0x46 &&
+    bytes[8] === 0x57 &&
+    bytes[9] === 0x45 &&
+    bytes[10] === 0x42 &&
+    bytes[11] === 0x50
+  ) {
+    const c0 = bytes[12];
+    const c1 = bytes[13];
+    const c2 = bytes[14];
+    const c3 = bytes[15];
+    if (c0 === 0x56 && c1 === 0x50 && c2 === 0x38 && c3 === 0x58) {
+      // VP8X: 24-bit width-1 at 24, height-1 at 27
+      const width = readU24LE(bytes, 24) + 1;
+      const height = readU24LE(bytes, 27) + 1;
+      return width > 0 && height > 0 ? { width, height } : undefined;
+    }
+    if (c0 === 0x56 && c1 === 0x50 && c2 === 0x38 && c3 === 0x4c && bytes[20] === 0x2f) {
+      // VP8L: 14-bit width-1 and height-1 packed at offset 21
+      const b0 = bytes[21] ?? 0;
+      const b1 = bytes[22] ?? 0;
+      const b2 = bytes[23] ?? 0;
+      const b3 = bytes[24] ?? 0;
+      const width = (b0 | ((b1 & 0x3f) << 8)) + 1;
+      const height = (((b1 & 0xc0) >> 6) | (b2 << 2) | ((b3 & 0x0f) << 10)) + 1;
+      return width > 0 && height > 0 ? { width, height } : undefined;
+    }
+    if (
+      c0 === 0x56 &&
+      c1 === 0x50 &&
+      c2 === 0x38 &&
+      c3 === 0x20 &&
+      bytes[23] === 0x9d &&
+      bytes[24] === 0x01 &&
+      bytes[25] === 0x2a
+    ) {
+      // VP8 lossy keyframe header at 26..29
+      const width = readU16LE(bytes, 26) & 0x3fff;
+      const height = readU16LE(bytes, 28) & 0x3fff;
+      return width > 0 && height > 0 ? { width, height } : undefined;
+    }
+  }
+
+  // JPEG: scan SOF0..SOF15 (excluding DHT=0xC4, JPG=0xC8, DAC=0xCC)
+  if (bytes[0] === 0xff && bytes[1] === 0xd8) {
+    let pos = 2;
+    while (pos + 4 <= len) {
+      if (bytes[pos] !== 0xff) break;
+      while (pos < len && bytes[pos] === 0xff) pos += 1;
+      if (pos >= len) break;
+      const marker = bytes[pos] ?? 0;
+      pos += 1;
+      if (marker === 0xd9 || marker === 0xda) break;
+      if (marker === 0x01 || (marker >= 0xd0 && marker <= 0xd7)) continue;
+      if (pos + 2 > len) break;
+      const segLen = readU16BE(bytes, pos);
+      if (segLen < 2 || pos + segLen > len) break;
+      const isSof =
+        (marker >= 0xc0 && marker <= 0xc3) ||
+        (marker >= 0xc5 && marker <= 0xc7) ||
+        (marker >= 0xc9 && marker <= 0xcb) ||
+        (marker >= 0xcd && marker <= 0xcf);
+      if (isSof && segLen >= 7) {
+        const height = readU16BE(bytes, pos + 3);
+        const width = readU16BE(bytes, pos + 5);
+        return width > 0 && height > 0 ? { width, height } : undefined;
+      }
+      pos += segLen;
+    }
+  }
+
+  // AVIF / HEIF (ISOBMFF): scan `ispe` (Image Spatial Extents) property box inside first 16 KiB.
+  if (bytes[4] === 0x66 && bytes[5] === 0x74 && bytes[6] === 0x79 && bytes[7] === 0x70) {
+    const limit = Math.min(len - 16, 16_384);
+    let best: CoverDimensions | undefined;
+    for (let i = 12; i <= limit; i += 1) {
+      if (
+        bytes[i] === 0x69 &&
+        bytes[i + 1] === 0x73 &&
+        bytes[i + 2] === 0x70 &&
+        bytes[i + 3] === 0x65 &&
+        i >= 4
+      ) {
+        const boxSize = readU32BE(bytes, i - 4);
+        if (boxSize === 20 && i + 16 <= len) {
+          const width = readU32BE(bytes, i + 8);
+          const height = readU32BE(bytes, i + 12);
+          if (width > 0 && height > 0 && width <= 16_384 && height <= 16_384) {
+            if (best === undefined || width * height > best.width * best.height) {
+              best = { width, height };
+            }
+          }
+        }
+      }
+    }
+    return best;
+  }
+
+  return undefined;
+};
 const COVER_FFMPEG_TIMEOUT_MS = 15_000;
 const ORPHAN_TMP_MAX_AGE_MS = 60 * 60 * 1_000;
 const FFMPEG_CONCURRENCY_LIMIT = 3;

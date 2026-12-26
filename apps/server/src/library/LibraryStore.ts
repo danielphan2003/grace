@@ -133,6 +133,8 @@ export interface CoverMeta {
   readonly hash: string;
   readonly mimeType: string;
   readonly sizeBytes: number;
+  readonly width?: number;
+  readonly height?: number;
 }
 
 export interface CompactStorageSummary {
@@ -342,6 +344,11 @@ export class LibraryStore extends Context.Service<
       Option.Option<{ readonly track: Track; readonly cursor: SyncCursor }>,
       LibraryStoreError
     >;
+    readonly updateTrackCover: (
+      id: TrackId,
+      coverHash: string,
+      updatedAtMs: number,
+    ) => Effect.Effect<Option.Option<SyncCursor>, LibraryStoreError>;
     readonly listTrackIndex: () => Effect.Effect<ReadonlyArray<TrackIndexEntry>, LibraryStoreError>;
     readonly getTrackIndexByFilePath: (
       filePath: string,
@@ -410,6 +417,11 @@ export class LibraryStore extends Context.Service<
     >;
     readonly upsertCover: (cover: CoverAsset) => Effect.Effect<void, LibraryStoreError>;
     readonly replaceCover: (cover: CoverAsset) => Effect.Effect<void, LibraryStoreError>;
+    readonly setCoverDimensions: (
+      hash: string,
+      width: number,
+      height: number,
+    ) => Effect.Effect<void, LibraryStoreError>;
     readonly markCoverOptimizeAttempted: (hash: string) => Effect.Effect<void, LibraryStoreError>;
     readonly listOptimizableCoverHashes: (
       minBytes: number,
@@ -808,6 +820,8 @@ const CoverMetaRow = Schema.Struct({
   hash: Schema.String,
   mime_type: Schema.String,
   size_bytes: Schema.Int,
+  width: Schema.NullOr(Schema.Int),
+  height: Schema.NullOr(Schema.Int),
 });
 const decodeCoverMetaRows = Schema.decodeUnknownEffect(Schema.Array(CoverMetaRow));
 
@@ -2323,6 +2337,38 @@ const make = Effect.gen(function* () {
     return result;
   }, storeError("LibraryStore.applyTrackMetadataUpdate"));
 
+  const updateTrackCover = Effect.fn("LibraryStore.updateTrackCover")(function* (
+    id: TrackId,
+    coverHash: string,
+    updatedAtMs: number,
+  ) {
+    const now = yield* Clock.currentTimeMillis;
+    const cursorOpt = yield* writer.withTransaction(
+      Effect.gen(function* () {
+        const prevRows = yield* writer`
+          SELECT artist, album FROM tracks WHERE id = ${id} LIMIT 1
+        `.pipe(Effect.flatMap(decodeTrackGroupRows));
+        const prev = prevRows[0];
+        if (prev === undefined) return Option.none<SyncCursor>();
+
+        yield* writer`
+          UPDATE tracks
+          SET cover_hash = ${coverHash},
+              cover_inherited = 0,
+              updated_at_ms = ${updatedAtMs}
+          WHERE id = ${id}
+        `;
+        yield* refreshAlbumSummary(prev.artist, prev.album);
+        const cursor = SyncCursor.make((yield* writeTrackSyncEvent("TrackUpserted", id, now)) ?? 0);
+        return Option.some(cursor);
+      }),
+    );
+    if (Option.isSome(cursorOpt)) {
+      invalidateCatalogCounts();
+    }
+    return cursorOpt;
+  }, storeError("LibraryStore.updateTrackCover"));
+
   const rowToTrackIndexEntry = (row: typeof TrackIndexRow.Type): TrackIndexEntry => ({
     id: TrackId.make(row.id),
     filePath: row.file_path,
@@ -2575,21 +2621,24 @@ const make = Effect.gen(function* () {
 
   const upsertCover = Effect.fn("LibraryStore.upsertCover")(function* (cover: CoverAsset) {
     const optimizeAttempted = cover.optimizeAttempted ? 1 : 0;
+    const dims = CoverVariants.readCoverDimensions(cover.data);
+    const width = dims?.width ?? null;
+    const height = dims?.height ?? null;
     if (coversDir !== undefined) {
       yield* Effect.try(() =>
         writeCoverFile(coversDir, cover.hash, cover.mimeType, cover.data, false),
       );
       yield* writer`
-        INSERT INTO covers (hash, mime_type, data, size_bytes, optimize_attempted)
-        VALUES (${cover.hash}, ${cover.mimeType}, ${EMPTY_BLOB}, ${cover.sizeBytes}, ${optimizeAttempted})
+        INSERT INTO covers (hash, mime_type, data, size_bytes, optimize_attempted, width, height)
+        VALUES (${cover.hash}, ${cover.mimeType}, ${EMPTY_BLOB}, ${cover.sizeBytes}, ${optimizeAttempted}, ${width}, ${height})
         ON CONFLICT(hash) DO NOTHING
       `;
       yield* invalidateCoverCaches(cover.hash);
       return;
     }
     yield* writer`
-        INSERT INTO covers (hash, mime_type, data, size_bytes, optimize_attempted)
-        VALUES (${cover.hash}, ${cover.mimeType}, ${cover.data}, ${cover.sizeBytes}, ${optimizeAttempted})
+        INSERT INTO covers (hash, mime_type, data, size_bytes, optimize_attempted, width, height)
+        VALUES (${cover.hash}, ${cover.mimeType}, ${cover.data}, ${cover.sizeBytes}, ${optimizeAttempted}, ${width}, ${height})
         ON CONFLICT(hash) DO NOTHING
       `;
     yield* invalidateCoverCaches(cover.hash);
@@ -2597,13 +2646,16 @@ const make = Effect.gen(function* () {
 
   const replaceCover = Effect.fn("LibraryStore.replaceCover")(function* (cover: CoverAsset) {
     const optimizeAttempted = cover.optimizeAttempted ? 1 : 0;
+    const dims = CoverVariants.readCoverDimensions(cover.data);
+    const width = dims?.width ?? null;
+    const height = dims?.height ?? null;
     if (coversDir !== undefined) {
       yield* Effect.try(() =>
         writeCoverFile(coversDir, cover.hash, cover.mimeType, cover.data, true),
       );
       yield* writer`
         UPDATE covers
-        SET mime_type = ${cover.mimeType}, data = ${EMPTY_BLOB}, size_bytes = ${cover.sizeBytes}, optimize_attempted = ${optimizeAttempted}
+        SET mime_type = ${cover.mimeType}, data = ${EMPTY_BLOB}, size_bytes = ${cover.sizeBytes}, optimize_attempted = ${optimizeAttempted}, width = ${width}, height = ${height}
         WHERE hash = ${cover.hash}
       `;
       yield* invalidateCoverCaches(cover.hash);
@@ -2611,11 +2663,24 @@ const make = Effect.gen(function* () {
     }
     yield* writer`
         UPDATE covers
-        SET mime_type = ${cover.mimeType}, data = ${cover.data}, size_bytes = ${cover.sizeBytes}, optimize_attempted = ${optimizeAttempted}
+        SET mime_type = ${cover.mimeType}, data = ${cover.data}, size_bytes = ${cover.sizeBytes}, optimize_attempted = ${optimizeAttempted}, width = ${width}, height = ${height}
         WHERE hash = ${cover.hash}
       `;
     yield* invalidateCoverCaches(cover.hash);
   }, storeError("LibraryStore.replaceCover"));
+
+  const setCoverDimensions = Effect.fn("LibraryStore.setCoverDimensions")(function* (
+    hash: string,
+    width: number,
+    height: number,
+  ) {
+    yield* writer`
+      UPDATE covers
+      SET width = ${width}, height = ${height}
+      WHERE hash = ${hash}
+    `;
+    yield* invalidateCoverCaches(hash);
+  }, storeError("LibraryStore.setCoverDimensions"));
 
   const markCoverOptimizeAttempted = Effect.fn("LibraryStore.markCoverOptimizeAttempted")(
     function* (hash: string) {
@@ -2852,7 +2917,9 @@ const make = Effect.gen(function* () {
         SELECT
           hash,
           mime_type,
-          CASE WHEN size_bytes > 0 THEN size_bytes ELSE length(data) END AS size_bytes
+          CASE WHEN size_bytes > 0 THEN size_bytes ELSE length(data) END AS size_bytes,
+          width,
+          height
         FROM covers
         WHERE hash = ${hash}
         LIMIT 1
@@ -2868,6 +2935,8 @@ const make = Effect.gen(function* () {
       hash: row.hash,
       mimeType: row.mime_type,
       sizeBytes: row.size_bytes,
+      ...(row.width !== null && row.width > 0 ? { width: row.width } : {}),
+      ...(row.height !== null && row.height > 0 ? { height: row.height } : {}),
     };
     if (coverCacheGeneration === generation) {
       putCachedCoverMeta(hash, meta);
@@ -6129,6 +6198,7 @@ const make = Effect.gen(function* () {
     getTrackMetadataVerification,
     setTrackMetadataVerification,
     applyTrackMetadataUpdate,
+    updateTrackCover,
     listTrackIndex,
     getTrackIndexByFilePath,
     listTrackIndexByFilePathPrefix,
@@ -6144,6 +6214,7 @@ const make = Effect.gen(function* () {
     getLyricsEntry,
     upsertCover,
     replaceCover,
+    setCoverDimensions,
     markCoverOptimizeAttempted,
     listOptimizableCoverHashes,
     deleteOrphanedCovers,

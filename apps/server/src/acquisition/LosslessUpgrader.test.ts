@@ -667,4 +667,187 @@ describe("@grace/server/acquisition/LosslessUpgrader", () => {
         }).pipe(Effect.provide(layer));
       }),
   );
+
+  it.live(
+    "reconciles saved od_* solo-credit tracks into existing library FLACs without hitting Soulseek and preserves distinct versions",
+    () =>
+      Effect.gen(function* () {
+        let soulseekRequests = 0;
+        const server = yield* Effect.acquireRelease(
+          Effect.sync(() =>
+            Bun.serve({
+              hostname: "127.0.0.1",
+              port: 0,
+              fetch() {
+                soulseekRequests += 1;
+                return Response.json({ isComplete: true, results: [] });
+              },
+            }),
+          ),
+          (srv) => Effect.promise(() => srv.stop(true)),
+        );
+        const url = Option.some(server.url.href);
+
+        yield* Effect.gen(function* () {
+          const store = yield* LibraryStore.LibraryStore;
+          const sql = yield* SqlClient.SqlClient;
+          const upgrader = yield* LosslessUpgrader.LosslessUpgrader;
+          const user = yield* store.upsertUser({
+            username: "danie",
+            displayName: "Daniel",
+            role: "admin",
+          });
+
+          const flacId = TrackId.make("trk_sugarcoat_flac");
+          const odSoloId = TrackId.make("od_yt_Tc0cvOLYsus");
+          const odAcousticId = TrackId.make("od_yt_Ac0ust1c001");
+
+          yield* store.upsertTrack({
+            track: Track.make({
+              id: flacId,
+              title: "Sugarcoat",
+              artist: "KISS OF LIFE",
+              artists: ["KISS OF LIFE"],
+              album: "KISS OF LIFE",
+              durationMs: 180_893,
+              sizeBytes: 24_000_000,
+              bitrateKbps: 1024,
+              codec: "flac",
+              hasLyrics: true,
+              updatedAtMs: 1_700_000_000_000,
+            }),
+            filePath: "KISS OF LIFE/KISS OF LIFE/03 Sugarcoat.flac",
+          });
+          yield* store.upsertTrack({
+            track: Track.make({
+              id: odSoloId,
+              title: "Sugarcoat (NATTY Solo)",
+              artist: "KISS OF LIFE",
+              artists: ["KISS OF LIFE"],
+              album: "KISS OF LIFE",
+              durationMs: 180_000,
+              sizeBytes: 0,
+              bitrateKbps: 160,
+              codec: "opus",
+              hasLyrics: true,
+              updatedAtMs: 1_700_000_000_000,
+            }),
+            filePath: "youtube://Tc0cvOLYsus",
+          });
+          yield* store.upsertTrack({
+            track: Track.make({
+              id: odAcousticId,
+              title: "Sugarcoat (Acoustic)",
+              artist: "KISS OF LIFE",
+              artists: ["KISS OF LIFE"],
+              album: "KISS OF LIFE",
+              durationMs: 180_500,
+              sizeBytes: 0,
+              bitrateKbps: 160,
+              codec: "opus",
+              hasLyrics: true,
+              updatedAtMs: 1_700_000_000_000,
+            }),
+            filePath: "youtube://Ac0ust1c001",
+          });
+
+          yield* store.setFavorite(user.id, odSoloId, true);
+          yield* store.setFavorite(user.id, odAcousticId, true);
+          yield* sql`INSERT INTO server_meta (key, value) VALUES (${"playlists:" + user.id}, ${JSON.stringify([{ name: "K-Pop", trackIds: [odSoloId, odAcousticId] }])})`;
+
+          const reconciled = yield* upgrader.reconcileSavedOnDemandMatches();
+          expect(reconciled).toEqual({ checked: 2, merged: 1 });
+          expect(soulseekRequests).toBe(0);
+
+          expect(Option.isNone(yield* store.getTrack(odSoloId))).toBe(true);
+          expect(Option.isSome(yield* store.getTrack(odAcousticId))).toBe(true);
+          expect(yield* store.listFavorites(user.id)).toEqual(
+            expect.arrayContaining([flacId, odAcousticId]),
+          );
+          expect(yield* store.listFavorites(user.id)).not.toContain(odSoloId);
+          expect((yield* store.listPlaylists(user.id))[0]?.trackIds).toEqual([
+            flacId,
+            odAcousticId,
+          ]);
+        }).pipe(Effect.provide(makeTestServicesLayer({ acquisitionUrl: url, importUrl: url })));
+      }),
+  );
+
+  it.live(
+    "migrates favorites and removes virtual od_* track when on-demand upgrade hits an existing library match",
+    () =>
+      Effect.gen(function* () {
+        let soulseekRequests = 0;
+        const server = yield* Effect.acquireRelease(
+          Effect.sync(() =>
+            Bun.serve({
+              hostname: "127.0.0.1",
+              port: 0,
+              fetch() {
+                soulseekRequests += 1;
+                return Response.json({ isComplete: true, results: [] });
+              },
+            }),
+          ),
+          (srv) => Effect.promise(() => srv.stop(true)),
+        );
+        const url = Option.some(server.url.href);
+
+        yield* Effect.gen(function* () {
+          const store = yield* LibraryStore.LibraryStore;
+          const upgrader = yield* LosslessUpgrader.LosslessUpgrader;
+          const user = yield* store.upsertUser({
+            username: "danie",
+            displayName: "Daniel",
+            role: "admin",
+          });
+
+          const flacId = TrackId.make("trk_sugarcoat_existing");
+          const odSoloId = TrackId.make("od_yt_Tc0cvOLYsus");
+          yield* store.upsertTrack({
+            track: Track.make({
+              id: flacId,
+              title: "Sugarcoat",
+              artist: "KISS OF LIFE",
+              artists: ["KISS OF LIFE"],
+              album: "KISS OF LIFE",
+              durationMs: 180_893,
+              sizeBytes: 24_000_000,
+              bitrateKbps: 1024,
+              codec: "flac",
+              hasLyrics: true,
+              updatedAtMs: 1_700_000_000_000,
+            }),
+            filePath: "KISS OF LIFE/KISS OF LIFE/03 Sugarcoat.flac",
+          });
+          yield* store.upsertTrack({
+            track: Track.make({
+              id: odSoloId,
+              title: "Sugarcoat (NATTY Solo)",
+              artist: "KISS OF LIFE",
+              artists: ["KISS OF LIFE"],
+              album: "KISS OF LIFE",
+              durationMs: 180_000,
+              sizeBytes: 0,
+              bitrateKbps: 160,
+              codec: "opus",
+              hasLyrics: true,
+              updatedAtMs: 1_700_000_000_000,
+            }),
+            filePath: "youtube://Tc0cvOLYsus",
+          });
+          yield* store.setFavorite(user.id, odSoloId, true);
+
+          const enqueued = yield* upgrader.enqueueSavedTrack(
+            Option.getOrThrow(yield* store.getTrack(odSoloId)),
+          );
+          expect(enqueued).toBe(true);
+          yield* upgrader.drain;
+
+          expect(soulseekRequests).toBe(0);
+          expect(Option.isNone(yield* store.getTrack(odSoloId))).toBe(true);
+          expect(yield* store.listFavorites(user.id)).toEqual([flacId]);
+        }).pipe(Effect.provide(makeTestServicesLayer({ acquisitionUrl: url, importUrl: url })));
+      }),
+  );
 });

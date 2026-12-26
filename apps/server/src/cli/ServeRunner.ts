@@ -139,6 +139,7 @@ const backgroundScanLayer = Layer.effectDiscard(
               yield* hub.publishLibrary(summary.syncCursor);
             }
             if (summary.indexedTracks > 0) {
+              yield* losslessUpgrader.reconcileSavedOnDemandMatches();
               Queue.offerUnsafe(enrichTriggers, undefined);
             }
           }),

@@ -3504,7 +3504,7 @@ const make = Effect.gen(function* () {
     const run = Effect.gen(function* () {
       const catalog: Array<YoutubeMusicImport.CatalogRow> = [
         ...(yield* sql<YoutubeMusicImport.CatalogRow>`
-          SELECT id, title, artist, album, duration_ms, file_path FROM tracks ORDER BY id
+          SELECT id, title, artist, album, duration_ms, file_path, codec FROM tracks ORDER BY id
         `),
       ];
       let matcher: YoutubeMusicImport.YoutubeMusicMatcher | undefined;
@@ -3548,6 +3548,7 @@ const make = Effect.gen(function* () {
               album: spec.album,
               duration_ms: spec.durationMs,
               file_path: `youtube://${spec.videoId}`,
+              codec: "opus",
             });
           }
           libraryCursor = yield* upsertTrackBatch(batchItems);

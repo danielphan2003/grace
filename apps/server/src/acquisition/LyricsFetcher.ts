@@ -1197,11 +1197,6 @@ const readQrcBlock = (buf: Buffer, offset: number): bigint => {
   return (BigInt(hi) << 32n) | BigInt(lo);
 };
 
-const writeQrcBlock = (value: bigint, out: Buffer, offset: number): void => {
-  out.writeUInt32LE(Number((value >> 32n) & 0xffffffffn), offset);
-  out.writeUInt32LE(Number(value & 0xffffffffn), offset + 4);
-};
-
 const buildQrcSubkeys = (keyBuf: Buffer, offset: number): Array<bigint> => {
   const cd = permuteBig(readQrcBlock(keyBuf, offset), PC1, 64);
   let c = cd >> 28n;
@@ -1220,50 +1215,211 @@ const buildQrcSubkeys = (keyBuf: Buffer, offset: number): Array<bigint> => {
   return keys;
 };
 
-let cachedQrcKeys: readonly [Array<bigint>, Array<bigint>, Array<bigint>] | null = null;
-const getQrcKeys = (): readonly [Array<bigint>, Array<bigint>, Array<bigint>] => {
+type QrcRoundKey = {
+  readonly hi: number;
+  readonly lo: number;
+};
+
+type BytePermuteTables = {
+  readonly hi: ReadonlyArray<Uint32Array>;
+  readonly lo: ReadonlyArray<Uint32Array>;
+};
+
+const buildBytePermuteTables = (table: ReadonlyArray<number>): BytePermuteTables => {
+  const hi = Array.from({ length: 8 }, () => new Uint32Array(256));
+  const lo = Array.from({ length: 8 }, () => new Uint32Array(256));
+  for (let p = 0; p < 64; p++) {
+    const src = table[p]! - 1;
+    const byteIndex = src >> 3;
+    const srcBit = 7 - (src & 7);
+    const outBit = p < 32 ? 1 << (31 - p) : 1 << (31 - (p - 32));
+    for (let v = 0; v < 256; v++) {
+      if (((v >>> srcBit) & 1) === 0) continue;
+      if (p < 32) hi[byteIndex]![v]! |= outBit;
+      else lo[byteIndex]![v]! |= outBit;
+    }
+  }
+  return { hi, lo };
+};
+
+const IP_TABLES = buildBytePermuteTables(IP);
+const FP_TABLES = buildBytePermuteTables(FP);
+
+const buildExpandTables = (): BytePermuteTables => {
+  const hi = Array.from({ length: 4 }, () => new Uint32Array(256));
+  const lo = Array.from({ length: 4 }, () => new Uint32Array(256));
+  for (let q = 0; q < 48; q++) {
+    const src = E_TBL[q]! - 1;
+    const byteIndex = src >> 3;
+    const srcBit = 7 - (src & 7);
+    const outBit = q < 24 ? 1 << (23 - q) : 1 << (23 - (q - 24));
+    for (let v = 0; v < 256; v++) {
+      if (((v >>> srcBit) & 1) === 0) continue;
+      if (q < 24) hi[byteIndex]![v]! |= outBit;
+      else lo[byteIndex]![v]! |= outBit;
+    }
+  }
+  return { hi, lo };
+};
+
+const EXPAND_TABLES = buildExpandTables();
+
+// SP tables combine each S-box with P and are indexed directly by the 6-bit
+// S-box input (row/column bit remapping is folded into the table build).
+const SP_TABLES = S_BOXES.map((box, boxIndex) => {
+  const table = new Uint32Array(64);
+  const firstSource = boxIndex * 4 + 1;
+  for (let six = 0; six < 64; six++) {
+    const idx = (six & 0x20) | ((six & 1) << 4) | ((six >> 1) & 0xf);
+    const sVal = box[idx]!;
+    let out = 0;
+    for (let q = 0; q < 32; q++) {
+      const src = P_TBL[q]!;
+      if (src < firstSource || src > firstSource + 3) continue;
+      const bit = 3 - (src - firstSource);
+      if (((sVal >>> bit) & 1) === 0) continue;
+      out |= 1 << (31 - q);
+    }
+    table[six] = out >>> 0;
+  }
+  return table;
+});
+
+const SP0 = SP_TABLES[0]!;
+const SP1 = SP_TABLES[1]!;
+const SP2 = SP_TABLES[2]!;
+const SP3 = SP_TABLES[3]!;
+const SP4 = SP_TABLES[4]!;
+const SP5 = SP_TABLES[5]!;
+const SP6 = SP_TABLES[6]!;
+const SP7 = SP_TABLES[7]!;
+
+const IP_HI = IP_TABLES.hi;
+const IP_LO = IP_TABLES.lo;
+const FP_HI = FP_TABLES.hi;
+const FP_LO = FP_TABLES.lo;
+const E_HI = EXPAND_TABLES.hi;
+const E_LO = EXPAND_TABLES.lo;
+
+const toQrcRoundKey = (key: bigint): QrcRoundKey => ({
+  hi: Number((key >> 24n) & 0xffffffn),
+  lo: Number(key & 0xffffffn),
+});
+
+let cachedQrcKeys: readonly QrcRoundKey[] | null = null;
+const getQrcRoundKeys = (): readonly QrcRoundKey[] => {
   if (cachedQrcKeys === null) {
     const k1 = buildQrcSubkeys(QRC_KEY, 0);
     const k2 = buildQrcSubkeys(QRC_KEY, 8);
     const k3 = buildQrcSubkeys(QRC_KEY, 16);
-    cachedQrcKeys = [[...k3].reverse(), k2, [...k1].reverse()];
+    // FP and IP are inverses, so the three chained DES passes collapse into
+    // one IP, 48 rounds, and one FP.
+    cachedQrcKeys = [...k3]
+      .reverse()
+      .concat(k2, [...k1].reverse())
+      .map(toQrcRoundKey);
   }
   return cachedQrcKeys;
 };
 
-const desBlock = (block: bigint, keys: ReadonlyArray<bigint>): bigint => {
-  const value = permuteBig(block, IP, 64);
-  let left = value >> 32n;
-  let right = value & 0xffffffffn;
-  for (const key of keys) {
-    const x = permuteBig(right, E_TBL, 32) ^ key;
-    let s = 0n;
-    for (let i = 0; i < 8; i++) {
-      const six = Number((x >> BigInt(42 - 6 * i)) & 0x3fn);
-      const idx = (six & 0x20) | ((six & 1) << 4) | ((six >> 1) & 0xf);
-      s = (s << 4n) | BigInt(S_BOXES[i]![idx]!);
-    }
-    const nextRight = left ^ permuteBig(s, P_TBL, 32);
-    left = right;
-    right = nextRight;
-  }
-  return permuteBig((right << 32n) | left, FP, 64);
-};
-
-const decryptQrc = (hexText: string): string => {
+export const decryptQrcBytes = (hexText: string): Buffer => {
   const data = Buffer.from(hexText, "hex");
   const usable = data.length - (data.length % 8);
   const out = Buffer.allocUnsafe(usable);
-  const [k3, k2, k1] = getQrcKeys();
-  for (let i = 0; i < usable; i += 8) {
-    let val = readQrcBlock(data, i);
-    val = desBlock(val, k3);
-    val = desBlock(val, k2);
-    val = desBlock(val, k1);
-    writeQrcBlock(val, out, i);
+  const keys = getQrcRoundKeys();
+  for (let offset = 0; offset < usable; offset += 8) {
+    const hiIn = data.readUInt32LE(offset);
+    const loIn = data.readUInt32LE(offset + 4);
+    const h0 = (hiIn >>> 24) & 0xff;
+    const h1 = (hiIn >>> 16) & 0xff;
+    const h2 = (hiIn >>> 8) & 0xff;
+    const h3 = hiIn & 0xff;
+    const l0 = (loIn >>> 24) & 0xff;
+    const l1 = (loIn >>> 16) & 0xff;
+    const l2 = (loIn >>> 8) & 0xff;
+    const l3 = loIn & 0xff;
+    let left =
+      IP_HI[0]![h0]! ^
+      IP_HI[1]![h1]! ^
+      IP_HI[2]![h2]! ^
+      IP_HI[3]![h3]! ^
+      IP_HI[4]![l0]! ^
+      IP_HI[5]![l1]! ^
+      IP_HI[6]![l2]! ^
+      IP_HI[7]![l3]!;
+    let right =
+      IP_LO[0]![h0]! ^
+      IP_LO[1]![h1]! ^
+      IP_LO[2]![h2]! ^
+      IP_LO[3]![h3]! ^
+      IP_LO[4]![l0]! ^
+      IP_LO[5]![l1]! ^
+      IP_LO[6]![l2]! ^
+      IP_LO[7]![l3]!;
+    for (let r = 0; r < keys.length; r++) {
+      const key = keys[r]!;
+      const r0 = (right >>> 24) & 0xff;
+      const r1 = (right >>> 16) & 0xff;
+      const r2 = (right >>> 8) & 0xff;
+      const r3 = right & 0xff;
+      const xHi = E_HI[0]![r0]! ^ E_HI[1]![r1]! ^ E_HI[2]![r2]! ^ E_HI[3]![r3]! ^ key.hi;
+      const xLo = E_LO[0]![r0]! ^ E_LO[1]![r1]! ^ E_LO[2]![r2]! ^ E_LO[3]![r3]! ^ key.lo;
+      const f =
+        SP0[(xHi >>> 18) & 0x3f]! ^
+        SP1[(xHi >>> 12) & 0x3f]! ^
+        SP2[(xHi >>> 6) & 0x3f]! ^
+        SP3[xHi & 0x3f]! ^
+        SP4[(xLo >>> 18) & 0x3f]! ^
+        SP5[(xLo >>> 12) & 0x3f]! ^
+        SP6[(xLo >>> 6) & 0x3f]! ^
+        SP7[xLo & 0x3f]!;
+      const nextRight = left ^ f;
+      left = right;
+      right = nextRight;
+      // Each DES pass ends with R||L before FP, so swap halves between the
+      // chained passes instead of running IP/FP in between.
+      if ((r & 15) === 15 && r + 1 < keys.length) {
+        const swap = left;
+        left = right;
+        right = swap;
+      }
+    }
+    const ph0 = (right >>> 24) & 0xff;
+    const ph1 = (right >>> 16) & 0xff;
+    const ph2 = (right >>> 8) & 0xff;
+    const ph3 = right & 0xff;
+    const pl0 = (left >>> 24) & 0xff;
+    const pl1 = (left >>> 16) & 0xff;
+    const pl2 = (left >>> 8) & 0xff;
+    const pl3 = left & 0xff;
+    const outHi =
+      (FP_HI[0]![ph0]! ^
+        FP_HI[1]![ph1]! ^
+        FP_HI[2]![ph2]! ^
+        FP_HI[3]![ph3]! ^
+        FP_HI[4]![pl0]! ^
+        FP_HI[5]![pl1]! ^
+        FP_HI[6]![pl2]! ^
+        FP_HI[7]![pl3]!) >>>
+      0;
+    const outLo =
+      (FP_LO[0]![ph0]! ^
+        FP_LO[1]![ph1]! ^
+        FP_LO[2]![ph2]! ^
+        FP_LO[3]![ph3]! ^
+        FP_LO[4]![pl0]! ^
+        FP_LO[5]![pl1]! ^
+        FP_LO[6]![pl2]! ^
+        FP_LO[7]![pl3]!) >>>
+      0;
+    out.writeUInt32LE(outHi, offset);
+    out.writeUInt32LE(outLo, offset + 4);
   }
-  return NodeZlib.inflateSync(out).toString("utf8");
+  return out;
 };
+
+export const decryptQrc = (hexText: string): string =>
+  NodeZlib.inflateSync(decryptQrcBytes(hexText)).toString("utf8");
 
 const parseQrc = (text: string): Array<ParsedLine> => {
   const lines: Array<ParsedLine> = [];

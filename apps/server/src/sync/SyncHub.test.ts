@@ -39,6 +39,7 @@ describe("SyncHub backpressure", () => {
             }
             return Effect.void;
           }),
+          Effect.flip,
         ),
       );
       const fastFiber = yield* Effect.forkChild(
@@ -68,9 +69,36 @@ describe("SyncHub backpressure", () => {
       });
 
       yield* Deferred.succeed(slowRelease, undefined);
-      yield* Fiber.join(slowFiber);
-      expect(slowMessages).toBeGreaterThan(1);
-      expect(slowMessages).toBeLessThan(eventCount);
+      const slowError = yield* Fiber.join(slowFiber);
+      expect(slowError).toMatchObject({
+        _tag: "SlowConsumerError",
+        message: "slow_consumer",
+      });
+      expect(slowMessages).toBe(1);
+    }).pipe(Effect.provide(SyncHub.layer)),
+  );
+
+  it.effect("absorbs a brief burst up to the subscriber watermark without dropping", () =>
+    Effect.gen(function* () {
+      const hub = yield* SyncHub.SyncHub;
+      const userId = UserId.make("usr_sync_hub_burst");
+      const eventCount = 200;
+
+      const fiber = yield* Effect.forkChild(
+        hub.streamForUser(userId).pipe(Stream.take(eventCount), Stream.runCollect),
+      );
+      yield* yieldTimes(10);
+      for (let index = 0; index < eventCount; index += 1) {
+        yield* hub.publishFavorites(userId, [TrackId.make(`trk_burst_${index}`)]);
+      }
+
+      const messages = yield* Fiber.join(fiber);
+      expect(messages).toHaveLength(eventCount);
+      const last = yield* decodeWsServerMessage(JSON.parse(messages[eventCount - 1]!));
+      expect(last).toEqual({
+        _tag: "FavoritesUpdated",
+        trackIds: [TrackId.make(`trk_burst_${eventCount - 1}`)],
+      });
     }).pipe(Effect.provide(SyncHub.layer)),
   );
 });

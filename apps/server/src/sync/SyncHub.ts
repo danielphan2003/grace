@@ -18,13 +18,22 @@ import * as Queue from "effect/Queue";
 import * as Schema from "effect/Schema";
 import * as Stream from "effect/Stream";
 
-const SUBSCRIBER_QUEUE_CAPACITY = 128;
+const SUBSCRIBER_QUEUE_CAPACITY = 256;
 
 const encodeWsServerMessage = Schema.encodeEffect(Schema.fromJsonString(WsServerMessage));
 
+export class SlowConsumerError extends Schema.TaggedError<SlowConsumerError>()(
+  "SlowConsumerError",
+  {},
+) {
+  override get message(): string {
+    return "slow_consumer";
+  }
+}
+
 interface SyncSubscriber {
   readonly userId: UserId;
-  readonly queue: Queue.Queue<string, Cause.Done>;
+  readonly queue: Queue.Queue<string, Cause.Done | SlowConsumerError>;
 }
 
 export class SyncHub extends Context.Service<
@@ -55,7 +64,7 @@ export class SyncHub extends Context.Service<
       userId: UserId,
       memories: ReadonlyArray<MusicMemory>,
     ) => Effect.Effect<void>;
-    readonly streamForUser: (userId: UserId) => Stream.Stream<string>;
+    readonly streamForUser: (userId: UserId) => Stream.Stream<string, SlowConsumerError>;
   }
 >()("@grace/server/sync/SyncHub") {}
 
@@ -73,7 +82,8 @@ const make = Effect.sync(() => {
       if (userId !== undefined && subscriber.userId !== userId) continue;
       if (!Queue.offerUnsafe(subscriber.queue, encoded)) {
         subscribers.delete(id);
-        Queue.endUnsafe(subscriber.queue);
+        Queue.failCauseUnsafe(subscriber.queue, Cause.fail(new SlowConsumerError()));
+        Queue.shutdownUnsafe(subscriber.queue);
       }
     }
   });
@@ -153,12 +163,14 @@ const make = Effect.sync(() => {
     yield* publishEncoded(userId, WsServerMessage.cases.MemoriesUpdated.make({ memories }));
   });
 
-  const streamForUser = (userId: UserId): Stream.Stream<string> =>
+  const streamForUser = (userId: UserId): Stream.Stream<string, SlowConsumerError> =>
     Stream.unwrap(
       Effect.gen(function* () {
         const id = nextSubscriberId;
         nextSubscriberId += 1;
-        const queue = yield* Queue.bounded<string, Cause.Done>(SUBSCRIBER_QUEUE_CAPACITY);
+        const queue = yield* Queue.bounded<string, Cause.Done | SlowConsumerError>(
+          SUBSCRIBER_QUEUE_CAPACITY,
+        );
         subscribers.set(id, { userId, queue });
         yield* Effect.addFinalizer(() =>
           Effect.sync(() => {

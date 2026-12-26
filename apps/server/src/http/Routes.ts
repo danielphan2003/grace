@@ -55,6 +55,7 @@ import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as Path from "effect/Path";
 import * as Schema from "effect/Schema";
+import * as Socket from "effect/socket/Socket";
 import * as Stream from "effect/Stream";
 import * as HttpEffect from "effect/http/HttpEffect";
 import * as HttpRouter from "effect/http/HttpRouter";
@@ -1863,7 +1864,13 @@ const apiRoutes = Effect.gen(function* () {
           yield* hub.publishQueue(saved);
         });
 
-        const syncStream = hub.streamForUser(user.id).pipe(Stream.runForEach(sendEncoded));
+        const syncStream = hub.streamForUser(user.id).pipe(
+          Stream.runForEach(sendEncoded),
+          Effect.catchTags({
+            SlowConsumerError: () =>
+              write(new Socket.CloseEvent(1013, "slow_consumer")).pipe(Effect.ignore),
+          }),
+        );
         const pullLoop = pull.pipe(
           Effect.flatMap((batch) =>
             Effect.forEach(batch, (chunk) => handleFrame(chunk), { discard: true }),

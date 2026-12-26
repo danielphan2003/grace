@@ -5,8 +5,10 @@ import * as Cause from "effect/Cause";
 import * as Clock from "effect/Clock";
 import * as Context from "effect/Context";
 import * as Deferred from "effect/Deferred";
+import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
+import * as Fiber from "effect/Fiber";
 import * as Layer from "effect/Layer";
 import * as Queue from "effect/Queue";
 import * as Schema from "effect/Schema";
@@ -38,7 +40,11 @@ const MAX_NODES = 64;
 const MAX_INFLIGHT_HTTP_PER_NODE = 32;
 const MAX_CLIENT_WS_PER_NODE = 32;
 const MAX_TUNNEL_REQUEST_BYTES = 16 * 1024 * 1024;
-const HTTP_TUNNEL_QUEUE_CAPACITY = 16;
+// 64 frames at 128 KB each bounds a single slow tunnel to 8 MB while absorbing
+// bursts from legacy nodes that do not implement http_ack flow control.
+const HTTP_TUNNEL_QUEUE_CAPACITY = 64;
+const TUNNEL_DRAIN_CHECK_INTERVAL_MS = 5_000;
+const TUNNEL_DRAIN_TIMEOUT_MS = 30_000;
 const NODE_OUTBOUND_QUEUE_CAPACITY = 32;
 const CLIENT_OUTBOUND_QUEUE_CAPACITY = 32;
 const REQUEST_IDLE_TIMEOUT_MS = 60_000;
@@ -86,14 +92,23 @@ const timingSafeEqualHex = (left: string, right: string): boolean => {
 
 const json = (body: unknown, status = 200) => HttpServerResponse.jsonUnsafe(body, { status });
 
+const TUNNEL_END = Symbol("RelayTunnelEnd");
+type TunnelQueueItem = Uint8Array | typeof TUNNEL_END;
+
 interface InflightHttpEntry {
   readonly reqId: string;
   readonly firstFrameDeferred: Deferred.Deferred<Uint8Array<ArrayBuffer>, RelayTunnelError>;
-  readonly queue: Queue.Queue<Uint8Array, Cause.Done | RelayTunnelError>;
+  readonly queue: Queue.Queue<TunnelQueueItem, RelayTunnelError>;
   started: boolean;
   settled: boolean;
+  failed: boolean;
+  closed: boolean;
+  endPending: boolean;
   idleTimer: ReturnType<typeof setTimeout> | undefined;
+  watchdog: Fiber.Fiber<void> | undefined;
   readonly resetIdleTimer: () => void;
+  readonly noteQueued: () => void;
+  readonly noteConsumed: () => void;
   readonly fail: (status: number, reason: string, notifyNode?: boolean) => void;
   readonly cleanup: () => void;
 }
@@ -271,6 +286,12 @@ const makeHub = Effect.sync(() => {
     }
   };
 
+  const notifyNodeAck = (node: RegisteredNode, reqId: string, frames: number): void => {
+    if (nodes.get(node.nodeId) === node) {
+      node.sendToNode(JSON.stringify({ type: "http_ack", reqId, frames }));
+    }
+  };
+
   const deliverHttpFrame = (entry: RegisteredNode, reqId: string, frameBytes: Uint8Array): void => {
     const req = entry.inflightHttp.get(reqId);
     if (req === undefined || req.settled) return;
@@ -278,9 +299,12 @@ const makeHub = Effect.sync(() => {
     const framed = encodeLengthPrefixedFrame(frameBytes);
     if (!req.started) {
       req.started = true;
+      req.noteQueued();
       Deferred.doneUnsafe(req.firstFrameDeferred, Effect.succeed(framed));
     } else if (!Queue.offerUnsafe(req.queue, framed)) {
       req.fail(429, "tunnel_backpressure");
+    } else {
+      req.noteQueued();
     }
   };
 
@@ -324,19 +348,19 @@ const makeHub = Effect.sync(() => {
         if (typeof msg.reqId !== "string") return;
         const req = entry.inflightHttp.get(msg.reqId);
         if (req === undefined || req.settled) return;
+        if (!req.started) {
+          req.fail(502, "empty_node_response", false);
+          return;
+        }
         req.settled = true;
         if (req.idleTimer !== undefined) {
           clearTimeout(req.idleTimer);
           req.idleTimer = undefined;
         }
         entry.inflightHttp.delete(msg.reqId);
-        if (!req.started) {
-          Deferred.doneUnsafe(
-            req.firstFrameDeferred,
-            Effect.fail(new RelayTunnelError({ status: 502, reason: "empty_node_response" })),
-          );
+        if (!Queue.offerUnsafe(req.queue, TUNNEL_END)) {
+          req.endPending = true;
         }
-        Queue.endUnsafe(req.queue);
         return;
       }
       case "http_err": {
@@ -389,9 +413,11 @@ const makeHub = Effect.sync(() => {
 
     const reqId = NodeCrypto.randomBytes(12).toString("hex");
     const firstFrameDeferred = yield* Deferred.make<Uint8Array<ArrayBuffer>, RelayTunnelError>();
-    const queue = yield* Queue.bounded<Uint8Array, Cause.Done | RelayTunnelError>(
+    const queue = yield* Queue.bounded<TunnelQueueItem, RelayTunnelError>(
       HTTP_TUNNEL_QUEUE_CAPACITY,
     );
+    let queuedVersion = 0;
+    let consumedVersion = 0;
 
     const entry: InflightHttpEntry = {
       reqId,
@@ -399,7 +425,11 @@ const makeHub = Effect.sync(() => {
       queue,
       started: false,
       settled: false,
+      failed: false,
+      closed: false,
+      endPending: false,
       idleTimer: undefined,
+      watchdog: undefined,
       resetIdleTimer: () => {
         if (entry.idleTimer !== undefined) {
           clearTimeout(entry.idleTimer);
@@ -408,13 +438,23 @@ const makeHub = Effect.sync(() => {
           entry.fail(504, "relay_request_timeout");
         }, REQUEST_IDLE_TIMEOUT_MS);
       },
+      noteQueued: () => {
+        queuedVersion += 1;
+      },
+      noteConsumed: () => {
+        consumedVersion += 1;
+      },
       fail: (status: number, reason: string, notifyNode = true) => {
-        if (entry.settled) return;
+        if (entry.failed || entry.closed) return;
+        entry.failed = true;
         entry.settled = true;
         if (entry.idleTimer !== undefined) {
           clearTimeout(entry.idleTimer);
           entry.idleTimer = undefined;
         }
+        const watchdog = entry.watchdog;
+        entry.watchdog = undefined;
+        watchdog?.interruptUnsafe();
         node.inflightHttp.delete(reqId);
         const err = new RelayTunnelError({ status, reason });
         if (!entry.started) {
@@ -427,10 +467,15 @@ const makeHub = Effect.sync(() => {
         }
       },
       cleanup: () => {
+        if (entry.closed) return;
+        entry.closed = true;
         if (entry.idleTimer !== undefined) {
           clearTimeout(entry.idleTimer);
           entry.idleTimer = undefined;
         }
+        const watchdog = entry.watchdog;
+        entry.watchdog = undefined;
+        watchdog?.interruptUnsafe();
         node.inflightHttp.delete(reqId);
         if (!entry.settled) {
           entry.settled = true;
@@ -442,6 +487,38 @@ const makeHub = Effect.sync(() => {
 
     node.inflightHttp.set(reqId, entry);
     entry.resetIdleTimer();
+    entry.watchdog = yield* Effect.forkDetach(
+      Effect.gen(function* () {
+        let lastQueued = queuedVersion;
+        let lastConsumed = consumedVersion;
+        let stalledChecks = 0;
+        const maxStalledChecks = Math.ceil(
+          TUNNEL_DRAIN_TIMEOUT_MS / TUNNEL_DRAIN_CHECK_INTERVAL_MS,
+        );
+        while (!entry.closed && !entry.failed) {
+          yield* Effect.sleep(Duration.millis(TUNNEL_DRAIN_CHECK_INTERVAL_MS));
+          if (entry.closed || entry.failed) return;
+          if (Queue.sizeUnsafe(queue) === 0) {
+            lastQueued = queuedVersion;
+            lastConsumed = consumedVersion;
+            stalledChecks = 0;
+            continue;
+          }
+          if (queuedVersion !== lastQueued || consumedVersion !== lastConsumed) {
+            lastQueued = queuedVersion;
+            lastConsumed = consumedVersion;
+            stalledChecks = 0;
+            continue;
+          }
+          stalledChecks += 1;
+          if (stalledChecks >= maxStalledChecks) {
+            entry.watchdog = undefined;
+            entry.fail(429, "tunnel_backpressure");
+            return;
+          }
+        }
+      }),
+    );
 
     const sent = node.sendToNode(encodeRelayBinaryFrame(BIN_OP_HTTP_REQ, reqId, input.bodyBytes));
     if (!sent) {
@@ -452,7 +529,19 @@ const makeHub = Effect.sync(() => {
     const firstFrame = yield* Deferred.await(firstFrameDeferred).pipe(
       Effect.onInterrupt(() => Effect.sync(() => entry.cleanup())),
     );
-    const rest = Stream.fromQueue(queue).pipe(Stream.ensuring(Effect.sync(() => entry.cleanup())));
+    const rest = Stream.fromQueue(queue).pipe(
+      Stream.takeWhile((item): item is Uint8Array => item !== TUNNEL_END),
+      Stream.tap(() =>
+        Effect.sync(() => {
+          entry.noteConsumed();
+          notifyNodeAck(node, reqId, 1);
+          if (entry.endPending && Queue.offerUnsafe(queue, TUNNEL_END)) {
+            entry.endPending = false;
+          }
+        }),
+      ),
+      Stream.ensuring(Effect.sync(() => entry.cleanup())),
+    );
     return { firstFrame, rest };
   });
 
@@ -682,6 +771,8 @@ const relayRoutes = Effect.gen(function* () {
             ).pipe(Effect.andThen(Effect.fail(err))),
         }),
       );
+
+    registered.sendToNode(JSON.stringify({ type: "relay_capabilities", features: ["http_ack"] }));
 
     yield* Effect.scoped(
       Effect.gen(function* () {

@@ -2830,7 +2830,7 @@ export class GraceClientStore {
     this.persistSessionCatalogAndCursor(origin.environmentId, session);
 
     if (this.offline && this.state.pinnedTrackIds.has(scopedTrack.id) && this.offline.pinCover) {
-      const remoteCover = this.getRemoteCoverUrl(scopedTrack, 512);
+      const remoteCover = this.getRemoteCoverUrl(scopedTrack, 1024);
       if (remoteCover) {
         await this.offline
           .pinCover(scopedTrack.id, remoteCover, session.api.getAuthHeader() ?? "")
@@ -3181,7 +3181,7 @@ export class GraceClientStore {
     if (!api) return;
 
     await this.offline.pinTrack(this.buildAudioTrackRef(track, { forceLossless: true }));
-    const remoteCover = this.getRemoteCoverUrl(track, 512);
+    const remoteCover = this.getRemoteCoverUrl(track, 1024);
     const sidecars: Array<Promise<unknown>> = [];
     if (remoteCover && this.offline.pinCover) {
       sidecars.push(

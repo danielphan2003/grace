@@ -502,5 +502,59 @@ describe("@grace/server/acquisition/MetadataResolver", () => {
       expect(customResult.candidates[0]?.artist).toBe("さらさ");
       expect(customResult.candidates[0]?.title).toBe("Thinking of You");
     });
+
+    it("preserves distinct same-source cover art variants for identically named releases", async () => {
+      const mockFetch = (async (input: string | URL) => {
+        const url = new URL(String(input));
+        if (url.hostname === "itunes.apple.com") {
+          return new Response(
+            JSON.stringify({
+              results: [
+                {
+                  trackId: 1690630851,
+                  trackName: "Đừng Ai Nhắc Về Anh Ấy",
+                  artistName: "Trà My Idol",
+                  collectionName: "Đừng Ai Nhắc Về Anh Ấy - Single",
+                  collectionArtistName: "Trà My Idol",
+                  trackCount: 1,
+                  releaseDate: "2017-01-01T12:00:00Z",
+                  artworkUrl100: "https://is1-ssl.mzstatic.com/image/thumb/a/100x100bb.jpg",
+                },
+                {
+                  trackId: 1590524818,
+                  trackName: "Đừng Ai Nhắc Về Anh Ấy",
+                  artistName: "Trà My Idol",
+                  collectionName: "Đừng Ai Nhắc Về Anh Ấy - Single",
+                  collectionArtistName: "Trà My Idol",
+                  trackCount: 1,
+                  releaseDate: "2017-01-01T12:00:00Z",
+                  artworkUrl100: "https://is1-ssl.mzstatic.com/image/thumb/b/100x100bb.jpg",
+                },
+                {
+                  trackId: 1639634634,
+                  trackName: "Đừng Ai Nhắc Về Anh Ấy",
+                  artistName: "Trà My Idol",
+                  collectionName: "Đừng Ai Nhắc Về Anh Ấy - Single",
+                  collectionArtistName: "Trà My Idol",
+                  trackCount: 1,
+                  releaseDate: "2017-01-01T12:00:00Z",
+                  artworkUrl100: "https://is1-ssl.mzstatic.com/image/thumb/c/100x100bb.jpg",
+                },
+              ],
+            }),
+            { status: 200, headers: { "content-type": "application/json" } },
+          );
+        }
+        return new Response(JSON.stringify({ data: [], recordings: [] }), { status: 200 });
+      }) as unknown as typeof fetch;
+
+      const result = await resolveMetadataCandidates(
+        { title: "Đừng Ai Nhắc Về Anh Ấy", artist: "Trà My Idol" },
+        { fetchImpl: mockFetch, enrichDeezerAlbums: false },
+      );
+
+      expect(result.candidates.length).toBe(3);
+      expect(new Set(result.candidates.map((c) => c.artworkUrl)).size).toBe(3);
+    });
   });
 });

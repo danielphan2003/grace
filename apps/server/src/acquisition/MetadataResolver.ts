@@ -1021,6 +1021,7 @@ const deduplicateCandidates = (
   scored: ReadonlyArray<MetadataCandidate>,
 ): ReadonlyArray<MetadataCandidate> => {
   const bestByKey = new Map<string, MetadataCandidate>();
+  const alternateArtCountByBase = new Map<string, number>();
   for (const candidate of scored) {
     const key = [
       normalizeText(extractPrimaryArtist(candidate.albumArtist || candidate.artist)),
@@ -1031,6 +1032,30 @@ const deduplicateCandidates = (
     if (existing === undefined) {
       bestByKey.set(key, candidate);
       continue;
+    }
+    // Preserve up to 2 alternate cover-art variants when the same source returns
+    // distinct releases with different artwork for the same artist/album/title
+    // (for example, re-uploads where one distributor cover is blurry/upscaled).
+    if (
+      existing.source === candidate.source &&
+      existing.artworkUrl !== undefined &&
+      candidate.artworkUrl !== undefined &&
+      existing.artworkUrl !== candidate.artworkUrl
+    ) {
+      const artKey = `${key}::art::${candidate.artworkUrl}`;
+      const existingArt = bestByKey.get(artKey);
+      if (existingArt !== undefined) {
+        if (candidate.score > existingArt.score) {
+          bestByKey.set(artKey, candidate);
+        }
+        continue;
+      }
+      const altCount = alternateArtCountByBase.get(key) ?? 0;
+      if (altCount < 2) {
+        alternateArtCountByBase.set(key, altCount + 1);
+        bestByKey.set(artKey, candidate);
+        continue;
+      }
     }
     const existingBetter =
       existing.score > candidate.score ||

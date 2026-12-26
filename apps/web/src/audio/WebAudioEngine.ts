@@ -757,7 +757,7 @@ export class WebAudioEngine {
         await ctx.resume();
       }
       if (!armed && typeof Audio !== "undefined" && this.exceedsDecodedPcmBudget(track)) {
-        await this.startMediaFallback(track, startPositionMs, gen, null);
+        await this.startMediaFallback(track, gen, null);
         if (this.loadAbort === loadController) this.loadAbort = null;
         return;
       }

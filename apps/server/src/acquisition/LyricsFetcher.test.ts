@@ -45,6 +45,8 @@ const withFetchMock = async <A>(
   } finally {
     globalThis.fetch = originalFetch;
   }
+};
+
 // Independent BigInt reference matching the original QRC Triple DES implementation.
 const REF_IP = [
   58, 50, 42, 34, 26, 18, 10, 2, 60, 52, 44, 36, 28, 20, 12, 4, 62, 54, 46, 38, 30, 22, 14, 6, 64,
@@ -310,6 +312,8 @@ describe("@grace/server/acquisition/LyricsFetcher", () => {
         expect(requests.filter((url) => url.includes("amll-ttml-db"))).toHaveLength(1);
       },
     );
+  });
+
   it("matches the BigInt QRC Triple DES reference on 1,000 deterministic random blocks", () => {
     for (let i = 0; i < 1_000; i++) {
       const block = deterministicBlock(0x9e3779b9 ^ i);

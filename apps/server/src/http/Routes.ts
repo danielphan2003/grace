@@ -1166,16 +1166,16 @@ const apiRoutes = Effect.gen(function* () {
   const stats = Effect.gen(function* () {
     const request = yield* HttpServerRequest.HttpServerRequest;
     const user = yield* auth.authenticateRequest(request);
-    const generation = yield* store.getStatsGeneration();
-    const cacheKey = `${user.id}\0${generation}`;
+    const [generation, userSyncCursor] = yield* Effect.all([
+      store.getStatsGeneration(),
+      store.getUserSyncCursor(user.id),
+    ]);
+    const cacheKey = `${user.id}\0${generation}\0${userSyncCursor}`;
     const cached = statsPayloadCache.get(cacheKey);
     if (cached !== undefined) {
       return yield* respondWithConditionalJsonPayload(request, cached);
     }
-    const [libStats, userSyncCursor] = yield* Effect.all([
-      store.stats(),
-      store.getUserSyncCursor(user.id),
-    ]);
+    const libStats = yield* store.stats();
     const payload = LibraryStats.make({
       ...libStats,
       syncCursor: userSyncCursor,

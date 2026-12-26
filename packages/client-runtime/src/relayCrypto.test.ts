@@ -320,6 +320,7 @@ describe("relayCrypto", () => {
     expect(emptyDecoder.push(new Uint8Array(0))).toEqual([]);
     const oversized = new Uint8Array([0x7f, 0xff, 0xff, 0xff]);
     expect(() => emptyDecoder.push(oversized)).toThrow("Relay stream frame exceeds maximum size");
+  });
 
   it("tracks native sync AES-GCM availability and decrypts v1 and v2 frames seamlessly", () => {
     const key = generateRelayKey((len) => new Uint8Array(len).fill(17));

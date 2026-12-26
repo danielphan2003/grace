@@ -2018,7 +2018,7 @@ export class LocalLibrary {
     mimeType: string,
     buffer: ArrayBuffer,
     pendingWrites: Array<PendingIdbWrite>,
-  ): Promise<void> {
+  ): Promise<StoredAudioBlobRecord | null> {
     const dir = await this.getOpfsDir();
     if (dir !== null) {
       try {
@@ -2027,23 +2027,14 @@ export class LocalLibrary {
         await writable.write(buffer);
         await writable.close();
         this.memoryAudio.delete(trackId);
-        return;
+        return null;
       } catch {
         // Fall through to IndexedDB Blob storage when OPFS write is unavailable.
       }
     }
     const record: StoredAudioBlobRecord = { trackId, mimeType, bytes: buffer };
-    let persisted = false;
-    try {
-      persisted = await this.idbPut(STORE_AUDIO_BLOBS, record);
-    } catch {
-      persisted = false;
-    }
-    if (persisted) {
-      this.memoryAudio.delete(trackId);
-    } else {
-      this.memoryAudio.set(trackId, record);
-    }
+    pendingWrites.push({ storeName: STORE_AUDIO_BLOBS, value: record });
+    return record;
   }
 
   async readAudioBlob(trackId: TrackId): Promise<Blob | null> {
@@ -2182,6 +2173,7 @@ export class LocalLibrary {
     const importedTracks: Array<Track> = [];
     const matchedLyricsKeys = new Set<string>();
     const pendingWrites: Array<PendingIdbWrite> = [];
+    const pendingAudioRecords = new Map<TrackId, StoredAudioBlobRecord>();
     const queuedCoverHashes = new Set<string>();
     const existingByKey = new Map<string, LocalTrackRecord>();
     for (const record of this.memoryTracks.values()) {
@@ -2318,7 +2310,15 @@ export class LocalLibrary {
         audioUpdatedAtMs: addedAtMs,
       };
 
-      await this.storeAudioBytes(trackId, mimeType, arrayBuffer, pendingWrites);
+      const pendingAudio = await this.storeAudioBytes(
+        trackId,
+        mimeType,
+        arrayBuffer,
+        pendingWrites,
+      );
+      if (pendingAudio !== null) {
+        pendingAudioRecords.set(trackId, pendingAudio);
+      }
       if (lyricsDoc !== null) {
         this.memoryLyrics.set(trackId, lyricsDoc);
         pendingWrites.push({
@@ -2379,7 +2379,19 @@ export class LocalLibrary {
       }
     }
 
-    await this.idbPutBatch(pendingWrites);
+    let persisted = false;
+    try {
+      persisted = await this.idbPutBatch(pendingWrites);
+    } catch {
+      persisted = false;
+    }
+    for (const [trackId, record] of pendingAudioRecords) {
+      if (persisted) {
+        this.memoryAudio.delete(trackId);
+      } else {
+        this.memoryAudio.set(trackId, record);
+      }
+    }
     return { importedTracks, skippedCount, updatedLyricsCount };
   }
 

@@ -3755,6 +3755,8 @@ const make = Effect.gen(function* () {
     const result = yield* writer.withTransaction(run);
     if (result.createdTracks !== undefined && result.createdTracks.length > 0) {
       invalidateCatalogCounts();
+    } else if ((result.report.playHistory?.inserted ?? 0) > 0) {
+      invalidateStats();
     }
     return result;
   }, storeError("LibraryStore.importYoutubeMusic"));
@@ -4317,6 +4319,7 @@ const make = Effect.gen(function* () {
         now,
       ),
     );
+    invalidateStats();
     return result;
   }, storeError("LibraryStore.recordPlay"));
 
@@ -5248,6 +5251,9 @@ const make = Effect.gen(function* () {
         } satisfies AppliedMutationResult;
       }),
     );
+    if (applied.receipt.applied && applied.historyEntry !== undefined) {
+      invalidateStats();
+    }
     return applied;
   }, storeError("LibraryStore.applyMutation"));
 

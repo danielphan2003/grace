@@ -950,6 +950,7 @@ describe("LocalLibrary storage and import", () => {
     } finally {
       digestSpy.mockRestore();
     }
+  });
 
   it("skips unchanged files on re-import and picks up newly added sidecar lyrics", async () => {
     vi.stubGlobal("indexedDB", new MemoryIndexedDbFactory());

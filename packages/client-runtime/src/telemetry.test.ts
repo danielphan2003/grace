@@ -106,10 +106,8 @@ describe("PlaybackTelemetryEngine persistence", () => {
     } finally {
       vi.useRealTimers();
     }
-
-import { describe, expect, it } from "vite-plus/test";
-import { PlaybackTelemetryEngine } from "./telemetry.ts";
-import { makeStorage, makeTrack } from "./test-utils.ts";
+  });
+});
 
 describe("PlaybackTelemetryEngine suggestion cache", () => {
   it("memoizes suggestions and invalidates on inputs, time bucket, and model updates", () => {

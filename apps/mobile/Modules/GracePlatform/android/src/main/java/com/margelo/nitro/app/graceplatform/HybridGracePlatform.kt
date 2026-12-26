@@ -8,7 +8,6 @@ import android.content.IntentFilter
 import android.content.SharedPreferences
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
-import android.graphics.Color
 import android.media.AudioManager
 import android.media.MediaMetadataRetriever
 import android.net.ConnectivityManager
@@ -727,37 +726,20 @@ class HybridGracePlatform : HybridGracePlatformSpec() {
 
   override fun extractImageHue(url: String, authHeader: String): Promise<Double> =
     Promise.parallel(artworkExecutor) {
-      val bytes = loadImageBytes(url, authHeader) ?: return@parallel -1.0
+      val bytes =
+        loadImageBytes(url, authHeader) ?: return@parallel ArtworkHueExtractor.HUE_UNAVAILABLE
       val decodeOpts = sampledDecodeOptions(bytes)
 
       var bmp: Bitmap? = null
       var scaled: Bitmap? = null
       try {
-        bmp = BitmapFactory.decodeByteArray(bytes, 0, bytes.size, decodeOpts) ?: return@parallel -1.0
+        bmp =
+          BitmapFactory.decodeByteArray(bytes, 0, bytes.size, decodeOpts)
+            ?: return@parallel ArtworkHueExtractor.HUE_UNAVAILABLE
         scaled = Bitmap.createScaledBitmap(bmp, 32, 32, true)
-        val hsv = FloatArray(3)
-        var sinSum = 0.0
-        var cosSum = 0.0
-        var weightSum = 0.0
-        for (y in 0 until scaled.height) {
-          for (x in 0 until scaled.width) {
-            val pixel = scaled.getPixel(x, y)
-            if (Color.alpha(pixel) < 128) continue
-            Color.colorToHSV(pixel, hsv)
-            val sat = hsv[1].toDouble()
-            val value = hsv[2].toDouble()
-            if (sat < 0.18 || value < 0.15 || value > 0.96) continue
-            val weight = sat * sat * (0.4 + 0.6 * value)
-            val rad = Math.toRadians(hsv[0].toDouble())
-            sinSum += kotlin.math.sin(rad) * weight
-            cosSum += kotlin.math.cos(rad) * weight
-            weightSum += weight
-          }
-        }
-        if (weightSum <= 0.0) return@parallel -1.0
-        var deg = Math.toDegrees(kotlin.math.atan2(sinSum, cosSum))
-        if (deg < 0) deg += 360.0
-        deg
+        val pixels = IntArray(scaled.width * scaled.height)
+        scaled.getPixels(pixels, 0, scaled.width, 0, 0, scaled.width, scaled.height)
+        ArtworkHueExtractor.extractDominantHue(pixels)
       } finally {
         if (scaled != null && scaled !== bmp) scaled.recycle()
         bmp?.recycle()

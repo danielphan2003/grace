@@ -69,6 +69,11 @@ export function colorWithAlpha(hex: string, alpha: number): string {
 }
 
 export const DEFAULT_GRACE_HUE = 165;
+export const NEUTRAL_ARTWORK_HUE = -2;
+
+export function isNeutralArtworkHue(hue: number): boolean {
+  return hue === NEUTRAL_ARTWORK_HUE;
+}
 
 function toHexByte(v: number): string {
   return Math.round(Math.max(0, Math.min(255, v)))
@@ -132,11 +137,13 @@ export function lerpHex(fromHex: string, toHex: string, fraction: number): strin
 /**
  * Artwork-driven Grace palette matching OG Theme.kt trackColors(dark, hue).
  * Produces rich velvet dark surfaces or soft paper light surfaces harmonized
- * with the active track's artwork hue while preserving M3E tonal hierarchy.
+ * with the active track's artwork hue while preserving M3E tonal hierarchy,
+ * and drops saturation to zero for monochrome artwork ([NEUTRAL_ARTWORK_HUE]).
  */
 export function buildArtworkPalette(dark: boolean, hue: number): MaterialYouPalette {
-  const h = ((hue % 360) + 360) % 360;
-  const tone = (s: number, l: number) => hslToHex(h, s, l);
+  const neutral = isNeutralArtworkHue(hue);
+  const h = neutral ? 0 : ((hue % 360) + 360) % 360;
+  const tone = (s: number, l: number) => hslToHex(h, neutral ? 0 : s, l);
 
   const base = dark ? tone(0.25, 0.084) : tone(0.19, 0.97);
   const quiet = dark ? tone(0.18, 0.78) : tone(0.14, 0.265);

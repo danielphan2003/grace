@@ -388,7 +388,7 @@ export class GraceLibraryHttpApi extends HttpApiGroup.make("library")
     HttpApiEndpoint.post("prewarmTrack", "/api/tracks/:id/prewarm", {
       params: { id: TrackId },
       query: {
-        format: Schema.optionalKey(Schema.Literals(["opus"])),
+        format: Schema.optionalKey(Schema.Literals(["opus", "aac", "m4a"])),
         bitrate: Schema.optionalKey(Schema.Int),
       },
       success: PrewarmResponse.pipe(HttpApiSchema.status(202)),
@@ -792,7 +792,7 @@ export class GraceMediaHttpApi extends HttpApiGroup.make("media")
     HttpApiEndpoint.get("streamTrack", "/api/tracks/:id/stream", {
       params: { id: TrackId },
       query: {
-        format: Schema.optionalKey(Schema.Literals(["opus"])),
+        format: Schema.optionalKey(Schema.Literals(["opus", "aac", "m4a"])),
         bitrate: Schema.optionalKey(Schema.Int),
       },
       success: HttpApiSchema.StreamUint8Array({

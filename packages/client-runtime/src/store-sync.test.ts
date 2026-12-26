@@ -10,7 +10,11 @@ import {
   encryptRelayFrame,
   foldSearchText,
   generateRelayKey,
+  LOCAL_ENVIRONMENT_ID,
+  mergeEnvironmentLibraries,
   RELAY_HEADER_CLIENT_AUTH,
+  scopedStorageKey,
+  STORAGE_KEY_LINKED_ENVIRONMENTS,
   utf8Decode,
   utf8Encode,
   type RelayConfig,
@@ -19,7 +23,7 @@ import {
 import type { GraceAudioHost } from "./host.ts";
 import { decryptRelayFrameAsync } from "./relayCrypto.ts";
 import { GraceClientStore } from "./store.ts";
-import { makeStorage } from "./test-utils.ts";
+import { makeStorage, makeTrack } from "./test-utils.ts";
 import {
   jsonResponse,
   makeAudioSnapshot,
@@ -1153,6 +1157,504 @@ describe("GraceClientStore sync", () => {
       expect(store.getSnapshot().queue.map((t) => t.id)).toEqual([trackA.id, trackB.id, trackC.id]);
       expect(store.getSnapshot().shuffle).toBe(false);
       store.dispose();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("matches full naive rebuild under seeded randomized catalog, favorite, and queue operations", async () => {
+    vi.useFakeTimers();
+    try {
+      const baseTime = 1_800_000_000_000;
+      vi.setSystemTime(baseTime);
+      const collator = new Intl.Collator(undefined, { sensitivity: "variant" });
+      const compareTracks = (a: Track, b: Track): number => {
+        const byTitle = collator.compare(a.title, b.title);
+        if (byTitle !== 0) return byTitle;
+        return a.id < b.id ? -1 : a.id > b.id ? 1 : 0;
+      };
+      const makeRng = (seed: number) => {
+        let state = seed >>> 0;
+        return (): number => {
+          state = (state + 0x6d2b79f5) >>> 0;
+          let t = state;
+          t = Math.imul(t ^ (t >>> 15), t | 1);
+          t ^= t + Math.imul(t ^ (t >>> 7), t | 61);
+          return ((t ^ (t >>> 14)) >>> 0) / 4_294_967_296;
+        };
+      };
+      const titlePool = [
+        "Café Del Mar",
+        "Cafe Del Mar",
+        "café  del mar",
+        "東京",
+        "東京 Live",
+        "Alpha",
+        "alpha",
+        "Ångström",
+        "Angstrom",
+        "Œuvre",
+        "Oeuvre",
+        "Song 1",
+        "Song 1",
+        "Søren",
+        "Soren",
+      ];
+      const artistPool = ["Énergy 52", "Energy 52", "宇多田ヒカル", "Utada", "Beyoncé", "Beyonce"];
+      const albumPool = ["Classics", "Classics (Deluxe)", "海", "Sea", "Älp", "Alp"];
+      const envUrl = (envId: string): string =>
+        envId === "env_a" ? "https://a.test" : "https://b.test";
+      const envForUrl = (url: string): string =>
+        url.startsWith("https://a.test") ? "env_a" : "env_b";
+
+      const runScenario = async (options: {
+        readonly seed: number;
+        readonly ops: number;
+        readonly envIds: ReadonlyArray<"env_a" | "env_b">;
+        readonly withLocal: boolean;
+      }): Promise<void> => {
+        const rng = makeRng(options.seed);
+        const pick = <T>(items: ReadonlyArray<T>): T => items[Math.floor(rng() * items.length)]!;
+        interface DeltaPayload {
+          readonly fromCursor: number;
+          readonly cursor: number;
+          readonly hasMore: boolean;
+          readonly upsertedTracks: ReadonlyArray<Track>;
+          readonly removedTrackIds: ReadonlyArray<TrackId>;
+        }
+        interface EnvModel {
+          readonly id: string;
+          readonly url: string;
+          readonly tracks: Map<string, Track>;
+          readonly favorites: Set<TrackId>;
+          readonly favoriteAddedAtMs: Map<TrackId, number>;
+          readonly deltas: Array<DeltaPayload>;
+          cursor: number;
+        }
+        const envModels = new Map<string, EnvModel>();
+        const linkedConfigs = options.envIds.map((envId, idx) => ({
+          id: envId,
+          name: envId,
+          serverUrl: envUrl(envId),
+          authKind: "bearer",
+          token: `tok_${envId}`,
+          addedAtMs: idx + 1,
+        }));
+        const storage = makeStorage({
+          [STORAGE_KEY_LINKED_ENVIRONMENTS]: JSON.stringify(linkedConfigs),
+        });
+        const audio = makeFakeAudio();
+        let trackSeq = 0;
+        const nextRawId = (envId: string): TrackId => `trk_${envId}_${(trackSeq += 1)}` as TrackId;
+        const makeRandomTrack = (envId: string): Track =>
+          makeTrack(nextRawId(envId), {
+            title: pick(titlePool),
+            artist: pick(artistPool),
+            album: pick(albumPool),
+            updatedAtMs: baseTime + (trackSeq += 1),
+          });
+        for (const envId of options.envIds) {
+          const model: EnvModel = {
+            id: envId,
+            url: envUrl(envId),
+            tracks: new Map<string, Track>(),
+            favorites: new Set<TrackId>(),
+            favoriteAddedAtMs: new Map<TrackId, number>(),
+            deltas: [],
+            cursor: 1,
+          };
+          for (let i = 0; i < 12; i += 1) {
+            const track = makeRandomTrack(envId);
+            model.tracks.set(track.id, track);
+          }
+          const seededFavorites = [...model.tracks.values()].slice(0, 3);
+          for (let i = 0; i < seededFavorites.length; i += 1) {
+            const id = seededFavorites[i]!.id;
+            model.favorites.add(id);
+            model.favoriteAddedAtMs.set(id, baseTime - 50_000 + i);
+          }
+          model.deltas.push({
+            fromCursor: 0,
+            cursor: 1,
+            hasMore: false,
+            upsertedTracks: Array.from(model.tracks.values()),
+            removedTrackIds: [],
+          });
+          envModels.set(envId, model);
+        }
+        let localTracks: Array<Track> = options.withLocal
+          ? [
+              makeTrack("local_diff_1", {
+                title: "Café Del Mar",
+                artist: "Local Artist",
+                album: "Local Album",
+                updatedAtMs: baseTime + 1,
+              }),
+              makeTrack("local_diff_2", {
+                title: "東京",
+                artist: "Local Artist",
+                album: "海",
+                updatedAtMs: baseTime + 2,
+              }),
+            ]
+          : [];
+        const localFavorites = new Set<TrackId>();
+        const localFavoriteAddedAtMs = new Map<TrackId, number>();
+        if (localTracks.length > 0) {
+          localFavorites.add(localTracks[0]!.id);
+          localFavoriteAddedAtMs.set(localTracks[0]!.id, baseTime - 40_000);
+          storage.setItem(
+            scopedStorageKey(LOCAL_ENVIRONMENT_ID, "favorites.v1"),
+            JSON.stringify([...localFavorites]),
+          );
+          storage.setItem(
+            scopedStorageKey(LOCAL_ENVIRONMENT_ID, "favoriteTimestamps.v1"),
+            JSON.stringify(Object.fromEntries(localFavoriteAddedAtMs)),
+          );
+        }
+        let queueRevision = 0;
+        let pendingQueuePayload: Record<string, unknown> | null = null;
+
+        const enqueueDelta = (
+          envId: string,
+          upsertedTracks: ReadonlyArray<Track>,
+          removedTrackIds: ReadonlyArray<TrackId>,
+          splitPages: boolean,
+        ): void => {
+          const model = envModels.get(envId);
+          if (!model) return;
+          if (splitPages && upsertedTracks.length + removedTrackIds.length >= 2) {
+            const upsertMid = Math.ceil(upsertedTracks.length / 2);
+            const removedMid = Math.ceil(removedTrackIds.length / 2);
+            model.cursor += 1;
+            model.deltas.push({
+              fromCursor: model.cursor - 1,
+              cursor: model.cursor,
+              hasMore: true,
+              upsertedTracks: upsertedTracks.slice(0, upsertMid),
+              removedTrackIds: removedTrackIds.slice(0, removedMid),
+            });
+            model.cursor += 1;
+            model.deltas.push({
+              fromCursor: model.cursor - 1,
+              cursor: model.cursor,
+              hasMore: false,
+              upsertedTracks: upsertedTracks.slice(upsertMid),
+              removedTrackIds: removedTrackIds.slice(removedMid),
+            });
+            return;
+          }
+          model.cursor += 1;
+          model.deltas.push({
+            fromCursor: model.cursor - 1,
+            cursor: model.cursor,
+            hasMore: false,
+            upsertedTracks,
+            removedTrackIds,
+          });
+        };
+
+        const store = new GraceClientStore({
+          storage,
+          audio: audio.host,
+          fetch: async (url, init) => {
+            const envId = envForUrl(url);
+            const model = envModels.get(envId);
+            if (url.includes("/api/capabilities")) {
+              return makeCapabilitiesResponse(envId, envId);
+            }
+            if (url.includes("/api/sync?")) {
+              const delta = model?.deltas.shift();
+              if (delta) return jsonResponse(delta);
+              const cursor = model?.cursor ?? 0;
+              return jsonResponse({
+                fromCursor: cursor,
+                cursor,
+                hasMore: false,
+                upsertedTracks: [],
+                removedTrackIds: [],
+              });
+            }
+            if (url.includes("/api/favorites")) {
+              return jsonResponse({
+                trackIds: model ? [...model.favorites] : [],
+                favoritedAtMs: model ? Object.fromEntries(model.favoriteAddedAtMs) : {},
+              });
+            }
+            if (url.includes("/api/history/ml-priors")) return jsonResponse({}, 404);
+            if (url.includes("/api/ml/federated/model")) return jsonResponse({}, 404);
+            if (url.includes("/api/history")) return jsonResponse({ entries: [] });
+            if (url.includes("/api/stats")) {
+              let trackCount = localTracks.length;
+              for (const entry of envModels.values()) trackCount += entry.tracks.size;
+              return makeStatsResponse({ trackCount });
+            }
+            if (url.includes("/api/queue")) {
+              if (envId === "env_a" && pendingQueuePayload !== null) {
+                const payload = pendingQueuePayload;
+                pendingQueuePayload = null;
+                return jsonResponse(payload);
+              }
+              return jsonResponse({}, 404);
+            }
+            if (url.includes("/api/memories")) return jsonResponse({ memories: [] });
+            if (url.includes("/favorite") && init?.method) return jsonResponse({ ok: true });
+            return jsonResponse({}, 404);
+          },
+        });
+
+        const assertMatchesOracle = (label: string): void => {
+          const slices: Array<{
+            readonly environmentId: string;
+            readonly status: "local" | "connected";
+            readonly tracks: ReadonlyArray<Track>;
+            readonly favoriteIds?: ReadonlySet<TrackId>;
+            readonly favoriteAddedAtMs?: ReadonlyMap<TrackId, number>;
+          }> = [];
+          if (options.withLocal) {
+            slices.push({
+              environmentId: LOCAL_ENVIRONMENT_ID,
+              status: "local",
+              tracks: localTracks,
+              favoriteIds: localFavorites,
+              favoriteAddedAtMs: localFavoriteAddedAtMs,
+            });
+          }
+          for (const envId of options.envIds) {
+            const model = envModels.get(envId)!;
+            slices.push({
+              environmentId: envId,
+              status: "connected",
+              tracks: [...model.tracks.values()],
+              favoriteIds: model.favorites,
+              favoriteAddedAtMs: model.favoriteAddedAtMs,
+            });
+          }
+          const merged = mergeEnvironmentLibraries(slices, {
+            primaryRemoteEnvId: "env_a",
+            pinnedTrackIds: new Set(),
+          });
+          const expectedTracks = [...merged.tracks].sort(compareTracks);
+          const state = store.getSnapshot();
+          expect(
+            state.tracks.map((track) => track.id),
+            `${label}: track order`,
+          ).toEqual(expectedTracks.map((track) => track.id));
+          expect(
+            state.tracks.map((track) => ({
+              id: track.id,
+              title: track.title,
+              artist: track.artist,
+              album: track.album,
+            })),
+            `${label}: track fields`,
+          ).toEqual(
+            expectedTracks.map((track) => ({
+              id: track.id,
+              title: track.title,
+              artist: track.artist,
+              album: track.album,
+            })),
+          );
+          const cache = (
+            store as unknown as {
+              readonly cachedTrackIndexKey: {
+                readonly tracksById: ReadonlyMap<TrackId, Track>;
+              } | null;
+            }
+          ).cachedTrackIndexKey;
+          expect(cache, `${label}: tracksById cache`).not.toBeNull();
+          expect(cache!.tracksById.size, `${label}: tracksById size`).toBe(expectedTracks.length);
+          for (const track of expectedTracks) {
+            expect(cache!.tracksById.get(track.id), `${label}: tracksById ${track.id}`).toEqual(
+              track,
+            );
+          }
+          expect(state.searchIndex.size, `${label}: searchIndex size`).toBe(expectedTracks.length);
+          for (const track of expectedTracks) {
+            expect(state.searchIndex.get(track.id), `${label}: searchIndex ${track.id}`).toBe(
+              foldSearchText(`${track.title} ${track.artist} ${track.album}`),
+            );
+          }
+          for (const query of ["alpha", "café", "cafe", "東京", "ång", "ang", "song", "zzz"]) {
+            const folded = foldSearchText(query);
+            const actualMatches = state.tracks
+              .filter((track) => (state.searchIndex.get(track.id) ?? "").includes(folded))
+              .map((track) => track.id);
+            const expectedMatches = expectedTracks
+              .filter((track) =>
+                foldSearchText(`${track.title} ${track.artist} ${track.album}`).includes(folded),
+              )
+              .map((track) => track.id);
+            expect(actualMatches, `${label}: query ${query}`).toEqual(expectedMatches);
+          }
+          expect([...state.favoriteIds].sort(), `${label}: favoriteIds`).toEqual(
+            [...merged.favoriteIds].sort(),
+          );
+          const sortEntries = (
+            entries: Iterable<readonly [TrackId, number]>,
+          ): Array<readonly [TrackId, number]> =>
+            [...entries].sort(([left], [right]) => (left < right ? -1 : left > right ? 1 : 0));
+          expect(sortEntries(state.favoriteAddedAtMs), `${label}: favoriteAddedAtMs`).toEqual(
+            sortEntries(merged.favoriteAddedAtMs),
+          );
+        };
+
+        if (localTracks.length > 0) store.setLocalTracks(localTracks);
+        await store.syncAll();
+        assertMatchesOracle(`seed ${options.seed} initial`);
+
+        for (let opIndex = 0; opIndex < options.ops; opIndex += 1) {
+          vi.setSystemTime(baseTime + 10_000 + opIndex * 1_000);
+          const roll = rng();
+          if (roll < 0.35) {
+            const envId = pick(options.envIds);
+            const model = envModels.get(envId)!;
+            const upserted: Array<Track> = [];
+            const removed: Array<TrackId> = [];
+            const changeCount = rng() < 0.15 ? 2 : 1;
+            for (let changeIndex = 0; changeIndex < changeCount; changeIndex += 1) {
+              const action = rng();
+              const existingValues = [...model.tracks.values()];
+              if (action < 0.35 && existingValues.length > 0) {
+                const existing = pick(existingValues);
+                if (removed.includes(existing.id)) continue;
+                const updated = makeTrack(existing.id, {
+                  title: rng() < 0.7 ? pick(titlePool) : existing.title,
+                  artist: rng() < 0.6 ? pick(artistPool) : existing.artist,
+                  album: rng() < 0.6 ? pick(albumPool) : existing.album,
+                  updatedAtMs: baseTime + 20_000 + opIndex * 10 + changeIndex,
+                });
+                model.tracks.set(updated.id, updated);
+                upserted.push(updated);
+              } else if (action < 0.55 && existingValues.length > 0) {
+                const existing = pick(existingValues);
+                if (
+                  removed.includes(existing.id) ||
+                  upserted.some((track) => track.id === existing.id)
+                ) {
+                  continue;
+                }
+                model.tracks.delete(existing.id);
+                removed.push(existing.id);
+              } else {
+                const track = makeRandomTrack(envId);
+                model.tracks.set(track.id, track);
+                upserted.push(track);
+              }
+            }
+            if (upserted.length > 0 || removed.length > 0) {
+              enqueueDelta(envId, upserted, removed, rng() < 0.15);
+            }
+            await store.syncEnvironment(envId);
+          } else if (roll < 0.5) {
+            const envId = pick(options.envIds);
+            const model = envModels.get(envId)!;
+            if (model.tracks.size > 0) {
+              const existing = pick([...model.tracks.values()]);
+              model.tracks.delete(existing.id);
+              enqueueDelta(envId, [], [existing.id], false);
+              await store.syncEnvironment(envId);
+            }
+          } else if (roll < 0.65) {
+            const snapshot = store.getSnapshot();
+            if (snapshot.tracks.length > 0) {
+              const track = pick([...snapshot.tracks]);
+              const wasFavorite = snapshot.favoriteIds.has(track.id);
+              const origin = store.getTrackOrigin(track.id);
+              await store.toggleFavorite(track.id);
+              const now = baseTime + 10_000 + opIndex * 1_000;
+              if (origin.environmentId === LOCAL_ENVIRONMENT_ID) {
+                if (wasFavorite) {
+                  localFavorites.delete(origin.rawTrackId);
+                  localFavoriteAddedAtMs.delete(origin.rawTrackId);
+                } else {
+                  localFavorites.add(origin.rawTrackId);
+                  localFavoriteAddedAtMs.set(origin.rawTrackId, now);
+                }
+              } else {
+                const model = envModels.get(origin.environmentId)!;
+                if (wasFavorite) {
+                  model.favorites.delete(origin.rawTrackId);
+                  model.favoriteAddedAtMs.delete(origin.rawTrackId);
+                } else {
+                  model.favorites.add(origin.rawTrackId);
+                  model.favoriteAddedAtMs.set(origin.rawTrackId, now);
+                }
+              }
+            }
+          } else if (roll < 0.72) {
+            const envId = pick(options.envIds);
+            const model = envModels.get(envId)!;
+            const values = [...model.tracks.values()];
+            if (values.length > 0) {
+              const track = pick(values);
+              if (model.favorites.has(track.id)) {
+                model.favorites.delete(track.id);
+                model.favoriteAddedAtMs.delete(track.id);
+              } else {
+                model.favorites.add(track.id);
+                model.favoriteAddedAtMs.set(track.id, baseTime + 10_000 + opIndex * 1_000);
+              }
+            }
+            await store.syncEnvironment(envId);
+          } else if (roll < 0.82) {
+            const model = envModels.get("env_a")!;
+            const rawIds = [...model.tracks.keys()];
+            const queueLength = rawIds.length === 0 ? 0 : Math.floor(rng() * 5);
+            const trackIds: Array<TrackId> = [];
+            for (let i = 0; i < queueLength; i += 1) {
+              trackIds.push(pick(rawIds) as TrackId);
+            }
+            queueRevision += 1;
+            pendingQueuePayload = {
+              userId: "usr_1",
+              trackIds,
+              currentIndex: queueLength === 0 ? 0 : Math.floor(rng() * queueLength),
+              positionMs: Math.floor(rng() * 100_000),
+              isPlaying: false,
+              revision: queueRevision,
+              membershipRevision: queueRevision,
+              updatedAtMs: queueRevision,
+            };
+            await store.syncEnvironment("env_a");
+          } else if (roll < 0.92) {
+            if (options.withLocal && rng() < 0.5) {
+              const index = Math.floor(rng() * localTracks.length);
+              const existing = localTracks[index]!;
+              const updated = makeTrack(existing.id, {
+                title: pick(titlePool),
+                artist: pick(artistPool),
+                album: pick(albumPool),
+                updatedAtMs: baseTime + 30_000 + opIndex,
+              });
+              const nextLocalTracks = localTracks.slice();
+              nextLocalTracks[index] = updated;
+              localTracks = nextLocalTracks;
+              store.setLocalTracks(localTracks);
+            } else {
+              await store.syncAll();
+            }
+          } else {
+            await store.syncAll();
+          }
+          assertMatchesOracle(`seed ${options.seed} op ${opIndex} roll ${roll.toFixed(4)}`);
+        }
+        store.dispose();
+      };
+
+      await runScenario({
+        seed: 0x5eed0001,
+        ops: 600,
+        envIds: ["env_a"],
+        withLocal: false,
+      });
+      await runScenario({
+        seed: 0x5eed0002,
+        ops: 520,
+        envIds: ["env_a", "env_b"],
+        withLocal: true,
+      });
     } finally {
       vi.useRealTimers();
     }

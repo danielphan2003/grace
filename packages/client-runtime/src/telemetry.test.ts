@@ -47,6 +47,38 @@ describe("PlaybackTelemetryEngine persistence", () => {
     }
   });
 
+  it("cancels a pending idle timer on resetLocalData without resurrecting events", async () => {
+    vi.useFakeTimers();
+    try {
+      const storage = makeStorage();
+      const engine = new PlaybackTelemetryEngine({
+        storage,
+        platform: "mobile",
+      });
+      const track = makeTrack("trk_telemetry_reset");
+      engine.beginTrack({
+        track,
+        trigger: "manual_pick",
+        queueLength: 1,
+        queueIndex: 0,
+        nowMs: 1_700_000_000_000,
+      });
+      engine.finishTrack({
+        outcome: "completed",
+        endedPositionMs: track.durationMs,
+        nowMs: 1_700_000_200_000,
+      });
+      expect(engine.getEvents()).toHaveLength(1);
+      expect(storage.getItem(STORAGE_PLAYBACK_TELEMETRY)).toBeNull();
+      engine.resetLocalData();
+      await vi.advanceTimersByTimeAsync(1_000);
+      expect(storage.getItem(STORAGE_PLAYBACK_TELEMETRY)).toBeNull();
+      expect(engine.getEvents()).toHaveLength(0);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it("flushes pending events when the idle timer elapses", async () => {
     vi.useFakeTimers();
     try {

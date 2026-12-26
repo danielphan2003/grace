@@ -2246,6 +2246,14 @@ export class GraceClientStore {
     this.remoteSessions.delete(envId);
     this.pendingCatalogEnvIds.delete(envId);
     this.pendingFavoritesPersistEnvIds.delete(envId);
+    if (this.pendingCatalogEnvIds.size === 0 && this.catalogFlushTimer !== undefined) {
+      clearTimeout(this.catalogFlushTimer);
+      this.catalogFlushTimer = undefined;
+    }
+    if (this.pendingFavoritesPersistEnvIds.size === 0 && this.favoritesFlushTimer !== undefined) {
+      clearTimeout(this.favoritesFlushTimer);
+      this.favoritesFlushTimer = undefined;
+    }
 
     const wasPrimary = this.primaryRemoteEnvId === envId;
     if (wasPrimary) {
@@ -2260,6 +2268,7 @@ export class GraceClientStore {
         const promoted = this.remoteSessions.get(nextPrimary);
         if (promoted) {
           this.persistSessionCatalogAndCursor(nextPrimary, promoted);
+          this.flushPendingCatalogPersistence();
           this.persistSessionFavorites(nextPrimary, promoted);
           this.persistSessionMemories(nextPrimary, promoted);
         }
@@ -2454,6 +2463,10 @@ export class GraceClientStore {
     this.pushQueueTimer = undefined;
     clearTimeout(this.pushQueueStateTimer);
     this.pushQueueStateTimer = undefined;
+    clearTimeout(this.telemetryFlushTimer);
+    this.telemetryFlushTimer = undefined;
+    clearTimeout(this.liveHiddenTimer);
+    this.liveHiddenTimer = undefined;
     this.clearPendingCatalogPersistence();
     this.clearPendingFavoritesPersistence();
     this.remoteSessions.clear();
@@ -2526,6 +2539,7 @@ export class GraceClientStore {
       lyricsStatus: "idle",
       statusMessage: null,
     });
+    this.telemetry.flush();
   }
 
   private getRemoteCoverUrl(track: Track | null, width = 512): string | null {
@@ -3944,6 +3958,8 @@ export class GraceClientStore {
   }
 
   resetLocalMlData(): void {
+    clearTimeout(this.telemetryFlushTimer);
+    this.telemetryFlushTimer = undefined;
     this.telemetry.resetLocalData();
     this.emit({ telemetryRevision: this.telemetry.getRevision() });
   }

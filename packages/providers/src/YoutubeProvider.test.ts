@@ -377,3 +377,51 @@ test("stream throws YoutubeVideoUnavailableError when profiles report UNPLAYABLE
   );
   await expect(youtube.stream(videoId)).rejects.toBeInstanceOf(YoutubeVideoUnavailableError);
 });
+
+test("stream and download do not treat transient reload prompts as permanently unavailable", async () => {
+  const youtubeUnplayableReload = new YoutubeProvider(
+    fakeFetch(() =>
+      Response.json({
+        playabilityStatus: {
+          status: "UNPLAYABLE",
+          reason: "The page needs to be reloaded.",
+        },
+      }),
+    ),
+  );
+  expect(await youtubeUnplayableReload.stream(videoId)).toBeNull();
+  await expect(youtubeUnplayableReload.download(videoId, 1024)).rejects.not.toBeInstanceOf(
+    YoutubeVideoUnavailableError,
+  );
+
+  const youtubeErrorReload = new YoutubeProvider(
+    fakeFetch(() =>
+      Response.json({
+        playabilityStatus: {
+          status: "ERROR",
+          reason: "The page needs to be reloaded.",
+        },
+      }),
+    ),
+  );
+  await expect(youtubeErrorReload.stream(videoId)).rejects.not.toBeInstanceOf(
+    YoutubeVideoUnavailableError,
+  );
+  await expect(youtubeErrorReload.download(videoId, 1024)).rejects.not.toBeInstanceOf(
+    YoutubeVideoUnavailableError,
+  );
+});
+
+test("stream does not classify video as permanently unavailable when earlier profiles were skipped", async () => {
+  const youtube = new YoutubeProvider(
+    fakeFetch(() =>
+      Response.json({
+        playabilityStatus: {
+          status: "UNPLAYABLE",
+          reason: "Video unavailable",
+        },
+      }),
+    ),
+  );
+  expect(await youtube.stream(videoId, new Set(["ANDROID_VR", "IOS"]))).toBeNull();
+});

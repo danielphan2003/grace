@@ -80,8 +80,16 @@ export class YoutubeVideoUnavailableError extends Error {
   }
 }
 
-function isPermanentPlayabilityStatus(status: string | undefined): boolean {
-  return status === "UNPLAYABLE" || status === "ERROR";
+const TRANSIENT_UNPLAYABLE_REASON =
+  /reload|try again|sign in|confirm.*not a bot|temporarily|rate limit/iu;
+
+function isPermanentPlayabilityStatus(
+  status: string | undefined,
+  reason: string | undefined,
+): boolean {
+  if (status !== "UNPLAYABLE") return false;
+  if (typeof reason === "string" && TRANSIENT_UNPLAYABLE_REASON.test(reason)) return false;
+  return true;
 }
 
 interface DirectStream {
@@ -418,7 +426,7 @@ export class YoutubeProvider implements MusicProvider {
           const format = audioFormats(info).find((f) => f.url || f.signature_cipher || f.cipher);
           if (!format) {
             const playability = info.playability_status;
-            if (isPermanentPlayabilityStatus(playability?.status)) {
+            if (isPermanentPlayabilityStatus(playability?.status, playability?.reason)) {
               unplayableCount += 1;
               if (
                 unplayableReason === undefined &&
@@ -457,8 +465,9 @@ export class YoutubeProvider implements MusicProvider {
       }
     }
     if (
-      unplayableCount >= 2 ||
-      (unplayableCount > 0 && unplayableCount === attemptedCount && !failed)
+      skipped.size === 0 &&
+      (unplayableCount >= 2 ||
+        (unplayableCount > 0 && unplayableCount === attemptedCount && !failed))
     ) {
       throw new YoutubeVideoUnavailableError(id, unplayableReason ?? "Video unavailable");
     }
@@ -489,7 +498,7 @@ export class YoutubeProvider implements MusicProvider {
             ?.video_playback_ustreamer_config;
         if (!raw || !config) {
           const playability = info.playability_status;
-          if (isPermanentPlayabilityStatus(playability?.status)) {
+          if (isPermanentPlayabilityStatus(playability?.status, playability?.reason)) {
             unplayableCount += 1;
             if (
               unplayableReason === undefined &&
@@ -534,7 +543,7 @@ export class YoutubeProvider implements MusicProvider {
           maxRetries: 1,
         });
         const reader = audioStream.getReader();
-        const deadline = setTimeout(() => void sabr.abort(), 90_000);
+        const deadline = setTimeout(() => void sabr.abort(), 15_000);
         try {
           const chunks: Uint8Array[] = [];
           let size = 0;

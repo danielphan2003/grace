@@ -142,6 +142,32 @@ describe("settings.logic", () => {
     expect(findTrackInSnapshot(snapshot, "missing")).toBeNull();
   });
 
+  it("keeps findTrackInSnapshot memo inputs stable across unrelated emits", () => {
+    const current = makeSettingsTrack("current");
+    const queued = makeSettingsTrack("queued");
+    const library = makeSettingsTrack("library");
+    const queue = [queued];
+    const tracks = [library];
+    const first = selectSnapshotTrackFields({
+      currentTrack: current,
+      queue,
+      tracks,
+    } as unknown as GraceClientSnapshot);
+    const unrelated = selectSnapshotTrackFields({
+      currentTrack: current,
+      queue,
+      tracks,
+      lyricsStatus: "loading",
+      audio: { isPlaying: true },
+      telemetryRevision: 9,
+    } as unknown as GraceClientSnapshot);
+    expect(unrelated.currentTrack).toBe(current);
+    expect(unrelated.queue).toBe(queue);
+    expect(unrelated.tracks).toBe(tracks);
+    expect(shallowEqualRecord(first, unrelated)).toBe(true);
+    expect(findTrackInSnapshot(unrelated, "queued")).toBe(queued);
+  });
+
   it("selects only snapshot track fields so unrelated emits skip scans", () => {
     const current = makeSettingsTrack("current");
     const queued = makeSettingsTrack("queued");

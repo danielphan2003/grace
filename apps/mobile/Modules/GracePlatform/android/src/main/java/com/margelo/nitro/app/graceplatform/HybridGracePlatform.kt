@@ -81,9 +81,14 @@ class HybridGracePlatform : HybridGracePlatformSpec() {
   private val pinIndexFlushLock = Any()
   private val coverBaseNamesLock = Any()
   private var coverBaseNames: MutableSet<String>? = null
+  private val localAudioUriCache = ConcurrentHashMap<String, String>()
+  private val offlineUnindexedFlagLock = Any()
+  @Volatile private var offlineHasUnindexedAudio = false
+  @Volatile private var offlineUnindexedFlagReady = false
 
   init {
     activeInstanceRef = WeakReference(this)
+    runCatching { refreshUnindexedAudioFlag() }
   }
   private val baseDownloadHttp = OkHttpClient.Builder()
     .connectTimeout(15, TimeUnit.SECONDS)
@@ -101,29 +106,37 @@ class HybridGracePlatform : HybridGracePlatformSpec() {
     context().getSharedPreferences("grace_nitro_kv", Context.MODE_PRIVATE)
 
   private fun offlineDir(): File =
-    offlineDirCache ?: File(context().filesDir, "offline_audio").apply { mkdirs() }.also {
+    offlineDirCache ?: File(context().filesDir, "offline_audio").also {
       offlineDirCache = it
     }
 
   private fun offlineCoversDir(): File =
-    offlineCoversDirCache ?: File(context().filesDir, "offline_covers").apply { mkdirs() }.also {
+    offlineCoversDirCache ?: File(context().filesDir, "offline_covers").also {
       offlineCoversDirCache = it
     }
 
   private fun offlineLyricsDir(): File =
-    offlineLyricsDirCache ?: File(context().filesDir, "offline_lyrics").apply { mkdirs() }.also {
+    offlineLyricsDirCache ?: File(context().filesDir, "offline_lyrics").also {
       offlineLyricsDirCache = it
     }
 
   private fun localCoversDir(): File =
-    localCoversDirCache ?: File(context().cacheDir, "local_covers").apply { mkdirs() }.also {
+    localCoversDirCache ?: File(context().cacheDir, "local_covers").also {
       localCoversDirCache = it
     }
 
   private fun coverCacheDir(): File =
-    coverCacheDirCache ?: File(context().cacheDir, "cover_bytes").apply { mkdirs() }.also {
+    coverCacheDirCache ?: File(context().cacheDir, "cover_bytes").also {
       coverCacheDirCache = it
     }
+
+  private fun ensureDir(dir: File): File = dir.also { if (!it.isDirectory) it.mkdirs() }
+
+  private fun ensureOfflineDir(): File = ensureDir(offlineDir())
+
+  private fun ensureOfflineCoversDir(): File = ensureDir(offlineCoversDir())
+
+  private fun ensureOfflineLyricsDir(): File = ensureDir(offlineLyricsDir())
 
   private fun writeFileAtomically(target: File, write: (File) -> Unit): Boolean {
     val dir = target.parentFile ?: return false
@@ -432,15 +445,75 @@ class HybridGracePlatform : HybridGracePlatformSpec() {
     return valid.toTypedArray()
   }
 
+  private fun computeUnindexedAudioFlag(): Boolean {
+    val dir = offlineDir()
+    if (!dir.isDirectory) return false
+    val indexedNames = synchronized(this) {
+      val index = readPinIndex()
+      if (index.isEmpty()) null else HashSet(index.values)
+    }
+    val files = dir.listFiles() ?: return false
+    for (file in files) {
+      if (!file.isFile || !file.name.endsWith(".audio")) continue
+      if (indexedNames == null || !indexedNames.contains(file.name)) return true
+    }
+    return false
+  }
+
+  private fun refreshUnindexedAudioFlag() {
+    synchronized(offlineUnindexedFlagLock) {
+      offlineHasUnindexedAudio = computeUnindexedAudioFlag()
+      offlineUnindexedFlagReady = true
+    }
+  }
+
+  private fun ensureUnindexedAudioFlag() {
+    if (offlineUnindexedFlagReady) return
+    synchronized(offlineUnindexedFlagLock) {
+      if (offlineUnindexedFlagReady) return
+      offlineHasUnindexedAudio = computeUnindexedAudioFlag()
+      offlineUnindexedFlagReady = true
+    }
+  }
+
+  private fun cacheLocalAudioUri(trackId: String, value: String) {
+    if (localAudioUriCache.size >= LOCAL_AUDIO_URI_CACHE_LIMIT && !localAudioUriCache.containsKey(trackId)) {
+      localAudioUriCache.clear()
+    }
+    localAudioUriCache[trackId] = value
+  }
+
+  private fun invalidateOfflineAudioCaches() {
+    localAudioUriCache.clear()
+    refreshUnindexedAudioFlag()
+  }
+
   override fun getLocalAudioUri(trackId: String): String? {
-    val fileName = synchronized(this) { readPinIndex()[trackId] } ?: hashedFileName(trackId)
+    val cached = localAudioUriCache[trackId]
+    if (cached != null) {
+      return if (cached == LOCAL_AUDIO_URI_ABSENT) null else cached
+    }
+    val indexedName = synchronized(this) { readPinIndex()[trackId] }
+    val fileName = if (indexedName != null) {
+      indexedName
+    } else {
+      ensureUnindexedAudioFlag()
+      if (!offlineHasUnindexedAudio) {
+        cacheLocalAudioUri(trackId, LOCAL_AUDIO_URI_ABSENT)
+        return null
+      }
+      hashedFileName(trackId)
+    }
     val file = File(offlineDir(), fileName)
-    return if (file.isFile && file.length() > 0L) "file://${file.absolutePath}" else null
+    val uri = if (file.isFile && file.length() > 0L) "file://${file.absolutePath}" else null
+    cacheLocalAudioUri(trackId, uri ?: LOCAL_AUDIO_URI_ABSENT)
+    return uri
   }
 
   override fun pinTrack(trackId: String, url: String, authHeader: String): Promise<String> =
     Promise.parallel(downloadExecutor) {
-      val dir = offlineDir()
+      localAudioUriCache.remove(trackId)
+      val dir = ensureOfflineDir()
       val fileName = hashedFileName(trackId)
       val target = File(dir, fileName)
       val tmp = File(dir, "$fileName.${random.nextLong().toULong().toString(16)}.part")
@@ -464,6 +537,8 @@ class HybridGracePlatform : HybridGracePlatformSpec() {
         updatePinIndex { index ->
           index[trackId] = fileName
         }
+        localAudioUriCache.remove(trackId)
+        refreshUnindexedAudioFlag()
         "file://${target.absolutePath}"
       } finally {
         if (tmp.exists()) tmp.delete()
@@ -472,18 +547,21 @@ class HybridGracePlatform : HybridGracePlatformSpec() {
 
   override fun unpinTrack(trackId: String): Promise<Unit> =
     Promise.parallel {
+      localAudioUriCache.remove(trackId)
       val fileName = updatePinIndex { index ->
         index.remove(trackId) ?: hashedFileName(trackId)
       }
       flushPinIndexNow()
       val file = File(offlineDir(), fileName)
       if (file.exists()) file.delete()
+      localAudioUriCache.remove(trackId)
       val base = hashedBaseName(trackId)
       val coverName = "$base.cover"
       File(offlineCoversDir(), coverName).delete()
       removeCoverName(coverName)
       File(offlineCoversDir(), "$base.cover.url").delete()
       File(offlineLyricsDir(), "$base.json").delete()
+      refreshUnindexedAudioFlag()
     }
 
   override fun clearOfflineFiles(): Promise<Unit> =
@@ -493,10 +571,11 @@ class HybridGracePlatform : HybridGracePlatformSpec() {
         markPinIndexDirtyLocked()
       }
       flushPinIndexNow()
-      offlineDir().listFiles()?.forEach { it.delete() }
-      offlineCoversDir().listFiles()?.forEach { it.delete() }
+      ensureOfflineDir().listFiles()?.forEach { it.delete() }
+      ensureOfflineCoversDir().listFiles()?.forEach { it.delete() }
       clearCoverNames()
-      offlineLyricsDir().listFiles()?.forEach { it.delete() }
+      ensureOfflineLyricsDir().listFiles()?.forEach { it.delete() }
+      invalidateOfflineAudioCaches()
     }
 
   private fun coverNames(): MutableSet<String> {
@@ -546,7 +625,7 @@ class HybridGracePlatform : HybridGracePlatformSpec() {
   override fun pinCover(trackId: String, url: String, authHeader: String): Promise<String> =
     Promise.parallel(downloadExecutor) {
       if (url.isBlank()) return@parallel ""
-      val dir = offlineCoversDir()
+      val dir = ensureOfflineCoversDir()
       val base = hashedBaseName(trackId)
       val coverName = "$base.cover"
       val target = File(dir, coverName)
@@ -600,7 +679,7 @@ class HybridGracePlatform : HybridGracePlatformSpec() {
   }
 
   override fun saveLocalLyrics(trackId: String, json: String) {
-    val dir = offlineLyricsDir()
+    val dir = ensureOfflineLyricsDir()
     val base = hashedBaseName(trackId)
     val target = File(dir, "$base.json")
     writeFileAtomically(target) { it.writeText(json, Charsets.UTF_8) }
@@ -619,6 +698,7 @@ class HybridGracePlatform : HybridGracePlatformSpec() {
   )
 
   private fun writeCoverCacheFile(target: File, bytes: ByteArray) {
+    ensureDir(coverCacheDir())
     val written = writeFileAtomically(target) { it.writeBytes(bytes) }
     if (written) {
       synchronized(coverCacheLock) {
@@ -933,7 +1013,7 @@ class HybridGracePlatform : HybridGracePlatformSpec() {
 
   private fun writeLocalCoverIfNeeded(trackId: String, artBytes: ByteArray?): String? {
     if (artBytes == null || artBytes.isEmpty()) return null
-    val dir = localCoversDir()
+    val dir = ensureDir(localCoversDir())
     val target = File(dir, "$trackId.cover")
     if (target.isFile && target.length() > 0L) {
       return "file://${target.absolutePath}"
@@ -1143,6 +1223,8 @@ class HybridGracePlatform : HybridGracePlatformSpec() {
     private const val KV_BLOB_THRESHOLD = 4096
     private const val KV_BLOB_CACHE_MAX_CHARS = 512 * 1024
     private const val HASH_CACHE_MAX_ENTRIES = 2048
+    private const val LOCAL_AUDIO_URI_CACHE_LIMIT = 8_192
+    private const val LOCAL_AUDIO_URI_ABSENT = "\u0000__GRACE_AUDIO_URI_ABSENT__"
     private const val KV_ABSENT = "\u0000__GRACE_KV_ABSENT__"
     private const val KV_OVERSIZED = "\u0000__GRACE_KV_OVERSIZED__"
     private const val COVER_CACHE_MAX_BYTES = 64L shl 20
@@ -1514,6 +1596,7 @@ class HybridGracePlatform : HybridGracePlatformSpec() {
         }
         editor.commit()
         legacyOfflineMigrationChecked = true
+        activeInstanceRef?.get()?.invalidateOfflineAudioCaches()
       }
     }
 

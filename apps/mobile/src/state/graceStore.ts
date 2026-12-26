@@ -10,6 +10,7 @@ import {
   STORAGE_SEEKBAR_STYLE,
   STORAGE_TAP_ARTWORK_SEEK,
   type ArtworkStylePref,
+  type EnvironmentId,
   type GraceClientSnapshot,
   type GraceHttpResponse,
   type PlaybackClockSnapshot,
@@ -19,7 +20,6 @@ import {
 import type { AudioCodec, Track, TrackId } from "@grace/contracts";
 import type { ClockSubscriberDemand } from "@grace/domain";
 import type { ImageLoader } from "nitro-ui-renderer/hybrids";
-import { tracksByIdFor } from "../features/library/libraryList.logic.ts";
 import { parseGracePairingUri } from "../features/pairing/pairing.logic.ts";
 import { platformFetch } from "../platform/globals.ts";
 import {
@@ -34,6 +34,7 @@ import { DEFAULT_GRACE_HUE, NEUTRAL_ARTWORK_HUE } from "../ui/materialYou.logic.
 import { useBlurredCoverLoader } from "../ui/RemoteImage.tsx";
 import type { GraceAppearancePref } from "../ui/theme.ts";
 import { applyAppearanceMode } from "../ui/uikit.ts";
+import { shouldSkipLocalTrackRefresh, type ScannedLocalTrackRecord } from "./localLibrary.logic.ts";
 import {
   computeDesiredOfflineTrackIds,
   computeOfflinePolicySignature,
@@ -95,6 +96,7 @@ let storeInstance: GraceClientStore | null = null;
 const localAudioUris = new Map<TrackId, string>();
 const localCoverUris = new Map<TrackId, string>();
 let localScanSeq = 0;
+let lastAppliedLocalTrackRecords: ReadonlyArray<ScannedLocalTrackRecord> | null = null;
 
 let localModeDismissedState = false;
 const localModeDismissedListeners = new Set<() => void>();
@@ -113,20 +115,6 @@ export function setLocalModeDismissed(dismissed: boolean): void {
   if (dismissed === localModeDismissedState) return;
   localModeDismissedState = dismissed;
   for (const listener of localModeDismissedListeners) listener();
-}
-
-interface ScannedLocalTrackRecord {
-  readonly id: string;
-  readonly title: string;
-  readonly artist: string;
-  readonly album: string;
-  readonly trackNumber?: number;
-  readonly durationMs: number;
-  readonly codec: AudioCodec;
-  readonly sizeBytes: number;
-  readonly audioUri: string;
-  readonly coverUri?: string;
-  readonly updatedAtMs: number;
 }
 
 const VALID_CODECS = new Set<string>(["flac", "opus", "aac", "mp3", "alac", "wav"]);
@@ -219,6 +207,7 @@ function applyLocalTrackRecords(
   }
   store.setLocalCoverResolver((id) => localCoverUris.get(id) ?? null);
   store.setLocalTracks(tracks, (id) => localAudioUris.get(id) ?? null);
+  lastAppliedLocalTrackRecords = records;
 }
 
 export async function refreshLocalAudioLibrary(): Promise<number> {
@@ -227,7 +216,9 @@ export async function refreshLocalAudioLibrary(): Promise<number> {
   const platform = gracePlatform();
   if (platform.listLocalAudioFolders().length === 0) {
     platform.removeItem(STORAGE_LOCAL_TRACKS_V1);
-    applyLocalTrackRecords(store, []);
+    if (!shouldSkipLocalTrackRefresh(lastAppliedLocalTrackRecords, [])) {
+      applyLocalTrackRecords(store, []);
+    }
     return 0;
   }
   const rawJson = await platform.scanLocalAudioFolders();
@@ -235,6 +226,9 @@ export async function refreshLocalAudioLibrary(): Promise<number> {
     return store.getSnapshot().localTrackCount;
   }
   const records = parseScannedLocalTracksJson(rawJson);
+  if (shouldSkipLocalTrackRefresh(lastAppliedLocalTrackRecords, records)) {
+    return records.length;
+  }
   platform.setItem(STORAGE_LOCAL_TRACKS_V1, JSON.stringify(records));
   applyLocalTrackRecords(store, records);
   return records.length;
@@ -434,26 +428,64 @@ export function useOfflineReconcileProgress(): OfflineReconcileProgress {
   );
 }
 
-const remoteTracksCache = new WeakMap<ReadonlyArray<Track>, ReadonlyArray<Track>>();
+interface RemoteTracksCacheEntry {
+  readonly ids: ReadonlySet<TrackId>;
+  readonly tracks: ReadonlyArray<Track>;
+}
 
-function remoteTracksFor(store: GraceClientStore, snap: GraceClientSnapshot): ReadonlyArray<Track> {
-  if (snap.localTrackCount === 0) return snap.tracks;
-  const cached = remoteTracksCache.get(snap.tracks);
+const remoteTracksCache = new WeakMap<
+  ReadonlyArray<Track>,
+  WeakMap<ReadonlyMap<TrackId, EnvironmentId>, RemoteTracksCacheEntry>
+>();
+
+function remoteTracksEntryFor(snap: GraceClientSnapshot): RemoteTracksCacheEntry {
+  let cacheForTracks = remoteTracksCache.get(snap.tracks);
+  if (cacheForTracks === undefined) {
+    cacheForTracks = new WeakMap();
+    remoteTracksCache.set(snap.tracks, cacheForTracks);
+  }
+  const cached = cacheForTracks.get(snap.trackEnvironments);
   if (cached !== undefined) return cached;
-  const remoteTracks = snap.tracks.filter(
-    (track) => store.getTrackOrigin(track.id).environmentId !== LOCAL_ENVIRONMENT_ID,
-  );
-  remoteTracksCache.set(snap.tracks, remoteTracks);
-  return remoteTracks;
+  const ids = new Set<TrackId>();
+  const tracks: Track[] = [];
+  for (let i = 0; i < snap.tracks.length; i += 1) {
+    const track = snap.tracks[i]!;
+    if (snap.trackEnvironments.get(track.id) !== LOCAL_ENVIRONMENT_ID) {
+      ids.add(track.id);
+      tracks.push(track);
+    }
+  }
+  const entry: RemoteTracksCacheEntry = { ids, tracks };
+  cacheForTracks.set(snap.trackEnvironments, entry);
+  return entry;
+}
+
+function remoteTracksFor(snap: GraceClientSnapshot): ReadonlyArray<Track> {
+  if (snap.localTrackCount === 0) return snap.tracks;
+  return remoteTracksEntryFor(snap).tracks;
 }
 
 function computeRemoteDesiredOfflineIds(
-  store: GraceClientStore,
   snap: GraceClientSnapshot,
   policy: OfflinePolicyId,
 ): ReadonlyArray<TrackId> {
-  const remoteTracks = remoteTracksFor(store, snap);
+  if (snap.localTrackCount > 0 && remoteTracksEntryFor(snap).ids.size === 0) return [];
+  const remoteTracks = remoteTracksFor(snap);
   return computeDesiredOfflineTrackIds(policy, remoteTracks, snap.favoriteIds, snap.recentTrackIds);
+}
+
+const reconcileTracksByIdCache = new WeakMap<ReadonlyArray<Track>, Map<TrackId, Track>>();
+
+function reconcileTracksByIdFor(tracks: ReadonlyArray<Track>): ReadonlyMap<TrackId, Track> {
+  const cached = reconcileTracksByIdCache.get(tracks);
+  if (cached !== undefined) return cached;
+  const byId = new Map<TrackId, Track>();
+  for (let i = 0; i < tracks.length; i += 1) {
+    const track = tracks[i]!;
+    byId.set(track.id, track);
+  }
+  reconcileTracksByIdCache.set(tracks, byId);
+  return byId;
 }
 
 /**
@@ -494,8 +526,7 @@ export async function reconcileOfflinePolicy(
       const snap = store.getSnapshot();
       if (!snap.connected) return;
 
-      const byId = tracksByIdFor(snap.tracks);
-      const desiredIds = computeRemoteDesiredOfflineIds(store, snap, policy);
+      const desiredIds = computeRemoteDesiredOfflineIds(snap, policy);
       const managed = readPolicyManagedPins();
       const plan = planOfflinePolicyReconcile({
         desiredIds,
@@ -551,6 +582,7 @@ export async function reconcileOfflinePolicy(
         continue;
       }
 
+      const byId = reconcileTracksByIdFor(snap.tracks);
       const activeDownloads = new Map<TrackId, string>();
       let managedDirtyCount = 0;
       let lastProgressEmitMs = 0;
@@ -827,7 +859,7 @@ export function getGraceStore(): GraceClientStore {
         prevFavoriteIds = snap.favoriteIds;
         prevRecentTrackIds = snap.recentTrackIds;
         prevSyncCursor = syncCursor;
-        const desiredIds = computeRemoteDesiredOfflineIds(store, snap, policy);
+        const desiredIds = computeRemoteDesiredOfflineIds(snap, policy);
         const sig = computeOfflinePolicySignature(policy, desiredIds);
         const hasMissingDesired =
           cursorAdvanced &&

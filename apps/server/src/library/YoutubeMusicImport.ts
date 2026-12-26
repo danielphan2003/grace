@@ -14,6 +14,7 @@ import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import * as Schema from "effect/Schema";
 import { csvRows } from "./Csv.ts";
+import { createLibraryTrackMatcher, type LibraryTrackCandidate } from "./LibraryTrackMatch.ts";
 import { normalizeSongText as normalize } from "./SearchText.ts";
 import * as SearchText from "./SearchText.ts";
 
@@ -665,6 +666,7 @@ export interface CatalogRow {
   readonly album: string;
   readonly duration_ms: number;
   readonly file_path: string;
+  readonly codec?: string | undefined;
 }
 
 export interface ResolvedYoutubeMusicPlay {
@@ -697,46 +699,16 @@ function isImportableMissingTrack(
   return track.artists.some((artist) => artist.trim().length > 0);
 }
 
-const PAREN_NOISE_RE =
-  /[([{][^)\]}]*(?:official|lyric|audio|video|m\/?v|remaster|visualizer|hd|4k|hq|prod\.?|feat\.?|ft\.?|cung voi|with |taylor'?s version|from ["'“”]|ost|single version|album version|explicit|clean|radio edit)[^)\]}]*[)\]}]/giu;
-const FEAT_TAIL_RE = /\s+(?:feat\.?|ft\.?|featuring|cung voi)\s+.*$/iu;
-const ARTIST_SPLIT_RE = /\s*(?:,|&|\/|;|\bfeat\.?\b|\bft\.?\b|\bx\b|\bwith\b|·|、)\s*/iu;
-const PAREN_ALIAS_RE = /\(([^)]+)\)/gu;
-
-function cleanTitle(folded: string): string {
-  return SearchText.stripSongPunctuation(
-    folded.replace(PAREN_NOISE_RE, " ").replace(FEAT_TAIL_RE, " "),
-  );
-}
-
-function artistAliases(raw: string | readonly string[]): string[] {
-  const out = new Set<string>();
-  const items: string[] = [];
-  if (typeof raw === "string") {
-    items.push(raw);
-  } else {
-    for (const entry of raw) items.push(entry);
-    if (raw.length > 1) items.push(raw.join(", "));
-  }
-  for (const item of items) {
-    const full = normalize(item);
-    if (full) out.add(full);
-    for (const match of item.matchAll(PAREN_ALIAS_RE)) {
-      const inner = normalize(match[1] ?? "");
-      if (inner) out.add(inner);
-    }
-    const withoutParen = item.replace(/\([^)]*\)/gu, " ");
-    const stripped = normalize(withoutParen);
-    if (stripped) out.add(stripped);
-    for (const part of withoutParen.split(ARTIST_SPLIT_RE)) {
-      const token = normalize(part);
-      if (token) out.add(token);
-    }
-  }
-  return [...out];
-}
-
-const key = (artist: string, title: string) => artist + "\n" + title;
+const toCandidate = (row: CatalogRow): LibraryTrackCandidate & { readonly row: CatalogRow } => ({
+  id: row.id,
+  title: row.title,
+  artist: row.artist,
+  album: row.album,
+  durationMs: row.duration_ms,
+  codec: row.codec,
+  filePath: row.file_path,
+  row,
+});
 
 export interface YoutubeMusicMatcher {
   (track: YoutubeMusicTrack): TrackId | undefined;
@@ -750,137 +722,32 @@ const trackMatchKey = (track: YoutubeMusicTrack): string =>
 
 export function createMatcher(catalog: ReadonlyArray<CatalogRow>): YoutubeMusicMatcher {
   const videos = new Map<string, string>();
-  const exactIndex = new Map<string, CatalogRow[]>();
-  const cleanIndex = new Map<string, CatalogRow[]>();
-  const stringAliasCache = new Map<string, string[]>();
-  const listAliasCache = new Map<string, string[]>();
   const matchCache = new Map<string, TrackId | undefined>();
-
-  const cachedArtistAliases = (raw: string | readonly string[]): string[] => {
-    if (typeof raw === "string") {
-      const cached = stringAliasCache.get(raw);
-      if (cached !== undefined) return cached;
-      const aliases = artistAliases(raw);
-      stringAliasCache.set(raw, aliases);
-      return aliases;
-    }
-    const cacheKey = JSON.stringify(raw);
-    const cached = listAliasCache.get(cacheKey);
-    if (cached !== undefined) return cached;
-    const aliases = artistAliases(raw);
-    listAliasCache.set(cacheKey, aliases);
-    return aliases;
-  };
-
-  const addToIndex = (
-    index: Map<string, CatalogRow[]>,
-    indexKey: string,
-    row: CatalogRow,
-    ordered: boolean,
-  ) => {
-    const group = index.get(indexKey);
-    if (group === undefined) {
-      index.set(indexKey, [row]);
-      return;
-    }
-    if (!ordered) {
-      group.push(row);
-      return;
-    }
-    let position = group.length;
-    while (position > 0 && group[position - 1]!.id > row.id) position -= 1;
-    group.splice(position, 0, row);
-  };
-
-  const indexRow = (row: CatalogRow, ordered: boolean) => {
-    if (row.file_path.startsWith("youtube://")) videos.set(row.file_path.slice(10), row.id);
-    const foldedTitle = SearchText.foldSearchText(row.title);
-    const exactTitle = SearchText.stripSongPunctuation(foldedTitle);
-    const cleanedTitle = cleanTitle(foldedTitle);
-    const aliases = cachedArtistAliases(row.artist);
-    for (const alias of aliases) {
-      if (exactTitle) {
-        addToIndex(exactIndex, key(alias, exactTitle), row, ordered);
-      }
-      if (cleanedTitle) {
-        addToIndex(cleanIndex, key(alias, cleanedTitle), row, ordered);
-      }
+  const indexVideos = (rows: ReadonlyArray<CatalogRow>) => {
+    for (const row of rows) {
+      if (row.file_path.startsWith("youtube://")) videos.set(row.file_path.slice(10), row.id);
     }
   };
+  indexVideos(catalog);
 
-  for (const row of catalog) indexRow(row, false);
+  const trackMatcher = createLibraryTrackMatcher(catalog.map(toCandidate), {
+    requireLosslessCodecForSoloFallback: false,
+  });
 
   const add = (rows: ReadonlyArray<CatalogRow>) => {
-    const sorted = [...rows].sort((a, b) => (a.id < b.id ? -1 : a.id > b.id ? 1 : 0));
-    for (const row of sorted) indexRow(row, true);
+    indexVideos(rows);
+    trackMatcher.add(rows.map(toCandidate));
     matchCache.clear();
   };
 
-  const bestMatch = (
-    index: ReadonlyMap<string, ReadonlyArray<CatalogRow>>,
-    aliases: readonly string[],
-    title: string,
-    trackDurationMs: number | undefined,
-    albumNorm: string,
-    tolerance: { readonly cap: number; readonly floor: number; readonly ratio: number },
-    penalty: number,
-  ): CatalogRow | undefined => {
-    let best: CatalogRow | undefined;
-    let score = Infinity;
-    for (const alias of aliases) {
-      for (const row of index.get(key(alias, title)) ?? []) {
-        const diff =
-          trackDurationMs && row.duration_ms ? Math.abs(trackDurationMs - row.duration_ms) : 0;
-        const maxDiff = row.duration_ms
-          ? Math.min(
-              tolerance.cap,
-              Math.max(tolerance.floor, Math.round(row.duration_ms * tolerance.ratio)),
-            )
-          : tolerance.floor;
-        if (diff > maxDiff) continue;
-        const rank = diff + (albumNorm && albumNorm !== normalize(row.album) ? 4_000 : 0) + penalty;
-        if (rank < score) {
-          best = row;
-          score = rank;
-        }
-      }
-    }
-    return best;
-  };
-
   const matchMetadata = (track: YoutubeMusicTrack): TrackId | undefined => {
-    const foldedTitle = SearchText.foldSearchText(track.title);
-    const exactTitle = SearchText.stripSongPunctuation(foldedTitle);
-    if (!exactTitle) return;
-    const aliases = cachedArtistAliases(track.artists);
-    if (aliases.length === 0) return;
-    const albumNorm = track.album ? normalize(track.album) : "";
-
-    // Pass 1: exact normalized title + any artist alias (proportional 4% tolerance, 5s..10s).
-    const exactMatch = bestMatch(
-      exactIndex,
-      aliases,
-      exactTitle,
-      track.durationMs,
-      albumNorm,
-      { cap: 10_000, floor: 5_000, ratio: 0.04 },
-      0,
-    );
-    if (exactMatch) return TrackId.make(exactMatch.id);
-
-    // Pass 2: cleaned title (stripping official/remaster/feat suffixes) + tighter 3% tolerance (4s..6s).
-    const cleanedTitle = cleanTitle(foldedTitle);
-    if (!cleanedTitle) return;
-    const cleanedMatch = bestMatch(
-      cleanIndex,
-      aliases,
-      cleanedTitle,
-      track.durationMs,
-      albumNorm,
-      { cap: 6_000, floor: 4_000, ratio: 0.03 },
-      1_000,
-    );
-    return cleanedMatch && TrackId.make(cleanedMatch.id);
+    const matched = trackMatcher.match({
+      title: track.title,
+      artist: track.artists,
+      album: track.album,
+      durationMs: track.durationMs,
+    });
+    return matched ? TrackId.make(matched.id) : undefined;
   };
 
   const match = Object.assign(

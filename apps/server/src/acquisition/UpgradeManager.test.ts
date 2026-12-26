@@ -816,4 +816,61 @@ describe("@grace/server/acquisition/UpgradeManager", () => {
     );
     expect(alive.map((c) => c.result.username)).toEqual(["peer5"]);
   });
+
+  it("passes album to findExistingLibraryMatch and invokes onExistingLibraryMatch before marking ready", async () => {
+    const existingTrack = makeImportedTrack(
+      "trk_sugarcoat",
+      "Sugarcoat",
+      "KISS OF LIFE",
+      "KISS OF LIFE",
+      180_893,
+      980,
+      24_000_000,
+    );
+    const seenArgs: Array<{
+      readonly artist: string;
+      readonly title: string;
+      readonly durationMs: number;
+      readonly album?: string;
+    }> = [];
+    const migratedCalls: Array<{ readonly targetId: string; readonly virtualId: string }> = [];
+
+    const manager = new UpgradeManager(
+      "http://127.0.0.1:9",
+      "http://127.0.0.1:9",
+      async () => {
+        throw new Error("should not download when library match exists");
+      },
+      async (artist, title, durationMs, album) => {
+        seenArgs.push({ artist, title, durationMs, ...(album !== undefined ? { album } : {}) });
+        return existingTrack;
+      },
+      {
+        onExistingLibraryMatch: async (matched, virtualTrackId) => {
+          migratedCalls.push({ targetId: matched.id, virtualId: virtualTrackId });
+          return matched;
+        },
+      },
+    );
+
+    const job = await manager.startAndWait({
+      trackId: "od_yt_Tc0cvOLYsus",
+      artist: "KISS OF LIFE",
+      title: "Sugarcoat (NATTY Solo)",
+      album: "KISS OF LIFE",
+      durationMs: 180_000,
+    });
+
+    expect(seenArgs).toEqual([
+      {
+        artist: "KISS OF LIFE",
+        title: "Sugarcoat (NATTY Solo)",
+        durationMs: 180_000,
+        album: "KISS OF LIFE",
+      },
+    ]);
+    expect(migratedCalls).toEqual([{ targetId: "trk_sugarcoat", virtualId: "od_yt_Tc0cvOLYsus" }]);
+    expect(job.status).toBe("ready");
+    expect(job.upgradedTrack?.id).toBe(existingTrack.id);
+  });
 });

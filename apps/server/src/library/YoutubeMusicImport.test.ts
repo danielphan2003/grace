@@ -14,7 +14,7 @@ import * as TestClock from "effect/testing/TestClock";
 import { describe, expect, it } from "../testing/effectTest.ts";
 import { makeTestHttpLayer, testServicesLayer } from "../testing/app.testkit.ts";
 import * as LibraryStore from "./LibraryStore.ts";
-import { parseTakeout, readInput } from "./YoutubeMusicImport.ts";
+import { createMatcher, parseTakeout, readInput } from "./YoutubeMusicImport.ts";
 
 const decodeYoutubeMusicReport = Schema.decodeUnknownEffect(YoutubeMusicReport);
 
@@ -1163,4 +1163,40 @@ describe("YouTube Music import", () => {
         expect(windArtistPrior.preSilencePlays).toBeGreaterThan(4.5);
       }).pipe(Effect.provide(testServicesLayer)),
   );
+
+  it("matches trailing member solo credits to a unique lossless library track without collapsing acoustic variants", () => {
+    const matcher = createMatcher([
+      {
+        id: "trk_sugarcoat_flac",
+        title: "Sugarcoat",
+        artist: "KISS OF LIFE",
+        album: "KISS OF LIFE",
+        duration_ms: 180_893,
+        file_path: "KISS OF LIFE/KISS OF LIFE/03 Sugarcoat.flac",
+        codec: "flac",
+      },
+    ]);
+
+    expect(
+      matcher({
+        videoId: "Tc0cvOLYsus",
+        title: "Sugarcoat (NATTY Solo)",
+        artists: ["KISS OF LIFE"],
+        album: "KISS OF LIFE",
+        durationMs: 180_000,
+        orderIndex: 0,
+      }),
+    ).toBe(TrackId.make("trk_sugarcoat_flac"));
+
+    expect(
+      matcher({
+        videoId: "Ac0ust1c001",
+        title: "Sugarcoat (Acoustic)",
+        artists: ["KISS OF LIFE"],
+        album: "KISS OF LIFE",
+        durationMs: 180_500,
+        orderIndex: 1,
+      }),
+    ).toBeUndefined();
+  });
 });

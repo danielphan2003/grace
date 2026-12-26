@@ -66,6 +66,10 @@ export interface UpgradeManagerTiming {
   readonly stallActiveTimeoutMs?: number;
   readonly maxTransferDurationMs?: number;
   readonly onJobUpdated?: (job: UpgradeJob) => void;
+  readonly onExistingLibraryMatch?: (
+    existingTrack: Track,
+    virtualTrackId: string,
+  ) => Promise<Track | null>;
 }
 
 interface SoulseekTransferPayload {
@@ -584,7 +588,11 @@ export class UpgradeManager {
     artist: string,
     title: string,
     durationMs: number,
+    album?: string,
   ) => Promise<Track | null>;
+  private readonly onExistingLibraryMatch:
+    | ((existingTrack: Track, virtualTrackId: string) => Promise<Track | null>)
+    | undefined;
   private readonly searchPollMs: number;
   private readonly transferPollMs: number;
   private readonly stallZeroBytesTimeoutMs: number;
@@ -604,6 +612,7 @@ export class UpgradeManager {
       artist: string,
       title: string,
       durationMs: number,
+      album?: string,
     ) => Promise<Track | null>,
     timing: UpgradeManagerTiming = {},
   ) {
@@ -612,6 +621,7 @@ export class UpgradeManager {
     this.importerBaseUrl = importerBaseUrl;
     this.onImported = onImported;
     this.findExistingLibraryMatch = findExistingLibraryMatch;
+    this.onExistingLibraryMatch = timing.onExistingLibraryMatch;
     this.searchPollMs = timing.searchPollMs ?? 1_500;
     this.transferPollMs = timing.transferPollMs ?? 2_000;
     this.stallZeroBytesTimeoutMs = timing.stallZeroBytesTimeoutMs ?? 30_000;
@@ -772,15 +782,20 @@ export class UpgradeManager {
           req.artist,
           req.title,
           req.durationMs,
+          req.album,
         );
         if (existingTrack !== null) {
+          const resolvedTrack =
+            this.onExistingLibraryMatch !== undefined
+              ? ((await this.onExistingLibraryMatch(existingTrack, req.trackId)) ?? existingTrack)
+              : existingTrack;
           this.update(req.trackId, {
             status: "ready",
-            selectedCodec: existingTrack.codec,
-            ...(existingTrack.bitrateKbps === undefined
+            selectedCodec: resolvedTrack.codec,
+            ...(resolvedTrack.bitrateKbps === undefined
               ? {}
-              : { selectedBitrateKbps: existingTrack.bitrateKbps }),
-            upgradedTrack: existingTrack,
+              : { selectedBitrateKbps: resolvedTrack.bitrateKbps }),
+            upgradedTrack: resolvedTrack,
           });
           return;
         }

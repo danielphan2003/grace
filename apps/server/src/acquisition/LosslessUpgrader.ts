@@ -1,5 +1,5 @@
 // @effect-diagnostics globalDate:off globalFetchInEffect:off preferSchemaOverJson:off runEffectInsideEffect:off -- Background and on-demand Soulseek lossless upgrade service calling loopback acquisition/importer and bridging UpgradeManager callbacks into Effect services.
-import { type Track, TrackId } from "@grace/contracts";
+import { type SyncCursor, type Track, TrackId } from "@grace/contracts";
 import * as Clock from "effect/Clock";
 import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
@@ -9,6 +9,14 @@ import * as SqlClient from "effect/sql/SqlClient";
 
 import * as ServerConfig from "../config/ServerConfig.ts";
 import * as LibraryStore from "../library/LibraryStore.ts";
+import {
+  cleanSongTitle,
+  createLibraryTrackMatcher,
+  isVirtualFilePath,
+  type LibraryTrackCandidate,
+  stripTrailingSoloCredit,
+} from "../library/LibraryTrackMatch.ts";
+import * as SearchText from "../library/SearchText.ts";
 import * as LibraryScanner from "../scanner/LibraryScanner.ts";
 import * as SyncHub from "../sync/SyncHub.ts";
 import * as DrainableWorker from "../util/DrainableWorker.ts";
@@ -62,14 +70,6 @@ export const makePeerHistory = (sql: SqlClient.SqlClient): PeerHistory => ({
   },
 });
 
-const normalizeText = (value: string): string =>
-  value
-    .normalize("NFKD")
-    .replace(/\p{M}/gu, "")
-    .toLowerCase()
-    .replace(/[^\p{L}\p{N}]+/gu, " ")
-    .trim();
-
 export class LosslessUpgrader extends Context.Service<
   LosslessUpgrader,
   {
@@ -77,6 +77,10 @@ export class LosslessUpgrader extends Context.Service<
     readonly start: (req: UpgradeRequest) => UpgradeJob | undefined;
     readonly get: (trackId: string) => UpgradeJob | undefined;
     readonly enqueueSavedTrack: (track: Track) => Effect.Effect<boolean>;
+    readonly reconcileSavedOnDemandMatches: () => Effect.Effect<{
+      readonly checked: number;
+      readonly merged: number;
+    }>;
     readonly sweepSavedOnDemand: (limit?: number) => Effect.Effect<{
       readonly checked: number;
       readonly upgraded: number;
@@ -106,6 +110,82 @@ export const layer = Layer.effect(
 
     const cooldownUntil = LyricsEnricher.createCooldownTracker();
     const setCooldown = cooldownUntil.set;
+
+    const migrateVirtualTrackToLibrary = Effect.fn("LosslessUpgrader.migrateVirtualTrackToLibrary")(
+      function* (virtualTrackId: string, targetTrackId: TrackId, initialCursor?: SyncCursor) {
+        let latestCursor = initialCursor;
+        let migrated = false;
+        if (virtualTrackId.startsWith("od_") && virtualTrackId !== targetTrackId) {
+          const virtualId = TrackId.make(virtualTrackId);
+          const virtualFile = yield* store
+            .getTrackFile(virtualId)
+            .pipe(Effect.orElseSucceed(Option.none));
+          if (Option.isSome(virtualFile) && virtualFile.value.filePath.startsWith("youtube://")) {
+            const swapped = yield* store.transferFavoritesAndRemoveTrack(virtualId, targetTrackId);
+            latestCursor = swapped.cursor;
+            migrated = true;
+            cooldownUntil.delete(virtualId);
+            for (const updated of swapped.updatedFavorites) {
+              yield* hub.publishFavorites(updated.userId, updated.trackIds);
+            }
+            for (const updated of swapped.updatedPlaylists) {
+              yield* hub.publishPlaylists(updated.userId, updated.playlists);
+            }
+          }
+        }
+        if (latestCursor !== undefined) {
+          yield* hub.publishLibrary(latestCursor);
+        }
+        return { latestCursor, migrated };
+      },
+    );
+
+    const findExistingLibraryMatch = Effect.fn("LosslessUpgrader.findExistingLibraryMatch")(
+      function* (artist: string, title: string, durationMs: number, album?: string) {
+        const foldedTitle = SearchText.foldSearchText(title);
+        const searchQueries = new Set<string>();
+        if (title.trim().length > 0) searchQueries.add(title.trim());
+        const cleaned = cleanSongTitle(foldedTitle);
+        if (cleaned.length > 0) searchQueries.add(cleaned);
+        const soloBase = stripTrailingSoloCredit(foldedTitle);
+        if (soloBase !== null) searchQueries.add(soloBase);
+
+        const candidatesById = new Map<string, LibraryTrackCandidate & { readonly track: Track }>();
+        for (const query of searchQueries) {
+          const rows = yield* store.searchTracks(query, 20);
+          for (const candidate of rows) {
+            if (candidate.id.startsWith("od_")) continue;
+            if (candidatesById.has(candidate.id)) continue;
+            const fileOpt = yield* store
+              .getTrackFile(candidate.id)
+              .pipe(Effect.orElseSucceed(Option.none));
+            const filePath = Option.isSome(fileOpt) ? fileOpt.value.filePath : undefined;
+            if (isVirtualFilePath(filePath)) continue;
+            candidatesById.set(candidate.id, {
+              id: candidate.id,
+              title: candidate.title,
+              artist: candidate.artist,
+              album: candidate.album,
+              durationMs: candidate.durationMs,
+              codec: candidate.codec,
+              filePath,
+              track: candidate,
+            });
+          }
+        }
+        if (candidatesById.size === 0) return null;
+        const matcher = createLibraryTrackMatcher([...candidatesById.values()], {
+          requireLosslessCodecForSoloFallback: true,
+        });
+        const matched = matcher.match({
+          title,
+          artist,
+          ...(album !== undefined ? { album } : {}),
+          ...(durationMs > 0 ? { durationMs } : {}),
+        });
+        return matched ? matched.track : null;
+      },
+    );
 
     const manager =
       acquisitionBaseUrl !== undefined && importBaseUrl !== undefined
@@ -206,62 +286,31 @@ export const layer = Layer.effect(
                     }
                   }
 
-                  if (virtualTrackId.startsWith("od_")) {
-                    const virtualId = TrackId.make(virtualTrackId);
-                    const virtualFile = yield* store.getTrackFile(virtualId);
-                    if (
-                      Option.isSome(virtualFile) &&
-                      virtualFile.value.filePath.startsWith("youtube://")
-                    ) {
-                      const swapped = yield* store.transferFavoritesAndRemoveTrack(
-                        virtualId,
-                        importedId,
-                      );
-                      latestCursor = swapped.cursor;
-                      for (const updated of swapped.updatedFavorites) {
-                        yield* hub.publishFavorites(updated.userId, updated.trackIds);
-                      }
-                      for (const updated of swapped.updatedPlaylists) {
-                        yield* hub.publishPlaylists(updated.userId, updated.playlists);
-                      }
-                    }
-                  }
-                  yield* hub.publishLibrary(latestCursor);
+                  yield* migrateVirtualTrackToLibrary(virtualTrackId, importedId, latestCursor);
                   yield* lyricsEnricher.enqueueTrack(importedId);
                   const track = yield* store.getTrack(importedId);
                   return Option.isSome(track) ? track.value : null;
                 }).pipe(Effect.orElseSucceed(() => null)),
               ),
-            async (artist, title, durationMs) =>
+            async (artist, title, durationMs, album) =>
               Effect.runPromise(
-                Effect.gen(function* () {
-                  const matches = yield* store.searchTracks(title, 20);
-                  const normTitle = normalizeText(title);
-                  const normArtist = normalizeText(artist);
-                  for (const candidate of matches) {
-                    if (candidate.id.startsWith("od_")) continue;
-                    if (normalizeText(candidate.title) !== normTitle) continue;
-                    const candArtist = normalizeText(candidate.artist);
-                    if (
-                      normArtist.length > 0 &&
-                      !candArtist.includes(normArtist) &&
-                      !normArtist.includes(candArtist)
-                    ) {
-                      continue;
-                    }
-                    if (
-                      durationMs > 0 &&
-                      candidate.durationMs > 0 &&
-                      Math.abs(candidate.durationMs - durationMs) > 8_000
-                    ) {
-                      continue;
-                    }
-                    return candidate;
-                  }
-                  return null;
-                }).pipe(Effect.orElseSucceed(() => null)),
+                findExistingLibraryMatch(artist, title, durationMs, album).pipe(
+                  Effect.orElseSucceed(() => null),
+                ),
               ),
-            { peers: makePeerHistory(sql) },
+            {
+              peers: makePeerHistory(sql),
+              onExistingLibraryMatch: async (existingTrack, virtualTrackId) =>
+                Effect.runPromise(
+                  Effect.gen(function* () {
+                    yield* migrateVirtualTrackToLibrary(virtualTrackId, existingTrack.id);
+                    const refreshed = yield* store
+                      .getTrack(existingTrack.id)
+                      .pipe(Effect.orElseSucceed(Option.none));
+                    return Option.isSome(refreshed) ? refreshed.value : existingTrack;
+                  }).pipe(Effect.orElseSucceed(() => existingTrack)),
+                ),
+            },
           )
         : undefined;
 
@@ -322,10 +371,86 @@ export const layer = Layer.effect(
       return worker.enqueue(track.id);
     };
 
+    const reconcileSavedOnDemandMatches = Effect.fn(
+      "LosslessUpgrader.reconcileSavedOnDemandMatches",
+    )(
+      function* () {
+        const localRows = yield* sql<{
+          readonly id: string;
+          readonly title: string;
+          readonly artist: string;
+          readonly album: string;
+          readonly duration_ms: number;
+          readonly codec: string;
+          readonly file_path: string;
+        }>`
+        SELECT id, title, artist, album, duration_ms, codec, file_path
+        FROM tracks
+        WHERE id NOT LIKE 'od_%' AND file_path NOT LIKE '%://%'
+        ORDER BY id
+      `;
+        if (localRows.length === 0) return { checked: 0, merged: 0 };
+
+        const virtualRows = yield* sql<{
+          readonly id: string;
+          readonly title: string;
+          readonly artist: string;
+          readonly album: string;
+          readonly duration_ms: number;
+        }>`
+        SELECT id, title, artist, album, duration_ms
+        FROM tracks
+        WHERE id LIKE 'od_%' AND file_path LIKE 'youtube://%'
+        ORDER BY id
+      `;
+        if (virtualRows.length === 0) return { checked: 0, merged: 0 };
+
+        const matcher = createLibraryTrackMatcher(
+          localRows.map((row) => ({
+            id: row.id,
+            title: row.title,
+            artist: row.artist,
+            album: row.album,
+            durationMs: row.duration_ms,
+            codec: row.codec,
+            filePath: row.file_path,
+          })),
+          { requireLosslessCodecForSoloFallback: true },
+        );
+
+        let merged = 0;
+        for (const virtualRow of virtualRows) {
+          const matched = matcher.match({
+            title: virtualRow.title,
+            artist: virtualRow.artist,
+            album: virtualRow.album,
+            ...(virtualRow.duration_ms > 0 ? { durationMs: virtualRow.duration_ms } : {}),
+          });
+          if (matched === undefined) continue;
+          const result = yield* migrateVirtualTrackToLibrary(
+            virtualRow.id,
+            TrackId.make(matched.id),
+          ).pipe(Effect.orElseSucceed(() => ({ latestCursor: undefined, migrated: false })));
+          if (result.migrated) merged += 1;
+        }
+
+        if (merged > 0) {
+          yield* Effect.log("Reconciled saved on-demand tracks against existing library").pipe(
+            Effect.annotateLogs({ checked: virtualRows.length, merged }),
+          );
+        }
+        return { checked: virtualRows.length, merged };
+      },
+      Effect.orElseSucceed(() => ({ checked: 0, merged: 0 })),
+    );
+
     const sweepSavedOnDemand = Effect.fn("LosslessUpgrader.sweepSavedOnDemand")(function* (
       limit = DEFAULT_SWEEP_LIMIT,
     ) {
-      if (manager === undefined) return { checked: 0, upgraded: 0 };
+      const reconciled = yield* reconcileSavedOnDemandMatches();
+      if (manager === undefined) {
+        return { checked: reconciled.merged, upgraded: reconciled.merged };
+      }
       const indexResult = yield* store.listTrackIndex().pipe(
         Effect.tapError((error) =>
           Effect.logWarning("LosslessUpgrader sweep could not list tracks").pipe(
@@ -336,25 +461,29 @@ export const layer = Layer.effect(
         ),
         Effect.option,
       );
-      if (Option.isNone(indexResult)) return { checked: 0, upgraded: 0, failed: 1 };
+      if (Option.isNone(indexResult)) {
+        return { checked: reconciled.merged, upgraded: reconciled.merged, failed: 1 };
+      }
       const index = indexResult.value;
       const now = yield* Clock.currentTimeMillis;
-      let checked = 0;
-      let upgraded = 0;
+      let checked = reconciled.merged;
+      let upgraded = reconciled.merged;
+      let soulseekChecked = 0;
       for (const entry of index) {
-        if (checked >= limit) break;
+        if (soulseekChecked >= limit) break;
         if (!entry.id.startsWith("od_") || !entry.filePath.startsWith("youtube://")) continue;
         const until = cooldownUntil.get(entry.id);
         if (until !== undefined && now < until) continue;
         const trackOpt = yield* store.getTrack(entry.id).pipe(Effect.orElseSucceed(Option.none));
         if (Option.isNone(trackOpt)) continue;
+        soulseekChecked += 1;
         checked += 1;
         const ok = yield* upgradeSavedTrack(trackOpt.value);
         if (ok) upgraded += 1;
       }
       if (checked > 0) {
         yield* Effect.log("Background lossless upgrade sweep finished").pipe(
-          Effect.annotateLogs({ checked, upgraded }),
+          Effect.annotateLogs({ checked, upgraded, reconciled: reconciled.merged }),
         );
       }
       return { checked, upgraded };
@@ -470,6 +599,7 @@ export const layer = Layer.effect(
       },
       get: (trackId) => manager?.get(trackId),
       enqueueSavedTrack,
+      reconcileSavedOnDemandMatches,
       sweepSavedOnDemand,
       sweepLibraryAlbums,
       drain: worker.drain,

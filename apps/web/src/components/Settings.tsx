@@ -21,6 +21,7 @@ import {
   type SeekbarStylePref,
 } from "@grace/client-runtime";
 import type {
+  CoverUpgradeStatus,
   MusicMemory,
   ProviderSetting,
   ProviderSettingsResponse,
@@ -1404,7 +1405,61 @@ export function Settings({
   );
   const [mode, select] = useState(initialMode);
   const [playlistsOpen, setPlaylistsOpen] = useState(false);
+  const [coverArtOpen, setCoverArtOpen] = useState(false);
+  const [coverStatus, setCoverStatus] = useState<CoverUpgradeStatus | null>(null);
+  const [coverBusy, setCoverBusy] = useState(false);
   const playerPrefs = useSyncExternalStore(subscribeWebPlayerPrefs, getWebPlayerPrefsSnapshot);
+
+  const canCoverUpgrade = state.remoteCapabilities.library;
+
+  // oxlint-disable-next-line grace/no-unreasoned-state-sync -- fetches low-res cover upgrade status when Settings opens
+  useEffect(() => {
+    if (!canCoverUpgrade) return;
+    let cancelled = false;
+    void player
+      .getCoverUpgradeStatus()
+      .then((next) => {
+        if (!cancelled) setCoverStatus(next);
+      })
+      .catch(() => {
+        // Keep last known status when offline or non-admin.
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [canCoverUpgrade]);
+
+  const refreshCoverStatus = () => {
+    if (!canCoverUpgrade || coverBusy) return;
+    setCoverBusy(true);
+    void player
+      .getCoverUpgradeStatus()
+      .then((next) => {
+        setCoverStatus(next);
+      })
+      .catch(() => {
+        // Keep last known status on error.
+      })
+      .finally(() => {
+        setCoverBusy(false);
+      });
+  };
+
+  const triggerCoverUpgrade = () => {
+    if (!canCoverUpgrade || coverBusy || coverStatus?.running) return;
+    setCoverBusy(true);
+    void player
+      .triggerCoverUpgrade()
+      .then((next) => {
+        setCoverStatus(next);
+      })
+      .catch(() => {
+        // Keep last known status on error.
+      })
+      .finally(() => {
+        setCoverBusy(false);
+      });
+  };
 
   const target = player.getImportTarget();
   const importServerName = target
@@ -1541,13 +1596,23 @@ export function Settings({
     : null;
 
   const showOffline = state.remoteCapabilities.library || state.pinned.size > 0;
+  const showCoverArt = canCoverUpgrade;
   const showStats = state.remoteCapabilities.stats;
   const showImport =
     target !== null && (state.remoteCapabilities.library || state.remoteCapabilities.memories);
   const playlists = target?.playlists ?? [];
   const showPlaylists = playlists.length > 0;
   const showScan = state.remoteCapabilities.scan;
-  const showLibrary = showOffline || showStats || showImport || showPlaylists || showScan;
+  const showLibrary =
+    showOffline || showCoverArt || showStats || showImport || showPlaylists || showScan;
+
+  const coverArtSummary = coverStatus?.running
+    ? "Upgrading..."
+    : coverStatus
+      ? coverStatus.lowResCount > 0
+        ? `${coverStatus.lowResCount} low-res`
+        : "Up to date"
+      : "High-res check";
 
   const offlineSummary =
     state.offlineProgress.active && state.offlineProgress.total > 0
@@ -1661,6 +1726,51 @@ export function Settings({
                 Offline downloads
                 <span className="value truncate">{offlineSummary}</span>
               </button>
+            )}
+            {showCoverArt && (
+              <div className="settings-disclosure">
+                <button
+                  type="button"
+                  className="settings-disclosure-trigger"
+                  aria-expanded={coverArtOpen}
+                  onClick={() => setCoverArtOpen((prev) => !prev)}
+                >
+                  <Disc3 />
+                  <span className="settings-row-name">Cover art</span>
+                  <span className="value">
+                    {coverArtSummary}
+                    <ChevronDown />
+                  </span>
+                </button>
+                {coverArtOpen && (
+                  <div className="settings-disclosure-panel">
+                    <button
+                      type="button"
+                      className="settings-list-row"
+                      disabled={coverBusy || Boolean(coverStatus?.running)}
+                      onClick={triggerCoverUpgrade}
+                    >
+                      <span className="truncate">
+                        {coverStatus?.running ? "Upgrading now..." : "Upgrade low-res covers"}
+                      </span>
+                      <small>
+                        {coverStatus && coverStatus.lowResCount > 0
+                          ? `${coverStatus.lowResCount} low-res`
+                          : "Check sharp art"}
+                      </small>
+                    </button>
+                    <button
+                      type="button"
+                      className="settings-list-row"
+                      disabled={coverBusy}
+                      onClick={refreshCoverStatus}
+                    >
+                      <span className="truncate">Refresh status</span>
+                      <small>{coverBusy ? "Checking..." : "Reload"}</small>
+                    </button>
+                  </div>
+                )}
+              </div>
             )}
             {showStats && (
               <button type="button" className="menu-item settings-nav-row" onClick={onStats}>

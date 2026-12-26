@@ -120,6 +120,7 @@ import type {
   ApplyTrackLyricsResponse,
   ApplyTrackMetadataRequest,
   ApplyTrackMetadataResponse,
+  CoverUpgradeStatus,
   LibraryPlaylist,
   CreateMusicMemoryInput,
   LibraryStats,
@@ -3908,6 +3909,14 @@ export class GracePlayerStore {
     update: ProviderEnvironmentUpdate,
   ): Promise<ProviderSettingsResponse> {
     return this.getApiForCapability("streaming").updateProviderEnvironment(providerId, update);
+  }
+
+  async getCoverUpgradeStatus(): Promise<CoverUpgradeStatus> {
+    return this.getApiForCapability("streaming").getCoverUpgradeStatus();
+  }
+
+  async triggerCoverUpgrade(): Promise<CoverUpgradeStatus> {
+    return this.getApiForCapability("streaming").triggerCoverUpgrade();
   }
 
   async searchLibraryTracks(query: string): Promise<ReadonlyArray<Track>> {

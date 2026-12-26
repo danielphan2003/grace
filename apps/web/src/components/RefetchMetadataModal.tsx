@@ -160,6 +160,20 @@ export function RefetchMetadataModal({ track, close }: { track: Track; close: ()
   const candidates = response?.candidates ?? [];
   const bestCandidate = candidates[0] ?? null;
   const currentHasCover = response ? Boolean(response.current.coverHash) : Boolean(track.coverHash);
+  const currentCoverWidth = response?.current.coverWidth;
+  const currentCoverHeight = response?.current.coverHeight;
+  const currentCoverMinPx =
+    currentCoverWidth !== undefined && currentCoverHeight !== undefined
+      ? Math.min(currentCoverWidth, currentCoverHeight)
+      : null;
+  const currentCoverLowRes = currentCoverMinPx !== null && currentCoverMinPx < 600;
+  const currentCoverLabel = !currentHasCover
+    ? "No cover art (generated placeholder)"
+    : currentCoverWidth !== undefined && currentCoverHeight !== undefined
+      ? currentCoverLowRes
+        ? `Low-res cover (${currentCoverWidth}x${currentCoverHeight})`
+        : `Cover art (${currentCoverWidth}x${currentCoverHeight})`
+      : "Cover art on file";
 
   return (
     <div className="metadata-modal">
@@ -173,8 +187,10 @@ export function RefetchMetadataModal({ track, close }: { track: Track; close: ()
             {response?.current.isCompilation && (
               <span className="metadata-badge compilation">Compilation</span>
             )}
-            <span className={`metadata-badge ${currentHasCover ? "cover-high" : "cover-warn"}`}>
-              {currentHasCover ? "Cover art on file" : "No cover art (generated placeholder)"}
+            <span
+              className={`metadata-badge ${currentHasCover && !currentCoverLowRes ? "cover-high" : "cover-warn"}`}
+            >
+              {currentCoverLabel}
             </span>
           </small>
         </span>

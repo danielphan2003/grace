@@ -1,3 +1,4 @@
+// @effect-diagnostics globalTimers:off -- browser timer stubs drive fake-timer polling tests.
 import type { LyricsDocument, PlaybackQueueState, Track, TrackId, UserId } from "@grace/contracts";
 import {
   base64UrlToBytes,
@@ -10119,5 +10120,257 @@ describe("10WH PR 6 runtime fixes", () => {
     await remoteEngine.loadAndPlay(remote);
     expect(fetchStream).toHaveBeenCalledOnce();
     expect(audios.at(-1)?.src).toBe("blob:remote-stream");
+  });
+});
+
+describe("GracePlayerStore on-demand upgrade polling", () => {
+  const setupPollingEnv = () => {
+    const localMap = new Map<string, string>();
+    vi.stubGlobal("localStorage", {
+      getItem: (key: string) => localMap.get(key) ?? null,
+      setItem: (key: string, value: string) => {
+        localMap.set(key, value);
+      },
+      removeItem: (key: string) => {
+        localMap.delete(key);
+      },
+    });
+    vi.stubGlobal("document", {
+      hidden: false,
+      addEventListener: vi.fn(),
+      removeEventListener: vi.fn(),
+    });
+    vi.stubGlobal("window", {
+      location: { href: "https://grace.test/", origin: "https://grace.test" },
+      addEventListener: vi.fn(),
+      removeEventListener: vi.fn(),
+      setTimeout: (callback: () => void, ms: number) => globalThis.setTimeout(callback, ms),
+      clearTimeout: (timer: ReturnType<typeof setTimeout>) => {
+        globalThis.clearTimeout(timer);
+      },
+    });
+    vi.stubGlobal("location", {
+      href: "https://grace.test/",
+      origin: "https://grace.test",
+      protocol: "https:",
+      hostname: "grace.test",
+    });
+    vi.stubGlobal("caches", {
+      open: async () => ({
+        keys: async () => [],
+        match: async () => undefined,
+        put: async () => undefined,
+        delete: async () => false,
+      }),
+      match: async () => undefined,
+    });
+    vi.stubGlobal(
+      "WebSocket",
+      class {
+        static OPEN = 1;
+        readyState = 1;
+        addEventListener = vi.fn();
+        send = vi.fn();
+        close = vi.fn();
+      },
+    );
+  };
+
+  const flushMicrotasks = async (rounds = 20) => {
+    for (let i = 0; i < rounds; i += 1) await Promise.resolve();
+  };
+
+  const advance = async (ms: number) => {
+    await vi.advanceTimersByTimeAsync(ms);
+    await flushMicrotasks();
+  };
+
+  it("backs off upgrade polling from 200ms to the 3000ms cap", async () => {
+    vi.useFakeTimers();
+    setupPollingEnv();
+    let pollCount = 0;
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (input: string) => {
+        const url = String(input);
+        if (url.includes("/api/discovery/upgrade/od_web_backoff")) {
+          pollCount += 1;
+          return Response.json({
+            status: "downloading",
+            selectedFilename: `poll-${pollCount}.flac`,
+          });
+        }
+        return Response.json({});
+      }),
+    );
+    const store = new GracePlayerStore();
+    const unsub = store.subscribe(() => {});
+    const track = store.ensureOnDemandEntry({
+      id: "web_backoff",
+      title: "Fire",
+      artist: "Artist",
+      album: "Album",
+      durationMs: 200_000,
+    });
+    const internals = store as unknown as {
+      scheduleUpgradePoll: (trackId: TrackId) => void;
+      stopUpgradePoll: (trackId: TrackId) => void;
+    };
+    internals.scheduleUpgradePoll(track.id);
+    try {
+      expect(pollCount).toBe(0);
+      await advance(199);
+      expect(pollCount).toBe(0);
+      await advance(1);
+      expect(pollCount).toBe(1);
+      expect(store.getSnapshot().onDemand[track.id]?.upgradeFilename).toBe("poll-1.flac");
+
+      await advance(399);
+      expect(pollCount).toBe(1);
+      await advance(1);
+      expect(pollCount).toBe(2);
+
+      await advance(799);
+      expect(pollCount).toBe(2);
+      await advance(1);
+      expect(pollCount).toBe(3);
+
+      await advance(1_599);
+      expect(pollCount).toBe(3);
+      await advance(1);
+      expect(pollCount).toBe(4);
+
+      await advance(2_999);
+      expect(pollCount).toBe(4);
+      await advance(1);
+      expect(pollCount).toBe(5);
+
+      await advance(2_999);
+      expect(pollCount).toBe(5);
+      await advance(1);
+      expect(pollCount).toBe(6);
+    } finally {
+      internals.stopUpgradePoll(track.id);
+      unsub();
+    }
+  });
+
+  it("does not overlap upgrade status requests and re-arms after the response", async () => {
+    vi.useFakeTimers();
+    setupPollingEnv();
+    let pollCount = 0;
+    let resolveFirst!: (response: Response) => void;
+    const firstPoll = new Promise<Response>((resolve) => {
+      resolveFirst = resolve;
+    });
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (input: string) => {
+        const url = String(input);
+        if (url.includes("/api/discovery/upgrade/od_web_non_overlap")) {
+          pollCount += 1;
+          if (pollCount === 1) return firstPoll;
+          return Response.json({ status: "downloading", selectedFilename: "second.flac" });
+        }
+        return Response.json({});
+      }),
+    );
+    const store = new GracePlayerStore();
+    const unsub = store.subscribe(() => {});
+    const track = store.ensureOnDemandEntry({
+      id: "web_non_overlap",
+      title: "Fire",
+      artist: "Artist",
+      album: "Album",
+      durationMs: 200_000,
+    });
+    const internals = store as unknown as {
+      scheduleUpgradePoll: (trackId: TrackId) => void;
+      stopUpgradePoll: (trackId: TrackId) => void;
+    };
+    internals.scheduleUpgradePoll(track.id);
+    try {
+      await advance(200);
+      expect(pollCount).toBe(1);
+      await advance(10_000);
+      expect(pollCount).toBe(1);
+
+      resolveFirst(Response.json({ status: "downloading", selectedFilename: "first.flac" }));
+      await advance(0);
+      expect(store.getSnapshot().onDemand[track.id]?.upgradeFilename).toBe("first.flac");
+
+      await advance(399);
+      expect(pollCount).toBe(1);
+      await advance(1);
+      expect(pollCount).toBe(2);
+      expect(store.getSnapshot().onDemand[track.id]?.upgradeFilename).toBe("second.flac");
+
+      internals.stopUpgradePoll(track.id);
+      await advance(10_000);
+      expect(pollCount).toBe(2);
+    } finally {
+      internals.stopUpgradePoll(track.id);
+      unsub();
+    }
+  });
+
+  it("ignores stale upgrade responses after the poll entry is stopped and replaced", async () => {
+    vi.useFakeTimers();
+    setupPollingEnv();
+    let pollCount = 0;
+    let resolveFirst!: (response: Response) => void;
+    const firstPoll = new Promise<Response>((resolve) => {
+      resolveFirst = resolve;
+    });
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (input: string) => {
+        const url = String(input);
+        if (url.includes("/api/discovery/upgrade/od_web_stale")) {
+          pollCount += 1;
+          if (pollCount === 1) return firstPoll;
+          return Response.json({ status: "downloading", selectedFilename: "fresh.flac" });
+        }
+        return Response.json({});
+      }),
+    );
+    const store = new GracePlayerStore();
+    const unsub = store.subscribe(() => {});
+    const track = store.ensureOnDemandEntry({
+      id: "web_stale",
+      title: "Fire",
+      artist: "Artist",
+      album: "Album",
+      durationMs: 200_000,
+    });
+    const internals = store as unknown as {
+      scheduleUpgradePoll: (trackId: TrackId) => void;
+      stopUpgradePoll: (trackId: TrackId) => void;
+    };
+    internals.scheduleUpgradePoll(track.id);
+    try {
+      await advance(200);
+      expect(pollCount).toBe(1);
+
+      internals.stopUpgradePoll(track.id);
+      internals.scheduleUpgradePoll(track.id);
+      await advance(200);
+      expect(pollCount).toBe(2);
+      expect(store.getSnapshot().onDemand[track.id]?.upgradeFilename).toBe("fresh.flac");
+
+      resolveFirst(Response.json({ status: "downloading", selectedFilename: "stale.flac" }));
+      await advance(0);
+      expect(store.getSnapshot().onDemand[track.id]?.upgradeFilename).toBe("fresh.flac");
+
+      await advance(400);
+      expect(pollCount).toBe(3);
+
+      internals.stopUpgradePoll(track.id);
+      await advance(10_000);
+      expect(pollCount).toBe(3);
+    } finally {
+      internals.stopUpgradePoll(track.id);
+      unsub();
+    }
   });
 });

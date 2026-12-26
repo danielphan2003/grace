@@ -79,8 +79,6 @@ import type {
 
 declare function setTimeout(callback: () => void, ms: number): unknown;
 declare function clearTimeout(handle: unknown): void;
-declare function setInterval(callback: () => void, ms: number): unknown;
-declare function clearInterval(handle: unknown): void;
 
 import {
   audioRevisionOf,
@@ -1793,7 +1791,7 @@ export class GraceClientStore {
     this.pushQueueStateTimer = undefined;
     clearTimeout(this.telemetryFlushTimer);
     this.telemetryFlushTimer = undefined;
-    for (const timer of this.upgradeTimers.values()) clearInterval(timer);
+    for (const timer of this.upgradeTimers.values()) clearTimeout(timer);
     this.upgradeTimers.clear();
   }
 
@@ -5244,7 +5242,7 @@ export class GraceClientStore {
 
   private stopUpgradePolling(odId: string): void {
     const existingTimer = this.upgradeTimers.get(odId);
-    if (existingTimer) clearInterval(existingTimer);
+    if (existingTimer) clearTimeout(existingTimer);
     this.upgradeTimers.delete(odId);
   }
 
@@ -5260,37 +5258,57 @@ export class GraceClientStore {
     if (!cap) return;
     const pollGen = this.upgradeRequestGen.get(odId) ?? 0;
     let consecutiveErrors = 0;
-    const timer = setInterval(() => {
-      if (this.disposed || (this.upgradeRequestGen.get(odId) ?? 0) !== pollGen) {
-        this.stopUpgradePolling(odId);
-        return;
-      }
-      void cap.api
-        .getOnDemandUpgradeStatus(odId)
-        .then((job) => {
-          if ((this.upgradeRequestGen.get(odId) ?? 0) !== pollGen) return;
-          consecutiveErrors = 0;
-          if (job === null) {
-            this.stopUpgradePolling(odId);
-            const existing = this.state.onDemand[odId];
-            if (existing && existing.upgradeStatus !== "ready") {
-              void this.applyUpgradeJob(odId, { status: "no_match" }, cap.envId);
+    let delayMs = 200;
+    const arm = (): void => {
+      const timer = setTimeout(() => {
+        if (this.upgradeTimers.get(odId) !== timer) return;
+        if (this.disposed || (this.upgradeRequestGen.get(odId) ?? 0) !== pollGen) {
+          this.stopUpgradePolling(odId);
+          return;
+        }
+        void cap.api
+          .getOnDemandUpgradeStatus(odId)
+          .then((job) => {
+            if (this.upgradeTimers.get(odId) !== timer) return;
+            if (this.disposed || (this.upgradeRequestGen.get(odId) ?? 0) !== pollGen) {
+              this.stopUpgradePolling(odId);
+              return;
             }
-            return;
-          }
-          void this.applyUpgradeJob(odId, job, cap.envId);
-          if (job.status === "ready" || job.status === "failed" || job.status === "no_match") {
-            this.stopUpgradePolling(odId);
-          }
-        })
-        .catch(() => {
-          consecutiveErrors += 1;
-          if (consecutiveErrors >= 5) {
-            this.stopUpgradePolling(odId);
-          }
-        });
-    }, 2_000);
-    this.upgradeTimers.set(odId, timer);
+            consecutiveErrors = 0;
+            if (job === null) {
+              this.stopUpgradePolling(odId);
+              const existing = this.state.onDemand[odId];
+              if (existing && existing.upgradeStatus !== "ready") {
+                void this.applyUpgradeJob(odId, { status: "no_match" }, cap.envId);
+              }
+              return;
+            }
+            void this.applyUpgradeJob(odId, job, cap.envId);
+            if (job.status === "ready" || job.status === "failed" || job.status === "no_match") {
+              this.stopUpgradePolling(odId);
+              return;
+            }
+            delayMs = Math.min(2_000, delayMs * 2);
+            arm();
+          })
+          .catch(() => {
+            if (this.upgradeTimers.get(odId) !== timer) return;
+            if (this.disposed || (this.upgradeRequestGen.get(odId) ?? 0) !== pollGen) {
+              this.stopUpgradePolling(odId);
+              return;
+            }
+            consecutiveErrors += 1;
+            if (consecutiveErrors >= 5) {
+              this.stopUpgradePolling(odId);
+              return;
+            }
+            delayMs = Math.min(2_000, delayMs * 2);
+            arm();
+          });
+      }, delayMs);
+      this.upgradeTimers.set(odId, timer);
+    };
+    arm();
   }
 
   private async startUpgradePolling(

@@ -435,6 +435,9 @@ export const rankSoulseekCandidates = (
   return scored;
 };
 
+const SEARCH_INITIAL_POLL_MS = 100;
+const TRANSFER_INITIAL_POLL_MS = 100;
+
 const sleep = (ms: number): Promise<void> => new Promise((resolve) => setTimeout(resolve, ms));
 
 const isTransferCompleted = (status: string | undefined): boolean => {
@@ -740,9 +743,17 @@ export class UpgradeManager {
     }
 
     let results: ReadonlyArray<SoulseekResult> = [];
+    const searchStartedAtMs = Date.now();
+    const searchBudgetMs = this.searchPollMs * 7;
 
-    for (let attempt = 0; attempt < 8; attempt++) {
-      if (attempt > 0) await sleep(this.searchPollMs);
+    for (let attempt = 0; ; attempt++) {
+      if (attempt > 0) {
+        const remainingMs = searchBudgetMs - (Date.now() - searchStartedAtMs);
+        if (remainingMs <= 0) break;
+        await sleep(
+          Math.min(this.searchPollMs, SEARCH_INITIAL_POLL_MS * 2 ** (attempt - 1), remainingMs),
+        );
+      }
       const pollResponse = await fetch(
         new URL(
           `/soulseek/searches/${encodeURIComponent(searchPayload.id)}`,
@@ -767,7 +778,7 @@ export class UpgradeManager {
       const stateText = (pollPayload.state ?? pollPayload.status ?? "").toLowerCase();
       const complete =
         pollPayload.isComplete === true || stateText === "completed" || stateText === "complete";
-      if (complete || (hasStrongLossless && attempt >= 1)) {
+      if (complete || (hasStrongLossless && Date.now() - searchStartedAtMs >= this.searchPollMs)) {
         break;
       }
     }
@@ -864,6 +875,7 @@ export class UpgradeManager {
       let nextCandidateIdx = 0;
       const poolStartedAtMs = Date.now();
       let lastCandidateEnqueuedAtMs = poolStartedAtMs;
+      let transferPollAttempt = 0;
       let downloadedAny = false;
 
       const enqueueNextCandidate = async (): Promise<WatchedTransfer | null> => {
@@ -1079,7 +1091,10 @@ export class UpgradeManager {
           break;
         }
 
-        await sleep(this.transferPollMs);
+        await sleep(
+          Math.min(this.transferPollMs, TRANSFER_INITIAL_POLL_MS * 2 ** transferPollAttempt),
+        );
+        transferPollAttempt += 1;
 
         let cachedTransfersList: ReadonlyArray<SoulseekTransferPayload> | null | undefined;
         const getTransfersList =

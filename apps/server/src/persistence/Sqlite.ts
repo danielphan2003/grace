@@ -142,13 +142,20 @@ const setupConnection = Effect.fn("Sqlite.setup")(function* (sql: SqlClient.SqlC
   yield* sql`PRAGMA checkpoint_fullfsync = ON;`;
   yield* sql.unsafe(`PRAGMA journal_size_limit = ${WAL_SIZE_LIMIT_BYTES};`);
 
-  yield* Migrations.runMigrations().pipe(Effect.provideService(SqlClient.SqlClient, sql));
+  const appliedMigrations = yield* Migrations.runMigrations().pipe(
+    Effect.provideService(SqlClient.SqlClient, sql),
+  );
 
-  // Drop stale query planner stats so small-table stats do not cause scans after library growth.
+  // Preserve query planner statistics across restarts; rebuild only when missing or stale after migrations.
   const statTables = yield* sql`SELECT 1 FROM sqlite_schema WHERE name = 'sqlite_stat1'`;
-  if (statTables.length > 0) {
-    yield* sql`DELETE FROM sqlite_stat1;`;
-    yield* sql`ANALYZE sqlite_schema;`;
+  const statRows =
+    statTables.length > 0
+      ? yield* sql<{ readonly count: number }>`SELECT COUNT(*) AS count FROM sqlite_stat1`
+      : [];
+  if (appliedMigrations.length > 0 || (statRows[0]?.count ?? 0) === 0) {
+    yield* sql`ANALYZE`;
+  } else {
+    yield* sql`PRAGMA optimize`;
   }
 });
 
@@ -177,7 +184,7 @@ const makeDatabaseService = (writer: SqlClient.SqlClient, reader: SqlClient.SqlC
     const pageSizeRows = yield* reader
       .unsafe("PRAGMA page_size")
       .pipe(Effect.flatMap(decodePageSizeRows), statusError("pragma.page_size"));
-    yield* reader.unsafe("SELECT count(*) AS cnt FROM tracks_fts").pipe(statusError("status.fts5"));
+    yield* reader.unsafe("SELECT 1 AS ok FROM tracks_fts LIMIT 1").pipe(statusError("status.fts5"));
 
     const pageSize = pageSizeRows[0]?.page_size ?? 0;
     const pageCount = pageCountRows[0]?.page_count ?? 0;

@@ -844,14 +844,17 @@ const MemoryRow = Schema.Struct({
 });
 const decodeMemoryRows = Schema.decodeUnknownEffect(Schema.Array(MemoryRow));
 
-const StatsRow = Schema.Struct({
+const CatalogStatsRow = Schema.Struct({
   track_count: Schema.Int,
   album_count: Schema.Int,
   artist_count: Schema.Int,
-  memory_count: Schema.Int,
-  sync_cursor: Schema.Int,
 });
-const decodeStatsRows = Schema.decodeUnknownEffect(Schema.Array(StatsRow));
+const decodeCatalogStatsRows = Schema.decodeUnknownEffect(Schema.Array(CatalogStatsRow));
+
+const MemoryCountRow = Schema.Struct({
+  memory_count: Schema.Int,
+});
+const decodeMemoryCountRows = Schema.decodeUnknownEffect(Schema.Array(MemoryCountRow));
 
 const CursorRow = Schema.Struct({
   cursor: Schema.Int,
@@ -981,7 +984,6 @@ const FullSyncEventRow = Schema.Struct({
   entity_id: Schema.String,
   user_id: Schema.NullOr(Schema.String),
   payload_json: Schema.NullOr(Schema.String),
-  server_max_cursor: Schema.Int,
 });
 const decodeFullSyncEventRows = Schema.decodeUnknownEffect(Schema.Array(FullSyncEventRow));
 
@@ -1145,14 +1147,27 @@ const make = Effect.gen(function* () {
     `;
     environmentId = confirmedEnvRows[0]?.value?.trim() || candidate;
   }
-  let cachedStats: LibraryStats | undefined = undefined;
-  let statsGeneration = 0;
+  let cachedCatalogCounts:
+    | {
+        readonly trackCount: number;
+        readonly albumCount: number;
+        readonly artistCount: number;
+      }
+    | undefined = undefined;
+  let catalogCountsGeneration = 0;
+  let cachedMemoryCount: number | undefined = undefined;
+  let memoryCountGeneration = 0;
   let userMutationEpoch = 0;
   const tokenLastTouchAt = new Map<string, number>();
 
-  const invalidateStats = () => {
-    statsGeneration += 1;
-    cachedStats = undefined;
+  const invalidateCatalogCounts = () => {
+    catalogCountsGeneration += 1;
+    cachedCatalogCounts = undefined;
+  };
+
+  const invalidateMemoryCount = () => {
+    memoryCountGeneration += 1;
+    cachedMemoryCount = undefined;
   };
 
   const recordTokenTouch = (tokenId: string, nowMs: number) => {
@@ -1301,8 +1316,11 @@ const make = Effect.gen(function* () {
       userId !== undefined
         ? yield* sql`
             SELECT COALESCE(MAX(cursor), 0) AS cursor
-            FROM sync_events
-            WHERE user_id IS NULL OR user_id = ${userId}
+            FROM (
+              SELECT MAX(cursor) AS cursor FROM sync_events WHERE user_id IS NULL
+              UNION ALL
+              SELECT MAX(cursor) AS cursor FROM sync_events WHERE user_id = ${userId}
+            )
           `.pipe(Effect.flatMap(decodeCursorRows))
         : yield* sql`
             SELECT COALESCE(MAX(cursor), 0) AS cursor FROM sync_events
@@ -1525,7 +1543,7 @@ const make = Effect.gen(function* () {
         return SyncCursor.make(latest);
       }),
     );
-    invalidateStats();
+    invalidateCatalogCounts();
     return cursor;
   }, storeError("LibraryStore.upsertTrackBatch"));
 
@@ -1751,7 +1769,7 @@ const make = Effect.gen(function* () {
     );
 
     if (Option.isSome(result)) {
-      invalidateStats();
+      invalidateCatalogCounts();
     }
     return result;
   }, storeError("LibraryStore.applyTrackMetadataUpdate"));
@@ -1811,7 +1829,7 @@ const make = Effect.gen(function* () {
         return SyncCursor.make(latest);
       }),
     );
-    invalidateStats();
+    invalidateCatalogCounts();
     return cursor;
   }, storeError("LibraryStore.removeTrackBatch"));
 
@@ -1883,7 +1901,6 @@ const make = Effect.gen(function* () {
         return (yield* writeTrackSyncEvent("TrackUpserted", doc.trackId, now)) ?? 0;
       }),
     );
-    invalidateStats();
     return SyncCursor.make(cursor);
   }, storeError("LibraryStore.upsertLyricsAndMarkTrack"));
 
@@ -2050,9 +2067,6 @@ const make = Effect.gen(function* () {
         return { updatedTracks: candidates.length, cursor: latestCursor };
       }),
     );
-    if (result.updatedTracks > 0) {
-      invalidateStats();
-    }
     return result;
   }, storeError("LibraryStore.propagateAlbumCovers"));
 
@@ -2194,10 +2208,26 @@ const make = Effect.gen(function* () {
         ? []
         : yield* reader`
             SELECT cursor, event_tag, entity_id
-            FROM sync_events
-            WHERE cursor > ${safeFrom}
-              AND cursor <= ${boundary}
-              AND event_tag IN ('TrackUpserted', 'TrackRemoved')
+            FROM (
+              SELECT cursor, event_tag, entity_id
+              FROM sync_events
+              WHERE event_tag = 'TrackUpserted'
+                AND cursor > ${safeFrom}
+                AND cursor <= ${boundary}
+              ORDER BY cursor ASC
+              LIMIT ${clampedLimit + 1}
+            )
+            UNION ALL
+            SELECT cursor, event_tag, entity_id
+            FROM (
+              SELECT cursor, event_tag, entity_id
+              FROM sync_events
+              WHERE event_tag = 'TrackRemoved'
+                AND cursor > ${safeFrom}
+                AND cursor <= ${boundary}
+              ORDER BY cursor ASC
+              LIMIT ${clampedLimit + 1}
+            )
             ORDER BY cursor ASC
             LIMIT ${clampedLimit + 1}
           `.pipe(Effect.flatMap(decodeSyncEventRows));
@@ -2279,23 +2309,30 @@ const make = Effect.gen(function* () {
     const rows =
       artist !== undefined && artist.length > 0
         ? yield* reader`
-              SELECT
-                a.album AS name,
-                a.artist,
-                a.track_count,
-                a.duration_ms,
-                a.cover_hash
-              FROM album_summary a
-              WHERE a.artist = ${artist}
-                OR EXISTS (
-                  SELECT 1
-                  FROM track_artists ta
-                  INNER JOIN tracks t ON t.id = ta.track_id
-                  WHERE ta.artist = ${artist}
-                    AND t.album = a.album
-                    AND t.artist = a.artist
-                )
-              ORDER BY a.album ASC
+              SELECT name, artist, track_count, duration_ms, cover_hash
+              FROM (
+                SELECT
+                  a.album AS name,
+                  a.artist,
+                  a.track_count,
+                  a.duration_ms,
+                  a.cover_hash
+                FROM album_summary a
+                WHERE a.artist = ${artist}
+                UNION
+                SELECT
+                  a.album AS name,
+                  a.artist,
+                  a.track_count,
+                  a.duration_ms,
+                  a.cover_hash
+                FROM track_artists ta
+                INNER JOIN tracks t ON t.id = ta.track_id
+                INNER JOIN album_summary a
+                  ON a.artist = t.artist AND a.album = t.album
+                WHERE ta.artist = ${artist}
+              )
+              ORDER BY name ASC
               LIMIT ${clampedLimit}
               OFFSET ${safeOffset}
             `.pipe(Effect.flatMap(decodeAlbumRows))
@@ -2585,7 +2622,6 @@ const make = Effect.gen(function* () {
   ) {
     const now = yield* Clock.currentTimeMillis;
     const saved = yield* writer.withTransaction(replaceQueueTx(userId, input, now));
-    invalidateStats();
     return saved.queue;
   }, storeError("LibraryStore.saveQueue"));
 
@@ -2595,9 +2631,6 @@ const make = Effect.gen(function* () {
   ) {
     const now = yield* Clock.currentTimeMillis;
     const result = yield* writer.withTransaction(updatePlaybackStateTx(userId, input, now));
-    if (result.applied) {
-      invalidateStats();
-    }
     return result;
   }, storeError("LibraryStore.updatePlaybackState"));
 
@@ -2672,7 +2705,7 @@ const make = Effect.gen(function* () {
       };
     });
     const report = yield* commit ? writer.withTransaction(run) : run;
-    if (report.imported) invalidateStats();
+    if (report.imported) invalidateMemoryCount();
     return report;
   }, storeError("LibraryStore.importShazam"));
 
@@ -2707,7 +2740,7 @@ const make = Effect.gen(function* () {
         return SyncCursor.make(cursorRows[0]?.cursor ?? 0);
       }),
     );
-    invalidateStats();
+    invalidateMemoryCount();
     return cursor;
   }, storeError("LibraryStore.recordMemory"));
 
@@ -2762,7 +2795,7 @@ const make = Effect.gen(function* () {
       }),
     );
     if (!deleted) return false;
-    invalidateStats();
+    invalidateMemoryCount();
     return true;
   }, storeError("LibraryStore.deleteMemory"));
 
@@ -3030,7 +3063,9 @@ const make = Effect.gen(function* () {
     });
     if (!options) return yield* run;
     const result = yield* writer.withTransaction(run);
-    invalidateStats();
+    if (result.createdTracks !== undefined && result.createdTracks.length > 0) {
+      invalidateCatalogCounts();
+    }
     return result;
   }, storeError("LibraryStore.importYoutubeMusic"));
 
@@ -3073,7 +3108,6 @@ const make = Effect.gen(function* () {
         return ids;
       }),
     );
-    invalidateStats();
     return trackIds;
   }, storeError("LibraryStore.setFavorite"));
 
@@ -3206,7 +3240,6 @@ const make = Effect.gen(function* () {
           return { cursor, updatedFavorites, updatedPlaylists: changedPlaylists };
         }),
       );
-      invalidateStats();
       return result;
     },
     storeError("LibraryStore.transferFavoritesAndRemoveTrack"),
@@ -3594,7 +3627,6 @@ const make = Effect.gen(function* () {
         now,
       ),
     );
-    invalidateStats();
     return result;
   }, storeError("LibraryStore.recordPlay"));
 
@@ -4303,9 +4335,6 @@ const make = Effect.gen(function* () {
         } satisfies AppliedMutationResult;
       }),
     );
-    if (applied.receipt.applied) {
-      invalidateStats();
-    }
     return applied;
   }, storeError("LibraryStore.applyMutation"));
 
@@ -4320,16 +4349,29 @@ const make = Effect.gen(function* () {
   ) {
     const safeFrom = clampOffset(fromCursor);
     const clampedLimit = clampLimit(limit, 200);
+    const serverMaxCursor = SyncCursor.make(yield* readMaxSyncCursor(reader, userId));
     const rows = yield* reader`
-      SELECT
-        cursor,
-        event_tag,
-        entity_id,
-        user_id,
-        payload_json,
-        (SELECT COALESCE(MAX(cursor), 0) FROM sync_events WHERE user_id IS NULL OR user_id = ${userId}) AS server_max_cursor
-      FROM sync_events
-      WHERE cursor > ${safeFrom} AND (user_id IS NULL OR user_id = ${userId})
+      SELECT cursor, event_tag, entity_id, user_id, payload_json
+      FROM (
+        SELECT cursor, event_tag, entity_id, user_id, payload_json
+        FROM sync_events INDEXED BY idx_sync_events_user_cursor_order
+        WHERE user_id IS NULL
+          AND cursor > ${safeFrom}
+          AND cursor <= ${serverMaxCursor}
+        ORDER BY cursor ASC
+        LIMIT ${clampedLimit + 1}
+      )
+      UNION ALL
+      SELECT cursor, event_tag, entity_id, user_id, payload_json
+      FROM (
+        SELECT cursor, event_tag, entity_id, user_id, payload_json
+        FROM sync_events
+        WHERE user_id = ${userId}
+          AND cursor > ${safeFrom}
+          AND cursor <= ${serverMaxCursor}
+        ORDER BY cursor ASC
+        LIMIT ${clampedLimit + 1}
+      )
       ORDER BY cursor ASC
       LIMIT ${clampedLimit + 1}
     `.pipe(Effect.flatMap(decodeFullSyncEventRows));
@@ -4565,11 +4607,6 @@ const make = Effect.gen(function* () {
       }
     }
 
-    const serverMaxCursor =
-      rows[0] !== undefined
-        ? SyncCursor.make(rows[0].server_max_cursor)
-        : yield* getUserSyncCursor(userId);
-
     return SyncEventsResponse.make({
       fromCursor: SyncCursor.make(safeFrom),
       cursor: SyncCursor.make(cursor),
@@ -4580,30 +4617,45 @@ const make = Effect.gen(function* () {
   }, storeError("LibraryStore.listSyncEvents"));
 
   const stats = Effect.fn("LibraryStore.stats")(function* () {
-    if (cachedStats !== undefined) {
-      return cachedStats;
-    }
-    const generationBefore = statsGeneration;
-    const rows = yield* reader`
+    let catalogCounts = cachedCatalogCounts;
+    if (catalogCounts === undefined) {
+      const generationBefore = catalogCountsGeneration;
+      const rows = yield* reader`
         SELECT
           (SELECT count(*) FROM tracks) AS track_count,
-          (SELECT count(DISTINCT album) FROM tracks) AS album_count,
-          (SELECT count(DISTINCT artist) FROM tracks) AS artist_count,
-          (SELECT count(*) FROM music_memories) AS memory_count,
-          COALESCE((SELECT max(cursor) FROM sync_events), 0) AS sync_cursor
-      `.pipe(Effect.flatMap(decodeStatsRows));
-    const row = rows[0];
-    const computed = LibraryStats.make({
-      trackCount: row?.track_count ?? 0,
-      albumCount: row?.album_count ?? 0,
-      artistCount: row?.artist_count ?? 0,
-      memoryCount: row?.memory_count ?? 0,
-      syncCursor: SyncCursor.make(row?.sync_cursor ?? 0),
-    });
-    if (statsGeneration === generationBefore) {
-      cachedStats = computed;
+          count(DISTINCT album) AS album_count,
+          count(DISTINCT artist) AS artist_count
+        FROM album_summary
+      `.pipe(Effect.flatMap(decodeCatalogStatsRows));
+      const row = rows[0];
+      catalogCounts = {
+        trackCount: row?.track_count ?? 0,
+        albumCount: row?.album_count ?? 0,
+        artistCount: row?.artist_count ?? 0,
+      };
+      if (catalogCountsGeneration === generationBefore) {
+        cachedCatalogCounts = catalogCounts;
+      }
     }
-    return computed;
+    let memoryCount = cachedMemoryCount;
+    if (memoryCount === undefined) {
+      const generationBefore = memoryCountGeneration;
+      const rows = yield* reader`
+        SELECT count(*) AS memory_count FROM music_memories
+      `.pipe(Effect.flatMap(decodeMemoryCountRows));
+      memoryCount = rows[0]?.memory_count ?? 0;
+      if (memoryCountGeneration === generationBefore) {
+        cachedMemoryCount = memoryCount;
+      }
+    }
+    const syncCursor = yield* readMaxSyncCursor(reader);
+    return LibraryStats.make({
+      trackCount: catalogCounts.trackCount,
+      albumCount: catalogCounts.albumCount,
+      artistCount: catalogCounts.artistCount,
+      memoryCount,
+      syncCursor: SyncCursor.make(syncCursor),
+    });
   }, storeError("LibraryStore.stats"));
 
   return LibraryStore.of({

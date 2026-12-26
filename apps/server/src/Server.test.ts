@@ -1524,7 +1524,7 @@ describe("@grace/server", () => {
               ('trk_legacy_nomtime', 'Legacy NoMtime', 'Artist', 'Album', 1000, 500, 'flac', 0, 'legacy2.flac', 0, 1700000005555)
           `;
           // Simulate a database at migration 020 so reopening applies migration 021's backfill.
-          yield* sql`DELETE FROM effect_sql_migrations WHERE migration_id = ${21}`;
+          yield* sql`DELETE FROM effect_sql_migrations WHERE migration_id >= ${21}`;
         }).pipe(Effect.provide(sqliteOnlyLayer));
 
         const reopenedStoreLayer = LibraryStore.layer.pipe(
@@ -3306,5 +3306,370 @@ describe("@grace/server", () => {
           }),
         (webHandler) => Effect.promise(() => webHandler.dispose()),
       ),
+  );
+
+  it.effect("lists direct and guest artist albums with exact ordering and deduplication", () =>
+    Effect.gen(function* () {
+      const store = yield* LibraryStore.LibraryStore;
+      const makeTrack = (options: {
+        readonly id: string;
+        readonly title: string;
+        readonly artist: string;
+        readonly album: string;
+        readonly artists?: ReadonlyArray<string>;
+        readonly coverHash?: string;
+        readonly durationMs: number;
+      }) =>
+        Track.make({
+          ...sampleTrack,
+          id: TrackId.make(options.id),
+          title: options.title,
+          artist: options.artist,
+          ...(options.artists === undefined ? {} : { artists: [...options.artists] }),
+          album: options.album,
+          ...(options.coverHash === undefined ? {} : { coverHash: options.coverHash }),
+          durationMs: options.durationMs,
+          updatedAtMs: 100,
+        });
+
+      yield* store.upsertTrack({
+        track: makeTrack({
+          id: "trk_solo_zeta_1",
+          title: "Zeta One",
+          artist: "Solo Artist",
+          album: "Zeta",
+          artists: ["Solo Artist"],
+          coverHash: "cov_zeta",
+          durationMs: 1_000,
+        }),
+        filePath: "solo_zeta_1.flac",
+      });
+      yield* store.upsertTrack({
+        track: makeTrack({
+          id: "trk_solo_zeta_2",
+          title: "Zeta Two",
+          artist: "Solo Artist",
+          album: "Zeta",
+          artists: ["Solo Artist"],
+          durationMs: 500,
+        }),
+        filePath: "solo_zeta_2.flac",
+      });
+      yield* store.upsertTrack({
+        track: makeTrack({
+          id: "trk_collab_alpha",
+          title: "Alpha Track",
+          artist: "Solo Artist, Guest Artist",
+          album: "Alpha",
+          artists: ["Solo Artist", "Guest Artist"],
+          coverHash: "cov_alpha",
+          durationMs: 2_000,
+        }),
+        filePath: "collab_alpha.flac",
+      });
+      yield* store.upsertTrack({
+        track: makeTrack({
+          id: "trk_collab_beta",
+          title: "Beta Track",
+          artist: "Other, Solo Artist",
+          album: "Beta",
+          artists: ["Other", "Solo Artist"],
+          durationMs: 3_000,
+        }),
+        filePath: "collab_beta.flac",
+      });
+      yield* store.upsertTrack({
+        track: makeTrack({
+          id: "trk_guest_gamma",
+          title: "Gamma Track",
+          artist: "Guest Artist",
+          album: "Gamma",
+          artists: ["Guest Artist"],
+          coverHash: "cov_gamma",
+          durationMs: 4_000,
+        }),
+        filePath: "guest_gamma.flac",
+      });
+
+      expect(yield* store.listAlbums("Solo Artist")).toEqual([
+        {
+          name: "Alpha",
+          artist: "Solo Artist, Guest Artist",
+          trackCount: 1,
+          durationMs: 2_000,
+          coverHash: "cov_alpha",
+        },
+        {
+          name: "Beta",
+          artist: "Other, Solo Artist",
+          trackCount: 1,
+          durationMs: 3_000,
+          coverHash: undefined,
+        },
+        {
+          name: "Zeta",
+          artist: "Solo Artist",
+          trackCount: 2,
+          durationMs: 1_500,
+          coverHash: "cov_zeta",
+        },
+      ]);
+      expect(yield* store.listAlbums("Guest Artist")).toEqual([
+        {
+          name: "Alpha",
+          artist: "Solo Artist, Guest Artist",
+          trackCount: 1,
+          durationMs: 2_000,
+          coverHash: "cov_alpha",
+        },
+        {
+          name: "Gamma",
+          artist: "Guest Artist",
+          trackCount: 1,
+          durationMs: 4_000,
+          coverHash: "cov_gamma",
+        },
+      ]);
+      expect((yield* store.listAlbums("Solo Artist", 1, 1)).map((album) => album.name)).toEqual([
+        "Beta",
+      ]);
+      expect(yield* store.listAlbums("Nobody")).toEqual([]);
+    }).pipe(Effect.provide(testServicesLayer)),
+  );
+
+  it.effect("paginates sync events and sync deltas across mixed global and user cursors", () =>
+    Effect.gen(function* () {
+      const store = yield* LibraryStore.LibraryStore;
+      const danie = yield* store.upsertUser({
+        username: "danie",
+        displayName: "Danie",
+        role: "admin",
+      });
+      const katt = yield* store.upsertUser({
+        username: "katt",
+        displayName: "Katt",
+        role: "member",
+      });
+      const tracks = Array.from({ length: 4 }, (_, index) =>
+        Track.make({
+          ...sampleTrack,
+          id: TrackId.make(`trk_page_${index}`),
+          title: `Page ${index}`,
+          album: `Album ${index}`,
+          updatedAtMs: 100 + index,
+        }),
+      );
+      for (const [index, track] of tracks.entries()) {
+        yield* store.upsertTrack({ track, filePath: `page_${index}.flac` });
+        if (index % 2 === 0) {
+          yield* store.setFavorite(danie.id, track.id, true);
+        } else {
+          yield* store.recordPlay(katt.id, {
+            trackId: track.id,
+            positionMs: 10,
+            playedAtMs: 1_796_880_000_000 + index,
+          });
+        }
+      }
+      yield* store.recordMemory(
+        MusicMemory.make({
+          id: MemoryId.make("mem_page_01"),
+          userId: danie.id,
+          trackId: tracks[0]!.id,
+          recognizedTitle: "Page 0",
+          recognizedArtist: "Erid Ensemble",
+          heardAtMs: 1_796_880_100_000,
+          source: "listen",
+        }),
+      );
+
+      // A later private event for Katt must not advance Danie's visible head.
+      yield* store.setFavorite(katt.id, tracks[0]!.id, true);
+
+      const full = yield* store.listSyncEvents(danie.id, 0, 200);
+      expect(full.hasMore).toBe(false);
+      expect(full.events.length).toBeGreaterThan(0);
+      expect(full.serverMaxCursor).toBe(yield* store.getUserSyncCursor(danie.id));
+
+      const collected: Array<{ readonly cursor: number; readonly tag: string }> = [];
+      let fromCursor = 0;
+      let pages = 0;
+      while (true) {
+        const page = yield* store.listSyncEvents(danie.id, fromCursor, 2);
+        expect(page.serverMaxCursor).toBe(full.serverMaxCursor);
+        collected.push(...page.events.map((event) => ({ cursor: event.cursor, tag: event._tag })));
+        pages += 1;
+        if (!page.hasMore) {
+          expect(page.cursor).toBe(full.cursor);
+          break;
+        }
+        expect(page.cursor).toBeGreaterThan(fromCursor);
+        fromCursor = page.cursor;
+        expect(pages).toBeLessThan(20);
+      }
+      expect(collected).toEqual(
+        full.events.map((event) => ({ cursor: event.cursor, tag: event._tag })),
+      );
+
+      // Katt's private events advance Katt's cursor without advancing Danie's visible head.
+      const kattCursor = yield* store.getUserSyncCursor(katt.id);
+      expect(kattCursor).toBeGreaterThan(0);
+      expect(full.serverMaxCursor).toBeLessThan(kattCursor);
+
+      const deltaFull = yield* store.syncDelta(0, 200, danie.id);
+      expect(deltaFull.hasMore).toBe(false);
+      expect(deltaFull.upsertedTracks).toHaveLength(4);
+      const deltaTrackIds: Array<string> = [];
+      let deltaFrom = 0;
+      while (true) {
+        const page = yield* store.syncDelta(deltaFrom, 1, danie.id);
+        expect(page.serverMaxCursor).toBe(deltaFull.serverMaxCursor);
+        deltaTrackIds.push(...page.upsertedTracks.map((track) => track.id));
+        if (!page.hasMore) break;
+        deltaFrom = page.cursor;
+      }
+      expect(deltaTrackIds).toEqual(deltaFull.upsertedTracks.map((track) => track.id));
+
+      const idle = yield* store.listSyncEvents(danie.id, full.serverMaxCursor, 10);
+      expect(idle.events).toEqual([]);
+      expect(idle.hasMore).toBe(false);
+      expect(idle.serverMaxCursor).toBe(full.serverMaxCursor);
+    }).pipe(Effect.provide(testServicesLayer)),
+  );
+
+  it.effect("keeps stats accurate across catalog, memory, and non-catalog writes", () =>
+    Effect.gen(function* () {
+      const store = yield* LibraryStore.LibraryStore;
+      const user = yield* store.upsertUser({
+        username: "danie",
+        displayName: "Danie",
+        role: "admin",
+      });
+      const makeTrack = (options: {
+        readonly id: string;
+        readonly title: string;
+        readonly artist: string;
+        readonly album: string;
+        readonly artists?: ReadonlyArray<string>;
+        readonly updatedAtMs: number;
+      }) =>
+        Track.make({
+          ...sampleTrack,
+          id: TrackId.make(options.id),
+          title: options.title,
+          artist: options.artist,
+          ...(options.artists === undefined ? {} : { artists: [...options.artists] }),
+          album: options.album,
+          updatedAtMs: options.updatedAtMs,
+        });
+
+      const trackA = makeTrack({
+        id: "trk_stats_a",
+        title: "Stats A",
+        artist: "Artist One",
+        album: "Shared Album",
+        updatedAtMs: 100,
+      });
+      const trackB = makeTrack({
+        id: "trk_stats_b",
+        title: "Stats B",
+        artist: "Artist Two",
+        album: "Shared Album",
+        updatedAtMs: 101,
+      });
+      const trackC = makeTrack({
+        id: "trk_stats_c",
+        title: "Stats C",
+        artist: "Artist One, Artist Three",
+        album: "Collab Album",
+        artists: ["Artist One", "Artist Three"],
+        updatedAtMs: 102,
+      });
+      yield* store.upsertTrack({ track: trackA, filePath: "stats_a.flac" });
+      yield* store.upsertTrack({ track: trackB, filePath: "stats_b.flac" });
+      yield* store.upsertTrack({ track: trackC, filePath: "stats_c.flac" });
+
+      // Same-name albums across two artists count once; artistCount uses track display artists.
+      let stats = yield* store.stats();
+      expect(stats).toMatchObject({
+        trackCount: 3,
+        albumCount: 2,
+        artistCount: 3,
+        memoryCount: 0,
+      });
+      const cursorAfterTracks = stats.syncCursor;
+
+      yield* store.setFavorite(user.id, trackA.id, true);
+      yield* store.recordPlay(user.id, {
+        trackId: trackA.id,
+        positionMs: 100,
+        playedAtMs: 1_796_880_000_000,
+      });
+      const queue = yield* store.saveQueue(user.id, {
+        trackIds: [trackA.id],
+        currentIndex: 0,
+        positionMs: 0,
+        isPlaying: false,
+      });
+      const playback = yield* store.updatePlaybackState(user.id, {
+        baseRevision: queue.revision,
+        currentIndex: 0,
+        positionMs: 1_000,
+        isPlaying: true,
+      });
+      expect(playback.applied).toBe(true);
+      stats = yield* store.stats();
+      expect(stats).toMatchObject({
+        trackCount: 3,
+        albumCount: 2,
+        artistCount: 3,
+        memoryCount: 0,
+      });
+      expect(stats.syncCursor).toBeGreaterThan(cursorAfterTracks);
+
+      const memory = MusicMemory.make({
+        id: MemoryId.make("mem_stats_01"),
+        userId: user.id,
+        trackId: trackA.id,
+        recognizedTitle: "Stats A",
+        recognizedArtist: "Artist One",
+        heardAtMs: 1_796_880_200_000,
+        source: "listen",
+      });
+      yield* store.recordMemory(memory);
+      stats = yield* store.stats();
+      expect(stats.memoryCount).toBe(1);
+      expect(stats.trackCount).toBe(3);
+      yield* store.deleteMemory(user.id, memory.id);
+      stats = yield* store.stats();
+      expect(stats.memoryCount).toBe(0);
+
+      yield* store.upsertTrack({
+        track: makeTrack({
+          id: "trk_stats_b",
+          title: "Stats B",
+          artist: "Artist One",
+          album: "Moved Album",
+          updatedAtMs: 200,
+        }),
+        filePath: "stats_b.flac",
+      });
+      stats = yield* store.stats();
+      expect(stats).toMatchObject({
+        trackCount: 3,
+        albumCount: 3,
+        artistCount: 2,
+        memoryCount: 0,
+      });
+
+      yield* store.removeTrackById(trackC.id);
+      stats = yield* store.stats();
+      expect(stats).toMatchObject({
+        trackCount: 2,
+        albumCount: 2,
+        artistCount: 1,
+        memoryCount: 0,
+      });
+    }).pipe(Effect.provide(testServicesLayer)),
   );
 });

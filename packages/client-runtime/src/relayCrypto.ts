@@ -234,39 +234,45 @@ export function utf8Encode(str: string): Uint8Array<ArrayBuffer> {
   return new Uint8Array(out);
 }
 
+const UTF8_DECODE_CHUNK_SIZE = 8192;
+const UTF8_REPLACEMENT = 0xfffd;
+
 export function utf8Decode(bytes: Uint8Array): string {
   if (nativeTextDecoder !== undefined) {
     return nativeTextDecoder.decode(bytes);
   }
+  const len = bytes.length;
+  if (len === 0) return "";
   let out = "";
+  const chunk: Array<number> = [];
   let i = 0;
-  while (i < bytes.length) {
+  while (i < len) {
     const b0 = bytes[i]!;
     if (b0 < 0x80) {
-      out += String.fromCharCode(b0);
+      chunk.push(b0);
       i += 1;
-    } else if ((b0 & 0xe0) === 0xc0 && i + 1 < bytes.length) {
+    } else if ((b0 & 0xe0) === 0xc0 && i + 1 < len) {
       const b1 = bytes[i + 1]!;
       if ((b1 & 0xc0) === 0x80) {
         const cp = ((b0 & 0x1f) << 6) | (b1 & 0x3f);
-        out += cp >= 0x80 ? String.fromCharCode(cp) : "\ufffd";
+        chunk.push(cp >= 0x80 ? cp : UTF8_REPLACEMENT);
         i += 2;
       } else {
-        out += "\ufffd";
+        chunk.push(UTF8_REPLACEMENT);
         i += 1;
       }
-    } else if ((b0 & 0xf0) === 0xe0 && i + 2 < bytes.length) {
+    } else if ((b0 & 0xf0) === 0xe0 && i + 2 < len) {
       const b1 = bytes[i + 1]!;
       const b2 = bytes[i + 2]!;
       if ((b1 & 0xc0) === 0x80 && (b2 & 0xc0) === 0x80) {
         const cp = ((b0 & 0x0f) << 12) | ((b1 & 0x3f) << 6) | (b2 & 0x3f);
-        out += cp >= 0x800 && (cp < 0xd800 || cp > 0xdfff) ? String.fromCharCode(cp) : "\ufffd";
+        chunk.push(cp >= 0x800 && (cp < 0xd800 || cp > 0xdfff) ? cp : UTF8_REPLACEMENT);
         i += 3;
       } else {
-        out += "\ufffd";
+        chunk.push(UTF8_REPLACEMENT);
         i += 1;
       }
-    } else if ((b0 & 0xf8) === 0xf0 && i + 3 < bytes.length) {
+    } else if ((b0 & 0xf8) === 0xf0 && i + 3 < len) {
       const b1 = bytes[i + 1]!;
       const b2 = bytes[i + 2]!;
       const b3 = bytes[i + 3]!;
@@ -274,19 +280,26 @@ export function utf8Decode(bytes: Uint8Array): string {
         const cp = ((b0 & 0x07) << 18) | ((b1 & 0x3f) << 12) | ((b2 & 0x3f) << 6) | (b3 & 0x3f);
         if (cp >= 0x10000 && cp <= 0x10ffff) {
           const adj = cp - 0x10000;
-          out += String.fromCharCode(0xd800 + (adj >> 10), 0xdc00 + (adj & 0x3ff));
+          chunk.push(0xd800 + (adj >> 10), 0xdc00 + (adj & 0x3ff));
         } else {
-          out += "\ufffd";
+          chunk.push(UTF8_REPLACEMENT);
         }
         i += 4;
       } else {
-        out += "\ufffd";
+        chunk.push(UTF8_REPLACEMENT);
         i += 1;
       }
     } else {
-      out += "\ufffd";
+      chunk.push(UTF8_REPLACEMENT);
       i += 1;
     }
+    if (chunk.length >= UTF8_DECODE_CHUNK_SIZE) {
+      out += String.fromCharCode.apply(null, chunk);
+      chunk.length = 0;
+    }
+  }
+  if (chunk.length > 0) {
+    out += String.fromCharCode.apply(null, chunk);
   }
   return out;
 }

@@ -226,6 +226,7 @@ class GraceHttpClientResponse
   readonly remoteAddress = Option.none<string>();
   readonly pipe: Pipeable.Pipeable["pipe"] = Pipeable.Prototype.pipe;
   private bytesPromise: Promise<Uint8Array<ArrayBuffer>> | null = null;
+  private textPromise: Promise<string> | null = null;
   private arrayBufferEffect: Effect.Effect<ArrayBuffer, HttpClientError.HttpClientError> | null =
     null;
   private textEffect: Effect.Effect<string, HttpClientError.HttpClientError> | null = null;
@@ -266,6 +267,10 @@ class GraceHttpClientResponse
 
   private loadBytes(): Promise<Uint8Array<ArrayBuffer>> {
     if (this.bytesPromise !== null) return this.bytesPromise;
+    if (this.textPromise !== null) {
+      this.bytesPromise = this.textPromise.then((text) => utf8Encode(text));
+      return this.bytesPromise;
+    }
     this.bytesPromise = (async () => {
       if (typeof this.raw.arrayBuffer === "function") {
         const buffer = await this.raw.arrayBuffer();
@@ -279,6 +284,20 @@ class GraceHttpClientResponse
       return utf8Encode(json === undefined ? "" : JSON.stringify(json));
     })();
     return this.bytesPromise;
+  }
+
+  private loadText(): Promise<string> {
+    if (this.textPromise !== null) return this.textPromise;
+    if (this.bytesPromise !== null) {
+      this.textPromise = this.bytesPromise.then((bytes) => utf8Decode(bytes));
+      return this.textPromise;
+    }
+    if (typeof this.raw.text === "function") {
+      this.textPromise = (async () => await this.raw.text())();
+      return this.textPromise;
+    }
+    this.textPromise = this.loadBytes().then((bytes) => utf8Decode(bytes));
+    return this.textPromise;
   }
 
   get arrayBuffer(): Effect.Effect<ArrayBuffer, HttpClientError.HttpClientError> {
@@ -299,7 +318,7 @@ class GraceHttpClientResponse
   get text(): Effect.Effect<string, HttpClientError.HttpClientError> {
     if (this.textEffect === null) {
       this.textEffect = Effect.tryPromise({
-        try: async () => utf8Decode(await this.loadBytes()),
+        try: () => this.loadText(),
         catch: (cause) => this.decodeError(cause),
       });
     }
@@ -309,7 +328,7 @@ class GraceHttpClientResponse
   get json(): Effect.Effect<Schema.Json, HttpClientError.HttpClientError> {
     return Effect.flatMap(this.text, (text) =>
       Effect.try({
-        try: () => (text === "" ? null : (JSON.parse(text) as Schema.Json)),
+        try: () => (text.length === 0 ? null : (JSON.parse(text) as Schema.Json)),
         catch: (cause) => this.decodeError(cause),
       }),
     );

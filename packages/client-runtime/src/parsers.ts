@@ -5,20 +5,14 @@ import {
   ApplyTrackMetadataResponse as ApplyTrackMetadataResponseSchema,
   ArtistDetailResponse as ArtistDetailResponseSchema,
   EnvironmentCapabilities as EnvironmentCapabilitiesSchema,
-  FavoritesResponse as FavoritesResponseSchema,
   LibraryStats as LibraryStatsSchema,
-  ListeningHistoryEntry as ListeningHistoryEntrySchema,
-  ListeningHistoryResponse as ListeningHistoryResponseSchema,
   LyricsCandidate as LyricsCandidateSchema,
   LyricsDocument as LyricsDocumentSchema,
   MetadataCandidate as MetadataCandidateSchema,
-  MusicMemory as MusicMemorySchema,
   PlaybackQueueState as PlaybackQueueStateSchema,
   PlaybackQueueStatePatch as PlaybackQueueStatePatchSchema,
   ProviderSettingsResponse as ProviderSettingsResponseSchema,
-  SyncDeltaResponse as SyncDeltaResponseSchema,
   SyncEventsResponse as SyncEventsResponseSchema,
-  Track as TrackSchema,
   TrackLyricsCandidatesResponse as TrackLyricsCandidatesResponseSchema,
   TrackMetadataCandidatesResponse as TrackMetadataCandidatesResponseSchema,
   WsServerMessage as WsServerMessageSchema,
@@ -34,6 +28,7 @@ import type {
   ListeningHistoryResponse,
   LyricsCandidate,
   LyricsDocument,
+  MemoryId,
   MetadataCandidate,
   MusicMemory,
   PlaybackQueueState,
@@ -45,6 +40,7 @@ import type {
   TrackId,
   TrackLyricsCandidatesResponse,
   TrackMetadataCandidatesResponse,
+  UserId,
   WsServerMessage,
 } from "@grace/contracts";
 
@@ -217,14 +213,297 @@ const decodeSync = <A, I>(
   }
 };
 
-export const parseTrack = (raw: unknown): Track =>
-  decodeSync(TrackSchema, raw, "Invalid track payload");
+const isSafeInt = (value: unknown): value is number =>
+  typeof value === "number" && Number.isSafeInteger(value);
+
+const isNonNegativeInt = (value: unknown): value is number =>
+  typeof value === "number" && Number.isSafeInteger(value) && value >= 0;
+
+const isFiniteNumber = (value: unknown): value is number =>
+  typeof value === "number" && Number.isFinite(value);
+
+const isAudioCodec = (value: unknown): value is Track["codec"] => {
+  switch (value) {
+    case "flac":
+    case "opus":
+    case "aac":
+    case "mp3":
+    case "alac":
+    case "wav":
+      return true;
+    default:
+      return false;
+  }
+};
+
+const isLyricsFormat = (value: unknown): value is NonNullable<Track["lyricsFormat"]> => {
+  switch (value) {
+    case "ttml":
+    case "elrc":
+    case "lrc":
+    case "plain":
+      return true;
+    default:
+      return false;
+  }
+};
+
+const isMemorySource = (value: unknown): value is MusicMemory["source"] =>
+  value === "listen" || value === "playback";
+
+const decodeTrackFast = (raw: unknown): Track | null => {
+  if (!isRecord(raw)) return null;
+  const id = raw.id;
+  const title = raw.title;
+  const artist = raw.artist;
+  const album = raw.album;
+  const durationMs = raw.durationMs;
+  const sizeBytes = raw.sizeBytes;
+  const codec = raw.codec;
+  const hasLyrics = raw.hasLyrics;
+  const updatedAtMs = raw.updatedAtMs;
+  if (
+    !isNonEmptyString(id) ||
+    !isNonEmptyString(title) ||
+    !isNonEmptyString(artist) ||
+    !isNonEmptyString(album) ||
+    !isNonNegativeInt(durationMs) ||
+    !isNonNegativeInt(sizeBytes) ||
+    !isAudioCodec(codec) ||
+    typeof hasLyrics !== "boolean" ||
+    !isSafeInt(updatedAtMs)
+  ) {
+    return null;
+  }
+
+  let artists: Array<string> | undefined;
+  const rawArtists = raw.artists;
+  const hasArtists = rawArtists !== undefined || "artists" in raw;
+  if (hasArtists) {
+    if (!Array.isArray(rawArtists)) return null;
+    artists = new Array<string>(rawArtists.length);
+    for (let i = 0; i < rawArtists.length; i += 1) {
+      const item = rawArtists[i];
+      if (!isNonEmptyString(item)) return null;
+      artists[i] = item;
+    }
+  }
+
+  const rawTrackNumber = raw.trackNumber;
+  const hasTrackNumber = rawTrackNumber !== undefined || "trackNumber" in raw;
+  if (hasTrackNumber && !isSafeInt(rawTrackNumber)) return null;
+
+  const rawDiscNumber = raw.discNumber;
+  const hasDiscNumber = rawDiscNumber !== undefined || "discNumber" in raw;
+  if (hasDiscNumber && !isSafeInt(rawDiscNumber)) return null;
+
+  const rawSampleRateHz = raw.sampleRateHz;
+  const hasSampleRateHz = rawSampleRateHz !== undefined || "sampleRateHz" in raw;
+  if (hasSampleRateHz && !isSafeInt(rawSampleRateHz)) return null;
+
+  const rawBitDepth = raw.bitDepth;
+  const hasBitDepth = rawBitDepth !== undefined || "bitDepth" in raw;
+  if (hasBitDepth && !isSafeInt(rawBitDepth)) return null;
+
+  const rawBitrateKbps = raw.bitrateKbps;
+  const hasBitrateKbps = rawBitrateKbps !== undefined || "bitrateKbps" in raw;
+  if (hasBitrateKbps && !isSafeInt(rawBitrateKbps)) return null;
+
+  const rawReplayGainTrackDb = raw.replayGainTrackDb;
+  const hasReplayGainTrackDb = rawReplayGainTrackDb !== undefined || "replayGainTrackDb" in raw;
+  if (hasReplayGainTrackDb && !isFiniteNumber(rawReplayGainTrackDb)) return null;
+
+  const rawReplayGainAlbumDb = raw.replayGainAlbumDb;
+  const hasReplayGainAlbumDb = rawReplayGainAlbumDb !== undefined || "replayGainAlbumDb" in raw;
+  if (hasReplayGainAlbumDb && !isFiniteNumber(rawReplayGainAlbumDb)) return null;
+
+  const rawReplayGainTrackPeak = raw.replayGainTrackPeak;
+  const hasReplayGainTrackPeak =
+    rawReplayGainTrackPeak !== undefined || "replayGainTrackPeak" in raw;
+  if (hasReplayGainTrackPeak && !isFiniteNumber(rawReplayGainTrackPeak)) return null;
+
+  const rawReplayGainAlbumPeak = raw.replayGainAlbumPeak;
+  const hasReplayGainAlbumPeak =
+    rawReplayGainAlbumPeak !== undefined || "replayGainAlbumPeak" in raw;
+  if (hasReplayGainAlbumPeak && !isFiniteNumber(rawReplayGainAlbumPeak)) return null;
+
+  const rawLyricsFormat = raw.lyricsFormat;
+  const hasLyricsFormat = rawLyricsFormat !== undefined || "lyricsFormat" in raw;
+  if (hasLyricsFormat && !isLyricsFormat(rawLyricsFormat)) return null;
+
+  const rawCoverHash = raw.coverHash;
+  const hasCoverHash = rawCoverHash !== undefined || "coverHash" in raw;
+  if (hasCoverHash && !isNonEmptyString(rawCoverHash)) return null;
+
+  const rawAudioUpdatedAtMs = raw.audioUpdatedAtMs;
+  const hasAudioUpdatedAtMs = rawAudioUpdatedAtMs !== undefined || "audioUpdatedAtMs" in raw;
+  if (hasAudioUpdatedAtMs && !isSafeInt(rawAudioUpdatedAtMs)) return null;
+
+  const out: Record<string, unknown> = {
+    id: id as TrackId,
+    title,
+    artist,
+  };
+  if (hasArtists) out.artists = artists;
+  out.album = album;
+  if (hasTrackNumber) out.trackNumber = rawTrackNumber;
+  if (hasDiscNumber) out.discNumber = rawDiscNumber;
+  out.durationMs = durationMs;
+  out.sizeBytes = sizeBytes;
+  if (hasSampleRateHz) out.sampleRateHz = rawSampleRateHz;
+  if (hasBitDepth) out.bitDepth = rawBitDepth;
+  if (hasBitrateKbps) out.bitrateKbps = rawBitrateKbps;
+  out.codec = codec;
+  if (hasReplayGainTrackDb) out.replayGainTrackDb = rawReplayGainTrackDb;
+  if (hasReplayGainAlbumDb) out.replayGainAlbumDb = rawReplayGainAlbumDb;
+  if (hasReplayGainTrackPeak) out.replayGainTrackPeak = rawReplayGainTrackPeak;
+  if (hasReplayGainAlbumPeak) out.replayGainAlbumPeak = rawReplayGainAlbumPeak;
+  out.hasLyrics = hasLyrics;
+  if (hasLyricsFormat) out.lyricsFormat = rawLyricsFormat;
+  if (hasCoverHash) out.coverHash = rawCoverHash;
+  out.updatedAtMs = updatedAtMs;
+  if (hasAudioUpdatedAtMs) out.audioUpdatedAtMs = rawAudioUpdatedAtMs;
+  return out as unknown as Track;
+};
+
+const decodeMusicMemoryFast = (raw: unknown): MusicMemory | null => {
+  if (!isRecord(raw)) return null;
+  const id = raw.id;
+  const userId = raw.userId;
+  const recognizedTitle = raw.recognizedTitle;
+  const recognizedArtist = raw.recognizedArtist;
+  const heardAtMs = raw.heardAtMs;
+  const source = raw.source;
+  if (
+    !isNonEmptyString(id) ||
+    !isNonEmptyString(userId) ||
+    !isNonEmptyString(recognizedTitle) ||
+    !isNonEmptyString(recognizedArtist) ||
+    !isSafeInt(heardAtMs) ||
+    !isMemorySource(source)
+  ) {
+    return null;
+  }
+
+  const rawTrackId = raw.trackId;
+  const keepTrackId = rawTrackId !== "" && (rawTrackId !== undefined || "trackId" in raw);
+  if (keepTrackId && !isNonEmptyString(rawTrackId)) return null;
+
+  const rawPlaceLabel = raw.placeLabel;
+  const keepPlaceLabel =
+    rawPlaceLabel !== "" && (rawPlaceLabel !== undefined || "placeLabel" in raw);
+  if (keepPlaceLabel && !isNonEmptyString(rawPlaceLabel)) return null;
+
+  const rawNote = raw.note;
+  const keepNote = rawNote !== "" && (rawNote !== undefined || "note" in raw);
+  if (keepNote && typeof rawNote !== "string") return null;
+
+  const out: Record<string, unknown> = {
+    id: id as MemoryId,
+    userId: userId as UserId,
+  };
+  if (keepTrackId) out.trackId = rawTrackId as TrackId;
+  out.recognizedTitle = recognizedTitle;
+  out.recognizedArtist = recognizedArtist;
+  out.heardAtMs = heardAtMs;
+  if (keepPlaceLabel) out.placeLabel = rawPlaceLabel;
+  if (keepNote) out.note = rawNote;
+  out.source = source;
+  return out as unknown as MusicMemory;
+};
+
+const decodeListeningHistoryEntryFast = (raw: unknown): ListeningHistoryEntry | null => {
+  if (!isRecord(raw)) return null;
+  const trackId = raw.trackId;
+  const lastPlayedAtMs = raw.lastPlayedAtMs;
+  const lastPositionMs = raw.lastPositionMs;
+  const playCount = raw.playCount;
+  if (
+    !isNonEmptyString(trackId) ||
+    !isSafeInt(lastPlayedAtMs) ||
+    !isNonNegativeInt(lastPositionMs) ||
+    !isSafeInt(playCount) ||
+    playCount < 1
+  ) {
+    return null;
+  }
+  return {
+    trackId: trackId as TrackId,
+    lastPlayedAtMs,
+    lastPositionMs,
+    playCount,
+  };
+};
+
+export const parseTrack = (raw: unknown): Track => {
+  const track = decodeTrackFast(raw);
+  if (track === null) throw new Error("Invalid track payload");
+  return track;
+};
 
 export const parseLibraryStats = (raw: unknown): LibraryStats =>
   decodeSync(LibraryStatsSchema, raw, "Invalid library stats payload");
 
-export const parseSyncDeltaResponse = (raw: unknown): SyncDeltaResponse =>
-  decodeSync(SyncDeltaResponseSchema, raw, "Invalid sync delta payload");
+export const parseSyncDeltaResponse = (raw: unknown): SyncDeltaResponse => {
+  if (!isRecord(raw)) throw new Error("Invalid sync delta payload");
+  const fromCursor = raw.fromCursor;
+  const cursor = raw.cursor;
+  const hasMore = raw.hasMore;
+  const rawUpserted = raw.upsertedTracks;
+  const rawRemoved = raw.removedTrackIds;
+  if (
+    !isNonNegativeInt(fromCursor) ||
+    !isNonNegativeInt(cursor) ||
+    typeof hasMore !== "boolean" ||
+    !Array.isArray(rawUpserted) ||
+    !Array.isArray(rawRemoved)
+  ) {
+    throw new Error("Invalid sync delta payload");
+  }
+
+  const rawServerMaxCursor = raw.serverMaxCursor;
+  const hasServerMaxCursor = rawServerMaxCursor !== undefined || "serverMaxCursor" in raw;
+  if (
+    hasServerMaxCursor &&
+    rawServerMaxCursor !== undefined &&
+    typeof rawServerMaxCursor !== "number"
+  ) {
+    throw new Error("Invalid sync delta payload");
+  }
+
+  const upsertedTracks = new Array<Track>(rawUpserted.length);
+  for (let i = 0; i < rawUpserted.length; i += 1) {
+    const track = decodeTrackFast(rawUpserted[i]);
+    if (track === null) throw new Error("Invalid sync delta payload");
+    upsertedTracks[i] = track;
+  }
+
+  const removedTrackIds = new Array<TrackId>(rawRemoved.length);
+  for (let i = 0; i < rawRemoved.length; i += 1) {
+    const id = rawRemoved[i];
+    if (!isNonEmptyString(id)) throw new Error("Invalid sync delta payload");
+    removedTrackIds[i] = id as TrackId;
+  }
+
+  const out: {
+    fromCursor: number;
+    cursor: number;
+    hasMore: boolean;
+    upsertedTracks: Array<Track>;
+    removedTrackIds: Array<TrackId>;
+    serverMaxCursor?: number | undefined;
+  } = {
+    fromCursor,
+    cursor,
+    hasMore,
+    upsertedTracks,
+    removedTrackIds,
+  };
+  if (hasServerMaxCursor) {
+    out.serverMaxCursor = rawServerMaxCursor;
+  }
+  return out;
+};
 
 export const parsePlaybackQueueState = (raw: unknown): PlaybackQueueState =>
   decodeSync(PlaybackQueueStateSchema, raw, "Invalid queue state");
@@ -232,26 +511,31 @@ export const parsePlaybackQueueState = (raw: unknown): PlaybackQueueState =>
 export const parsePlaybackQueueStatePatch = (raw: unknown): PlaybackQueueStatePatch =>
   decodeSync(PlaybackQueueStatePatchSchema, raw, "Invalid queue state patch");
 
-const normalizeMusicMemoryRaw = (raw: unknown): unknown => {
-  if (!isRecord(raw)) return raw;
-  const normalized: Record<string, unknown> = {};
-  for (const [key, value] of Object.entries(raw)) {
-    if ((key === "trackId" || key === "placeLabel" || key === "note") && value === "") {
-      continue;
-    }
-    normalized[key] = value;
-  }
-  return normalized;
+export const parseMusicMemory = (raw: unknown): MusicMemory => {
+  const memory = decodeMusicMemoryFast(raw);
+  if (memory === null) throw new Error("Invalid memory payload");
+  return memory;
 };
 
-export const parseMusicMemory = (raw: unknown): MusicMemory =>
-  decodeSync(MusicMemorySchema, normalizeMusicMemoryRaw(raw), "Invalid memory payload");
+export const parseListeningHistoryEntry = (raw: unknown): ListeningHistoryEntry => {
+  const entry = decodeListeningHistoryEntryFast(raw);
+  if (entry === null) throw new Error("Invalid history entry");
+  return entry;
+};
 
-export const parseListeningHistoryEntry = (raw: unknown): ListeningHistoryEntry =>
-  decodeSync(ListeningHistoryEntrySchema, raw, "Invalid history entry");
-
-export const parseListeningHistoryResponse = (raw: unknown): ListeningHistoryResponse =>
-  decodeSync(ListeningHistoryResponseSchema, raw, "Invalid listening history response");
+export const parseListeningHistoryResponse = (raw: unknown): ListeningHistoryResponse => {
+  if (!isRecord(raw) || !Array.isArray(raw.entries)) {
+    throw new Error("Invalid listening history response");
+  }
+  const rawEntries = raw.entries;
+  const entries = new Array<ListeningHistoryEntry>(rawEntries.length);
+  for (let i = 0; i < rawEntries.length; i += 1) {
+    const entry = decodeListeningHistoryEntryFast(rawEntries[i]);
+    if (entry === null) throw new Error("Invalid listening history response");
+    entries[i] = entry;
+  }
+  return { entries };
+};
 
 export interface FavoritesResponse {
   readonly trackIds: ReadonlyArray<TrackId>;
@@ -276,17 +560,21 @@ export const sanitizeFavoriteTimestamps = (raw: unknown): Record<string, number>
 };
 
 export const parseFavoritesWithTimestamps = (raw: unknown): FavoritesResponse => {
-  const normalized = isRecord(raw)
-    ? {
-        trackIds: raw.trackIds,
-        favoritedAtMs: sanitizeFavoriteTimestamps(raw.favoritedAtMs),
-      }
-    : raw;
-  const decoded = decodeSync(FavoritesResponseSchema, normalized, "Invalid favorites response");
-  return {
-    trackIds: decoded.trackIds,
-    favoritedAtMs: sanitizeFavoriteTimestamps(decoded.favoritedAtMs),
-  };
+  if (!isRecord(raw) || !Array.isArray(raw.trackIds)) {
+    throw new Error("Invalid favorites response");
+  }
+  const rawIds = raw.trackIds;
+  const trackIds = new Array<TrackId>(rawIds.length);
+  for (let i = 0; i < rawIds.length; i += 1) {
+    const id = rawIds[i];
+    if (!isNonEmptyString(id)) throw new Error("Invalid favorites response");
+    trackIds[i] = id as TrackId;
+  }
+  const favoritedAtMs = sanitizeFavoriteTimestamps(raw.favoritedAtMs);
+  for (const key of Object.keys(favoritedAtMs)) {
+    if (!isSafeInt(favoritedAtMs[key])) throw new Error("Invalid favorites response");
+  }
+  return { trackIds, favoritedAtMs };
 };
 
 const normalizeLyricsDocumentRaw = (raw: unknown): unknown => {

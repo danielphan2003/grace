@@ -1525,7 +1525,7 @@ describe("@grace/server", () => {
               ('trk_legacy_mtime', 'Legacy Mtime', 'Artist', 'Album', 1000, 500, 'flac', 0, 'legacy1.flac', 1700000001000, 1700000009999),
               ('trk_legacy_nomtime', 'Legacy NoMtime', 'Artist', 'Album', 1000, 500, 'flac', 0, 'legacy2.flac', 0, 1700000005555)
           `;
-          // Simulate a database at migration 020 so reopening applies migration 021's backfill.
+          // Simulate a database at migration 020 so reopening applies migration 021 and later.
           yield* sql`DELETE FROM effect_sql_migrations WHERE migration_id >= ${21}`;
         }).pipe(Effect.provide(sqliteOnlyLayer));
 

@@ -1191,6 +1191,31 @@ const ALBUM_SUMMARY_CHUNK = 100; // 2 predicate / 5 upsert columns
 const ARTIST_SUMMARY_CHUNK = 150; // 4 columns
 const COVER_UPDATE_CHUNK = 150; // 5 predicate / CASE params per row
 
+const readCacheEntry = <A>(cache: Map<string, A>, key: string): A | undefined => {
+  const value = cache.get(key);
+  if (value === undefined) return undefined;
+  cache.delete(key);
+  cache.set(key, value);
+  return value;
+};
+
+const writeCacheEntry = <A>(
+  cache: Map<string, A>,
+  key: string,
+  value: A,
+  maxEntries: number,
+): void => {
+  if (cache.has(key)) {
+    cache.delete(key);
+  } else if (cache.size >= maxEntries) {
+    const oldest = cache.keys().next().value;
+    if (oldest !== undefined) {
+      cache.delete(oldest);
+    }
+  }
+  cache.set(key, value);
+};
+
 const makeUserIdentity = (
   userId: string,
   username: string | null,
@@ -1208,6 +1233,7 @@ const TOKEN_TOUCH_INTERVAL_MS = 5 * 60 * 1_000;
 const MAX_TOKEN_TOUCH_CACHE = 4096;
 const COVER_META_CACHE_MAX_ENTRIES = 4096;
 const COVER_BYTES_CACHE_MAX_BYTES = 32 * 1024 * 1024;
+const MAX_STATS_CACHE_ENTRIES = 64;
 
 const make = Effect.gen(function* () {
   const writer = yield* SqlClient.SqlClient;
@@ -1249,10 +1275,20 @@ const make = Effect.gen(function* () {
   const coverMetaCache = new Map<string, CoverMeta | null>();
   const coverBytesCache = new Map<string, CoverAsset>();
   let coverBytesTotalBytes = 0;
+  let statsGeneration = 0;
+  const cachedListeningStats = new Map<string, ListeningStatsResponse>();
+  const cachedHistoryMlPriors = new Map<string, HistoryMlPriorsResponse>();
+
+  const invalidateStats = () => {
+    statsGeneration += 1;
+    cachedListeningStats.clear();
+    cachedHistoryMlPriors.clear();
+  };
 
   const invalidateCatalogCounts = () => {
     catalogCountsGeneration += 1;
     cachedCatalogCounts = undefined;
+    invalidateStats();
   };
 
   const invalidateMemoryCount = () => {
@@ -3172,6 +3208,20 @@ const make = Effect.gen(function* () {
   });
 
   const matchSong = Effect.fn("LibraryStore.matchSong")(function* (artist: string, title: string) {
+    const fastRows = yield* reader
+      .unsafe(
+        `SELECT ${TRACK_COLUMNS}
+         FROM tracks
+         WHERE LOWER(title) = LOWER(?) AND LOWER(artist) = LOWER(?)
+         ORDER BY id ASC
+         LIMIT 1`,
+        [title, artist],
+      )
+      .pipe(Effect.flatMap(decodeTrackRows));
+    const fastRow = fastRows[0];
+    if (fastRow !== undefined) {
+      return Option.some(rowToTrack(fastRow));
+    }
     const catalog = yield* songCatalog(reader);
     const id = catalog.get(ShazamImport.songKey(artist, title));
     return id ? yield* getTrack(id) : Option.none<Track>();
@@ -4439,6 +4489,16 @@ const make = Effect.gen(function* () {
   ) {
     const now = yield* Clock.currentTimeMillis;
     const dayMs = 86_400_000;
+    const clampedTzMin = Math.max(-840, Math.min(840, Math.trunc(tzOffsetMin)));
+    const tzOffsetMs = clampedTzMin * 60_000;
+    const todayBucket = Math.floor((now + tzOffsetMs) / dayMs);
+    const timeBucket = range === "all" ? todayBucket : Math.floor(now / 60_000);
+    const cacheKey = `${userId}\0${range}\0${clampedTzMin}\0${timeBucket}`;
+    const cached = readCacheEntry(cachedListeningStats, cacheKey);
+    if (cached !== undefined) {
+      return cached;
+    }
+    const generation = statsGeneration;
     const sinceMs =
       range === "7d"
         ? now - 7 * dayMs
@@ -4449,8 +4509,6 @@ const make = Effect.gen(function* () {
             : range === "365d"
               ? now - 365 * dayMs
               : 0;
-    const clampedTzMin = Math.max(-840, Math.min(840, Math.trunc(tzOffsetMin)));
-    const tzOffsetMs = clampedTzMin * 60_000;
 
     const totalsRows = yield* reader`
       SELECT
@@ -4538,7 +4596,6 @@ const make = Effect.gen(function* () {
       LIMIT 366
     `.pipe(Effect.flatMap(decodeDayBucketRows));
 
-    const todayBucket = Math.floor((now + tzOffsetMs) / dayMs);
     let streakDays = 0;
     const latestBucket = dayRows[0]?.day_bucket;
     if (latestBucket !== undefined && latestBucket >= todayBucket - 1) {
@@ -4553,7 +4610,7 @@ const make = Effect.gen(function* () {
       }
     }
 
-    return ListeningStatsResponse.make({
+    const response = ListeningStatsResponse.make({
       range,
       totalPlays: totals?.total_plays ?? 0,
       totalDurationMs: totals?.total_duration_ms ?? 0,
@@ -4591,6 +4648,10 @@ const make = Effect.gen(function* () {
       ),
       recentPlays: recentRows.map(rowToPlayEventEntry),
     });
+    if (generation === statsGeneration) {
+      writeCacheEntry(cachedListeningStats, cacheKey, response, MAX_STATS_CACHE_ENTRIES);
+    }
+    return response;
   }, storeError("LibraryStore.getListeningStats"));
 
   const decodeStoredFederatedModel = Effect.fn("LibraryStore.decodeStoredFederatedModel")(
@@ -4783,6 +4844,12 @@ const make = Effect.gen(function* () {
     tzOffsetMin = 0,
   ) {
     const clampedTz = Math.max(-840, Math.min(840, Math.trunc(tzOffsetMin)));
+    const cacheKey = `${userId}\0${clampedTz}`;
+    const cached = readCacheEntry(cachedHistoryMlPriors, cacheKey);
+    if (cached !== undefined) {
+      return cached;
+    }
+    const generation = statsGeneration;
     const rows = yield* reader<{
       readonly track_id: string | null;
       readonly artist: string;
@@ -4969,7 +5036,7 @@ const make = Effect.gen(function* () {
         }),
       );
 
-    return HistoryMlPriorsResponse.make({
+    const response = HistoryMlPriorsResponse.make({
       totalPlays: rows.length,
       earliestPlayAtMs,
       latestPlayAtMs,
@@ -4986,6 +5053,10 @@ const make = Effect.gen(function* () {
           }
         : {}),
     });
+    if (generation === statsGeneration) {
+      writeCacheEntry(cachedHistoryMlPriors, cacheKey, response, MAX_STATS_CACHE_ENTRIES);
+    }
+    return response;
   }, storeError("LibraryStore.getHistoryMlPriors"));
 
   const applyMutation = Effect.fn("LibraryStore.applyMutation")(function* (

@@ -492,7 +492,13 @@ ninja_bin="$(command -v ninja)"
   -DNITRO_UI_FRAMEWORK_SOURCE="$framework_abs" \
   -Dfbjni_DIR="$fbjni_dir"
 
-"$cmake_bin" --build "$build_dir" --target NitroUIRuntime --parallel 4
+cpu_count="$(nproc 2>/dev/null || echo 4)"
+default_jobs=$(( cpu_count > 8 ? 8 : cpu_count ))
+if [ "$default_jobs" -lt 1 ]; then
+  default_jobs=1
+fi
+ninja_jobs="${FACTORY_NINJA_JOBS:-$default_jobs}"
+"$cmake_bin" --build "$build_dir" --target NitroUIRuntime --parallel "$ninja_jobs"
 
 hermes_so="$(find "$build_dir" -name 'libhermesvm.so' -type f | head -n 1)"
 jsi_so="$(find "$build_dir" -name 'libjsi.so' -type f | head -n 1)"
@@ -505,8 +511,10 @@ strip_bin="$ndk_home/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-strip"
 cp "$build_dir/libNitroUIRuntime.so" "$out_so"
 cp "$hermes_so" "$out_hermes"
 cp "$jsi_so" "$out_jsi"
-"$strip_bin" --strip-unneeded "$out_so" "$out_hermes" "$out_jsi"
 cp "$ndk_home/toolchains/llvm/prebuilt/linux-x86_64/sysroot/usr/lib/$triple/libc++_shared.so" "$out_cxx"
+chmod u+w "$out_cxx"
+# Keep --strip-unneeded (not --strip-all) so .dynsym and C++ ABI symbols stay intact.
+"$strip_bin" --strip-unneeded "$out_so" "$out_hermes" "$out_jsi" "$out_cxx"
 """
 
     args = ctx.actions.args()

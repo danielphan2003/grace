@@ -218,6 +218,7 @@ object GraceAudioController {
   private const val POSITION_TICK_MS = 1_000L
   private const val MAX_CONSECUTIVE_ERROR_SKIPS = 5
   private const val PREWARM_BYTES = 256L * 1024L
+  private const val TRACK_INDEX_PROMOTE_THRESHOLD = 64
   private const val VOLUME_KEY_JS_FALLBACK_DELAY_MS = 180L
   private const val VOLUME_KEY_DEDUP_WINDOW_MS = 3_000L
 
@@ -1306,27 +1307,67 @@ object GraceAudioController {
     p.volume = min(1.0, gain.coerceAtLeast(0.05)).toFloat()
   }
 
+  private class IntIndexBuilder(existing: IntArray) {
+    var data: IntArray = IntArray(existing.size * 2)
+    var size: Int = existing.size
+
+    init {
+      existing.copyInto(data)
+    }
+
+    fun add(value: Int) {
+      if (size == data.size) {
+        data = data.copyOf(data.size * 2)
+      }
+      data[size++] = value
+    }
+
+    fun toIntArray(): IntArray = if (size == data.size) data else data.copyOf(size)
+  }
+
   private fun buildTrackIndices(tracks: List<GraceAudioTrack>): Map<String, IntArray> {
     if (tracks.isEmpty()) return emptyMap()
     val indices = HashMap<String, IntArray>(tracks.size * 2)
+    var builders: HashMap<String, IntIndexBuilder>? = null
     for (i in tracks.indices) {
       val id = tracks[i].id
+      val builder = builders?.get(id)
+      if (builder != null) {
+        builder.add(i)
+        continue
+      }
       val existing = indices[id]
       if (existing == null) {
         indices[id] = intArrayOf(i)
-      } else {
+      } else if (existing.size < TRACK_INDEX_PROMOTE_THRESHOLD) {
         val next = IntArray(existing.size + 1)
         existing.copyInto(next)
         next[existing.size] = i
         indices[id] = next
+      } else {
+        val nextBuilder = IntIndexBuilder(existing)
+        nextBuilder.add(i)
+        val map = builders ?: HashMap<String, IntIndexBuilder>().also { builders = it }
+        map[id] = nextBuilder
+      }
+    }
+    val promotedBuilders = builders
+    if (promotedBuilders != null) {
+      for ((id, builder) in promotedBuilders) {
+        indices[id] = builder.toIntArray()
       }
     }
     return indices
   }
 
-  private fun replaceCurrentTracks(nextTracks: List<GraceAudioTrack>) {
+  private fun replaceCurrentTracks(
+    nextTracks: List<GraceAudioTrack>,
+    reuseIndices: Boolean = false,
+  ) {
     currentTracks = TrackSnapshotList(nextTracks)
-    trackIndicesById = buildTrackIndices(nextTracks)
+    if (!reuseIndices || trackIndicesById.isEmpty()) {
+      trackIndicesById = buildTrackIndices(nextTracks)
+    }
   }
 
   private fun clearCurrentTracks() {
@@ -1386,7 +1427,7 @@ object GraceAudioController {
         val safePos = startPositionMs.coerceAtLeast(0L)
         if (isSamePlaylist(nextTracks, p)) {
           // Fast-path: jump cleanly inside the live playlist without tearing down buffered MediaSources.
-          replaceCurrentTracks(nextTracks)
+          replaceCurrentTracks(nextTracks, reuseIndices = true)
           p.seekTo(clamped, safePos)
           if (p.playbackState == Player.STATE_IDLE || p.playbackState == Player.STATE_ENDED) {
             p.prepare()

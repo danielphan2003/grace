@@ -12,6 +12,7 @@ import {
   SPEED_STEPS,
   summarizeShuffleConfig,
   type EnvironmentSummary,
+  type GraceClientSnapshot,
 } from "@grace/client-runtime";
 import type { Track, TrackId } from "@grace/contracts";
 import {
@@ -21,6 +22,7 @@ import {
 } from "@grace/domain";
 import { describe, expect, it } from "vite-plus/test";
 import {
+  buildTopTrackLookup,
   DEFAULT_ADB_PROJECT_MEDIA_COMMAND,
   filterSettingsEntries,
   findTrackInSnapshot,
@@ -39,8 +41,11 @@ import {
   lyricsSizeIndex,
   parseInternalAudioCaptureStatus,
   parseShizukuGrantResult,
+  selectListeningStatsState,
+  selectSnapshotTrackFields,
   summarizeAppearance,
   summarizeIntelligenceBrief,
+  summarizeLibraryStats,
   summarizeLyricsBrief,
   summarizeLyricsPrefs,
   summarizeNowPlayingBrief,
@@ -48,6 +53,27 @@ import {
   summarizeProviderHealth,
   summarizeRecognitionBrief,
 } from "./settings.logic.ts";
+
+function makeSettingsTrack(id: string, overrides: Partial<Track> = {}): Track {
+  return {
+    id: id as TrackId,
+    title: `Song ${id}`,
+    artist: "Artist",
+    album: "Album",
+    durationMs: 1_800_000,
+    sizeBytes: 30_000_000,
+    codec: "flac",
+    hasLyrics: false,
+    updatedAtMs: 1_000,
+    ...overrides,
+  };
+}
+
+function shallowEqualRecord<T extends object>(a: T, b: T): boolean {
+  const keys = Object.keys(a) as Array<keyof T>;
+  if (keys.length !== Object.keys(b).length) return false;
+  return keys.every((key) => Object.is(a[key], b[key]));
+}
 
 describe("settings.logic", () => {
   it("keeps speed options ordered and includes normal speed", () => {
@@ -114,6 +140,143 @@ describe("settings.logic", () => {
     expect(findTrackInSnapshot(snapshot, "queued")).toBe(queued);
     expect(findTrackInSnapshot(snapshot, "library")).toBe(library);
     expect(findTrackInSnapshot(snapshot, "missing")).toBeNull();
+  });
+
+  it("selects only snapshot track fields so unrelated emits skip scans", () => {
+    const current = makeSettingsTrack("current");
+    const queued = makeSettingsTrack("queued");
+    const library = makeSettingsTrack("library");
+    const queue = [queued];
+    const tracks = [library];
+    const first = {
+      currentTrack: current,
+      queue,
+      tracks,
+      lyricsStatus: "idle",
+      telemetryRevision: 1,
+    } as unknown as GraceClientSnapshot;
+    const unrelated = {
+      currentTrack: current,
+      queue,
+      tracks,
+      lyricsStatus: "loading",
+      telemetryRevision: 2,
+      favoriteIds: new Set(["current" as TrackId]),
+    } as unknown as GraceClientSnapshot;
+
+    expect(
+      shallowEqualRecord(selectSnapshotTrackFields(first), selectSnapshotTrackFields(unrelated)),
+    ).toBe(true);
+
+    const libraryChanged = {
+      currentTrack: current,
+      queue: [queued],
+      tracks: [library],
+    } as unknown as GraceClientSnapshot;
+    expect(
+      shallowEqualRecord(
+        selectSnapshotTrackFields(first),
+        selectSnapshotTrackFields(libraryChanged),
+      ),
+    ).toBe(false);
+  });
+
+  it("summarizes library totals from server stats or track fallbacks", () => {
+    const tracks = [
+      makeSettingsTrack("t1", { album: "First", artist: "Alpha", durationMs: 1_800_000 }),
+      makeSettingsTrack("t2", { album: "First", artist: "Beta", durationMs: 1_800_000 }),
+    ];
+    expect(summarizeLibraryStats(tracks, null)).toEqual({
+      totalSongs: 2,
+      totalAlbums: 1,
+      totalArtists: 2,
+      totalHours: 1,
+    });
+    expect(
+      summarizeLibraryStats(tracks, {
+        trackCount: 42,
+        albumCount: 12,
+        artistCount: 9,
+        memoryCount: 3,
+        syncCursor: 1,
+      }),
+    ).toEqual({
+      totalSongs: 42,
+      totalAlbums: 12,
+      totalArtists: 9,
+      totalHours: 1,
+    });
+  });
+
+  it("builds a top-track lookup for at most five ids", () => {
+    const tracks = ["t1", "t2", "t3", "t4", "t5", "t6"].map((id) => makeSettingsTrack(id));
+    const lookup = buildTopTrackLookup(tracks, [
+      { trackId: "t5" as TrackId },
+      { trackId: "t1" as TrackId },
+      { trackId: "missing" as TrackId },
+      { trackId: "t6" as TrackId },
+      { trackId: "t2" as TrackId },
+      { trackId: "t3" as TrackId },
+    ]);
+    expect([...lookup.keys()]).toEqual(["t1", "t2", "t5", "t6"]);
+    expect(lookup.get("t5" as TrackId)).toBe(tracks[4]);
+    expect(lookup.has("t3" as TrackId)).toBe(false);
+    expect(buildTopTrackLookup(tracks, []).size).toBe(0);
+  });
+
+  it("selects only listening stats fields and tracks relevant changes", () => {
+    const tracks = [makeSettingsTrack("t1")];
+    const libraryStats = {
+      trackCount: 1,
+      albumCount: 1,
+      artistCount: 1,
+      memoryCount: 0,
+      syncCursor: 1,
+    };
+    const environments: GraceClientSnapshot["environments"] = [];
+    const base = {
+      tracks,
+      stats: libraryStats,
+      favoriteIds: new Set<TrackId>(["t1" as TrackId]),
+      pinnedTrackIds: new Set<TrackId>(),
+      memories: [],
+      telemetryRevision: 4,
+      queue: [tracks[0]],
+      environments,
+    } as unknown as GraceClientSnapshot;
+    const unrelated = {
+      ...base,
+      queue: [tracks[0]],
+      lyricsStatus: "loading",
+      currentTrack: tracks[0],
+      audio: { isPlaying: true } as GraceClientSnapshot["audio"],
+    } as unknown as GraceClientSnapshot;
+
+    expect(
+      shallowEqualRecord(selectListeningStatsState(base), selectListeningStatsState(unrelated)),
+    ).toBe(true);
+
+    const favoriteChanged = {
+      ...base,
+      favoriteIds: new Set<TrackId>(["t1" as TrackId, "t2" as TrackId]),
+    } as unknown as GraceClientSnapshot;
+    expect(
+      shallowEqualRecord(
+        selectListeningStatsState(base),
+        selectListeningStatsState(favoriteChanged),
+      ),
+    ).toBe(false);
+
+    const telemetryChanged = {
+      ...base,
+      telemetryRevision: 5,
+    } as unknown as GraceClientSnapshot;
+    expect(
+      shallowEqualRecord(
+        selectListeningStatsState(base),
+        selectListeningStatsState(telemetryChanged),
+      ),
+    ).toBe(false);
   });
 
   it("formats speed and sleep labels", () => {

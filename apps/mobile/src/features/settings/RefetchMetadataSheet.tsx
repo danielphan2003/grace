@@ -8,7 +8,7 @@ import type {
 } from "@grace/contracts";
 import { Text, TextInput, View } from "nitro-ui-renderer";
 import type { RootNavigationProp } from "../../navigation/routes.ts";
-import { getGraceStore, useGraceState } from "../../state/graceStore.ts";
+import { getGraceStore } from "../../state/graceStore.ts";
 import { GroupedSection } from "../../ui/Grouped.tsx";
 import { M3Button } from "../../ui/M3Button.tsx";
 import { M3LoadingIndicator } from "../../ui/M3LoadingIndicator.tsx";
@@ -19,7 +19,7 @@ import { ScrollPage } from "../../ui/ScrollPage.tsx";
 import { SheetHeader } from "../../ui/SheetHeader.tsx";
 import { useTheme } from "../../ui/theme.ts";
 import { dismissKeyboard, triggerHaptic } from "../../ui/uikit.ts";
-import { findTrackInSnapshot } from "./settings.logic.ts";
+import { useSnapshotTrack } from "./useSnapshotTrack.ts";
 
 function formatReleaseType(type: MetadataReleaseType): string {
   switch (type) {
@@ -91,11 +91,10 @@ export function RefetchMetadataSheet(props: {
   readonly trackId: string;
 }) {
   const store = getGraceStore();
-  const state = useGraceState();
   const theme = useTheme();
   const trackId = props.trackId as TrackId;
 
-  const track = findTrackInSnapshot(state, trackId);
+  const track = useSnapshotTrack(trackId);
 
   const [query, setQuery] = useState(() => (track ? `${track.artist} ${track.title}`.trim() : ""));
   const [response, setResponse] = useState<TrackMetadataCandidatesResponse | null>(null);

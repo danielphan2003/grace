@@ -1,9 +1,9 @@
 // @effect-diagnostics globalDate:off -- reads local timezone offset for daily listening streak alignment.
-import { useSyncExternalStore } from "react";
+import { useMemo, useSyncExternalStore } from "react";
 import type { ListeningStatsRange, ListeningStatsResponse } from "@grace/contracts";
 import { Text, View } from "nitro-ui-renderer";
 import type { RootNavigationProp } from "../../navigation/routes.ts";
-import { getGraceStore, useGraceState } from "../../state/graceStore.ts";
+import { getGraceStore, shallowEqualRecord, useGraceSelector } from "../../state/graceStore.ts";
 import { GroupedRow, GroupedSection } from "../../ui/Grouped.tsx";
 import { M3Button } from "../../ui/M3Button.tsx";
 import { M3ButtonGroup } from "../../ui/M3ButtonGroup.tsx";
@@ -13,6 +13,11 @@ import { RemoteImage } from "../../ui/RemoteImage.tsx";
 import { ScrollPage } from "../../ui/ScrollPage.tsx";
 import { useTheme } from "../../ui/theme.ts";
 import { triggerHaptic } from "../../ui/uikit.ts";
+import {
+  buildTopTrackLookup,
+  selectListeningStatsState,
+  summarizeLibraryStats,
+} from "./settings.logic.ts";
 import { createSnapshotStore } from "./snapshotStore.ts";
 
 const RANGES: ReadonlyArray<{ readonly id: ListeningStatsRange; readonly label: string }> = [
@@ -95,7 +100,7 @@ function formatLabel(value: string): string {
 
 export function ListeningStatsSheet(props: { readonly navigation: RootNavigationProp }) {
   const store = getGraceStore();
-  const state = useGraceState();
+  const state = useGraceSelector(selectListeningStatsState, shallowEqualRecord);
   const theme = useTheme();
   const { range, stats, loading, error } = useSyncExternalStore(
     statsStore.subscribe,
@@ -116,15 +121,16 @@ export function ListeningStatsSheet(props: { readonly navigation: RootNavigation
     0,
     RANGES.findIndex((item) => item.id === range),
   );
-  const tracksById = new Map(state.tracks.map((t) => [t.id, t]));
+  const tracksById = useMemo(
+    () => buildTopTrackLookup(state.tracks, stats?.topTracks ?? [], 5),
+    [state.tracks, stats],
+  );
   const streamingApi = store.getApiForCapability("streaming") ?? store.api;
   const fallbackAuthHeader = streamingApi.getAuthHeader();
 
-  const totalSongs = state.stats?.trackCount ?? state.tracks.length;
-  const totalAlbums = state.stats?.albumCount ?? new Set(state.tracks.map((t) => t.album)).size;
-  const totalArtists = state.stats?.artistCount ?? new Set(state.tracks.map((t) => t.artist)).size;
-  const totalHours = Math.round(
-    state.tracks.reduce((sum, t) => sum + Math.max(0, t.durationMs), 0) / 3_600_000,
+  const { totalSongs, totalAlbums, totalArtists, totalHours } = useMemo(
+    () => summarizeLibraryStats(state.tracks, state.libraryStats),
+    [state.tracks, state.libraryStats],
   );
 
   const summaryCards = stats
@@ -381,7 +387,7 @@ export function ListeningStatsSheet(props: { readonly navigation: RootNavigation
           subtitle={`${totalAlbums} albums · ${totalArtists} artists`}
           detail={`${totalSongs} ${totalSongs === 1 ? "song" : "songs"}`}
         />
-        <GroupedRow icon="favorite" title="Favorites" detail={String(state.favoriteIds.size)} />
+        <GroupedRow icon="favorite" title="Favorites" detail={String(state.favoriteCount)} />
         <GroupedRow
           icon="headphones"
           title="Library duration"
@@ -392,12 +398,12 @@ export function ListeningStatsSheet(props: { readonly navigation: RootNavigation
         <GroupedRow
           icon="offline_pin"
           title="Saved offline"
-          detail={`${state.pinnedTrackIds.size} ${state.pinnedTrackIds.size === 1 ? "song" : "songs"}`}
+          detail={`${state.pinnedCount} ${state.pinnedCount === 1 ? "song" : "songs"}`}
         />
         <GroupedRow
           icon="location_on"
           title="Listening memories"
-          detail={String(state.memories.length)}
+          detail={String(state.memoryCount)}
         />
       </GroupedSection>
     </ScrollPage>

@@ -2242,7 +2242,10 @@ export function ExpandablePlayer(props: ExpandablePlayerProps) {
     : store.isTrackStreamingOpus(track)
       ? "OPUS · 128 kbps · Cellular"
       : formatCodecBadge(track);
-  const upcoming = state.queue.slice(state.queueIndex + 1);
+  const upcoming = useMemo(
+    () => state.queue.slice(state.queueIndex + 1),
+    [state.queue, state.queueIndex],
+  );
 
   const navigateAfterCollapse = (fn: () => void) => {
     animateToExpanded(false);

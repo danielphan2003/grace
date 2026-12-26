@@ -23,6 +23,32 @@ export interface RefCountedLoaderPoolOptions {
   readonly cancel?: (handle: ReturnType<typeof setTimeout>) => void;
 }
 
+export const THUMBNAIL_LOADER_POOL_OPTIONS: RefCountedLoaderPoolOptions = {
+  maxIdle: 120,
+};
+
+export const COVER_LOADER_POOL_OPTIONS: RefCountedLoaderPoolOptions = {
+  maxIdle: 8,
+  releaseGraceMs: 750,
+  abandonedGraceMs: 5_000,
+};
+
+export const REMOTE_COVER_SIZE_THRESHOLD = 256;
+
+export type LoaderPoolTier = "thumbnail" | "cover";
+
+export function remoteLoaderPoolTier(size: number): LoaderPoolTier {
+  return size > REMOTE_COVER_SIZE_THRESHOLD ? "cover" : "thumbnail";
+}
+
+export function generatedCoverBucket(size: number): 160 | 384 {
+  return Math.round(size * 2.5) > 256 ? 384 : 160;
+}
+
+export function generatedLoaderPoolTier(bucket: number): LoaderPoolTier {
+  return bucket > 256 ? "cover" : "thumbnail";
+}
+
 /**
  * Reference-counted LRU pool for native Nitro `ImageLoader` instances.
  * Never disposes synchronously during render or while `refs > 0`; excess idle entries are disposed after unmount grace.

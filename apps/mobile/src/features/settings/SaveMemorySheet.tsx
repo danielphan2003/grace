@@ -1,7 +1,7 @@
 import { useState } from "react";
 import { Text, TextInput, View } from "nitro-ui-renderer";
 import type { RootNavigationProp } from "../../navigation/routes.ts";
-import { getGraceStore, useGraceState } from "../../state/graceStore.ts";
+import { getGraceStore } from "../../state/graceStore.ts";
 import { GroupedSection } from "../../ui/Grouped.tsx";
 import { M3Button } from "../../ui/M3Button.tsx";
 import { RemoteImage } from "../../ui/RemoteImage.tsx";
@@ -9,17 +9,16 @@ import { ScrollPage } from "../../ui/ScrollPage.tsx";
 import { SheetHeader } from "../../ui/SheetHeader.tsx";
 import { useTheme } from "../../ui/theme.ts";
 import { dismissKeyboard, triggerHaptic } from "../../ui/uikit.ts";
-import { findTrackInSnapshot } from "./settings.logic.ts";
+import { useSnapshotTrack } from "./useSnapshotTrack.ts";
 
 export function SaveMemorySheet(props: {
   readonly navigation: RootNavigationProp;
   readonly trackId: string;
 }) {
   const store = getGraceStore();
-  const state = useGraceState();
   const theme = useTheme();
 
-  const track = findTrackInSnapshot(state, props.trackId);
+  const track = useSnapshotTrack(props.trackId);
 
   const [place, setPlace] = useState("");
   const [note, setNote] = useState("");

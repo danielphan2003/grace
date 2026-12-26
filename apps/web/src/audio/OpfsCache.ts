@@ -16,6 +16,7 @@ import {
 
 const pinStore = "grace-pins-v1";
 const pinMetaStore = "grace-pins-meta-v1";
+const PIN_META_CHANNEL = "grace-opfs-pin-meta";
 const pinPrefix = "/.grace/pins/";
 const pinMetaPrefix = "/.grace/pin-meta/";
 const pinKey = (id: TrackId) => `${pinPrefix}${encodeURIComponent(id)}`;
@@ -44,6 +45,34 @@ export interface PinMetaEntry {
   readonly audioUpdatedAtMs?: number;
   readonly audioRevision?: string;
 }
+
+type CoverRefIndex = {
+  readonly coverToTracks: Map<string, Set<TrackId>>;
+  readonly trackToCover: Map<TrackId, string>;
+};
+
+const addCoverRef = (index: CoverRefIndex, trackId: TrackId, coverHash: string): void => {
+  let refs = index.coverToTracks.get(coverHash);
+  if (refs === undefined) {
+    refs = new Set<TrackId>();
+    index.coverToTracks.set(coverHash, refs);
+  }
+  refs.add(trackId);
+  index.trackToCover.set(trackId, coverHash);
+};
+
+const removeCoverRef = (index: CoverRefIndex, trackId: TrackId): void => {
+  const prevCoverHash = index.trackToCover.get(trackId);
+  if (prevCoverHash === undefined) return;
+  index.trackToCover.delete(trackId);
+  const prevRefs = index.coverToTracks.get(prevCoverHash);
+  if (prevRefs !== undefined) {
+    prevRefs.delete(trackId);
+    if (prevRefs.size === 0) {
+      index.coverToTracks.delete(prevCoverHash);
+    }
+  }
+};
 
 const revisionMtime = (revision: AudioRevision): number => {
   if (typeof revision === "number") return revision;
@@ -281,6 +310,10 @@ export class OpfsAudioCache {
   private readonly inflight = new Map<string, Promise<ArrayBuffer>>();
   private readonly knownTrackRevisions = new Map<TrackId, AudioRevision>();
   private pinnedTrackIds: Set<TrackId> | null = null;
+  private coverRefIndex: CoverRefIndex | null = null;
+  private coverRefIndexPromise: Promise<CoverRefIndex> | null = null;
+  private coverRefGeneration = 0;
+  private pinMetaChannel: BroadcastChannel | null = null;
   private readonly maxCacheBytes: number;
   private dirPromise: Promise<FileSystemDirectoryHandle | null> | null = null;
   private storageMode: "opfs" | "memory" = "memory";
@@ -350,6 +383,8 @@ export class OpfsAudioCache {
   dispose(): void {
     this.disposed = true;
     this.cancelIndexPersist();
+    this.closePinMetaChannel();
+    this.invalidateCoverRefIndex();
   }
 
   private schedulePersistIndex(): void {
@@ -611,6 +646,7 @@ export class OpfsAudioCache {
     this.cancelIndexPersist();
     this.clearRecords();
     this.memoryFallback.clear();
+    this.invalidateCoverRefIndex();
     const dir = await this.getDirectory();
     if (dir === null) return;
     try {
@@ -772,6 +808,138 @@ export class OpfsAudioCache {
     return { pinnedIds, staleAudio, staleMetadata };
   }
 
+  private readonly handlePinMetaChannelMessage = (): void => {
+    this.invalidateCoverRefIndex();
+  };
+
+  private ensurePinMetaChannel(): BroadcastChannel | null {
+    if (this.disposed) return null;
+    if (this.pinMetaChannel !== null) return this.pinMetaChannel;
+    if (typeof BroadcastChannel === "undefined") return null;
+    try {
+      const channel = new BroadcastChannel(PIN_META_CHANNEL);
+      channel.addEventListener("message", this.handlePinMetaChannelMessage);
+      (channel as unknown as { unref?: () => void }).unref?.();
+      this.pinMetaChannel = channel;
+      return channel;
+    } catch {
+      return null;
+    }
+  }
+
+  private closePinMetaChannel(): void {
+    if (this.pinMetaChannel === null) return;
+    this.pinMetaChannel.removeEventListener("message", this.handlePinMetaChannelMessage);
+    try {
+      this.pinMetaChannel.close();
+    } catch {
+      // Ignore close errors from minimal mocks or already-closed channels.
+    }
+    this.pinMetaChannel = null;
+  }
+
+  private broadcastPinMetaChanged(): void {
+    try {
+      const channel = this.ensurePinMetaChannel();
+      // oxlint-disable-next-line unicorn/require-post-message-target-origin -- BroadcastChannel.postMessage takes only one argument
+      channel?.postMessage({ type: "pin-meta-changed" });
+    } catch {
+      // Cross-tab notification is best-effort.
+    }
+  }
+
+  private invalidateCoverRefIndex(): void {
+    this.coverRefGeneration += 1;
+    this.coverRefIndex = null;
+    this.coverRefIndexPromise = null;
+  }
+
+  private updateCoverRefIndex(trackId: TrackId, nextCoverHash: string | undefined): void {
+    this.coverRefGeneration += 1;
+    if (this.coverRefIndex !== null) {
+      const normalized = nextCoverHash && nextCoverHash.length > 0 ? nextCoverHash : undefined;
+      if (this.coverRefIndex.trackToCover.get(trackId) === normalized) return;
+      removeCoverRef(this.coverRefIndex, trackId);
+      if (normalized !== undefined) {
+        addCoverRef(this.coverRefIndex, trackId, normalized);
+      }
+      return;
+    }
+    if (this.coverRefIndexPromise !== null) {
+      // An in-flight scan may reflect pre-mutation state, so force a rebuild.
+      this.coverRefIndexPromise = null;
+    }
+  }
+
+  private async buildCoverRefIndex(metaStorage: Cache): Promise<CoverRefIndex> {
+    const entries = await metaStorage.keys();
+    const metaPaths: Array<string> = [];
+    for (const entry of entries) {
+      const pathname = new URL(entry.url).pathname;
+      if (pathname.startsWith(pinMetaPrefix)) {
+        metaPaths.push(pathname);
+      }
+    }
+    const index: CoverRefIndex = {
+      coverToTracks: new Map(),
+      trackToCover: new Map(),
+    };
+    if (metaPaths.length === 0) return index;
+    let cursor = 0;
+    const workerCount = Math.min(12, metaPaths.length);
+    await Promise.all(
+      Array.from({ length: workerCount }, async () => {
+        while (cursor < metaPaths.length) {
+          const i = cursor;
+          cursor += 1;
+          const pathname = metaPaths[i]!;
+          const other = await metaStorage.match(pathname);
+          if (!other) continue;
+          const parsed = (await other.json()) as PinMetaEntry;
+          if (typeof parsed.coverHash === "string" && parsed.coverHash.length > 0) {
+            const trackId = decodeURIComponent(pathname.slice(pinMetaPrefix.length)) as TrackId;
+            addCoverRef(index, trackId, parsed.coverHash);
+          }
+        }
+      }),
+    );
+    return index;
+  }
+
+  private async ensureCoverRefIndex(metaStorage: Cache): Promise<CoverRefIndex> {
+    this.ensurePinMetaChannel();
+    while (true) {
+      if (this.coverRefIndex !== null) return this.coverRefIndex;
+      if (this.coverRefIndexPromise !== null) {
+        const pending = await this.coverRefIndexPromise;
+        if (this.coverRefIndex === pending) return pending;
+        continue;
+      }
+      const gen = this.coverRefGeneration;
+      const buildPromise = this.buildCoverRefIndex(metaStorage);
+      this.coverRefIndexPromise = buildPromise;
+      try {
+        const built = await buildPromise;
+        if (this.coverRefGeneration === gen) {
+          this.coverRefIndex = built;
+          if (this.coverRefIndexPromise === buildPromise) {
+            this.coverRefIndexPromise = null;
+          }
+          return built;
+        }
+        if (this.coverRefIndexPromise === buildPromise) {
+          this.coverRefIndexPromise = null;
+        }
+      } catch (err) {
+        if (this.coverRefIndexPromise === buildPromise) {
+          this.coverRefIndexPromise = null;
+        }
+        this.invalidateCoverRefIndex();
+        throw err;
+      }
+    }
+  }
+
   async refreshPinnedMetadata(track: Track, envContext?: TrackPinEnvContext): Promise<void> {
     try {
       const metaStorage = await caches.open(pinMetaStore);
@@ -783,6 +951,7 @@ export class OpfsAudioCache {
       }
       await this.syncPinnedMetaAssets(metaStorage, track, envContext);
     } catch {
+      this.invalidateCoverRefIndex();
       // Optional lyrics/artwork refresh failures must not drop pinned audio.
     }
   }
@@ -792,20 +961,14 @@ export class OpfsAudioCache {
     coverHash: string,
     excludingTrackId?: TrackId,
   ): Promise<void> {
+    const index = await this.ensureCoverRefIndex(metaStorage);
+    const refs = index.coverToTracks.get(coverHash);
     let stillReferenced = false;
-    const entries = await metaStorage.keys();
-    for (const entry of entries) {
-      const pathname = new URL(entry.url).pathname;
-      if (!pathname.startsWith(pinMetaPrefix)) continue;
-      if (excludingTrackId !== undefined && pathname === pinMetaKey(excludingTrackId)) {
-        continue;
-      }
-      const other = await metaStorage.match(pathname);
-      if (!other) continue;
-      const parsed = (await other.json()) as PinMetaEntry;
-      if (parsed.coverHash === coverHash) {
-        stillReferenced = true;
-        break;
+    if (refs !== undefined) {
+      if (excludingTrackId === undefined) {
+        stillReferenced = refs.size > 0;
+      } else {
+        stillReferenced = refs.size > 1 || (refs.size === 1 && !refs.has(excludingTrackId));
       }
     }
     if (!stillReferenced) {
@@ -828,6 +991,8 @@ export class OpfsAudioCache {
         audioRevision: audioRevisionOf(track),
       }),
     );
+    this.updateCoverRefIndex(track.id, track.coverHash);
+    this.broadcastPinMetaChanged();
     if (track.hasLyrics) {
       const existingLyrics = await metaStorage.match(pinLyricsKey(track.id));
       if (!existingLyrics) {
@@ -914,11 +1079,16 @@ export class OpfsAudioCache {
         const savedMeta = metaHit ? ((await metaHit.json()) as PinMetaEntry) : undefined;
         const coverHash = track.coverHash ?? savedMeta?.coverHash;
         await metaStorage.delete(pinLyricsKey(track.id));
-        await metaStorage.delete(pinMetaKey(track.id));
+        const deletedMeta = await metaStorage.delete(pinMetaKey(track.id));
+        this.updateCoverRefIndex(track.id, undefined);
+        if (deletedMeta !== false) {
+          this.broadcastPinMetaChanged();
+        }
         if (coverHash) {
           await this.deleteCoverIfUnreferenced(metaStorage, coverHash);
         }
       } catch {
+        this.invalidateCoverRefIndex();
         // Metadata cleanup is best-effort when Cache Storage omits metadata APIs.
       }
       return;
@@ -968,6 +1138,7 @@ export class OpfsAudioCache {
         rawTrackId,
       });
     } catch {
+      this.invalidateCoverRefIndex();
       // Optional lyrics/artwork failures must not roll back pinned audio.
     }
   }

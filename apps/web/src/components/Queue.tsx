@@ -9,6 +9,23 @@ import { formatLongDuration, formatTrackArtist } from "./Library.tsx";
 import { Menu, type MenuAnchor } from "./Menu.tsx";
 import { WindowedList } from "./WindowedList.tsx";
 
+interface QueueRows {
+  readonly first: number;
+  readonly rows: readonly Track[];
+  readonly durationMs: number;
+}
+const queueRowsCache = new WeakMap<readonly Track[], QueueRows>();
+export function queueRowsFor(queue: readonly Track[], first: number): QueueRows {
+  const cached = queueRowsCache.get(queue);
+  if (cached !== undefined && cached.first === first) return cached;
+  const rows = queue.slice(first);
+  let durationMs = 0;
+  for (const track of rows) durationMs += track.durationMs;
+  const entry = { first, rows, durationMs };
+  queueRowsCache.set(queue, entry);
+  return entry;
+}
+
 export function Queue({
   state,
   onAlbum,
@@ -19,8 +36,7 @@ export function Queue({
   onAlbum: (track: Track) => void;
 }) {
   const first = state.queueIndex + 1;
-  const rows = state.queue.slice(first);
-  const duration = rows.reduce((total, track) => total + track.durationMs, 0);
+  const { rows, durationMs: duration } = queueRowsFor(state.queue, first);
   const minutes = Math.floor(duration / 60_000);
   const [action, setAction] = useState<{
     index: number;

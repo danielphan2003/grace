@@ -1,5 +1,5 @@
 // @effect-diagnostics globalDate:off -- ListeningStats delegates API transport to shared GraceApiClient and reads local browser timezone offset for day streaks.
-import type { ListeningStatsRange, ListeningStatsResponse } from "@grace/contracts";
+import type { ListeningStatsRange, ListeningStatsResponse, Track, TrackId } from "@grace/contracts";
 import { ArrowLeft, Download } from "lucide-react";
 import { useState, useSyncExternalStore } from "react";
 import { gracePlayerStore as player, type GracePlayerState } from "../audio/GracePlayerStore.ts";
@@ -79,6 +79,16 @@ function formatLabel(value: string): string {
     .join(" ");
 }
 
+const tracksByIdCache = new WeakMap<ReadonlyArray<Track>, ReadonlyMap<TrackId, Track>>();
+export function tracksByIdFor(tracks: ReadonlyArray<Track>): ReadonlyMap<TrackId, Track> {
+  let map = tracksByIdCache.get(tracks);
+  if (map === undefined) {
+    map = new Map(tracks.map((track) => [track.id, track]));
+    tracksByIdCache.set(tracks, map);
+  }
+  return map;
+}
+
 export function ListeningStats({
   state,
   close,
@@ -95,7 +105,8 @@ export function ListeningStats({
   const [exporting, setExporting] = useState(false);
   const [exportError, setExportError] = useState<string | null>(null);
 
-  const tracksById = new Map(state.tracks.map((t) => [t.id, t]));
+  const tracksById =
+    stats !== null && stats.topTracks.length > 0 ? tracksByIdFor(state.tracks) : null;
   const skipReport = player.getSkipFrequencyReport();
   const activePlatforms = skipReport ? skipReport.byPlatform.filter((p) => p.plays > 0) : [];
   const topDayparts = skipReport
@@ -199,7 +210,7 @@ export function ListeningStats({
             <div className="stats-section">
               <h2>Top songs</h2>
               {stats.topTracks.slice(0, 5).map((item, idx) => {
-                const track = item.trackId ? tracksById.get(item.trackId) : undefined;
+                const track = item.trackId ? tracksById?.get(item.trackId) : undefined;
                 return (
                   <button
                     key={`${item.trackId ?? item.title}-${idx}`}

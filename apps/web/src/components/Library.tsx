@@ -145,89 +145,163 @@ function resolveMemoryTrack(lookups: TrackLookups | null, memory: MusicMemory): 
     .bySignature()
     .get(`${foldSearchText(memory.recognizedTitle)}\0${foldSearchText(memory.recognizedArtist)}`);
 }
-interface LibraryRowsCache {
-  readonly tracks: Props["state"]["tracks"];
-  readonly favoriteIds: Props["state"]["favoriteIds"];
-  readonly pinned: Props["state"]["pinned"];
-  readonly pinning: Props["state"]["pinning"];
-  readonly recentTrackIds: Props["state"]["recentTrackIds"];
-  readonly searchIndex: Props["state"]["searchIndex"];
-  readonly environmentFilter: Props["state"]["environmentFilter"];
-  readonly trackEnvironments: Props["state"]["trackEnvironments"];
-  readonly tab: Filter;
-  readonly sort: Sort;
-  readonly group: Props["group"];
-  readonly query: string;
-  readonly lyricMatches: readonly Track[] | undefined;
-  readonly searching: boolean;
-  readonly rows: Track[];
+type CacheKey = readonly unknown[];
+interface CacheEntry<T> {
+  readonly key: CacheKey;
+  readonly value: T;
 }
-let libraryRowsCache: LibraryRowsCache | null = null;
-const sameGroup = (left: Props["group"], right: Props["group"]) =>
-  left === right ||
-  (left !== null &&
-    right !== null &&
-    left.kind === right.kind &&
-    left.track === right.track &&
-    left.artist === right.artist);
-function libraryRows(props: Props, searching: boolean): Track[] {
-  const { state, tab, sort, group, query, lyricMatches } = props;
-  const lyricKey = lyricMatches && lyricMatches.length > 0 ? lyricMatches : undefined;
-  const cached = libraryRowsCache;
-  if (
-    cached !== null &&
-    cached.tracks === state.tracks &&
-    cached.favoriteIds === state.favoriteIds &&
-    cached.pinned === state.pinned &&
-    cached.pinning === state.pinning &&
-    cached.recentTrackIds === state.recentTrackIds &&
-    cached.searchIndex === state.searchIndex &&
-    cached.environmentFilter === state.environmentFilter &&
-    cached.trackEnvironments === state.trackEnvironments &&
-    cached.tab === tab &&
-    cached.sort === sort &&
-    sameGroup(cached.group, group) &&
-    cached.query === query &&
-    cached.lyricMatches === lyricKey &&
-    cached.searching === searching
-  ) {
-    return cached.rows;
+const CACHE_LIMIT = 16;
+const sameCacheKey = (a: CacheKey, b: CacheKey) =>
+  a.length === b.length && a.every((value, index) => value === b[index]);
+function cachedByKey<T>(
+  cache: WeakMap<ReadonlyArray<Track>, CacheEntry<T>[]>,
+  tracks: ReadonlyArray<Track>,
+  key: CacheKey,
+  compute: () => T,
+): T {
+  const entries = cache.get(tracks);
+  if (entries !== undefined) {
+    for (const entry of entries) {
+      if (sameCacheKey(entry.key, key)) return entry.value;
+    }
   }
-  const {
-    tracks,
-    favoriteIds,
-    pinned,
-    recentTrackIds,
-    searchIndex,
-    environmentFilter,
-    trackEnvironments,
-  } = state;
-  const cacheResult = (rows: Track[]): Track[] => {
-    libraryRowsCache = {
-      tracks: state.tracks,
-      favoriteIds: state.favoriteIds,
-      pinned: state.pinned,
-      pinning: state.pinning,
-      recentTrackIds: state.recentTrackIds,
-      searchIndex: state.searchIndex,
-      environmentFilter: state.environmentFilter,
-      trackEnvironments: state.trackEnvironments,
-      tab,
-      sort,
-      group,
-      query,
-      lyricMatches: lyricKey,
-      searching,
-      rows,
-    };
-    return rows;
+  const value = compute();
+  const next = entries ?? [];
+  next.unshift({ key, value });
+  if (next.length > CACHE_LIMIT) next.length = CACHE_LIMIT;
+  cache.set(tracks, next);
+  return value;
+}
+const sortedEnvRowsCache = new WeakMap<ReadonlyArray<Track>, CacheEntry<Track[]>[]>();
+const baseRowsCache = new WeakMap<ReadonlyArray<Track>, CacheEntry<Track[]>[]>();
+const envTracksCache = new WeakMap<ReadonlyArray<Track>, CacheEntry<ReadonlyArray<Track>>[]>();
+const envTrackMapCache = new WeakMap<ReadonlyArray<Track>, Map<TrackId, Track>>();
+const normalizedSearchTextCache = new WeakMap<ReadonlyArray<Track>, Map<TrackId, string>>();
+const environmentCacheKey = (state: GracePlayerState): CacheKey => [
+  state.environmentFilter === "all" ? null : state.trackEnvironments,
+  state.environmentFilter,
+];
+function environmentTracks(state: GracePlayerState): ReadonlyArray<Track> {
+  const { tracks, trackEnvironments, environmentFilter } = state;
+  if (environmentFilter === "all") return tracks;
+  return cachedByKey(envTracksCache, tracks, [trackEnvironments, environmentFilter], () =>
+    filterTracksByEnvironment(tracks, trackEnvironments, environmentFilter),
+  );
+}
+function trackMapFor(tracks: ReadonlyArray<Track>): Map<TrackId, Track> {
+  let map = envTrackMapCache.get(tracks);
+  if (map === undefined) {
+    map = new Map(tracks.map((track) => [track.id, track]));
+    envTrackMapCache.set(tracks, map);
+  }
+  return map;
+}
+function searchTextFor(tracks: ReadonlyArray<Track>, track: Track): string {
+  let texts = normalizedSearchTextCache.get(tracks);
+  if (texts === undefined) {
+    texts = new Map();
+    normalizedSearchTextCache.set(tracks, texts);
+  }
+  let text = texts.get(track.id);
+  if (text === undefined) {
+    text = [track.title, track.album, formatTrackArtist(track), ...trackArtists(track)]
+      .join(" ")
+      .normalize("NFC")
+      .toLowerCase();
+    texts.set(track.id, text);
+  }
+  return text;
+}
+function trackComparator(
+  sort: Sort,
+  albums: boolean,
+  favoriteOrder: ReadonlyMap<TrackId, number> | null,
+) {
+  const title = albums ? "album" : "title";
+  return (a: Track, b: Track) => {
+    if (sort === "Newest") {
+      if (favoriteOrder) {
+        const diff = favoriteRankDiff(favoriteOrder, a, b);
+        if (diff !== 0) return diff;
+      }
+      return newest(a, b);
+    }
+    if (sort === "Oldest") {
+      if (favoriteOrder) {
+        const diff = favoriteRankDiff(favoriteOrder, a, b);
+        if (diff !== 0) return -diff;
+      }
+      return a.updatedAtMs - b.updatedAtMs || tie(a, b);
+    }
+    const artist = sort === "Artist" ? collator.compare(a.artist, b.artist) : 0;
+    return artist || collator.compare(a[title], b[title]) || tie(a, b);
   };
-  const envTracks = group
-    ? tracks
-    : filterTracksByEnvironment(tracks, trackEnvironments, environmentFilter);
+}
+const sortTrackRows = (
+  rows: Track[],
+  sort: Sort,
+  albums: boolean,
+  favoriteOrder: ReadonlyMap<TrackId, number> | null,
+) => rows.sort(trackComparator(sort, albums, favoriteOrder));
+function sortedEnvironmentTracks(state: GracePlayerState, sort: Sort): Track[] {
+  return cachedByKey(sortedEnvRowsCache, state.tracks, [...environmentCacheKey(state), sort], () =>
+    sortTrackRows([...environmentTracks(state)], sort, false, null),
+  );
+}
+function filterTracksBySearch(
+  sorted: ReadonlyArray<Track>,
+  tracks: ReadonlyArray<Track>,
+  query: string,
+  searchIndex: ReadonlyMap<TrackId, string>,
+): Track[] {
+  const terms = query
+    .trim()
+    .normalize("NFC")
+    .toLowerCase()
+    .split(/\s+/u)
+    .map((term) => ({ term, folded: foldSearchText(term) === term }));
+  if (terms.every((entry) => entry.folded)) {
+    return sorted.filter((track) => {
+      const haystack = searchIndex.get(track.id) || foldSearchText(searchTextFor(tracks, track));
+      return terms.every(({ term }) => haystack.includes(term));
+    });
+  }
+  return sorted.filter((track) => {
+    const raw = searchTextFor(tracks, track);
+    let folded: string | undefined;
+    return terms.every(({ term, folded: isFolded }) => {
+      if (!isFolded) return raw.includes(term);
+      folded ??= searchIndex.get(track.id) || foldSearchText(raw);
+      return folded.includes(term);
+    });
+  });
+}
+function mergeSortedTracks(
+  rows: Track[],
+  extras: Track[],
+  compare: (a: Track, b: Track) => number,
+): Track[] {
+  if (extras.length === 0) return rows;
+  extras.sort(compare);
+  const merged: Track[] = [];
+  let row = 0;
+  let extra = 0;
+  while (row < rows.length && extra < extras.length) {
+    if (compare(rows[row]!, extras[extra]!) <= 0) merged.push(rows[row++]!);
+    else merged.push(extras[extra++]!);
+  }
+  while (row < rows.length) merged.push(rows[row++]!);
+  while (extra < extras.length) merged.push(extras[extra++]!);
+  return merged;
+}
+export function libraryRows(
+  { state, tab, sort, group, query, lyricMatches }: Props,
+  searching: boolean,
+): Track[] {
+  const { tracks, favoriteIds, pinned, pinning, recentTrackIds, searchIndex } = state;
   if (group?.kind === "album") {
     const key = albumKey(group.track);
-    return cacheResult(
+    return cachedByKey(baseRowsCache, tracks, ["album", key], () =>
       tracks
         .filter((t) => albumKey(t) === key)
         .sort(
@@ -238,77 +312,81 @@ function libraryRows(props: Props, searching: boolean): Track[] {
         ),
     );
   }
+  const envTracks = group ? tracks : environmentTracks(state);
   if (searching && !query.trim()) {
-    const byId = new Map(envTracks.map((t) => [t.id, t]));
-    return cacheResult(recentTrackIds.map((id) => byId.get(id)).filter((t) => t !== undefined));
+    const byId = trackMapFor(envTracks);
+    return recentTrackIds.map((id) => byId.get(id)).filter((t): t is Track => t !== undefined);
   }
-  const albums = !searching && !group && tab === "Albums";
-  let rows: Track[];
   if (group) {
     const targetArtist = (
       group.artist ??
       trackArtists(group.track)[0] ??
       group.track.artist
     ).toLowerCase();
-    rows = tracks.filter((t) =>
-      trackArtists(t).some((artist) => artist.toLowerCase() === targetArtist),
+    return cachedByKey(baseRowsCache, tracks, ["artist", targetArtist, sort], () =>
+      sortTrackRows(
+        tracks.filter((t) =>
+          trackArtists(t).some((artist) => artist.toLowerCase() === targetArtist),
+        ),
+        sort,
+        false,
+        null,
+      ),
     );
-  } else if (searching) {
-    const terms = query.trim().normalize("NFC").toLowerCase().split(/\s+/u);
-    rows = envTracks.filter((t) => {
-      const text = [t.title, t.album, formatTrackArtist(t), ...trackArtists(t)]
-        .join(" ")
-        .normalize("NFC")
-        .toLowerCase();
-      const folded = searchIndex.get(t.id) || foldSearchText(text);
-      return terms.every((term) => (foldSearchText(term) === term ? folded : text).includes(term));
+  }
+  if (searching) {
+    const rows = filterTracksBySearch(
+      sortedEnvironmentTracks(state, sort),
+      tracks,
+      query,
+      searchIndex,
+    );
+    const extras: Track[] = [];
+    if (lyricMatches !== undefined && lyricMatches.length > 0) {
+      const seen = new Set(rows.map((t) => t.id));
+      const byId = trackMapFor(envTracks);
+      for (const match of lyricMatches) {
+        const track = byId.get(match.id) ?? match;
+        if (seen.has(track.id)) continue;
+        seen.add(track.id);
+        extras.push(track);
+      }
+    }
+    return mergeSortedTracks(rows, extras, trackComparator(sort, false, null));
+  }
+  const envKey = environmentCacheKey(state);
+  if (tab === "Albums") {
+    return cachedByKey(baseRowsCache, tracks, ["albums", ...envKey, sort], () => {
+      const byAlbum = new Map<string, Track>();
+      for (const track of envTracks) {
+        const key = albumKey(track);
+        const existing = byAlbum.get(key);
+        if (!existing || newest(track, existing) < 0) byAlbum.set(key, track);
+      }
+      return sortTrackRows([...byAlbum.values()], sort, true, null);
     });
-    const seen = new Set(rows.map((t) => t.id));
-    const byId = new Map(envTracks.map((t) => [t.id, t]));
-    for (const match of lyricMatches ?? []) {
-      const track = byId.get(match.id) ?? match;
-      if (seen.has(track.id)) continue;
-      seen.add(track.id);
-      rows.push(track);
-    }
-  } else if (albums) {
-    const byAlbum = new Map<string, Track>();
-    for (const track of envTracks) {
-      const key = albumKey(track);
-      const existing = byAlbum.get(key);
-      if (!existing || newest(track, existing) < 0) byAlbum.set(key, track);
-    }
-    rows = [...byAlbum.values()];
-  } else if (tab === "Songs") rows = [...envTracks];
-  else if (tab === "Memories") rows = [];
-  else if (tab === "Offline") {
-    rows = envTracks.filter((t) => pinned.has(t.id) || state.pinning.has(t.id));
-  } else rows = envTracks.filter((t) => favoriteIds.has(t.id));
-  const isFavoritesTab = !searching && !group && tab === "Favorites";
-  const favoriteOrder = isFavoritesTab
-    ? new Map([...favoriteIds].map((id, idx) => [id, idx]))
-    : null;
-  const title = albums ? "album" : "title";
-  return cacheResult(
-    rows.sort((a, b) => {
-      if (sort === "Newest") {
-        if (favoriteOrder) {
-          const diff = favoriteRankDiff(favoriteOrder, a, b);
-          if (diff !== 0) return diff;
-        }
-        return newest(a, b);
-      }
-      if (sort === "Oldest") {
-        if (favoriteOrder) {
-          const diff = favoriteRankDiff(favoriteOrder, a, b);
-          if (diff !== 0) return -diff;
-        }
-        return a.updatedAtMs - b.updatedAtMs || tie(a, b);
-      }
-      const artist = sort === "Artist" ? collator.compare(a.artist, b.artist) : 0;
-      return artist || collator.compare(a[title], b[title]) || tie(a, b);
-    }),
-  );
+  }
+  if (tab === "Songs") return sortedEnvironmentTracks(state, sort);
+  if (tab === "Memories") return [];
+  if (tab === "Offline") {
+    return cachedByKey(baseRowsCache, tracks, ["offline", ...envKey, sort, pinned, pinning], () =>
+      sortTrackRows(
+        envTracks.filter((t) => pinned.has(t.id) || pinning.has(t.id)),
+        sort,
+        false,
+        null,
+      ),
+    );
+  }
+  return cachedByKey(baseRowsCache, tracks, ["favorites", ...envKey, sort, favoriteIds], () => {
+    const favoriteOrder = new Map([...favoriteIds].map((id, idx) => [id, idx]));
+    return sortTrackRows(
+      envTracks.filter((t) => favoriteIds.has(t.id)),
+      sort,
+      false,
+      favoriteOrder,
+    );
+  });
 }
 
 const memoryDateFormatter = new Intl.DateTimeFormat(undefined, { dateStyle: "medium" });

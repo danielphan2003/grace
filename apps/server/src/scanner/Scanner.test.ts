@@ -1,6 +1,7 @@
 import * as BunServices from "@effect/platform-bun/BunServices";
 // @effect-diagnostics nodeBuiltinImport:off -- utimesSync preserves audio mtime and ffmpeg synthesizes non-FLAC fixtures.
 import * as NodeChildProcess from "node:child_process";
+import * as NodeCrypto from "node:crypto";
 import * as NodeFS from "node:fs";
 import { describe, expect, it } from "../testing/effectTest.ts";
 import { LyricLine, LyricsDocument, TrackId } from "@grace/contracts";
@@ -1540,5 +1541,77 @@ describe("@grace/server/scanner", () => {
     for (const [attrs, name] of cases) {
       expect(LyricsParser.readXmlAttr(attrs, name)).toBe(refReadXmlAttr(attrs, name));
     }
+  });
+
+  it("buildSourceFingerprint preserves bit-exact SHA-256 output across embedded, folder, sidecar, and memoized cases", () => {
+    const refFingerprint = (
+      sidecarStat: Option.Option<LibraryScanner.FingerprintSidecarInput>,
+      folderStat: Option.Option<LibraryScanner.FingerprintFolderInput>,
+      hasEmbeddedPicture: boolean,
+    ): string => {
+      const sidecarPart = Option.isSome(sidecarStat)
+        ? `sidecar:${sidecarStat.value.format}:${sidecarStat.value.mtimeMs}:${sidecarStat.value.sizeBytes}`
+        : "sidecar:none";
+      const folderPart =
+        !hasEmbeddedPicture && Option.isSome(folderStat)
+          ? `folder:${folderStat.value.mimeType}:${folderStat.value.mtimeMs}:${folderStat.value.sizeBytes}`
+          : "folder:none";
+      const embeddedPart = hasEmbeddedPicture ? "embedded:present" : "embedded:none";
+      const digest = NodeCrypto.createHash("sha256")
+        .update([sidecarPart, folderPart, embeddedPart].join("\0"))
+        .digest("hex");
+      return `v8:${hasEmbeddedPicture ? "e1" : "e0"}:${digest}`;
+    };
+
+    const sidecarA: LibraryScanner.FingerprintSidecarInput = {
+      format: "lrc",
+      mtimeMs: 1_700_000_001_000,
+      sizeBytes: 1_234,
+    };
+    const folderA: LibraryScanner.FingerprintFolderInput = {
+      mimeType: "image/jpeg",
+      mtimeMs: 1_700_000_002_000,
+      sizeBytes: 42_000,
+    };
+    const folderB: LibraryScanner.FingerprintFolderInput = {
+      mimeType: "image/png",
+      mtimeMs: 1_700_000_002_000,
+      sizeBytes: 42_000,
+    };
+    const folderC: LibraryScanner.FingerprintFolderInput = {
+      mimeType: "image/jpeg",
+      mtimeMs: 1_700_000_003_000,
+      sizeBytes: 42_000,
+    };
+
+    const cache = new Map<string, string>();
+    const combos: ReadonlyArray<
+      readonly [
+        Option.Option<LibraryScanner.FingerprintSidecarInput>,
+        Option.Option<LibraryScanner.FingerprintFolderInput>,
+        boolean,
+      ]
+    > = [
+      [Option.none(), Option.none(), true],
+      [Option.none(), Option.none(), false],
+      [Option.none(), Option.some(folderA), true],
+      [Option.none(), Option.some(folderA), false],
+      [Option.none(), Option.some(folderA), false], // memo hit
+      [Option.none(), Option.some(folderB), false], // different mimeType
+      [Option.none(), Option.some(folderC), false], // different mtimeMs
+      [Option.some(sidecarA), Option.none(), true],
+      [Option.some(sidecarA), Option.none(), false],
+      [Option.some(sidecarA), Option.some(folderA), true],
+      [Option.some(sidecarA), Option.some(folderA), false],
+    ];
+
+    for (const [sidecar, folder, embedded] of combos) {
+      const expected = refFingerprint(sidecar, folder, embedded);
+      expect(LibraryScanner.buildSourceFingerprint(sidecar, folder, embedded)).toBe(expected);
+      expect(LibraryScanner.buildSourceFingerprint(sidecar, folder, embedded, cache)).toBe(
+        expected,
+      );
+    }
+    expect(cache.size).toBe(3);
   });
 });

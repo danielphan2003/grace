@@ -2,6 +2,8 @@
 import { MemoryId, MusicMemory, Track, TrackId, UserId } from "@grace/contracts";
 import { spyOn } from "bun:test";
 import * as NodeFSP from "node:fs/promises";
+import * as NodeOS from "node:os";
+import * as NodePath from "node:path";
 import * as Effect from "effect/Effect";
 import * as Option from "effect/Option";
 import * as SqlClient from "effect/sql/SqlClient";
@@ -556,5 +558,66 @@ describe("LibraryStore and cover caches", () => {
     expect(started).toEqual(Array.from({ length: 160 }, (_, i) => i));
     expect(results[2]).toBe(-2);
     expect(results[159]).toBe(159);
+  });
+
+  it("evicts disk cache variants in ascending mtime order across monotonic, out-of-order, equal-mtime, and empty transitions", async () => {
+    const tmpDir = await NodeFSP.mkdtemp(NodePath.join(NodeOS.tmpdir(), "grace-lru-test-"));
+    const unlinked: Array<string> = [];
+    const origUnlink = NodeFSP.unlink;
+    const unlinkSpy = spyOn(NodeFSP, "unlink").mockImplementation(async (filePath) => {
+      if (typeof filePath === "string" && filePath.startsWith(tmpDir)) {
+        unlinked.push(NodePath.basename(filePath));
+        return;
+      }
+      return origUnlink(filePath);
+    });
+
+    try {
+      const p = (name: string) => NodePath.join(tmpDir, name);
+      const t0 = 1_700_000_000_000;
+
+      // Initialize empty directory cache.
+      await CoverVariants.evictDirectoryLru(tmpDir, 400, t0);
+
+      // Monotonic writes including equal mtimeMs.
+      await CoverVariants.recordCacheWrite(tmpDir, p("a"), 100, t0 + 10, 400, t0 + 10);
+      await CoverVariants.recordCacheWrite(tmpDir, p("b"), 100, t0 + 10, 400, t0 + 10);
+      await CoverVariants.recordCacheWrite(tmpDir, p("c"), 100, t0 + 20, 400, t0 + 20);
+      await CoverVariants.recordCacheWrite(tmpDir, p("d"), 100, t0 + 30, 400, t0 + 30);
+      expect(unlinked).toEqual([]);
+
+      // Touch oldest entry monotonically so it moves to the tail.
+      CoverVariants.recordCacheTouch(tmpDir, p("a"), t0 + 40);
+
+      // Write triggering single eviction: "b" (t0 + 10) must be evicted first.
+      await CoverVariants.recordCacheWrite(tmpDir, p("e"), 100, t0 + 50, 400, t0 + 50);
+      expect(unlinked).toEqual(["b"]);
+
+      // Out-of-order write and out-of-order touch invalidate sortedness.
+      await CoverVariants.recordCacheWrite(tmpDir, p("old_write"), 100, t0 + 5, 600, t0 + 50);
+      CoverVariants.recordCacheTouch(tmpDir, p("d"), t0 + 12);
+      // Remaining: old_write(5), d(12), c(20), a(40), e(50) => 500 bytes.
+      // Trigger eviction to 300 bytes: must evict old_write then d.
+      await CoverVariants.evictDirectoryLru(tmpDir, 300, t0 + 50);
+      expect(unlinked).toEqual(["b", "old_write", "d"]);
+
+      // Overwrite existing entry with older mtimeMs, then evict down to 200 bytes.
+      await CoverVariants.recordCacheWrite(tmpDir, p("e"), 100, t0 + 15, 300, t0 + 50);
+      // Remaining: e(15), c(20), a(40) => 300 bytes.
+      await CoverVariants.evictDirectoryLru(tmpDir, 200, t0 + 50);
+      expect(unlinked).toEqual(["b", "old_write", "d", "e"]);
+
+      // Evict everything to empty (maxBytes = 0), then insert a much smaller mtimeMs.
+      await CoverVariants.evictDirectoryLru(tmpDir, 0, t0 + 50);
+      expect(unlinked).toEqual(["b", "old_write", "d", "e", "c", "a"]);
+
+      await CoverVariants.recordCacheWrite(tmpDir, p("fresh1"), 100, 100, 200, 100);
+      await CoverVariants.recordCacheWrite(tmpDir, p("fresh2"), 100, 200, 200, 200);
+      await CoverVariants.recordCacheWrite(tmpDir, p("fresh3"), 100, 300, 200, 300);
+      expect(unlinked).toEqual(["b", "old_write", "d", "e", "c", "a", "fresh1"]);
+    } finally {
+      unlinkSpy.mockRestore();
+      await NodeFSP.rm(tmpDir, { recursive: true, force: true });
+    }
   });
 });

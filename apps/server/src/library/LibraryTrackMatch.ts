@@ -96,13 +96,18 @@ export interface LibraryTrackMatcher<T extends LibraryTrackCandidate> {
 
 const indexKey = (artist: string, title: string): string => `${artist}\n${title}`;
 
+interface IndexedTrack<T> {
+  readonly row: T;
+  readonly albumNorm: string;
+}
+
 export function createLibraryTrackMatcher<T extends LibraryTrackCandidate>(
   catalog: ReadonlyArray<T>,
   options: LibraryTrackMatcherOptions = {},
 ): LibraryTrackMatcher<T> {
   const requireLosslessCodec = options.requireLosslessCodecForSoloFallback ?? true;
-  const exactIndex = new Map<string, T[]>();
-  const cleanIndex = new Map<string, T[]>();
+  const exactIndex = new Map<string, IndexedTrack<T>[]>();
+  const cleanIndex = new Map<string, IndexedTrack<T>[]>();
   const stringAliasCache = new Map<string, string[]>();
   const listAliasCache = new Map<string, string[]>();
 
@@ -122,19 +127,24 @@ export function createLibraryTrackMatcher<T extends LibraryTrackCandidate>(
     return aliases;
   };
 
-  const addToIndex = (index: Map<string, T[]>, key: string, row: T, ordered: boolean): void => {
+  const addToIndex = (
+    index: Map<string, IndexedTrack<T>[]>,
+    key: string,
+    entry: IndexedTrack<T>,
+    ordered: boolean,
+  ): void => {
     const group = index.get(key);
     if (group === undefined) {
-      index.set(key, [row]);
+      index.set(key, [entry]);
       return;
     }
     if (!ordered) {
-      group.push(row);
+      group.push(entry);
       return;
     }
     let position = group.length;
-    while (position > 0 && group[position - 1]!.id > row.id) position -= 1;
-    group.splice(position, 0, row);
+    while (position > 0 && group[position - 1]!.row.id > entry.row.id) position -= 1;
+    group.splice(position, 0, entry);
   };
 
   const indexRow = (row: T, ordered: boolean): void => {
@@ -142,12 +152,13 @@ export function createLibraryTrackMatcher<T extends LibraryTrackCandidate>(
     const exactTitle = SearchText.stripSongPunctuation(foldedTitle);
     const cleanedTitle = cleanSongTitle(foldedTitle);
     const aliases = cachedArtistAliases(row.artist);
+    const entry: IndexedTrack<T> = { row, albumNorm: normalize(row.album) };
     for (const alias of aliases) {
       if (exactTitle) {
-        addToIndex(exactIndex, indexKey(alias, exactTitle), row, ordered);
+        addToIndex(exactIndex, indexKey(alias, exactTitle), entry, ordered);
       }
       if (cleanedTitle) {
-        addToIndex(cleanIndex, indexKey(alias, cleanedTitle), row, ordered);
+        addToIndex(cleanIndex, indexKey(alias, cleanedTitle), entry, ordered);
       }
     }
   };
@@ -160,7 +171,7 @@ export function createLibraryTrackMatcher<T extends LibraryTrackCandidate>(
   };
 
   const bestMatch = (
-    index: ReadonlyMap<string, ReadonlyArray<T>>,
+    index: ReadonlyMap<string, ReadonlyArray<IndexedTrack<T>>>,
     aliases: readonly string[],
     title: string,
     queryDurationMs: number | undefined,
@@ -170,8 +181,14 @@ export function createLibraryTrackMatcher<T extends LibraryTrackCandidate>(
   ): T | undefined => {
     let best: T | undefined;
     let score = Infinity;
+    const seen = aliases.length > 1 ? new Set<T>() : undefined;
     for (const alias of aliases) {
-      for (const row of index.get(indexKey(alias, title)) ?? []) {
+      for (const entry of index.get(indexKey(alias, title)) ?? []) {
+        const { row } = entry;
+        if (seen !== undefined) {
+          if (seen.has(row)) continue;
+          seen.add(row);
+        }
         const diff =
           queryDurationMs && row.durationMs ? Math.abs(queryDurationMs - row.durationMs) : 0;
         const maxDiff = row.durationMs
@@ -181,7 +198,7 @@ export function createLibraryTrackMatcher<T extends LibraryTrackCandidate>(
             )
           : tolerance.floor;
         if (diff > maxDiff) continue;
-        const rank = diff + (albumNorm && albumNorm !== normalize(row.album) ? 4_000 : 0) + penalty;
+        const rank = diff + (albumNorm && albumNorm !== entry.albumNorm ? 4_000 : 0) + penalty;
         if (rank < score) {
           best = row;
           score = rank;
@@ -203,15 +220,21 @@ export function createLibraryTrackMatcher<T extends LibraryTrackCandidate>(
     if (baseTitle === null) return undefined;
 
     const uniqueMatches = new Map<string, T>();
+    const seen = aliases.length > 1 ? new Set<T>() : undefined;
     for (const alias of aliases) {
-      for (const row of exactIndex.get(indexKey(alias, baseTitle)) ?? []) {
+      for (const entry of exactIndex.get(indexKey(alias, baseTitle)) ?? []) {
+        const { row } = entry;
+        if (seen !== undefined) {
+          if (seen.has(row)) continue;
+          seen.add(row);
+        }
         if (row.id.startsWith("od_") || isVirtualFilePath(row.filePath)) continue;
         if (row.codec !== undefined) {
           if (!isLosslessCodec(row.codec)) continue;
         } else if (requireLosslessCodec) {
           continue;
         }
-        if (normalize(row.album) !== albumNorm) continue;
+        if (entry.albumNorm !== albumNorm) continue;
         if (row.durationMs <= 0) continue;
         if (Math.abs(queryDurationMs - row.durationMs) > SOLO_FALLBACK_DURATION_TOLERANCE_MS) {
           continue;

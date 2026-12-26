@@ -440,4 +440,91 @@ describe("GraceClientStore On Demand", () => {
       vi.useRealTimers();
     }
   });
+
+  it("streams saved od_yt_* tracks via /api/tracks/:id/stream until overridden and rolls back audio on save failure", async () => {
+    const savedOdTrack: Track = {
+      ...sampleTrack,
+      id: "od_yt_q_0LSzyy7FA" as TrackId,
+      title: "Back to You Again",
+      artist: "Velvet Funk",
+      codec: "opus",
+      sizeBytes: 0,
+    };
+    let saveShouldFail = true;
+    const storage = makeStorage();
+    const audio = makeFakeAudio();
+    const store = new GraceClientStore({
+      storage,
+      audio: audio.host,
+      fetch: async (url, init) => {
+        if (url.endsWith("/api/discovery/save") && init?.method === "POST") {
+          if (saveShouldFail) return jsonResponse({ error: "library unavailable" }, 503);
+          return jsonResponse({ track: savedOdTrack }, 200);
+        }
+        if (url.includes("/api/sync")) {
+          return jsonResponse({
+            fromCursor: 0,
+            cursor: 1,
+            hasMore: false,
+            upsertedTracks: [savedOdTrack],
+            removedTrackIds: [],
+          });
+        }
+        if (url.endsWith("/api/stats")) {
+          return jsonResponse({
+            trackCount: 1,
+            albumCount: 1,
+            artistCount: 1,
+            memoryCount: 0,
+            syncCursor: 1,
+          });
+        }
+        if (url.endsWith("/api/favorites")) {
+          return jsonResponse({ trackIds: [], favoritedAtMs: {} });
+        }
+        if (url.endsWith("/api/playlists")) {
+          return jsonResponse({ playlists: [] });
+        }
+        return jsonResponse({});
+      },
+    });
+    store.setConnection({ serverUrl: "https://grace.c-137.me", token: "tok_test" });
+    await store.syncAll();
+
+    // Without a session override, saved od_yt_* tracks stream via /api/tracks/:id/stream so the
+    // server resolves any reassigned youtube:// file_path from SQLite instead of the stale track ID.
+    expect(store.getStreamUrlForTrack(savedOdTrack)).toBe(
+      "https://grace.c-137.me/api/tracks/od_yt_q_0LSzyy7FA/stream",
+    );
+
+    store.playQueue([savedOdTrack], 0, "Songs", true);
+    audio.emitSnapshot({
+      isPlaying: false,
+      isBuffering: false,
+      positionMs: 0,
+      durationMs: savedOdTrack.durationMs,
+      currentIndex: 0,
+      activeTrackId: savedOdTrack.id,
+      error: "HTTP 502",
+    });
+
+    // When saving the chosen YouTube candidate fails, rollback both state and audio stream URL.
+    const failedErr = await store.selectOnDemandCandidate(savedOdTrack.id, "ZuPKbxSbN5I");
+    expect(failedErr).toBeTruthy();
+    expect(store.getSnapshot().onDemand[savedOdTrack.id]).toBeUndefined();
+    expect(audio.getQueue()[0]?.streamUrl).toBe(
+      "https://grace.c-137.me/api/tracks/od_yt_q_0LSzyy7FA/stream",
+    );
+
+    // When saving succeeds after an audio error, playback auto-resumes on the new candidate.
+    saveShouldFail = false;
+    const okErr = await store.selectOnDemandCandidate(savedOdTrack.id, "ZuPKbxSbN5I");
+    expect(okErr).toBeNull();
+    expect(store.getSnapshot().onDemand[savedOdTrack.id]?.youtubeVideoId).toBe("ZuPKbxSbN5I");
+    expect(audio.getQueue()[0]?.streamUrl).toBe(
+      "https://grace.c-137.me/api/discovery/youtube/ZuPKbxSbN5I/stream",
+    );
+    expect(audio.host.getSnapshot().isPlaying).toBe(true);
+    store.dispose();
+  });
 });

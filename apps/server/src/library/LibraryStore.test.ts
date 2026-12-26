@@ -840,4 +840,42 @@ describe("@grace/server/library/LibraryStore performance paths", () => {
         expect(orphanPlan.map((row) => row.detail).join("\n")).toContain("idx_tracks_cover_hash");
       }).pipe(Effect.provide(testServicesLayer)),
   );
+
+  it.effect(
+    "allows multiple on-demand tracks to share a youtube:// file_path while keeping physical paths unique",
+    () =>
+      Effect.gen(function* () {
+        const store = yield* LibraryStore.LibraryStore;
+        yield* store.upsertTrack({
+          track: makeTrack("od_yt_ZuPKbxSbN5I", { title: "Back to You Again" }),
+          filePath: "youtube://ZuPKbxSbN5I",
+        });
+        yield* store.upsertTrack({
+          track: makeTrack("od_yt_q_0LSzyy7FA", { title: "Back to You Again" }),
+          filePath: "youtube://3zXU14RlWDk",
+        });
+        // Reassigning the second virtual track to the same YouTube video ID must succeed.
+        yield* store.upsertTrack({
+          track: makeTrack("od_yt_q_0LSzyy7FA", { title: "Back to You Again" }),
+          filePath: "youtube://ZuPKbxSbN5I",
+        });
+        const first = yield* store.getTrackFile(TrackId.make("od_yt_ZuPKbxSbN5I"));
+        const second = yield* store.getTrackFile(TrackId.make("od_yt_q_0LSzyy7FA"));
+        expect(Option.getOrUndefined(first)?.filePath).toBe("youtube://ZuPKbxSbN5I");
+        expect(Option.getOrUndefined(second)?.filePath).toBe("youtube://ZuPKbxSbN5I");
+
+        // Physical library files must remain unique by file_path.
+        yield* store.upsertTrack({
+          track: makeTrack("trk_phys_1"),
+          filePath: "Artist/Album/01.flac",
+        });
+        const duplicatePhysical = yield* Effect.exit(
+          store.upsertTrack({
+            track: makeTrack("trk_phys_2"),
+            filePath: "Artist/Album/01.flac",
+          }),
+        );
+        expect(duplicatePhysical._tag).toBe("Failure");
+      }).pipe(Effect.provide(testServicesLayer)),
+  );
 });

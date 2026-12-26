@@ -638,4 +638,92 @@ describe("Catalog delta log persistence", () => {
     expect(published).toHaveLength(1);
     expect(catalog.getCursor()).toBe(5);
   });
+
+  it("keeps limit=1000 across all pages of cold-start and reset syncs while using 200 for small incremental syncs", async () => {
+    setupEnv();
+    vi.stubGlobal("document", { hidden: false });
+
+    const requests: string[] = [];
+    let statsCursor = 2_500;
+    let statsTrackCount = 2_500;
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (input: string | URL | Request) => {
+        const url = String(input);
+        requests.push(url);
+        if (url === "/api/stats") {
+          return Response.json({
+            trackCount: statsTrackCount,
+            albumCount: 10,
+            artistCount: 10,
+            memoryCount: 0,
+            syncCursor: statsCursor,
+          });
+        }
+        const parsed = new URL(url, "https://grace.test");
+        if (parsed.pathname === "/api/sync") {
+          const cursor = Number(parsed.searchParams.get("cursor"));
+          const limit = Number(parsed.searchParams.get("limit"));
+          const nextCursor = Math.min(statsCursor, cursor + limit);
+          const count = nextCursor - cursor;
+          const upsertedTracks = Array.from({ length: count }, (_, idx) =>
+            makeTrack(`trk-${cursor + idx}`, { title: `Track ${cursor + idx}` }),
+          );
+          return Response.json({
+            fromCursor: cursor,
+            cursor: nextCursor,
+            serverMaxCursor: statsCursor,
+            hasMore: nextCursor < statsCursor,
+            upsertedTracks,
+            removedTrackIds: [],
+          });
+        }
+        return Response.json({});
+      }),
+    );
+
+    const catalog = new Catalog(() => {});
+
+    // Cold-start sync (cursor 0 -> 2500): every page must keep limit=1000.
+    await catalog.refresh();
+    expect(requests.filter((u) => u.startsWith("/api/sync?"))).toEqual([
+      "/api/sync?cursor=0&limit=1000",
+      "/api/sync?cursor=1000&limit=1000",
+      "/api/sync?cursor=2000&limit=1000",
+    ]);
+    expect(catalog.getCursor()).toBe(2_500);
+
+    // Small incremental sync (2500 -> 2520, gap 20 <= 200): must use limit=200.
+    requests.length = 0;
+    statsCursor = 2_520;
+    statsTrackCount = 2_520;
+    await catalog.refresh();
+    expect(requests.filter((u) => u.startsWith("/api/sync?"))).toEqual([
+      "/api/sync?cursor=2500&limit=200",
+    ]);
+    expect(catalog.getCursor()).toBe(2_520);
+
+    // Large incremental catch-up (2520 -> 3700, gap 1180 > 200): uses 1000 while gap > 200, then 200.
+    requests.length = 0;
+    statsCursor = 3_700;
+    statsTrackCount = 3_700;
+    await catalog.refresh();
+    expect(requests.filter((u) => u.startsWith("/api/sync?"))).toEqual([
+      "/api/sync?cursor=2520&limit=1000",
+      "/api/sync?cursor=3520&limit=200",
+    ]);
+    expect(catalog.getCursor()).toBe(3_700);
+
+    // Reset sync (server cursor rolled back to 2150 < 3700): resets to 0 and keeps limit=1000 on every page.
+    requests.length = 0;
+    statsCursor = 2_150;
+    statsTrackCount = 2_150;
+    await catalog.refresh();
+    expect(requests.filter((u) => u.startsWith("/api/sync?"))).toEqual([
+      "/api/sync?cursor=0&limit=1000",
+      "/api/sync?cursor=1000&limit=1000",
+      "/api/sync?cursor=2000&limit=1000",
+    ]);
+    expect(catalog.getCursor()).toBe(2_150);
+  });
 });

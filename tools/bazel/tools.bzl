@@ -79,7 +79,6 @@ _factory_tools_repo = repository_rule(
         "FACTORY_NODE",
         "FACTORY_PNPM",
         "FACTORY_PYTHON",
-        "PATH",
     ],
 )
 

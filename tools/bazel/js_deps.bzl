@@ -56,7 +56,7 @@ def _js_deps_impl(rctx):
 
     pack_cmd = """(
   cd work
-  find . -name node_modules -prune -print0 | LC_ALL=C sort -z | tar --sort=name --null -T - -cf "$OLDPWD/node_modules.tar"
+  find . -name node_modules -prune -print0 | LC_ALL=C sort -z | tar --sort=name --mtime=@0 --owner=0 --group=0 --numeric-owner --null -T - -cf "$OLDPWD/node_modules.tar"
 )
 rm -rf work
 """
@@ -86,7 +86,6 @@ _js_deps_repo = repository_rule(
         "FACTORY_LIBSTDCPP_DIR",
         "FACTORY_NODE",
         "FACTORY_PNPM",
-        "PATH",
     ],
 )
 

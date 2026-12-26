@@ -2244,6 +2244,7 @@ const make = Effect.gen(function* () {
       return rows.map(rowToTrack);
     }
 
+    const targetCount = safeOffset + clampedLimit;
     const metadataRows = yield* reader
       .unsafe(
         `SELECT ${TRACK_COLUMNS_PREFIXED}
@@ -2256,9 +2257,20 @@ const make = Effect.gen(function* () {
       ) m
       JOIN tracks t ON t.rowid = m.rowid
       ORDER BY m.rank ASC, t.title ASC`,
-        [ftsQuery, clampedLimit + safeOffset],
+        [ftsQuery, targetCount],
       )
       .pipe(Effect.flatMap(decodeTrackRows));
+
+    const ordered: Array<Track> = [];
+    const seen = new Set<string>();
+    for (const row of metadataRows) {
+      if (seen.has(row.id)) continue;
+      seen.add(row.id);
+      ordered.push(rowToTrack(row));
+    }
+    if (ordered.length >= targetCount) {
+      return ordered.slice(safeOffset, targetCount);
+    }
 
     const lyricsRows = yield* reader
       .unsafe(
@@ -2273,19 +2285,17 @@ const make = Effect.gen(function* () {
       ) m
       JOIN tracks t ON t.id = m.track_id
       ORDER BY m.rank ASC, t.title ASC`,
-        [ftsQuery, clampedLimit + safeOffset],
+        [ftsQuery, targetCount],
       )
       .pipe(Effect.flatMap(decodeTrackRows));
 
-    const ordered: Array<Track> = [];
-    const seen = new Set<string>();
-    for (const row of [...metadataRows, ...lyricsRows]) {
-      const track = rowToTrack(row);
-      if (seen.has(track.id)) continue;
-      seen.add(track.id);
-      ordered.push(track);
+    for (const row of lyricsRows) {
+      if (seen.has(row.id)) continue;
+      seen.add(row.id);
+      ordered.push(rowToTrack(row));
+      if (ordered.length >= targetCount) break;
     }
-    return ordered.slice(safeOffset, safeOffset + clampedLimit);
+    return ordered.slice(safeOffset, targetCount);
   }, storeError("LibraryStore.searchTracks"));
 
   const getTrack = Effect.fn("LibraryStore.getTrack")(function* (id: TrackId) {

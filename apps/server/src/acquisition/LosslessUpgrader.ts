@@ -8,6 +8,7 @@ import * as Option from "effect/Option";
 import * as SqlClient from "effect/sql/SqlClient";
 
 import * as ServerConfig from "../config/ServerConfig.ts";
+import * as CoverVariants from "../library/CoverVariants.ts";
 import * as LibraryStore from "../library/LibraryStore.ts";
 import {
   cleanSongTitle,
@@ -218,20 +219,49 @@ export const layer = Layer.effect(
                     latestCursor = cleaned.cursor;
                   }
 
-                  // Preserve on-demand artwork when an imported Soulseek FLAC lacks an embedded picture.
+                  // Preserve or upgrade artwork when an imported Soulseek FLAC lacks a picture or has a low-res one.
                   if (relativePath.toLowerCase().endsWith(".flac")) {
                     const importedTrackOpt = yield* store
                       .getTrack(importedId)
                       .pipe(Effect.orElseSucceed(Option.none));
-                    if (
-                      Option.isSome(importedTrackOpt) &&
-                      importedTrackOpt.value.coverHash === undefined
-                    ) {
+                    const importedCoverHash = Option.isSome(importedTrackOpt)
+                      ? importedTrackOpt.value.coverHash
+                      : undefined;
+                    let existingMinPx = 0;
+                    let needsCover =
+                      Option.isSome(importedTrackOpt) && importedCoverHash === undefined;
+                    if (Option.isSome(importedTrackOpt) && importedCoverHash !== undefined) {
+                      const metaOpt = yield* store
+                        .getCoverMeta(importedCoverHash)
+                        .pipe(Effect.orElseSucceed(Option.none));
+                      if (
+                        Option.isSome(metaOpt) &&
+                        metaOpt.value.width !== undefined &&
+                        metaOpt.value.height !== undefined
+                      ) {
+                        existingMinPx = Math.min(metaOpt.value.width, metaOpt.value.height);
+                        if (
+                          existingMinPx > 0 &&
+                          existingMinPx < CoverVariants.LOW_RES_COVER_MIN_PX
+                        ) {
+                          needsCover = true;
+                        }
+                      }
+                    }
+
+                    if (needsCover) {
                       let fallbackCover: {
                         readonly mimeType: string;
                         readonly data: Uint8Array;
                       } | null = null;
-                      if (virtualTrackId.startsWith("od_")) {
+                      const replacingLowRes = importedCoverHash !== undefined;
+
+                      if (replacingLowRes && artworkUrl !== undefined && artworkUrl.length > 0) {
+                        fallbackCover = yield* Effect.promise(() =>
+                          fetchRemoteCover(acquisitionBaseUrl, artworkUrl, 8_000),
+                        );
+                      }
+                      if (fallbackCover === null && virtualTrackId.startsWith("od_")) {
                         const virtualTrackOpt = yield* store
                           .getTrack(TrackId.make(virtualTrackId))
                           .pipe(Effect.orElseSucceed(Option.none));
@@ -259,10 +289,39 @@ export const layer = Layer.effect(
                           fetchRemoteCover(acquisitionBaseUrl, artworkUrl, 8_000),
                         );
                       }
+                      if (fallbackCover !== null && replacingLowRes) {
+                        const nextDims = CoverVariants.readCoverDimensions(fallbackCover.data);
+                        const nextMinPx =
+                          nextDims !== undefined ? Math.min(nextDims.width, nextDims.height) : 0;
+                        if (
+                          nextMinPx < CoverVariants.LOW_RES_COVER_MIN_PX ||
+                          nextMinPx <= existingMinPx
+                        ) {
+                          fallbackCover = null;
+                        }
+                      }
                       if (fallbackCover !== null) {
                         const coverPayload = fallbackCover;
                         const embedded = yield* Effect.tryPromise({
                           try: async () => {
+                            if (replacingLowRes) {
+                              const res = await fetch(new URL("/retag", importBaseUrl), {
+                                method: "POST",
+                                headers: { "content-type": "application/json" },
+                                body: JSON.stringify({
+                                  relativePath,
+                                  cover: {
+                                    mimeType: coverPayload.mimeType,
+                                    dataBase64: Buffer.from(coverPayload.data).toString("base64"),
+                                  },
+                                }),
+                                signal: AbortSignal.timeout(15_000),
+                                redirect: "error",
+                              });
+                              if (!res.ok) return false;
+                              const body = (await res.json()) as { status?: unknown };
+                              return body.status === "retagged";
+                            }
                             const res = await fetch(new URL("/cover", importBaseUrl), {
                               method: "POST",
                               headers: { "content-type": "application/json" },

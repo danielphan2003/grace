@@ -7,6 +7,7 @@ import {
   ApplyTrackLyricsResponse,
   ApplyTrackMetadataRequest,
   ApplyTrackMetadataResponse,
+  CoverUpgradeStatus,
   CreateMusicMemoryInput,
   LibraryStats,
   ListeningHistoryEntry,
@@ -216,6 +217,16 @@ const GraceLibraryStatsRpc = Rpc.make("library.stats", {
   error: GraceRpcError,
 });
 
+const GraceLibraryCoverUpgradeStatusRpc = Rpc.make("library.coverUpgradeStatus", {
+  success: CoverUpgradeStatus,
+  error: GraceRpcError,
+});
+
+const GraceLibraryTriggerCoverUpgradeRpc = Rpc.make("library.triggerCoverUpgrade", {
+  success: CoverUpgradeStatus,
+  error: GraceRpcError,
+});
+
 const GraceLibrarySimilarRpc = Rpc.make("library.similar", {
   payload: LibrarySimilarPayload,
   success: SimilarTracksResponse,
@@ -341,6 +352,8 @@ export const GraceWsRpcGroup = RpcGroup.make(
   GraceLyricsApplyRpc,
   GraceLibrarySearchRpc,
   GraceLibraryStatsRpc,
+  GraceLibraryCoverUpgradeStatusRpc,
+  GraceLibraryTriggerCoverUpgradeRpc,
   GraceLibrarySimilarRpc,
   GraceLibraryScanRpc,
   GraceLibrarySetFavoriteRpc,

@@ -54,6 +54,7 @@ import * as HttpServerRequest from "effect/http/HttpServerRequest";
 import * as HttpServerResponse from "effect/http/HttpServerResponse";
 
 import { renderCoverArtSvg } from "../../../../packages/client-runtime/src/coverArt.ts";
+import * as CoverUpgrader from "../acquisition/CoverUpgrader.ts";
 import * as LosslessUpgrader from "../acquisition/LosslessUpgrader.ts";
 import * as LyricsEnricher from "../acquisition/LyricsEnricher.ts";
 import { cleanupImportedTrackMetadata } from "../acquisition/TrackMetadataService.ts";
@@ -766,6 +767,7 @@ const apiRoutes = Effect.gen(function* () {
     | LibraryScanner.LibraryScanner
     | LyricsEnricher.LyricsEnricher
     | LosslessUpgrader.LosslessUpgrader
+    | CoverUpgrader.CoverUpgrader
     | MediaFiles.MediaFiles
     | SyncHub.SyncHub
     | ServerConfig.ServerConfig
@@ -1461,6 +1463,28 @@ const apiRoutes = Effect.gen(function* () {
     const user = yield* auth.authenticateRequest(request);
     const summary = yield* GraceOperations.scanLibrary(user);
     return yield* HttpConditional.jsonResponse(request, summary);
+  }).pipe(
+    catchHttpFailures({
+      libraryUnavailable: "library unavailable",
+    }),
+  );
+
+  const coverUpgradeStatus = Effect.gen(function* () {
+    const request = yield* HttpServerRequest.HttpServerRequest;
+    const user = yield* auth.authenticateRequest(request);
+    const status = yield* GraceOperations.getCoverUpgradeStatus(user);
+    return yield* HttpConditional.jsonResponse(request, status);
+  }).pipe(
+    catchHttpFailures({
+      libraryUnavailable: "library unavailable",
+    }),
+  );
+
+  const triggerCoverUpgrade = Effect.gen(function* () {
+    const request = yield* HttpServerRequest.HttpServerRequest;
+    const user = yield* auth.authenticateRequest(request);
+    const status = yield* GraceOperations.triggerCoverUpgrade(user);
+    return yield* HttpConditional.jsonResponse(request, status);
   }).pipe(
     catchHttpFailures({
       libraryUnavailable: "library unavailable",
@@ -2758,6 +2782,8 @@ const apiRoutes = Effect.gen(function* () {
           prewarmTrack: () => finalizeHandler(prewarmTrack),
           lyrics: () => finalizeHandler(trackLyrics),
           similarTracks: () => finalizeHandler(trackSimilar),
+          coverUpgradeStatus: () => finalizeHandler(coverUpgradeStatus),
+          triggerCoverUpgrade: () => finalizeHandler(triggerCoverUpgrade),
           favorites: () => finalizeHandler(getFavorites),
           setFavorite: () => finalizeHandler(toggleTrackFavorite(true)),
           unsetFavorite: () => finalizeHandler(toggleTrackFavorite(false)),

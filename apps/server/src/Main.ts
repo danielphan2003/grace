@@ -1,5 +1,6 @@
 import * as Layer from "effect/Layer";
 
+import * as CoverUpgrader from "./acquisition/CoverUpgrader.ts";
 import * as LosslessUpgrader from "./acquisition/LosslessUpgrader.ts";
 import * as LyricsEnricher from "./acquisition/LyricsEnricher.ts";
 import * as AuthService from "./auth/AuthService.ts";
@@ -24,7 +25,9 @@ const enrichmentServices = Layer.mergeAll(LibraryScanner.layer, LyricsEnricher.l
   Layer.provideMerge(coreServices),
 );
 
-export const services = LosslessUpgrader.layer.pipe(Layer.provideMerge(enrichmentServices));
+export const services = Layer.mergeAll(LosslessUpgrader.layer, CoverUpgrader.layer).pipe(
+  Layer.provideMerge(enrichmentServices),
+);
 
 export const router = Layer.mergeAll(
   Routes.layer,

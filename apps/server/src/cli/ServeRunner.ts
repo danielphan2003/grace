@@ -14,6 +14,7 @@ import * as Schedule from "effect/Schedule";
 import * as HttpRouter from "effect/http/HttpRouter";
 import * as Reactivity from "effect/reactivity/Reactivity";
 
+import * as CoverUpgrader from "../acquisition/CoverUpgrader.ts";
 import * as LosslessUpgrader from "../acquisition/LosslessUpgrader.ts";
 import * as LyricsEnricher from "../acquisition/LyricsEnricher.ts";
 import * as AuthService from "../auth/AuthService.ts";
@@ -62,6 +63,7 @@ const backgroundScanLayer = Layer.effectDiscard(
     const scanner = yield* LibraryScanner.LibraryScanner;
     const lyricsEnricher = yield* LyricsEnricher.LyricsEnricher;
     const losslessUpgrader = yield* LosslessUpgrader.LosslessUpgrader;
+    const coverUpgrader = yield* CoverUpgrader.CoverUpgrader;
     const hub = yield* SyncHub.SyncHub;
     const enrichTriggers = yield* Queue.sliding<void>(1);
 
@@ -95,6 +97,18 @@ const backgroundScanLayer = Layer.effectDiscard(
             Effect.andThen(losslessUpgrader.sweepLibraryAlbums()),
             logBackgroundFailure("Background lossless upgrade sweep failed"),
             Effect.delay(Duration.seconds(15)),
+            Effect.repeat(Schedule.spaced(Duration.hours(3))),
+          ),
+      );
+    }
+
+    if (coverUpgrader.available) {
+      yield* Effect.forkScoped(
+        coverUpgrader
+          .sweepLowResCovers()
+          .pipe(
+            logBackgroundFailure("Background cover upgrade sweep failed"),
+            Effect.delay(Duration.seconds(45)),
             Effect.repeat(Schedule.spaced(Duration.hours(3))),
           ),
       );

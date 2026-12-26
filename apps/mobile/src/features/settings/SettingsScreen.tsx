@@ -1,14 +1,16 @@
-import { useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useState } from "react";
+import type { CoverUpgradeStatus } from "@grace/contracts";
 import { Text, View } from "nitro-ui-renderer";
 import type { RootNavigationProp } from "../../navigation/routes.ts";
 import { gracePlatform } from "../../platform/native.ts";
 import { useAppPrefs } from "../../state/appPrefs.tsx";
-import { useAppVisible, useGraceSelector } from "../../state/graceStore.ts";
+import { getGraceStore, useAppVisible, useGraceSelector } from "../../state/graceStore.ts";
 import { GroupedRow, GroupedSection } from "../../ui/Grouped.tsx";
 import type { MaterialIconName } from "../../ui/MaterialIcon.tsx";
 import { NavigationBar } from "../../ui/NavigationBar.tsx";
 import { ScrollPage } from "../../ui/ScrollPage.tsx";
 import { useTheme } from "../../ui/theme.ts";
+import { showNativeMenu, triggerHaptic } from "../../ui/uikit.ts";
 import { loadListeningStats } from "./ListeningStatsSheet.tsx";
 import {
   filterSettingsEntries,
@@ -26,11 +28,13 @@ import {
 
 interface SettingsRowSpec extends SettingsSearchEntry {
   readonly icon: MaterialIconName;
+  readonly chevron?: boolean;
   readonly onPress: () => void;
 }
 
 export function SettingsScreen(props: { readonly navigation: RootNavigationProp }) {
   const { navigation } = props;
+  const store = getGraceStore();
   const theme = useTheme();
   const lyricsPrefs = useGraceSelector((state) => state.lyricsPrefs);
   const cellularLossless = useGraceSelector((state) => state.cellularLossless);
@@ -43,6 +47,7 @@ export function SettingsScreen(props: { readonly navigation: RootNavigationProp 
   const appVisible = useAppVisible();
 
   const [query, setQuery] = useState("");
+  const [coverStatus, setCoverStatus] = useState<CoverUpgradeStatus | null>(null);
   const [internalAudioStatus, setInternalAudioStatus] = useState<InternalAudioCaptureStatus | null>(
     () => {
       try {
@@ -52,6 +57,24 @@ export function SettingsScreen(props: { readonly navigation: RootNavigationProp 
       }
     },
   );
+
+  const refreshCoverStatus = useCallback(() => {
+    if (!canStreaming) return;
+    void store
+      .getCoverUpgradeStatus()
+      .then((next) => {
+        if (next) setCoverStatus(next);
+      })
+      .catch(() => {
+        // Keep last known status when offline or non-admin.
+      });
+  }, [canStreaming, store]);
+
+  // oxlint-disable-next-line grace/no-unreasoned-state-sync -- refreshes cover art upgrade count when Settings is active
+  useEffect(() => {
+    if (!appVisible || !canStreaming) return;
+    refreshCoverStatus();
+  }, [appVisible, canStreaming, refreshCoverStatus]);
 
   // oxlint-disable-next-line grace/no-unreasoned-state-sync -- refreshes native PROJECT_MEDIA AppOp status whenever Grace returns to the foreground
   useEffect(() => {
@@ -140,6 +163,61 @@ export function SettingsScreen(props: { readonly navigation: RootNavigationProp 
 
     if (canStreaming) {
       rows.push({
+        id: "cover-art",
+        section: "library",
+        icon: "album",
+        chevron: false,
+        title: "Cover art",
+        detail: coverStatus?.running
+          ? "Upgrading..."
+          : coverStatus
+            ? coverStatus.lowResCount > 0
+              ? `${coverStatus.lowResCount} low-res`
+              : "Up to date"
+            : "High-res check",
+        keywords: "cover art artwork low-res upgrade high-res quality",
+        onPress: () => {
+          triggerHaptic("selection");
+          showNativeMenu(
+            "Cover art",
+            [
+              {
+                id: "upgrade",
+                title: coverStatus?.running ? "Upgrading now..." : "Upgrade low-res covers",
+                subtitle:
+                  coverStatus && coverStatus.lowResCount > 0
+                    ? `${coverStatus.lowResCount} low-res cover${coverStatus.lowResCount === 1 ? "" : "s"} found`
+                    : "Check for sharper official artwork",
+                icon: "auto_awesome",
+                disabled: Boolean(coverStatus?.running),
+              },
+              {
+                id: "refresh",
+                title: "Refresh status",
+                icon: "refresh",
+              },
+            ],
+            (actionId) => {
+              if (actionId === "upgrade") {
+                triggerHaptic("selection");
+                void store
+                  .triggerCoverUpgrade()
+                  .then((next) => {
+                    if (next) setCoverStatus(next);
+                    triggerHaptic("confirm");
+                  })
+                  .catch(() => {
+                    triggerHaptic("reject");
+                  });
+              } else if (actionId === "refresh") {
+                triggerHaptic("selection");
+                refreshCoverStatus();
+              }
+            },
+          );
+        },
+      });
+      rows.push({
         id: "stats",
         section: "library",
         icon: "bar_chart",
@@ -186,6 +264,9 @@ export function SettingsScreen(props: { readonly navigation: RootNavigationProp 
     appearance,
     downloaded,
     canStreaming,
+    coverStatus,
+    refreshCoverStatus,
+    store,
     envSummary,
     envKeywords,
     internalAudioStatus,
@@ -205,7 +286,7 @@ export function SettingsScreen(props: { readonly navigation: RootNavigationProp 
       icon={row.icon}
       title={row.title}
       detail={row.detail}
-      chevron
+      chevron={row.chevron ?? true}
       onPress={row.onPress}
     />
   );

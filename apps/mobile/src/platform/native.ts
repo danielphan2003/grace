@@ -35,25 +35,56 @@ export function createNativeStorageHost(): GraceStorageHost {
   };
 }
 
+const MAX_COVER_URI_CACHE_ENTRIES = 2048;
+
 export function createNativeOfflineHost(): GraceOfflineHost {
   const p = gracePlatform();
+  const coverUriCache = new Map<string, string | null>();
+  const invalidateCoverUri = (trackId: string) => {
+    coverUriCache.delete(trackId);
+  };
   return {
     isTrackPinned: (trackId) => p.getLocalAudioUri(trackId) !== undefined,
     getLocalAudioUri: (trackId) => p.getLocalAudioUri(trackId) ?? null,
-    getLocalCoverUri: (trackId) => p.getLocalCoverUri(trackId) ?? null,
+    getLocalCoverUri: (trackId) => {
+      if (coverUriCache.has(trackId)) return coverUriCache.get(trackId) ?? null;
+      const uri = p.getLocalCoverUri(trackId) ?? null;
+      if (coverUriCache.size >= MAX_COVER_URI_CACHE_ENTRIES) {
+        const oldest = coverUriCache.keys().next().value;
+        if (oldest !== undefined) coverUriCache.delete(oldest);
+      }
+      coverUriCache.set(trackId, uri);
+      return uri;
+    },
     pinCover: async (trackId, url, authHeader) => {
-      await p.pinCover(trackId, url, authHeader);
+      try {
+        await p.pinCover(trackId, url, authHeader);
+      } finally {
+        invalidateCoverUri(trackId);
+      }
     },
     getLocalLyrics: (trackId) => p.getLocalLyrics(trackId) ?? null,
     saveLocalLyrics: (trackId, json) => p.saveLocalLyrics(trackId, json),
     pinTrack: async (track) => {
-      await p.pinTrack(track.id, track.streamUrl, track.authHeader ?? "");
+      try {
+        await p.pinTrack(track.id, track.streamUrl, track.authHeader ?? "");
+      } finally {
+        invalidateCoverUri(track.id);
+      }
     },
     unpinTrack: async (trackId) => {
-      await p.unpinTrack(trackId);
+      try {
+        await p.unpinTrack(trackId);
+      } finally {
+        invalidateCoverUri(trackId);
+      }
     },
     clearAllPins: async () => {
-      await p.clearOfflineFiles();
+      try {
+        await p.clearOfflineFiles();
+      } finally {
+        coverUriCache.clear();
+      }
     },
     listPinnedTrackIds: () => p.listPinnedTrackIds(),
   };

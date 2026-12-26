@@ -168,6 +168,8 @@ export type {
   ServerProbeResult,
 } from "./storeSupport.ts";
 
+const PIN_REVISIONS_FLUSH_DEBOUNCE_MS = 500;
+
 export class GraceClientStore {
   readonly api: GraceApiClient;
   readonly clock: PlaybackClock;
@@ -232,6 +234,8 @@ export class GraceClientStore {
   private prewarmedUrls = new Set<string>();
   private nativeQueueLoaded = false;
   private pinRevisions: Record<string, string> = {};
+  private pinRevisionsFlushTimer: unknown = undefined;
+  private pinRevisionsDirty = false;
   private pendingFavorites: Record<string, boolean> = {};
   private pendingPlays: Array<PendingPlayEvent> = [];
   private queueRevision = 0;
@@ -1165,6 +1169,7 @@ export class GraceClientStore {
   setAppVisible(visible: boolean): void {
     if (this.appVisible === visible || this.disposed) return;
     this.appVisible = visible;
+    this.flushPinRevisions();
     clearTimeout(this.liveHiddenTimer);
     this.liveHiddenTimer = undefined;
 
@@ -1268,6 +1273,7 @@ export class GraceClientStore {
 
   dispose(): void {
     this.disposed = true;
+    this.flushPinRevisions();
     this.clock.dispose();
     this.unsubAudio?.();
     this.unsubRemote?.();
@@ -1984,7 +1990,9 @@ export class GraceClientStore {
     this.deferredRemoteQueue = null;
     this.deferredRemoteQueueState = null;
     this.prewarmedUrls.clear();
+    this.flushPinRevisions();
     this.pinRevisions = {};
+    this.pinRevisionsDirty = false;
     this.pendingFavorites = {};
     this.pendingPlays = [];
 
@@ -2376,7 +2384,27 @@ export class GraceClientStore {
   }
 
   private persistPinRevisions(): void {
+    this.pinRevisionsDirty = true;
+    if (this.pinRevisionsFlushTimer !== undefined) return;
+    this.pinRevisionsFlushTimer = setTimeout(() => {
+      this.pinRevisionsFlushTimer = undefined;
+      this.flushPinRevisions();
+    }, PIN_REVISIONS_FLUSH_DEBOUNCE_MS);
+  }
+
+  private flushPinRevisions(): void {
+    if (this.pinRevisionsFlushTimer !== undefined) {
+      clearTimeout(this.pinRevisionsFlushTimer);
+      this.pinRevisionsFlushTimer = undefined;
+    }
+    if (!this.pinRevisionsDirty) return;
+    this.pinRevisionsDirty = false;
     this.storage.setItem(STORAGE_PIN_REVISIONS, JSON.stringify(this.pinRevisions));
+  }
+
+  private persistPinRevisionsNow(): void {
+    this.pinRevisionsDirty = true;
+    this.flushPinRevisions();
   }
 
   private persistPendingFavorites(): void {
@@ -3939,7 +3967,9 @@ export class GraceClientStore {
 
   async clearOfflinePins(): Promise<void> {
     await this.offline?.clearAllPins?.();
+    this.flushPinRevisions();
     this.pinRevisions = {};
+    this.pinRevisionsDirty = false;
     this.storage.removeItem(STORAGE_PIN_REVISIONS);
     this.emit({ pinnedTrackIds: new Set(), pinningTrackIds: new Set() });
     this.emitMergedState();
@@ -5035,7 +5065,7 @@ export class GraceClientStore {
     const next = new Set(this.state.pinnedTrackIds);
     next.delete(trackId);
     delete this.pinRevisions[trackId];
-    this.persistPinRevisions();
+    this.persistPinRevisionsNow();
     let nextUnavailable = this.state.unavailableTrackIds;
     const origin = this.getTrackOrigin(trackId);
     if (origin.environmentId !== LOCAL_ENVIRONMENT_ID) {

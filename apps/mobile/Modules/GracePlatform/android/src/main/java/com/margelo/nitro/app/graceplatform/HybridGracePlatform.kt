@@ -34,6 +34,7 @@ import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicLong
 import javax.crypto.Cipher
 import javax.crypto.SecretKey
 import javax.crypto.spec.GCMParameterSpec
@@ -61,9 +62,25 @@ class HybridGracePlatform : HybridGracePlatformSpec() {
   private val kvWriteExecutor = Executors.newSingleThreadExecutor { runnable ->
     Thread(runnable, "grace-kv-io").apply { isDaemon = true }
   }
+  private val pinIndexFlushScheduler = Executors.newSingleThreadScheduledExecutor { runnable ->
+    Thread(runnable, "grace-pin-index-flush").apply { isDaemon = true }
+  }
   private val inFlightCoverLoads = ConcurrentHashMap<String, CompletableFuture<ByteArray?>>()
   private val coverCacheWrites = AtomicInteger(0)
+  private val coverCacheBytes = AtomicLong(-1L)
+  private val coverCacheLock = Any()
   private var cachedPinIndex: MutableMap<String, String>? = null
+  private val pinIndexGeneration = AtomicLong(0L)
+  private var pinIndexDirty = false
+  private var pinIndexFlushScheduled = false
+  private var pinIndexFlushQueued = false
+  private val pinIndexFlushLock = Any()
+  private val coverBaseNamesLock = Any()
+  private var coverBaseNames: MutableSet<String>? = null
+
+  init {
+    activeInstanceRef = WeakReference(this)
+  }
   private val baseDownloadHttp = OkHttpClient.Builder()
     .connectTimeout(15, TimeUnit.SECONDS)
     .readTimeout(30, TimeUnit.SECONDS)
@@ -141,29 +158,71 @@ class HybridGracePlatform : HybridGracePlatformSpec() {
           if (k.isNotEmpty() && v.isNotEmpty()) out[k] = v
         }
       }
-      if (!blobFile.isFile && raw.isNotEmpty()) {
-        writePinIndex(out)
-      }
     }
     cachedPinIndex = out
+    if (raw != null && !blobFile.isFile && raw.isNotEmpty()) {
+      markPinIndexDirtyLocked()
+    }
     return out
   }
 
-  private val pinIndexWriteGen = AtomicInteger(0)
+  private fun markPinIndexDirtyLocked() {
+    pinIndexGeneration.incrementAndGet()
+    pinIndexDirty = true
+    if (!pinIndexFlushScheduled && !pinIndexFlushQueued) {
+      pinIndexFlushScheduled = true
+      pinIndexFlushScheduler.schedule(
+        {
+          val shouldQueue = synchronized(this) {
+            pinIndexFlushScheduled = false
+            if (pinIndexDirty && !pinIndexFlushQueued) {
+              pinIndexFlushQueued = true
+              true
+            } else {
+              false
+            }
+          }
+          if (shouldQueue) {
+            kvWriteExecutor.execute { performPinIndexFlush() }
+          }
+        },
+        PIN_INDEX_FLUSH_DEBOUNCE_MS,
+        TimeUnit.MILLISECONDS,
+      )
+    }
+  }
 
-  @Synchronized
-  private fun writePinIndex(map: Map<String, String>) {
-    val snapshot = HashMap(map)
-    cachedPinIndex = snapshot
-    val gen = pinIndexWriteGen.incrementAndGet()
-    val ctx = context()
-    // Serialize under the lock: the background writer must not iterate a map that updatePinIndex
-    // can mutate in place between pinTrack/unpinTrack calls.
-    val obj = JSONObject()
-    for ((k, v) in snapshot) obj.put(k, v)
-    val payload = obj.toString()
-    kvWriteExecutor.execute {
-      if (pinIndexWriteGen.get() != gen) return@execute
+  private fun enqueuePinIndexFlushLocked() {
+    if (pinIndexFlushQueued) return
+    pinIndexFlushQueued = true
+    kvWriteExecutor.execute { performPinIndexFlush() }
+  }
+
+  private fun performPinIndexFlush() {
+    synchronized(pinIndexFlushLock) {
+      val snapshot: Map<String, String>
+      val gen: Long
+      synchronized(this) {
+        val index = cachedPinIndex
+        if (index == null || !pinIndexDirty) {
+          pinIndexFlushQueued = false
+          return
+        }
+        gen = pinIndexGeneration.get()
+        snapshot = HashMap(index)
+        pinIndexDirty = false
+        pinIndexFlushQueued = false
+      }
+      val ctx = context()
+      val obj = JSONObject()
+      for ((k, v) in snapshot) obj.put(k, v)
+      val payload = obj.toString()
+      if (pinIndexGeneration.get() != gen) {
+        synchronized(this) {
+          if (pinIndexDirty) enqueuePinIndexFlushLocked()
+        }
+        return
+      }
       val target = kvBlobFile(ctx, KEY_PIN_INDEX)
       if (writeFileAtomically(target) { it.writeText(payload, Charsets.UTF_8) }) {
         val p = prefs()
@@ -171,14 +230,21 @@ class HybridGracePlatform : HybridGracePlatformSpec() {
           p.edit().remove(KEY_PIN_INDEX).apply()
         }
       }
+      synchronized(this) {
+        if (pinIndexDirty) enqueuePinIndexFlushLocked()
+      }
     }
+  }
+
+  private fun flushPinIndexNow() {
+    performPinIndexFlush()
   }
 
   @Synchronized
   private fun <T> updatePinIndex(mutate: (MutableMap<String, String>) -> T): T {
     val index = readPinIndex()
     val result = mutate(index)
-    writePinIndex(index)
+    markPinIndexDirtyLocked()
     return result
   }
 
@@ -327,7 +393,7 @@ class HybridGracePlatform : HybridGracePlatformSpec() {
           dirty = true
         }
       }
-      if (dirty) writePinIndex(index)
+      if (dirty) markPinIndexDirtyLocked()
     }
     return valid.toTypedArray()
   }
@@ -375,25 +441,72 @@ class HybridGracePlatform : HybridGracePlatformSpec() {
       val fileName = updatePinIndex { index ->
         index.remove(trackId) ?: hashedFileName(trackId)
       }
+      flushPinIndexNow()
       val file = File(offlineDir(), fileName)
       if (file.exists()) file.delete()
       val base = hashedBaseName(trackId)
-      File(offlineCoversDir(), "$base.cover").delete()
+      val coverName = "$base.cover"
+      File(offlineCoversDir(), coverName).delete()
+      removeCoverName(coverName)
       File(offlineCoversDir(), "$base.cover.url").delete()
       File(offlineLyricsDir(), "$base.json").delete()
     }
 
   override fun clearOfflineFiles(): Promise<Unit> =
     Promise.parallel {
-      writePinIndex(emptyMap())
+      synchronized(this) {
+        readPinIndex().clear()
+        markPinIndexDirtyLocked()
+      }
+      flushPinIndexNow()
       offlineDir().listFiles()?.forEach { it.delete() }
       offlineCoversDir().listFiles()?.forEach { it.delete() }
+      clearCoverNames()
       offlineLyricsDir().listFiles()?.forEach { it.delete() }
     }
 
+  private fun coverNames(): MutableSet<String> {
+    coverBaseNames?.let { return it }
+    synchronized(coverBaseNamesLock) {
+      coverBaseNames?.let { return it }
+      val loaded = ConcurrentHashMap.newKeySet<String>()
+      offlineCoversDir().list()?.forEach { name ->
+        if (name.endsWith(".cover")) loaded.add(name)
+      }
+      coverBaseNames = loaded
+      return loaded
+    }
+  }
+
+  private fun addCoverName(fileName: String) {
+    synchronized(coverBaseNamesLock) {
+      coverBaseNames?.add(fileName)
+    }
+  }
+
+  private fun removeCoverName(fileName: String) {
+    synchronized(coverBaseNamesLock) {
+      coverBaseNames?.remove(fileName)
+    }
+  }
+
+  private fun clearCoverNames() {
+    synchronized(coverBaseNamesLock) {
+      coverBaseNames?.clear()
+    }
+  }
+
   override fun getLocalCoverUri(trackId: String): String? {
-    val file = File(offlineCoversDir(), "${hashedBaseName(trackId)}.cover")
-    return if (file.isFile && file.length() > 0L) "file://${file.absolutePath}" else null
+    val fileName = "${hashedBaseName(trackId)}.cover"
+    val names = coverNames()
+    if (fileName !in names) return null
+    val file = File(offlineCoversDir(), fileName)
+    return if (file.isFile && file.length() > 0L) {
+      "file://${file.absolutePath}"
+    } else {
+      names.remove(fileName)
+      null
+    }
   }
 
   override fun pinCover(trackId: String, url: String, authHeader: String): Promise<String> =
@@ -401,9 +514,11 @@ class HybridGracePlatform : HybridGracePlatformSpec() {
       if (url.isBlank()) return@parallel ""
       val dir = offlineCoversDir()
       val base = hashedBaseName(trackId)
-      val target = File(dir, "$base.cover")
+      val coverName = "$base.cover"
+      val target = File(dir, coverName)
       val urlMarker = File(dir, "$base.cover.url")
       val existingUri = if (target.isFile && target.length() > 0L) "file://${target.absolutePath}" else ""
+      if (existingUri.isNotEmpty()) addCoverName(coverName)
       if (existingUri.isNotEmpty() && runCatching { urlMarker.readText(Charsets.UTF_8) }.getOrNull() == url) {
         return@parallel existingUri
       }
@@ -421,6 +536,7 @@ class HybridGracePlatform : HybridGracePlatformSpec() {
         }
         if (target.exists()) target.delete()
         if (!tmp.renameTo(target)) return@parallel existingUri
+        addCoverName(coverName)
         runCatching { urlMarker.writeText(url, Charsets.UTF_8) }
         "file://${target.absolutePath}"
       } finally {
@@ -462,24 +578,62 @@ class HybridGracePlatform : HybridGracePlatformSpec() {
     return runCatching { cm.isActiveNetworkMetered }.getOrDefault(false)
   }
 
+  private class CoverCacheEntry(
+    val file: File,
+    val size: Long,
+    val lastModifiedMs: Long,
+  )
+
   private fun writeCoverCacheFile(target: File, bytes: ByteArray) {
-    writeFileAtomically(target) { it.writeBytes(bytes) }
+    val written = writeFileAtomically(target) { it.writeBytes(bytes) }
+    if (written) {
+      synchronized(coverCacheLock) {
+        val tracked = coverCacheBytes.get()
+        if (tracked >= 0L) {
+          coverCacheBytes.set(tracked + bytes.size.toLong())
+        }
+      }
+    }
     if (coverCacheWrites.incrementAndGet() % 32 == 0) {
-      val cacheDir = coverCacheDir()
-      kvWriteExecutor.execute { trimCoverCache(cacheDir) }
+      val tracked = coverCacheBytes.get()
+      if (tracked < 0L || tracked > COVER_CACHE_MAX_BYTES) {
+        val cacheDir = coverCacheDir()
+        kvWriteExecutor.execute { trimCoverCache(cacheDir) }
+      }
     }
   }
 
   private fun trimCoverCache(cacheDir: File) {
-    val files = cacheDir.listFiles { f -> f.isFile && f.name.endsWith(".img") } ?: return
-    var total = 0L
-    for (f in files) total += f.length()
-    if (total <= COVER_CACHE_MAX_BYTES) return
-    files.sortBy { it.lastModified() }
-    for (f in files) {
-      if (total <= COVER_CACHE_TRIM_TARGET_BYTES) break
-      val len = f.length()
-      if (f.delete()) total -= len
+    val tracked = coverCacheBytes.get()
+    if (tracked >= 0L && tracked <= COVER_CACHE_MAX_BYTES) return
+    synchronized(coverCacheLock) {
+      val current = coverCacheBytes.get()
+      if (current >= 0L && current <= COVER_CACHE_MAX_BYTES) return
+      val files = cacheDir.listFiles { f -> f.isFile && f.name.endsWith(".img") }
+      if (files == null) {
+        coverCacheBytes.set(0L)
+        return
+      }
+      val entries = ArrayList<CoverCacheEntry>(files.size)
+      var total = 0L
+      for (f in files) {
+        val size = f.length()
+        val modified = f.lastModified()
+        entries.add(CoverCacheEntry(f, size, modified))
+        total += size
+      }
+      if (total <= COVER_CACHE_MAX_BYTES) {
+        coverCacheBytes.set(total)
+        return
+      }
+      entries.sortBy { it.lastModifiedMs }
+      for (entry in entries) {
+        if (total <= COVER_CACHE_TRIM_TARGET_BYTES) break
+        if (entry.file.delete()) {
+          total -= entry.size
+        }
+      }
+      coverCacheBytes.set(total)
     }
   }
 
@@ -974,6 +1128,7 @@ class HybridGracePlatform : HybridGracePlatformSpec() {
     private const val COVER_CACHE_MAX_BYTES = 64L shl 20
     private const val COVER_CACHE_TRIM_TARGET_BYTES = 48L shl 20
     private const val MAX_CACHED_COVER_BYTES = 8 shl 20
+    private const val PIN_INDEX_FLUSH_DEBOUNCE_MS = 1_000L
     private const val REQUEST_PICK_LOCAL_AUDIO_FOLDER = 4102
     private val kvBlobCache = ConcurrentHashMap<String, String>()
     private val legacyMigrationLock = Any()
@@ -983,6 +1138,7 @@ class HybridGracePlatform : HybridGracePlatformSpec() {
     @Volatile private var legacyOfflineMigrationChecked = false
 
     @Volatile private var appContext: Context? = null
+    @Volatile private var activeInstanceRef: WeakReference<HybridGracePlatform>? = null
     @Volatile private var currentActivityRef: WeakReference<Activity>? = null
     @Volatile private var pendingUrl: String? = null
     @Volatile private var urlListener: Callback<(url: String) -> Unit>? = null
@@ -1342,6 +1498,9 @@ class HybridGracePlatform : HybridGracePlatformSpec() {
     fun handleVisibilityChanged(visible: Boolean) {
       if (appVisible == visible) return
       appVisible = visible
+      if (!visible) {
+        activeInstanceRef?.get()?.flushPinIndexNow()
+      }
       visibilityListener?.callAndForget(visible)
     }
 

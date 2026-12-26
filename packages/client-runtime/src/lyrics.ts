@@ -52,6 +52,21 @@ const findActiveWord = (
   return { index: idx, partIndex, progress: computeWordProgress(word, positionMs) };
 };
 
+const lyricMaxEndCache = new WeakMap<LyricsDocument, number>();
+
+const getLyricMaxEnd = (doc: LyricsDocument): number => {
+  const cached = lyricMaxEndCache.get(doc);
+  if (cached !== undefined) return cached;
+  const lines = doc.lines;
+  let maxEnd = Number.NEGATIVE_INFINITY;
+  for (let i = 0; i < lines.length; i += 1) {
+    const endMs = lines[i]!.endMs;
+    if (endMs > maxEnd) maxEnd = endMs;
+  }
+  lyricMaxEndCache.set(doc, maxEnd);
+  return maxEnd;
+};
+
 export const findActiveLyricPosition = (
   doc: LyricsDocument,
   positionMs: number,
@@ -63,6 +78,9 @@ export const findActiveLyricPosition = (
   let lineIndex = lastStartedIndex;
   let line = doc.lines[lineIndex];
   if (line === undefined || positionMs > line.endMs) {
+    if (lastStartedIndex === doc.lines.length - 1 && positionMs > getLyricMaxEnd(doc)) {
+      return { lineIndex: -1, wordIndex: -1, partIndex: -1, wordProgress: 0 };
+    }
     lineIndex = -1;
     line = undefined;
     for (let idx = lastStartedIndex - 1; idx >= 0; idx -= 1) {
@@ -132,33 +150,46 @@ export const buildInitialLyricsQuery = (track: {
 const normalizeLocaleTag = (locale: string): string =>
   locale.trim().replace(/_/gu, "-").toLowerCase();
 
-const expandLocaleCandidates = (locale: string): ReadonlyArray<string> => {
-  const normalized = normalizeLocaleTag(locale);
-  if (normalized.length === 0) return [];
-  const parts = normalized.split("-").filter((part) => part.length > 0);
-  const candidates: Array<string> = [normalized];
-  const base = parts[0] ?? "";
+interface LocaleCandidates {
+  readonly normalized: string;
+  readonly candidates: ReadonlyArray<string>;
+}
 
-  if (base === "zh") {
-    const regionOrScript = parts[1];
-    if (regionOrScript === "cn" || regionOrScript === "sg") {
-      candidates.push("zh-hans");
-    } else if (regionOrScript === "tw" || regionOrScript === "hk" || regionOrScript === "mo") {
-      candidates.push("zh-hant");
-    } else if (regionOrScript === "hans") {
-      candidates.push("zh-cn");
-    } else if (regionOrScript === "hant") {
-      candidates.push("zh-tw");
+const localeCandidatesCache = new Map<string, LocaleCandidates>();
+
+const expandLocaleCandidates = (locale: string): LocaleCandidates => {
+  const cached = localeCandidatesCache.get(locale);
+  if (cached !== undefined) return cached;
+  const normalized = normalizeLocaleTag(locale);
+  const candidates: Array<string> = [];
+  if (normalized.length > 0) {
+    const parts = normalized.split("-").filter((part) => part.length > 0);
+    candidates.push(normalized);
+    const base = parts[0] ?? "";
+
+    if (base === "zh") {
+      const regionOrScript = parts[1];
+      if (regionOrScript === "cn" || regionOrScript === "sg") {
+        candidates.push("zh-hans");
+      } else if (regionOrScript === "tw" || regionOrScript === "hk" || regionOrScript === "mo") {
+        candidates.push("zh-hant");
+      } else if (regionOrScript === "hans") {
+        candidates.push("zh-cn");
+      } else if (regionOrScript === "hant") {
+        candidates.push("zh-tw");
+      }
+    }
+
+    if (parts.length > 2) {
+      candidates.push(`${parts[0]}-${parts[1]}`);
+    }
+    if (base.length > 0 && base !== normalized) {
+      candidates.push(base);
     }
   }
-
-  if (parts.length > 2) {
-    candidates.push(`${parts[0]}-${parts[1]}`);
-  }
-  if (base.length > 0 && base !== normalized) {
-    candidates.push(base);
-  }
-  return candidates;
+  const entry: LocaleCandidates = { normalized, candidates };
+  if (localeCandidatesCache.size < 256) localeCandidatesCache.set(locale, entry);
+  return entry;
 };
 
 /**
@@ -193,6 +224,30 @@ export const getPreferredTranslationLocales = (): ReadonlyArray<string> => {
   return ["en"];
 };
 
+interface NormalizedTranslations {
+  readonly map: Map<string, string>;
+  readonly active: boolean;
+}
+
+const normalizedTranslationsCache = new WeakMap<object, NormalizedTranslations>();
+
+const getNormalizedTranslations = (
+  translations: Record<string, string>,
+): NormalizedTranslations => {
+  const cached = normalizedTranslationsCache.get(translations);
+  if (cached !== undefined) return cached;
+  const entries = Object.entries(translations);
+  const map = new Map<string, string>();
+  for (const [rawKey, value] of entries) {
+    if (value.length === 0) continue;
+    const key = normalizeLocaleTag(rawKey);
+    if (!map.has(key)) map.set(key, value);
+  }
+  const normalized: NormalizedTranslations = { map, active: entries.length > 0 };
+  normalizedTranslationsCache.set(translations, normalized);
+  return normalized;
+};
+
 /**
  * Resolves the lyric line's translation matching the listener's preferred locales.
  * Falls back to untagged translations (`und`) or legacy single-string `translation` when
@@ -203,31 +258,29 @@ export const resolveLyricTranslation = (
   preferredLocales?: ReadonlyArray<string>,
 ): string | undefined => {
   const map = line.translations;
-  if (map !== undefined && Object.keys(map).length > 0) {
-    const locales =
-      preferredLocales !== undefined && preferredLocales.length > 0
-        ? preferredLocales
-        : getPreferredTranslationLocales();
-    const normalizedMap = new Map<string, string>();
-    for (const [rawKey, value] of Object.entries(map)) {
-      if (value.length === 0) continue;
-      const key = normalizeLocaleTag(rawKey);
-      if (!normalizedMap.has(key)) normalizedMap.set(key, value);
-    }
+  if (map !== undefined) {
+    const normalized = getNormalizedTranslations(map);
+    if (normalized.active) {
+      const locales =
+        preferredLocales !== undefined && preferredLocales.length > 0
+          ? preferredLocales
+          : getPreferredTranslationLocales();
 
-    for (const locale of locales) {
-      for (const candidate of expandLocaleCandidates(locale)) {
-        const direct = normalizedMap.get(candidate);
-        if (direct !== undefined) return direct;
-      }
-      const base = normalizeLocaleTag(locale).split("-")[0] ?? "";
-      if (base.length > 0) {
-        for (const [key, value] of normalizedMap) {
-          if (key === base || key.startsWith(`${base}-`)) return value;
+      for (const locale of locales) {
+        const entry = expandLocaleCandidates(locale);
+        for (const candidate of entry.candidates) {
+          const direct = normalized.map.get(candidate);
+          if (direct !== undefined) return direct;
+        }
+        const base = entry.normalized.split("-")[0] ?? "";
+        if (base.length > 0) {
+          for (const [key, value] of normalized.map) {
+            if (key === base || key.startsWith(`${base}-`)) return value;
+          }
         }
       }
+      return normalized.map.get("und");
     }
-    return normalizedMap.get("und");
   }
   return line.translation;
 };

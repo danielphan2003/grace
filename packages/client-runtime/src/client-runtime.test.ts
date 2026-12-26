@@ -114,6 +114,22 @@ describe("@grace/client-runtime", () => {
       lineIndex: 0,
       wordIndex: 1,
     });
+
+    const longLines = Array.from({ length: 50_000 }, (_, i) => ({
+      startMs: i * 1_000,
+      endMs: i * 1_000 + 800,
+      text: `Line ${i}`,
+      voice: "lead" as const,
+      words: [],
+    }));
+    const longDoc = LyricsDocument.make({
+      trackId: TrackId.make("trk_long"),
+      format: "lrc",
+      lines: longLines,
+    });
+    expect(findActiveLyricPosition(longDoc, 50_000 * 1_000 + 5_000).lineIndex).toBe(-1);
+    expect(findActiveLyricPosition(longDoc, 49_999 * 1_000 + 400).lineIndex).toBe(49_999);
+    expect(findActiveLyricPosition(longDoc, 50_000 * 1_000 + 5_000).lineIndex).toBe(-1);
   });
 
   it("detects instrumental tracks and builds clean initial lyrics search queries", () => {
@@ -225,6 +241,44 @@ describe("@grace/client-runtime", () => {
     expect(optedIn.targets).toEqual([
       { trackId: TrackId.make("t2"), quality: "opus-320", estimatedBytes: 4_000_000 },
     ]);
+  });
+
+  it("evicts only the oldest unpinned victims lazily and keeps large caches fast when no eviction is needed", () => {
+    const cached = Array.from({ length: 50_000 }, (_, i) => ({
+      trackId: TrackId.make(`cached_${i}`),
+      sizeBytes: 30_000_000,
+      lastUsedAtMs: i < 3 ? 1 : 1_000 + i,
+      pinned: i === 0,
+    }));
+    const queue = [
+      makeTrack("current"),
+      makeTrack("next", { sizeBytes: 40_000_000 }),
+      makeTrack("later"),
+    ];
+    const plan = planLookaheadPrefetch({
+      queue,
+      currentIndex: 0,
+      network: "lan-wifi",
+      cached,
+      maxCacheBytes: 50_000 * 30_000_000,
+    });
+    // cached_0 is pinned, cached_1 and cached_2 tie at lastUsedAtMs=1 and evict in input order.
+    expect(plan.evictTrackIds).toEqual([TrackId.make("cached_1"), TrackId.make("cached_2")]);
+    expect(plan.targets).toEqual([
+      { trackId: TrackId.make("next"), quality: "lossless", estimatedBytes: 40_000_000 },
+    ]);
+    expect(plan.projectedCacheBytes).toBe(50_000 * 30_000_000 - 20_000_000);
+
+    const noLookahead = planLookaheadPrefetch({
+      queue: [makeTrack("current")],
+      currentIndex: 0,
+      network: "cellular",
+      cached,
+      maxCacheBytes: 50_000 * 30_000_000,
+    });
+    expect(noLookahead.targets).toEqual([]);
+    expect(noLookahead.evictTrackIds).toEqual([]);
+    expect(noLookahead.projectedCacheBytes).toBe(50_000 * 30_000_000);
   });
 
   it("formats byte counts using binary IEC units (B, KiB, MiB, GiB)", () => {

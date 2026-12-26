@@ -382,6 +382,9 @@ export class Catalog {
   private readonly trackSequences = new Map<TrackId, number>();
   private nextTrackSequence = 0;
   private sortedTracks: Track[] = [];
+  private pendingDeferredUpserts = new Map<TrackId, Track>();
+  private pendingDeferredRemovals = new Set<TrackId>();
+  private deferredCursor = 0;
   private pending = Promise.resolve();
   private persistTimer: ReturnType<typeof setTimeout> | undefined;
   private readonly publish: (tracks: Track[], stats: LibraryStats | null) => void;
@@ -524,6 +527,7 @@ export class Catalog {
             ? idbRecord.cursor
             : null;
         this.clearPersistTimer();
+        this.clearPendingDeferred();
         this.tracks = tracks;
         this.rebuildTrackSequences();
         this.sortedTracks = [...tracks.values()].sort(order);
@@ -561,7 +565,7 @@ export class Catalog {
     const job = this.pending.then(async () => {
       if (cursor <= this.cursor) return;
       this.cursor = cursor;
-      if (this.snapshotDirty) return;
+      if (this.snapshotDirty || this.hasPendingDeferred()) return;
       await this.persistCursor(this.cursor, this.cursorGeneration());
     });
     this.pending = job.catch(() => undefined);
@@ -571,6 +575,7 @@ export class Catalog {
     this.clearPersistTimer();
     const job = this.pending.then(async () => {
       this.clearPersistTimer();
+      this.clearPendingDeferred();
       this.cursor = 0;
       this.snapshotGeneration = null;
       this.persistedBaseGeneration = null;
@@ -599,106 +604,166 @@ export class Catalog {
     this.pending = job.catch(() => undefined);
     return job;
   }
-  applyDelta(
+  private hasPendingDeferred(): boolean {
+    return (
+      this.pendingDeferredUpserts.size > 0 ||
+      this.pendingDeferredRemovals.size > 0 ||
+      this.deferredCursor > this.cursor
+    );
+  }
+  private clearPendingDeferred(): void {
+    this.pendingDeferredUpserts.clear();
+    this.pendingDeferredRemovals.clear();
+    this.deferredCursor = 0;
+  }
+  private stageDeferredDelta(
+    upserted: ReadonlyArray<Track>,
+    removedIds: ReadonlyArray<TrackId>,
+    cursor: number,
+  ): void {
+    this.deferredCursor = Math.max(this.deferredCursor, cursor);
+    for (const id of removedIds) {
+      this.pendingDeferredUpserts.delete(id);
+      this.pendingDeferredRemovals.add(id);
+    }
+    for (const track of upserted) {
+      this.pendingDeferredRemovals.delete(track.id);
+      this.pendingDeferredUpserts.set(track.id, track);
+    }
+  }
+  private applyBatchBody(
     upserted: ReadonlyArray<Track>,
     removedIds: ReadonlyArray<TrackId>,
     cursor: number,
     options?: { readonly deferPersist?: boolean },
+  ): void {
+    this.cursor = Math.max(this.cursor, cursor);
+    if (upserted.length === 0 && removedIds.length === 0) return;
+    const compare: TrackComparator = (a, b) => this.compareTracks(a, b);
+    const changedCount = upserted.length + removedIds.length;
+    if (changedCount <= 32) {
+      const sorted = this.sortedTracks.slice();
+      for (const id of removedIds) {
+        const existing = this.tracks.get(id);
+        if (existing === undefined) continue;
+        const index = findTrackIndex(sorted, existing, compare);
+        this.tracks.delete(id);
+        this.trackSequences.delete(id);
+        if (index >= 0) sorted.splice(index, 1);
+      }
+      for (const track of upserted) {
+        const existing = this.tracks.get(track.id);
+        if (existing !== undefined) {
+          if (order(existing, track) === 0) {
+            const index = findTrackIndex(sorted, existing, compare);
+            if (index >= 0) {
+              sorted[index] = track;
+              this.tracks.set(track.id, track);
+              continue;
+            }
+          }
+          const index = findTrackIndex(sorted, existing, compare);
+          if (index >= 0) sorted.splice(index, 1);
+        } else {
+          this.trackSequences.set(track.id, this.nextTrackSequence);
+          this.nextTrackSequence += 1;
+        }
+        this.tracks.set(track.id, track);
+        sorted.splice(upperBound(sorted, track, compare), 0, track);
+      }
+      this.sortedTracks = sorted;
+      this.appendDeltaOrCompact(upserted, removedIds);
+      this.publish(sorted, null);
+    } else {
+      const removedSet = new Set(removedIds);
+      const upsertedById = new Map<TrackId, Track>();
+      for (const track of upserted) upsertedById.set(track.id, track);
+      for (const id of removedIds) {
+        this.tracks.delete(id);
+        this.trackSequences.delete(id);
+      }
+      for (const track of upsertedById.values()) {
+        if (!this.tracks.has(track.id)) {
+          this.trackSequences.set(track.id, this.nextTrackSequence);
+          this.nextTrackSequence += 1;
+        }
+        this.tracks.set(track.id, track);
+      }
+      const retained = this.sortedTracks.filter(
+        (track) => !removedSet.has(track.id) && !upsertedById.has(track.id),
+      );
+      const additions = [...upsertedById.values()].sort(compare);
+      const merged = new Array<Track>(retained.length + additions.length);
+      let retainedIndex = 0;
+      let additionIndex = 0;
+      let outputIndex = 0;
+      while (retainedIndex < retained.length && additionIndex < additions.length) {
+        if (compare(retained[retainedIndex]!, additions[additionIndex]!) <= 0) {
+          merged[outputIndex] = retained[retainedIndex]!;
+          retainedIndex += 1;
+        } else {
+          merged[outputIndex] = additions[additionIndex]!;
+          additionIndex += 1;
+        }
+        outputIndex += 1;
+      }
+      while (retainedIndex < retained.length) {
+        merged[outputIndex] = retained[retainedIndex]!;
+        retainedIndex += 1;
+        outputIndex += 1;
+      }
+      while (additionIndex < additions.length) {
+        merged[outputIndex] = additions[additionIndex]!;
+        additionIndex += 1;
+        outputIndex += 1;
+      }
+      this.sortedTracks = merged;
+      this.appendDeltaOrCompact(upserted, removedIds);
+      this.publish(merged, null);
+    }
+    if (!options?.deferPersist) this.schedulePersist();
+  }
+  applyDelta(
+    upserted: ReadonlyArray<Track>,
+    removedIds: ReadonlyArray<TrackId>,
+    cursor: number,
+    options?: { readonly deferPersist?: boolean; readonly deferPublish?: boolean },
   ): Promise<void> {
     const job = this.pending.then(async () => {
-      const tracksChanged = upserted.length > 0 || removedIds.length > 0;
-      const cursorChanged = cursor > this.cursor;
+      if (options?.deferPublish) {
+        const tracksChanged = upserted.length > 0 || removedIds.length > 0;
+        const maxCursor = Math.max(this.cursor, this.deferredCursor);
+        if (!tracksChanged && cursor <= maxCursor) return;
+        this.stageDeferredDelta(upserted, removedIds, cursor);
+        return;
+      }
+
+      let effectiveUpserted = upserted;
+      let effectiveRemovedIds = removedIds;
+      let effectiveCursor = cursor;
+      if (this.hasPendingDeferred()) {
+        effectiveCursor = Math.max(cursor, this.deferredCursor);
+        if (upserted.length > 0 || removedIds.length > 0) {
+          this.stageDeferredDelta(upserted, removedIds, effectiveCursor);
+        }
+        effectiveUpserted =
+          this.pendingDeferredUpserts.size > 0 ? [...this.pendingDeferredUpserts.values()] : [];
+        effectiveRemovedIds =
+          this.pendingDeferredRemovals.size > 0 ? [...this.pendingDeferredRemovals] : [];
+        this.clearPendingDeferred();
+      }
+
+      const tracksChanged = effectiveUpserted.length > 0 || effectiveRemovedIds.length > 0;
+      const cursorChanged = effectiveCursor > this.cursor;
       if (!tracksChanged && !cursorChanged) return;
-      this.cursor = Math.max(this.cursor, cursor);
+      this.cursor = Math.max(this.cursor, effectiveCursor);
       if (!tracksChanged) {
         if (!this.snapshotDirty) {
           await this.persistCursor(this.cursor, this.cursorGeneration());
         }
         return;
       }
-      const compare: TrackComparator = (a, b) => this.compareTracks(a, b);
-      const changedCount = upserted.length + removedIds.length;
-      if (changedCount <= 32) {
-        const sorted = this.sortedTracks.slice();
-        for (const id of removedIds) {
-          const existing = this.tracks.get(id);
-          if (existing === undefined) continue;
-          const index = findTrackIndex(sorted, existing, compare);
-          this.tracks.delete(id);
-          this.trackSequences.delete(id);
-          if (index >= 0) sorted.splice(index, 1);
-        }
-        for (const track of upserted) {
-          const existing = this.tracks.get(track.id);
-          if (existing !== undefined) {
-            if (order(existing, track) === 0) {
-              const index = findTrackIndex(sorted, existing, compare);
-              if (index >= 0) {
-                sorted[index] = track;
-                this.tracks.set(track.id, track);
-                continue;
-              }
-            }
-            const index = findTrackIndex(sorted, existing, compare);
-            if (index >= 0) sorted.splice(index, 1);
-          } else {
-            this.trackSequences.set(track.id, this.nextTrackSequence);
-            this.nextTrackSequence += 1;
-          }
-          this.tracks.set(track.id, track);
-          sorted.splice(upperBound(sorted, track, compare), 0, track);
-        }
-        this.sortedTracks = sorted;
-        this.appendDeltaOrCompact(upserted, removedIds);
-        this.publish(sorted, null);
-      } else {
-        const removedSet = new Set(removedIds);
-        const upsertedById = new Map<TrackId, Track>();
-        for (const track of upserted) upsertedById.set(track.id, track);
-        for (const id of removedIds) {
-          this.tracks.delete(id);
-          this.trackSequences.delete(id);
-        }
-        for (const track of upsertedById.values()) {
-          if (!this.tracks.has(track.id)) {
-            this.trackSequences.set(track.id, this.nextTrackSequence);
-            this.nextTrackSequence += 1;
-          }
-          this.tracks.set(track.id, track);
-        }
-        const retained = this.sortedTracks.filter(
-          (track) => !removedSet.has(track.id) && !upsertedById.has(track.id),
-        );
-        const additions = [...upsertedById.values()].sort(compare);
-        const merged = new Array<Track>(retained.length + additions.length);
-        let retainedIndex = 0;
-        let additionIndex = 0;
-        let outputIndex = 0;
-        while (retainedIndex < retained.length && additionIndex < additions.length) {
-          if (compare(retained[retainedIndex]!, additions[additionIndex]!) <= 0) {
-            merged[outputIndex] = retained[retainedIndex]!;
-            retainedIndex += 1;
-          } else {
-            merged[outputIndex] = additions[additionIndex]!;
-            additionIndex += 1;
-          }
-          outputIndex += 1;
-        }
-        while (retainedIndex < retained.length) {
-          merged[outputIndex] = retained[retainedIndex]!;
-          retainedIndex += 1;
-          outputIndex += 1;
-        }
-        while (additionIndex < additions.length) {
-          merged[outputIndex] = additions[additionIndex]!;
-          additionIndex += 1;
-          outputIndex += 1;
-        }
-        this.sortedTracks = merged;
-        this.appendDeltaOrCompact(upserted, removedIds);
-        this.publish(merged, null);
-      }
-      if (!options?.deferPersist) this.schedulePersist();
+      this.applyBatchBody(effectiveUpserted, effectiveRemovedIds, this.cursor, options);
     });
     this.pending = job.catch(() => undefined);
     return job;
@@ -746,6 +811,7 @@ export class Catalog {
       }
     }
     const cursorChanged = cursor !== this.cursor;
+    this.clearPendingDeferred();
     this.cursor = cursor;
     if (tracksChanged) {
       this.tracks = tracks;
@@ -816,6 +882,26 @@ export class Catalog {
   }
   private async flushPersistBody(): Promise<boolean> {
     this.clearPersistTimer();
+    if (this.hasPendingDeferred()) {
+      const deferredUpserted =
+        this.pendingDeferredUpserts.size > 0 ? [...this.pendingDeferredUpserts.values()] : [];
+      const deferredRemovedIds =
+        this.pendingDeferredRemovals.size > 0 ? [...this.pendingDeferredRemovals] : [];
+      const deferredCursor = Math.max(this.cursor, this.deferredCursor);
+      const deferredTracksChanged = deferredUpserted.length > 0 || deferredRemovedIds.length > 0;
+      const deferredCursorChanged = deferredCursor > this.cursor;
+      this.clearPendingDeferred();
+      if (deferredTracksChanged) {
+        this.applyBatchBody(deferredUpserted, deferredRemovedIds, deferredCursor, {
+          deferPersist: true,
+        });
+      } else if (deferredCursorChanged) {
+        this.cursor = deferredCursor;
+        if (!this.snapshotDirty) {
+          await this.persistCursor(this.cursor, this.cursorGeneration());
+        }
+      }
+    }
     if (!this.snapshotDirty) {
       return true;
     }

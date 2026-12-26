@@ -77,7 +77,7 @@ export interface LiveSyncReceivers {
     upserted: ReadonlyArray<Track>,
     removedIds: ReadonlyArray<TrackId>,
     cursor: number,
-    options?: { readonly deferPersist?: boolean },
+    options?: { readonly deferPersist?: boolean; readonly deferPublish?: boolean },
   ) => Promise<void> | void;
   flushLibrary?: () => Promise<boolean> | Promise<void> | void;
   playlists?: (value: readonly LibraryPlaylist[]) => void;
@@ -561,18 +561,29 @@ export class LiveSync {
     const upsertedMap = new Map<TrackId, Track>();
     const removedSet = new Set<TrackId>();
     let appliedIncremental = false;
+    let deferredPublish = false;
     let lastAppliedCursor = startCursor;
     let lastPersistedCursor = startCursor;
 
-    const applyPage = async (page: ReturnType<typeof parseSyncDeltaResponse>): Promise<void> => {
+    const applyPage = async (
+      page: ReturnType<typeof parseSyncDeltaResponse>,
+      deferPublish = false,
+    ): Promise<void> => {
       if (incremental) {
         const hasChanges = page.upsertedTracks.length > 0 || page.removedTrackIds.length > 0;
         if (hasChanges || page.cursor > lastAppliedCursor) {
-          await this.receive.libraryDelta!(page.upsertedTracks, page.removedTrackIds, page.cursor, {
-            deferPersist: true,
-          });
+          await this.receive.libraryDelta!(
+            page.upsertedTracks,
+            page.removedTrackIds,
+            page.cursor,
+            deferPublish ? { deferPersist: true, deferPublish: true } : { deferPersist: true },
+          );
           if (hasChanges) appliedIncremental = true;
           lastAppliedCursor = Math.max(lastAppliedCursor, page.cursor);
+          if (deferPublish) {
+            deferredPublish = true;
+            return;
+          }
           this.cursor = Math.max(this.cursor, page.cursor);
           if (this.cursor !== lastPersistedCursor) {
             await this.receive.onCursor?.(this.cursor);
@@ -591,7 +602,18 @@ export class LiveSync {
       }
     };
 
-    await applyPage(firstPage);
+    const flushDeferredPublish = async (): Promise<void> => {
+      if (!incremental || !deferredPublish) return;
+      deferredPublish = false;
+      await this.receive.libraryDelta!([], [], lastAppliedCursor, { deferPersist: true });
+      this.cursor = Math.max(this.cursor, lastAppliedCursor);
+      if (this.cursor !== lastPersistedCursor) {
+        await this.receive.onCursor?.(this.cursor);
+        lastPersistedCursor = this.cursor;
+      }
+    };
+
+    await applyPage(firstPage, false);
     if (signal.aborted) return null;
 
     if (startCursor === 0) {
@@ -620,29 +642,45 @@ export class LiveSync {
 
     const fetchRemainingSyncPages = async () => {
       let more = firstPage.hasMore;
-      while (more && !signal.aborted) {
-        const nextRes = await this.fetchApi(`/api/sync?cursor=${cursor}&limit=${SYNC_PAGE_LIMIT}`, {
-          signal,
-        });
-        if (nextRes.status === 401) {
-          this.handleUnauthorized();
-          return false;
+      let caught = false;
+      try {
+        while (more && !signal.aborted) {
+          const nextRes = await this.fetchApi(
+            `/api/sync?cursor=${cursor}&limit=${SYNC_PAGE_LIMIT}`,
+            {
+              signal,
+            },
+          );
+          if (nextRes.status === 401) {
+            this.handleUnauthorized();
+            return false;
+          }
+          if (!nextRes.ok) throw new Error("Sync unavailable");
+          const page = parseSyncDeltaResponse(await nextRes.json());
+          if (
+            page.fromCursor !== cursor ||
+            page.cursor < cursor ||
+            (page.hasMore && page.cursor === cursor)
+          ) {
+            throw new Error("Invalid sync cursor");
+          }
+          await applyPage(page, true);
+          cursor = Math.max(cursor, page.cursor);
+          observedMaxCursor = Math.max(observedMaxCursor, page.cursor, page.serverMaxCursor ?? 0);
+          more = page.hasMore;
         }
-        if (!nextRes.ok) throw new Error("Sync unavailable");
-        const page = parseSyncDeltaResponse(await nextRes.json());
-        if (
-          page.fromCursor !== cursor ||
-          page.cursor < cursor ||
-          (page.hasMore && page.cursor === cursor)
-        ) {
-          throw new Error("Invalid sync cursor");
+        return !signal.aborted;
+      } catch (error) {
+        caught = true;
+        if (!signal.aborted) {
+          await flushDeferredPublish().catch(() => undefined);
         }
-        await applyPage(page);
-        cursor = Math.max(cursor, page.cursor);
-        observedMaxCursor = Math.max(observedMaxCursor, page.cursor, page.serverMaxCursor ?? 0);
-        more = page.hasMore;
+        throw error;
+      } finally {
+        if (!caught && !signal.aborted) {
+          await flushDeferredPublish();
+        }
       }
-      return !signal.aborted;
     };
 
     const [favRes, histRes, queueRes, memoriesRes, syncOk] = await Promise.all([
@@ -707,9 +745,11 @@ export class LiveSync {
     }
 
     if (incremental) {
-      if (commitCursor > lastAppliedCursor) {
-        await this.receive.libraryDelta!([], [], commitCursor, { deferPersist: true });
-        lastAppliedCursor = commitCursor;
+      if (deferredPublish || commitCursor > lastAppliedCursor) {
+        deferredPublish = false;
+        const flushCursor = Math.max(commitCursor, lastAppliedCursor);
+        await this.receive.libraryDelta!([], [], flushCursor, { deferPersist: true });
+        lastAppliedCursor = flushCursor;
       }
       if (appliedIncremental) {
         await this.receive.flushLibrary?.();

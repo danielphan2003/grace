@@ -17,6 +17,7 @@ import {
   readHostPlatform,
   resolveInstalledAssets,
 } from "./assets.ts";
+import { type AudioClockHeader, type OffsetSummary, type ParsedLyricLine } from "./lyrics.ts";
 import { type AlignedLyricLine, type SyncedLyricLine } from "./romanize.ts";
 import { type AudioCppRuntime, resolveAudioCppRuntime } from "./runtime.ts";
 import {
@@ -74,6 +75,18 @@ export interface AlignTrackInput {
   readonly separateVocals?: boolean;
   readonly backend?: string;
   readonly threads?: number;
+  readonly frame?: "audio" | "lyrics";
+  readonly audioBiasMs?: number;
+  readonly laterShiftMs?: number;
+  readonly syllables?: boolean;
+  readonly syllableShiftMs?: number;
+  readonly splitLatinSyllablesForModel?: boolean;
+  readonly alignmentMode?: "windowed" | "whole-then-windowed" | "whole";
+  readonly starFrequency?: "segment" | "edges";
+  readonly weightType?: string;
+  readonly refineOutliers?: boolean;
+  readonly outlierThresholdMs?: number;
+  readonly engineVersion?: string;
   readonly windowPadBeforeMs?: number;
   readonly windowPadAfterMs?: number;
 }
@@ -82,11 +95,33 @@ export interface AlignTrackResult {
   readonly elrc: string;
   readonly lines: ReadonlyArray<AlignedLyricLine>;
   readonly timingSource: "aligned";
+  readonly engineVersion: string;
+  readonly lyricsKey: string;
+  readonly audioClock?: AudioClockHeader;
+  readonly songOffset?: OffsetSummary;
+  readonly lineOffset?: OffsetSummary;
   readonly alignerBackend: string;
   readonly separatorBackend?: string;
   readonly usedVocals: boolean;
   readonly alignedLineCount: number;
   readonly totalLineCount: number;
+  readonly elapsedMs: number;
+}
+
+export interface MeasureOffsetInput {
+  readonly audioPath: string;
+  readonly lines: ReadonlyArray<ParsedLyricLine>;
+  readonly separateVocals?: boolean;
+  readonly backend?: string;
+  readonly threads?: number;
+  readonly audioBiasMs?: number;
+}
+
+export interface MeasureOffsetResult {
+  readonly offset?: OffsetSummary;
+  readonly alignerBackend: string;
+  readonly separatorBackend?: string;
+  readonly usedVocals: boolean;
   readonly elapsedMs: number;
 }
 
@@ -119,6 +154,9 @@ export class LyricsAlignment extends Context.Service<
     readonly alignTrack: (
       input: AlignTrackInput,
     ) => Effect.Effect<AlignTrackResult, LyricsAlignmentError>;
+    readonly measureOffset: (
+      input: MeasureOffsetInput,
+    ) => Effect.Effect<MeasureOffsetResult, LyricsAlignmentError>;
     readonly unload: Effect.Effect<void>;
   }
 >()("@grace/lyrics-alignment/LyricsAlignmentService/LyricsAlignment") {}
@@ -354,6 +392,32 @@ export const makeLyricsAlignmentLayer = (config: LyricsAlignmentConfig) =>
                   ...(input.separateVocals !== undefined
                     ? { separateVocals: input.separateVocals }
                     : {}),
+                  ...(input.frame !== undefined ? { frame: input.frame } : {}),
+                  ...(input.audioBiasMs !== undefined ? { audioBiasMs: input.audioBiasMs } : {}),
+                  ...(input.laterShiftMs !== undefined ? { laterShiftMs: input.laterShiftMs } : {}),
+                  ...(input.syllables !== undefined ? { syllables: input.syllables } : {}),
+                  ...(input.syllableShiftMs !== undefined
+                    ? { syllableShiftMs: input.syllableShiftMs }
+                    : {}),
+                  ...(input.splitLatinSyllablesForModel !== undefined
+                    ? { splitLatinSyllablesForModel: input.splitLatinSyllablesForModel }
+                    : {}),
+                  ...(input.alignmentMode !== undefined
+                    ? { alignmentMode: input.alignmentMode }
+                    : {}),
+                  ...(input.starFrequency !== undefined
+                    ? { starFrequency: input.starFrequency }
+                    : {}),
+                  ...(input.weightType !== undefined ? { weightType: input.weightType } : {}),
+                  ...(input.refineOutliers !== undefined
+                    ? { refineOutliers: input.refineOutliers }
+                    : {}),
+                  ...(input.outlierThresholdMs !== undefined
+                    ? { outlierThresholdMs: input.outlierThresholdMs }
+                    : {}),
+                  ...(input.engineVersion !== undefined
+                    ? { engineVersion: input.engineVersion }
+                    : {}),
                   ...(input.windowPadBeforeMs !== undefined
                     ? { windowPadBeforeMs: input.windowPadBeforeMs }
                     : {}),
@@ -379,6 +443,11 @@ export const makeLyricsAlignmentLayer = (config: LyricsAlignmentConfig) =>
               elrc: response.elrc,
               lines: response.lines,
               timingSource: response.timingSource,
+              engineVersion: response.engineVersion,
+              lyricsKey: response.lyricsKey,
+              ...(response.audioClock !== undefined ? { audioClock: response.audioClock } : {}),
+              ...(response.songOffset !== undefined ? { songOffset: response.songOffset } : {}),
+              ...(response.lineOffset !== undefined ? { lineOffset: response.lineOffset } : {}),
               alignerBackend: response.alignerBackend,
               ...(response.separatorBackend !== undefined
                 ? { separatorBackend: response.separatorBackend }
@@ -388,6 +457,88 @@ export const makeLyricsAlignmentLayer = (config: LyricsAlignmentConfig) =>
               totalLineCount: response.totalLineCount,
               elapsedMs: response.elapsedMs,
             } satisfies AlignTrackResult;
+          }).pipe(Effect.ensuring(Effect.sync(scheduleIdleUnload))),
+        );
+      });
+
+      const measureOffset = Effect.fn("LyricsAlignment.measureOffset")(function* (
+        input: MeasureOffsetInput,
+      ) {
+        if (runtime === undefined) {
+          return yield* new LyricsAlignmentUnsupportedError({
+            platform,
+            architecture,
+          });
+        }
+        const assets = yield* ensureAssets({
+          includeVocalsSeparator: input.separateVocals === true,
+        });
+
+        return yield* permit.withPermits(1)(
+          Effect.gen(function* () {
+            clearIdleTimer();
+            if (worker === undefined || !worker.alive()) {
+              const cmd = config.workerCommand ?? defaultWorkerCommand();
+              worker = spawnWorkerProcess(
+                cmd.command,
+                cmd.args,
+                NodePath.dirname(assets.libraryPath),
+                platform,
+                process.env,
+              );
+            }
+            const active = worker;
+            const requestId = NodeCrypto.randomUUID();
+            const threads =
+              input.threads ??
+              Math.max(1, Math.min(8, Math.floor(NodeOS.availableParallelism() / 2)));
+
+            const response = yield* Effect.tryPromise({
+              try: () =>
+                active.send({
+                  version: ALIGNMENT_WORKER_PROTOCOL_VERSION,
+                  requestId,
+                  type: "measureOffset",
+                  libraryPath: assets.libraryPath,
+                  mmsModelPath: assets.mmsModelPath,
+                  ...(input.separateVocals ? { htdemucsModelPath: assets.htdemucsModelPath } : {}),
+                  audioPath: input.audioPath,
+                  lines: input.lines.map((line) => ({
+                    startMs: line.startMs,
+                    endMs: line.endMs,
+                    text: line.text,
+                    cues: [...line.cues],
+                  })),
+                  backend: input.backend ?? runtime.backend,
+                  threads,
+                  ...(input.separateVocals !== undefined
+                    ? { separateVocals: input.separateVocals }
+                    : {}),
+                  ...(input.audioBiasMs !== undefined ? { audioBiasMs: input.audioBiasMs } : {}),
+                }),
+              catch: (error) =>
+                new LyricsAlignmentWorkerError({
+                  reason: error instanceof Error ? error.message : String(error),
+                }),
+            });
+
+            if (response.type === "error") {
+              return yield* new LyricsAlignmentWorkerError({ reason: response.message });
+            }
+            if (response.type !== "offset") {
+              return yield* new LyricsAlignmentWorkerError({
+                reason: `Unexpected worker response type: ${response.type}`,
+              });
+            }
+            return {
+              ...(response.offset !== undefined ? { offset: response.offset } : {}),
+              alignerBackend: response.alignerBackend,
+              ...(response.separatorBackend !== undefined
+                ? { separatorBackend: response.separatorBackend }
+                : {}),
+              usedVocals: response.usedVocals,
+              elapsedMs: response.elapsedMs,
+            } satisfies MeasureOffsetResult;
           }).pipe(Effect.ensuring(Effect.sync(scheduleIdleUnload))),
         );
       });
@@ -406,6 +557,7 @@ export const makeLyricsAlignmentLayer = (config: LyricsAlignmentConfig) =>
         }),
         ensureAssets,
         alignTrack,
+        measureOffset,
         unload: permit.withPermits(1)(stopWorker),
       });
     }),

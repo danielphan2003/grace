@@ -27,11 +27,19 @@ export interface AudioCppFfiLibrary {
   readonly buildVersion: string;
   readonly loadAligner: (
     modelPath: string,
-    options: { readonly backend: string; readonly threads: number },
+    options: {
+      readonly backend: string;
+      readonly threads: number;
+      readonly sessionOptions?: Readonly<Record<string, string>>;
+    },
   ) => AudioCppAlignerSession;
   readonly loadSeparator: (
     modelPath: string,
-    options: { readonly backend: string; readonly threads: number },
+    options: {
+      readonly backend: string;
+      readonly threads: number;
+      readonly sessionOptions?: Readonly<Record<string, string>>;
+    },
   ) => AudioCppSeparatorSession;
   readonly dispose: () => void;
 }
@@ -67,6 +75,9 @@ export const bindAudioCppFfi = (libraryPath: string): AudioCppFfiLibrary => {
     audiocpp_status_string: { args: [FFIType.i32], returns: FFIType.cstring },
     audiocpp_registry_create: { args: [FFIType.ptr, FFIType.ptr], returns: FFIType.i32 },
     audiocpp_registry_free: { args: [FFIType.ptr], returns: FFIType.void },
+    audiocpp_options_create: { args: [], returns: FFIType.ptr },
+    audiocpp_options_set: { args: [FFIType.ptr, FFIType.ptr, FFIType.ptr], returns: FFIType.i32 },
+    audiocpp_options_free: { args: [FFIType.ptr], returns: FFIType.void },
     audiocpp_model_load: {
       args: [FFIType.ptr, FFIType.ptr, FFIType.ptr, FFIType.ptr, FFIType.ptr],
       returns: FFIType.i32,
@@ -149,7 +160,11 @@ export const bindAudioCppFfi = (libraryPath: string): AudioCppFfiLibrary => {
   const openModelAndSession = (
     modelPath: string,
     task: "align" | "sep",
-    options: { readonly backend: string; readonly threads: number },
+    options: {
+      readonly backend: string;
+      readonly threads: number;
+      readonly sessionOptions?: Readonly<Record<string, string>>;
+    },
   ): { readonly modelPtr: Pointer; readonly sessionPtr: Pointer; readonly backend: string } => {
     const pathBuf = encodeCString(modelPath);
     const modelOut = new BigUint64Array(1);
@@ -164,20 +179,45 @@ export const bindAudioCppFfi = (libraryPath: string): AudioCppFfiLibrary => {
     const createForBackend = (targetBackend: string): Pointer => {
       const cfg = encodeBackendConfig(targetBackend, 0, options.threads);
       const sessionOut = new BigUint64Array(1);
-      check(
-        syms.audiocpp_session_create(
-          modelPtr,
-          ptr(taskBuf),
-          ptr(modeBuf),
-          ptr(cfg.structBuf),
-          null,
-          ptr(sessionOut),
-        ),
-        `${targetBackend} ${task} session creation`,
-      );
-      // Keep the backend C-string alive across the native call.
-      void cfg.keepAlive;
-      return Number(sessionOut[0]) as Pointer;
+      const entries = Object.entries(options.sessionOptions ?? {});
+      let optionsPtr: Pointer | null = null;
+      const keepAliveBufs: Uint8Array[] = [cfg.keepAlive];
+      try {
+        if (entries.length > 0) {
+          const rawOpts = syms.audiocpp_options_create();
+          if (!rawOpts) {
+            throw new Error("audio.cpp could not allocate session options");
+          }
+          optionsPtr = Number(rawOpts) as Pointer;
+          for (const [key, value] of entries) {
+            const keyBuf = encodeCString(key);
+            const valBuf = encodeCString(value);
+            keepAliveBufs.push(keyBuf, valBuf);
+            check(
+              syms.audiocpp_options_set(optionsPtr, ptr(keyBuf), ptr(valBuf)),
+              `session option ${key}`,
+            );
+          }
+        }
+        check(
+          syms.audiocpp_session_create(
+            modelPtr,
+            ptr(taskBuf),
+            ptr(modeBuf),
+            ptr(cfg.structBuf),
+            optionsPtr,
+            ptr(sessionOut),
+          ),
+          `${targetBackend} ${task} session creation`,
+        );
+        // Keep C-strings alive across the native call.
+        void keepAliveBufs;
+        return Number(sessionOut[0]) as Pointer;
+      } finally {
+        if (optionsPtr !== null) {
+          syms.audiocpp_options_free(optionsPtr);
+        }
+      }
     };
 
     try {

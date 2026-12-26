@@ -50,7 +50,7 @@ const assertAllowedUrl = (rawUrl: string): URL => {
   const host = parsed.hostname.toLowerCase();
   if (
     !ALLOWED_DOWNLOAD_HOSTS.has(host) &&
-    !host.endsWith(".xethub.hf.co") &&
+    !host.endsWith(".hf.co") &&
     !host.endsWith(".githubusercontent.com")
   ) {
     throw new Error(`Disallowed download host: ${host}`);

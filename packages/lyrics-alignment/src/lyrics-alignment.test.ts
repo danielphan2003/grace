@@ -1,4 +1,4 @@
-// @effect-diagnostics nodeBuiltinImport:off globalFetch:off -- Tests lyrics alignment runtime manifest, romanization, audio helpers, worker engine, and Effect service.
+// @effect-diagnostics nodeBuiltinImport:off globalFetch:off -- Tests lyrics alignment runtime manifest, multilingual romanization, syllabification, TTML/LRC/ELRC parsing, worker engine, and Effect service.
 import * as NodeCrypto from "node:crypto";
 import * as NodeFS from "node:fs";
 import * as NodeOS from "node:os";
@@ -7,6 +7,7 @@ import { describe, expect, it } from "bun:test";
 import * as Effect from "effect/Effect";
 
 import {
+  ALIGNMENT_ENGINE_VERSION,
   ALIGNMENT_WORKER_PROTOCOL_VERSION,
   HTDEMUCS_MODEL,
   LyricsAlignment,
@@ -18,17 +19,26 @@ import {
   formatEnhancedLrc,
   formatLrcTimestamp,
   isLyricsAlignmentSupportedPlatform,
+  lyricsKey,
   makeLyricsAlignmentLayer,
   mapAlignedWordsToLine,
   mmsLanguageCode,
+  onsetSplits,
   parseLineSyncedLrc,
+  parseLyrics,
+  prepareAlignmentDocument,
   prepareAlignmentLine,
+  renderMusicAlignElrc,
   resampleMonoLinear,
   resolveAudioCppRuntime,
   romanizeHangul,
+  romanizeHanziChar,
   romanizeKana,
   romanizeLatinToken,
   sliceMonoAudioWindow,
+  splitUnitIntoSyllables,
+  summarizeOffset,
+  timingKey,
 } from "./index.ts";
 import { createAlignmentWorkerEngine } from "./worker.ts";
 
@@ -44,28 +54,79 @@ describe("@grace/lyrics-alignment", () => {
     expect(HTDEMUCS_MODEL.sha256).toHaveLength(64);
   });
 
-  it("romanizes Latin, Vietnamese, Korean Hangul, and Japanese Kana for MMS pre-romanized mode", () => {
+  it("romanizes Latin, Vietnamese, Korean Hangul with liaison, Japanese Kana, and Chinese Hanzi", () => {
     expect(detectLyricScript("Hơn Cả Nắm Tay")).toBe("latin");
     expect(romanizeLatinToken("Hơn Cả Nắm Tay đi đâu")).toBe("hon ca nam tay di dau");
 
-    expect(detectLyricScript("사랑해")).toBe("ko");
+    expect(detectLyricScript("같이 좋아")).toBe("ko");
     expect(mmsLanguageCode("ko")).toBe("kor");
     expect(romanizeHangul("사랑해")).toBe("saranghae");
+    expect(romanizeHangul("같이 좋아")).toBe("gachi joa");
 
     expect(detectLyricScript("さくら コーヒー")).toBe("ja");
     expect(romanizeKana("さくら コーヒー ずっと")).toBe("sakura koohii zutto");
+
+    expect(detectLyricScript("晴天")).toBe("zh");
+    expect(romanizeHanziChar("晴")).toBe("qing");
+    expect(romanizeHanziChar("天")).toBe("tian");
+    const preparedZh = prepareAlignmentLine("晴天");
+    expect(preparedZh.alignable).toBe(true);
+    expect(preparedZh.romanizedText).toBe("qing tian");
+    expect(preparedZh.words.map((w) => w.display)).toEqual(["晴", "天"]);
+
+    const preparedKo = prepareAlignmentLine("같이");
+    expect(preparedKo.alignable).toBe(true);
+    expect(preparedKo.romanizedText).toBe("ga chi");
+    expect(preparedKo.words.map((w) => w.display)).toEqual(["같", "이"]);
 
     const preparedVi = prepareAlignmentLine("Hơn Cả Nắm Tay!");
     expect(preparedVi.alignable).toBe(true);
     expect(preparedVi.romanizedText).toBe("hon ca nam tay");
     expect(preparedVi.words.map((w) => w.display)).toEqual(["Hơn", "Cả", "Nắm", "Tay!"]);
-
-    // Unromanized Han characters without external readings are marked unalignable rather than failing.
-    const preparedHan = prepareAlignmentLine("晴天");
-    expect(preparedHan.alignable).toBe(false);
   });
 
-  it("parses LRC lines, maps word timestamps monotonically, and renders Enhanced LRC", () => {
+  it("splits English words into sung syllables matching music-align onsets-said rules", () => {
+    const split = (word: string) => splitUnitIntoSyllables(word, 0, word.length).map((s) => s.text);
+
+    expect(split("better")).toEqual(["bet", "ter"]);
+    expect(split("little")).toEqual(["lit", "tle"]);
+    expect(split("laughing")).toEqual(["laugh", "ing"]);
+    expect(split("something")).toEqual(["some", "thing"]);
+    expect(split("lovely")).toEqual(["love", "ly"]);
+    expect(split("walked")).toEqual(["walked"]);
+    expect(split("wanted")).toEqual(["wan", "ted"]);
+    expect(split("emotion")).toEqual(["e", "mo", "tion"]);
+    expect(onsetSplits("rain")).toEqual([]);
+  });
+
+  it("parses TTML, ELRC, and LRC while excluding background and translation roles", () => {
+    const ttml = `<?xml version="1.0" encoding="utf-8"?>
+      <tt xmlns="http://www.w3.org/ns/ttml" xmlns:ttm="http://www.w3.org/ns/ttml#metadata">
+        <body><div>
+          <p begin="00:10.000" end="00:13.000">
+            <span begin="00:10.100">Hello </span>
+            <span begin="00:10.600">world</span>
+            <span ttm:role="x-bg"><span begin="00:11.000">(yeah)</span></span>
+            <span ttm:role="x-translation">ignored</span>
+          </p>
+        </div></body>
+      </tt>`;
+    const parsedTtml = parseLyrics(ttml, "ttml");
+    expect(parsedTtml).toHaveLength(1);
+    expect(parsedTtml[0]!.text).toBe("Hello world");
+    expect(parsedTtml[0]!.cues.map((c) => [c.text, c.startMs, c.offset])).toEqual([
+      ["Hello", 10_100, 0],
+      ["world", 10_600, 6],
+    ]);
+
+    const elrc = "[00:10.00]<00:10.00>Hơn <00:10.30>Cả\n[00:14.50]Đừng đi nhé\n";
+    const parsedElrc = parseLyrics(elrc, "elrc", 20_000);
+    expect(parsedElrc).toHaveLength(2);
+    expect(parsedElrc[0]!.cues.map((c) => [c.text, c.startMs])).toEqual([
+      ["Hơn", 10_000],
+      ["Cả", 10_300],
+    ]);
+
     const lines = parseLineSyncedLrc("[00:10.00]Hơn Cả Nắm Tay\n[00:14.50]Đừng đi nhé\n", 20_000);
     expect(lines).toHaveLength(2);
     expect(lines[0]).toEqual({ startMs: 10_000, endMs: 14_500, text: "Hơn Cả Nắm Tay" });
@@ -93,6 +154,43 @@ describe("@grace/lyrics-alignment", () => {
     expect(formatEnhancedLrc([mapped])).toBe(
       "[00:10.00]<00:10.00>Hơn <00:10.30>Cả <00:10.60>Nắm <00:10.90>Tay",
     );
+
+    const rendered = renderMusicAlignElrc(
+      [
+        {
+          startMs: 10_000,
+          endMs: 12_000,
+          text: "better",
+          units: [
+            { offset: 0, end: 3, startMs: 10_000 },
+            { offset: 3, end: 6, startMs: 10_200 },
+          ],
+          cueEndMs: 10_600,
+        },
+        {
+          startMs: 13_000,
+          endMs: 15_000,
+          text: "fallback line",
+          units: [],
+          fallback: true,
+        },
+      ],
+      {
+        version: ALIGNMENT_ENGINE_VERSION,
+        key: lyricsKey([{ text: "better" }, { text: "fallback line" }]),
+        audioClock: { source: timingKey([{ startMs: 10_000 }, { startMs: 13_000 }]), shiftMs: -60 },
+      },
+    );
+    expect(rendered).toContain(`[re:music-align ${ALIGNMENT_ENGINE_VERSION} `);
+    expect(rendered).toContain("[music-align:audio ");
+    expect(rendered).toContain("[00:10.00]<00:10.00>bet<00:10.20>ter<00:10.60>");
+    expect(rendered).toContain("[00:13.00]fallback line");
+    expect(summarizeOffset([-100, 0, 50, 100, 200])).toEqual({
+      offsetMs: 50,
+      p10Ms: -100,
+      p90Ms: 100,
+      words: 5,
+    });
   });
 
   it("downmixes, resamples, and slices PCM audio in memory", () => {
@@ -119,7 +217,7 @@ describe("@grace/lyrics-alignment", () => {
     expect(slice.audio.samples.length).toBe(16_000 * 3);
   });
 
-  it("runs windowed alignment and optional vocal separation inside the worker engine", async () => {
+  it("runs single-pass whole-song alignment with audio clock, syllables, and offset measurement", async () => {
     let separateCalls = 0;
     let alignCalls = 0;
     let disposed = false;
@@ -129,15 +227,28 @@ describe("@grace/lyrics-alignment", () => {
       buildVersion: "test-build",
       loadAligner: (_modelPath, { backend }) => ({
         backend,
-        align: ({ text }) => {
+        align: ({ audio, text }) => {
           alignCalls += 1;
+          const baseSeconds = audio.samples[0] ?? 0;
           const words = text.split(" ");
-          return words.map((word, index) => ({
-            word,
-            startSeconds: 1.5 + index * 0.3,
-            endSeconds: 1.75 + index * 0.3,
-            confidence: 0.9,
-          }));
+          const absStarts: Readonly<Record<string, number>> = {
+            better: 5.06,
+            world: 5.46,
+            hon: 10.06,
+            ca: 10.36,
+            nam: 10.66,
+            tay: 10.96,
+          };
+          return words.map((word, index) => {
+            const absStart = absStarts[word] ?? 5.06 + index * 0.3;
+            const relStart = Math.max(0, absStart - baseSeconds);
+            return {
+              word,
+              startSeconds: relStart,
+              endSeconds: relStart + 0.35,
+              confidence: 0.9,
+            };
+          });
         },
         dispose: () => {},
       }),
@@ -156,12 +267,20 @@ describe("@grace/lyrics-alignment", () => {
 
     const engine = createAlignmentWorkerEngine(
       () => fakeLib,
-      async (_audioPath, { sampleRate, channels }) => ({
-        samples: new Float32Array(sampleRate * channels * 20),
-        sampleRate,
-        channels,
-      }),
+      async (_audioPath, { sampleRate, channels }) => {
+        const frames = sampleRate * 20;
+        const samples = new Float32Array(frames * channels);
+        for (let i = 0; i < frames; i += 1) {
+          for (let ch = 0; ch < channels; ch += 1) {
+            samples[i * channels + ch] = i / sampleRate;
+          }
+        }
+        return { samples, sampleRate, channels };
+      },
     );
+
+    const doc = prepareAlignmentDocument([{ text: "better world" }, { text: "Hơn Cả Nắm Tay" }]);
+    expect(doc.script).toBe("latin");
 
     const res = await engine.handleRequest({
       version: ALIGNMENT_WORKER_PROTOCOL_VERSION,
@@ -172,7 +291,7 @@ describe("@grace/lyrics-alignment", () => {
       htdemucsModelPath: "/fake/htdemucs.gguf",
       audioPath: "/fake/song.flac",
       lines: [
-        { startMs: 5_000, endMs: 9_000, text: "Hello world" },
+        { startMs: 5_000, endMs: 9_000, text: "better world" },
         { startMs: 10_000, endMs: 14_000, text: "Hơn Cả Nắm Tay" },
       ],
       backend: "vulkan",
@@ -186,11 +305,69 @@ describe("@grace/lyrics-alignment", () => {
       expect(res.response.timingSource).toBe("aligned");
       expect(res.response.usedVocals).toBe(true);
       expect(res.response.alignedLineCount).toBe(2);
-      expect(res.response.elrc).toContain("<00:05.00>Hello <00:05.30>world");
+      expect(res.response.elrc).toContain(`[re:music-align ${ALIGNMENT_ENGINE_VERSION} `);
+      expect(res.response.elrc).toContain("[music-align:audio ");
+      // "better" is split into "bet" + "ter" syllables without inserting a space.
+      expect(res.response.elrc).toContain("<00:05.00>bet<00:05.");
+      expect(res.response.elrc).toContain("ter <00:05.43>world<");
       expect(res.response.elrc).toContain("<00:10.00>Hơn");
     }
+    // Per-line LRC-windowed alignment (2 lines, no extra whole-song pass needed when within offset).
     expect(separateCalls).toBe(1);
     expect(alignCalls).toBe(2);
+
+    const wholeRes = await engine.handleRequest({
+      version: ALIGNMENT_WORKER_PROTOCOL_VERSION,
+      requestId: "req-1-whole",
+      type: "alignTrack",
+      libraryPath: "/fake/libaudiocpp.so",
+      mmsModelPath: "/fake/mms.gguf",
+      audioPath: "/fake/song.flac",
+      lines: [
+        { startMs: 5_000, endMs: 9_000, text: "better world" },
+        { startMs: 10_000, endMs: 14_000, text: "Hơn Cả Nắm Tay" },
+      ],
+      backend: "vulkan",
+      threads: 2,
+      separateVocals: false,
+      alignmentMode: "whole",
+    });
+    expect(wholeRes.response.type).toBe("aligned");
+    expect(alignCalls).toBe(3);
+
+    const offsetRes = await engine.handleRequest({
+      version: ALIGNMENT_WORKER_PROTOCOL_VERSION,
+      requestId: "req-offset",
+      type: "measureOffset",
+      libraryPath: "/fake/libaudiocpp.so",
+      mmsModelPath: "/fake/mms.gguf",
+      audioPath: "/fake/song.flac",
+      lines: [
+        {
+          startMs: 5_000,
+          endMs: 9_000,
+          text: "better world",
+          cues: [
+            { startMs: 5_000, offset: 0, text: "better" },
+            { startMs: 5_400, offset: 7, text: "world" },
+          ],
+        },
+        {
+          startMs: 10_000,
+          endMs: 14_000,
+          text: "Hơn Cả Nắm Tay",
+          cues: [],
+        },
+      ],
+      backend: "vulkan",
+      threads: 2,
+      separateVocals: false,
+    });
+    expect(offsetRes.response.type).toBe("offset");
+    if (offsetRes.response.type === "offset") {
+      expect(offsetRes.response.offset?.offsetMs).toBe(0);
+      expect(offsetRes.response.offset?.words).toBe(3);
+    }
 
     const shutdown = await engine.handleRequest({
       version: ALIGNMENT_WORKER_PROTOCOL_VERSION,
@@ -199,6 +376,107 @@ describe("@grace/lyrics-alignment", () => {
     });
     expect(shutdown.shouldExit).toBe(true);
     expect(disposed).toBe(true);
+  });
+
+  it("escalates to whole-song offset discovery and recovers +3500ms shifted lyrics in windowed mode", async () => {
+    const seenStarFrequencies: Array<string | undefined> = [];
+    const fakeLib: AudioCppFfiLibrary = {
+      abiVersion: "0.7.0",
+      buildVersion: "test-build",
+      loadAligner: (_modelPath, { backend }) => ({
+        backend,
+        align: ({ audio, text, starFrequency }) => {
+          seenStarFrequencies.push(starFrequency);
+          const baseSeconds = audio.samples[0] ?? 0;
+          const endSeconds = baseSeconds + audio.samples.length / audio.sampleRate;
+          const words = text.split(" ");
+          // True singing happens at 8.56s / 8.96s and 13.56s / 13.96s (+3500ms from 5s/10s stamps).
+          const absStarts: Readonly<Record<string, number>> = {
+            better: 8.56,
+            world: 8.96,
+            again: 13.56,
+            tonight: 13.96,
+          };
+          return words.map((word, index) => {
+            const trueAbs = absStarts[word] ?? 8.56 + index * 0.3;
+            const insideWindow = trueAbs >= baseSeconds && trueAbs <= endSeconds;
+            const relStart = insideWindow
+              ? Math.max(0, trueAbs - baseSeconds)
+              : Math.min(Math.max(0, endSeconds - baseSeconds - 0.1), 0.05 + index * 0.1);
+            return {
+              word,
+              startSeconds: relStart,
+              endSeconds: relStart + 0.25,
+              confidence: insideWindow ? -0.85 : -1.85,
+            };
+          });
+        },
+        dispose: () => {},
+      }),
+      loadSeparator: (_modelPath, { backend }) => ({
+        backend,
+        separateVocals: (audio) => audio,
+        dispose: () => {},
+      }),
+      dispose: () => {},
+    };
+
+    const engine = createAlignmentWorkerEngine(
+      () => fakeLib,
+      async (_audioPath, { sampleRate, channels }) => {
+        const frames = sampleRate * 20;
+        const samples = new Float32Array(frames * channels);
+        for (let i = 0; i < frames; i += 1) {
+          samples[i] = i / sampleRate;
+        }
+        return { samples, sampleRate, channels };
+      },
+    );
+
+    const res = await engine.handleRequest({
+      version: ALIGNMENT_WORKER_PROTOCOL_VERSION,
+      requestId: "req-shifted",
+      type: "alignTrack",
+      libraryPath: "/fake/libaudiocpp.so",
+      mmsModelPath: "/fake/mms-forced-aligner-f16.gguf",
+      audioPath: "/fake/song.flac",
+      lines: [
+        { startMs: 5_000, endMs: 7_500, text: "better world" },
+        { startMs: 10_000, endMs: 12_500, text: "again tonight" },
+      ],
+      backend: "vulkan",
+      threads: 2,
+      separateVocals: false,
+    });
+
+    expect(res.response.type).toBe("aligned");
+    if (res.response.type === "aligned") {
+      expect(res.response.songOffset?.offsetMs).toBe(3_560);
+      expect(res.response.audioClock?.shiftMs).toBe(3_500);
+      expect(res.response.lines[0]?.words[0]?.startMs).toBe(8_500);
+      expect(res.response.lines[1]?.words[0]?.startMs).toBe(13_500);
+    }
+    // Windowed passes for Latin use "edges"; escalated whole-song pass uses "segment".
+    expect(seenStarFrequencies).toContain("edges");
+    expect(seenStarFrequencies).toContain("segment");
+
+    // Japanese/Chinese windowed passes default to "segment".
+    seenStarFrequencies.length = 0;
+    const jaRes = await engine.handleRequest({
+      version: ALIGNMENT_WORKER_PROTOCOL_VERSION,
+      requestId: "req-ja-segment",
+      type: "alignTrack",
+      libraryPath: "/fake/libaudiocpp.so",
+      mmsModelPath: "/fake/mms-forced-aligner-f16.gguf",
+      audioPath: "/fake/song.flac",
+      lines: [{ startMs: 8_500, endMs: 10_500, text: "ありがとう" }],
+      backend: "vulkan",
+      threads: 2,
+      separateVocals: false,
+    });
+    expect(jaRes.response.type).toBe("aligned");
+    expect(seenStarFrequencies.length).toBeGreaterThan(0);
+    expect(seenStarFrequencies.every((sf) => sf === "segment")).toBe(true);
   });
 
   it("verifies SHA-256 and host allowlist when downloading assets", async () => {

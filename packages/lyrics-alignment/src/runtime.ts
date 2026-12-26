@@ -120,13 +120,13 @@ const RUNTIMES: Readonly<Record<string, AudioCppRuntime>> = {
 
 export const MMS_FORCED_ALIGNER_MODEL: AlignmentModelSpec = {
   id: "mms-forced-aligner",
-  repo: "yashsingh1/mms-forced-aligner-gguf",
-  revision: "27a009eb567352da0f88adc3e4c02184dd8fe9fe",
-  repoPath: "mms-forced-aligner-q4_k.gguf",
-  filename: "mms-forced-aligner-q4_k.gguf",
-  url: "https://huggingface.co/yashsingh1/mms-forced-aligner-gguf/resolve/27a009eb567352da0f88adc3e4c02184dd8fe9fe/mms-forced-aligner-q4_k.gguf",
-  size: 205_171_744,
-  sha256: "fe9fddf7040a98e3ed5d8792663556b1d35d58f82790917ed600367a6ec1e9c3",
+  repo: "audio-cpp/audio.cpp-gguf",
+  revision: "b0cc520b36ebcf0434a97184224a670677379895",
+  repoPath: "MMS-Forced-Aligner-GGUF/mms-forced-aligner-f16.gguf",
+  filename: "mms-forced-aligner-f16.gguf",
+  url: "https://huggingface.co/audio-cpp/audio.cpp-gguf/resolve/b0cc520b36ebcf0434a97184224a670677379895/MMS-Forced-Aligner-GGUF/mms-forced-aligner-f16.gguf",
+  size: 631_019_392,
+  sha256: "3faf596c743b5b1e6f959ca4f73be045fddd0068aeafff9da24295253f561e97",
 };
 
 export const HTDEMUCS_MODEL: AlignmentModelSpec = {

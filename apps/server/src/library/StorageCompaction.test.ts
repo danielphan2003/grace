@@ -2,6 +2,7 @@
 import * as NodeFS from "node:fs";
 import * as NodeOS from "node:os";
 import * as NodePath from "node:path";
+import * as NodeZlib from "node:zlib";
 
 import * as BunServices from "@effect/platform-bun/BunServices";
 import { LyricsDocument, Track, TrackId } from "@grace/contracts";
@@ -72,6 +73,32 @@ describe("Storage compaction (LyricsCodec, external covers, AVIF passthrough)", 
 
     expect(decoded).toEqual(doc);
     expect(blob.byteLength * 5).toBeLessThan(jsonBytes);
+  });
+
+  it("round-trips timingSource and decodes legacy 4-tuple blobs without it", () => {
+    const trackId = TrackId.make("trk_lyrics_timing_source");
+    const base = makeSampleLyrics(trackId, 3);
+    const alignedDoc = LyricsDocument.make({ ...base, timingSource: "aligned" });
+    const providerDoc = LyricsDocument.make({ ...base, timingSource: "provider" });
+
+    expect(
+      LyricsCodec.decodeCompactLyricsBlob(trackId, LyricsCodec.encodeCompactLyricsBlob(alignedDoc)),
+    ).toEqual(alignedDoc);
+    expect(
+      LyricsCodec.decodeCompactLyricsBlob(
+        trackId,
+        LyricsCodec.encodeCompactLyricsBlob(providerDoc),
+      ),
+    ).toEqual(providerDoc);
+
+    // Legacy 4-tuple blob with no timingSource slot.
+    const legacyPayload = [1, "lrc", "en", [[0, 2000, "Legacy line", 0, []]]];
+    const legacyBlob = new Uint8Array(
+      NodeZlib.deflateRawSync(Buffer.from(JSON.stringify(legacyPayload), "utf8")),
+    );
+    const decodedLegacy = LyricsCodec.decodeCompactLyricsBlob(trackId, legacyBlob);
+    expect(decodedLegacy.timingSource).toBeUndefined();
+    expect(decodedLegacy.lines[0]?.text).toBe("Legacy line");
   });
 
   it.effect(

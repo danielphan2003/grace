@@ -2,6 +2,7 @@ import {
   LyricLine,
   LyricsDocument,
   type LyricsFormat,
+  type LyricsTimingSource,
   type LyricVoice,
   type LyricWord,
   type LyricWordPart,
@@ -698,6 +699,26 @@ const extractTimedTokens = (
   return tokens;
 };
 
+const hasAlignedTtmlMetadata = (xml: string): boolean => {
+  const ttOpen = /<tt\b[^>]*>/iu.exec(xml)?.[0] ?? "";
+  const head = /<head\b[^>]*>[\s\S]*?<\/head>/iu.exec(xml)?.[0] ?? "";
+  const header = `${ttOpen}\n${head}`;
+  const attrVal = readXmlAttr(ttOpen, "grace:aligned") ?? readXmlAttr(head, "grace:aligned");
+  if (attrVal !== undefined) {
+    const normalized = attrVal.trim().toLowerCase();
+    if (
+      normalized.length > 0 &&
+      normalized !== "false" &&
+      normalized !== "0" &&
+      normalized !== "no"
+    ) {
+      return true;
+    }
+  }
+  if (/\bgrace:aligned\b/iu.test(head) && attrVal === undefined) return true;
+  return /\bmusic-align\b/iu.test(header);
+};
+
 export const parseTtmlLyrics = (
   trackId: TrackId,
   xml: string,
@@ -870,11 +891,14 @@ export const parseTtmlLyrics = (
     (left, right) => left.startMs - right.startMs || voiceRank(left.voice) - voiceRank(right.voice),
   );
 
+  const timingSource: LyricsTimingSource = hasAlignedTtmlMetadata(xml) ? "aligned" : "provider";
+
   return cleanLyricsDocument(
     LyricsDocument.make({
       trackId,
       format: "ttml",
       ...(language !== undefined && language.length > 0 ? { language } : {}),
+      timingSource,
       lines,
     }),
     options,
@@ -896,8 +920,13 @@ export const parseLrcLyrics = (
 ): LyricsDocument => {
   const rawLines = content.split(/\r?\n/u);
   let offsetMs = 0;
+  let isMusicAlign = false;
   for (const rawLine of rawLines) {
-    const offsetMatch = /^\[offset:\s*([+-]?\d+)\s*\]$/iu.exec(rawLine.trim());
+    const trimmedLine = rawLine.replace(/^\uFEFF/u, "").trim();
+    if (/^\[re:\s*music-align(?:\s|\])/iu.test(trimmedLine)) {
+      isMusicAlign = true;
+    }
+    const offsetMatch = /^\[offset:\s*([+-]?\d+)\s*\]$/iu.exec(trimmedLine);
     if (offsetMatch !== null) {
       const parsed = Number.parseInt(offsetMatch[1] ?? "0", 10);
       if (Number.isFinite(parsed)) offsetMs = parsed;
@@ -1027,10 +1056,14 @@ export const parseLrcLyrics = (
     );
   }
 
+  const isWordTimed = lines.some((line) => line.words.length > 0);
+  const timingSource: LyricsTimingSource = isMusicAlign && isWordTimed ? "aligned" : "provider";
+
   return cleanLyricsDocument(
     LyricsDocument.make({
       trackId,
       format,
+      timingSource,
       lines,
     }),
     options,

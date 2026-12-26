@@ -608,6 +608,58 @@ describe("@grace/server/scanner", () => {
     expect(LyricsParser.hasWordTiming(repairedLrc)).toBe(false);
   });
 
+  it("classifies timingSource for aligned, provider, and plain lyrics", () => {
+    const alignedElrc = `[re:music-align mms-1b300m-htdemucs-2 abc123]
+[00:01.00]<00:01.00>First <00:01.50>word
+[00:03.00]<00:03.00>Second <00:03.40>line
+`;
+    const alignedDoc = LyricsParser.parseLrcLyrics(TrackId.make("trk_al_1"), alignedElrc, "elrc");
+    expect(alignedDoc.timingSource).toBe("aligned");
+
+    const alignedUpper = `[RE:Music-Align v2 deadbeef]\n[00:01.00]<00:01.00>Hi <00:01.40>there\n`;
+    expect(
+      LyricsParser.parseLrcLyrics(TrackId.make("trk_al_2"), alignedUpper, "elrc").timingSource,
+    ).toBe("aligned");
+
+    const alignedFallbackOnly = `[re:music-align mms-1b300m-htdemucs-2 abc123]\n[00:01.00]Line only\n`;
+    expect(
+      LyricsParser.parseLrcLyrics(TrackId.make("trk_al_3"), alignedFallbackOnly, "elrc")
+        .timingSource,
+    ).toBe("provider");
+
+    const providerElrc = `[re:LrcLib]\n[00:01.00]<00:01.00>Provider <00:01.50>word\n`;
+    expect(
+      LyricsParser.parseLrcLyrics(TrackId.make("trk_pr_1"), providerElrc, "elrc").timingSource,
+    ).toBe("provider");
+
+    const providerLrc = `[00:01.00]Line synced only\n`;
+    expect(
+      LyricsParser.parseLrcLyrics(TrackId.make("trk_pr_2"), providerLrc, "lrc").timingSource,
+    ).toBe("provider");
+
+    const alignedTtmlAttr = `<tt xml:lang="en" grace:aligned="true"><body><div><p begin="00:01.000" end="00:02.000"><span begin="00:01.000" end="00:01.500">Hello</span></p></div></body></tt>`;
+    expect(
+      LyricsParser.parseTtmlLyrics(TrackId.make("trk_ttml_al_1"), alignedTtmlAttr).timingSource,
+    ).toBe("aligned");
+
+    const alignedTtmlMeta = `<tt xml:lang="en"><head><metadata><meta key="timingSource" value="music-align" /></metadata></head><body><div><p begin="00:01.000" end="00:02.000">Hello</p></div></body></tt>`;
+    expect(
+      LyricsParser.parseTtmlLyrics(TrackId.make("trk_ttml_al_2"), alignedTtmlMeta).timingSource,
+    ).toBe("aligned");
+
+    const providerTtmlFalse = `<tt xml:lang="en" grace:aligned="false"><body><div><p begin="00:01.000" end="00:02.000">music-align in lyric body</p></div></body></tt>`;
+    expect(
+      LyricsParser.parseTtmlLyrics(TrackId.make("trk_ttml_pr"), providerTtmlFalse).timingSource,
+    ).toBe("provider");
+
+    const plainDoc = LyricsParser.parseLyricsByFormat(
+      TrackId.make("trk_plain"),
+      "plain",
+      "Just plain lyrics",
+    );
+    expect(plainDoc.timingSource).toBeUndefined();
+  });
+
   it.effect(
     "scans fixtures incrementally, skips unchanged files, and removes deleted tracks cleanly",
     () =>

@@ -23,6 +23,7 @@ import {
   STORAGE_SHUFFLE_CONFIG,
   writeStoredShuffleConfig,
 } from "./index.ts";
+import { parseLyricsDocument } from "./parsers.ts";
 import { makeStorage, makeTrack } from "./test-utils.ts";
 
 describe("@grace/client-runtime", () => {
@@ -551,5 +552,40 @@ describe("@grace/client-runtime", () => {
       "Untagged line",
     );
     expect(resolveLyricTranslation({ translation: "Legacy line" }, ["en-US"])).toBe("Legacy line");
+  });
+
+  it("preserves timingSource when parsing lyrics documents", () => {
+    const aligned = parseLyricsDocument({
+      trackId: "trk_01",
+      format: "elrc",
+      timingSource: "aligned",
+      lines: [{ startMs: 0, endMs: 1_000, text: "hello", words: [] }],
+    });
+    expect(aligned.timingSource).toBe("aligned");
+
+    const provider = parseLyricsDocument({
+      trackId: "trk_02",
+      format: "ttml",
+      timingSource: "provider",
+      lines: [{ startMs: 0, endMs: 1_000, text: "hello", words: [] }],
+    });
+    expect(provider.timingSource).toBe("provider");
+
+    const omitted = parseLyricsDocument({
+      trackId: "trk_03",
+      format: "lrc",
+      timingSource: null,
+      lines: [{ startMs: 0, endMs: 1_000, text: "hello", words: [] }],
+    });
+    expect(omitted.timingSource).toBeUndefined();
+
+    expect(() =>
+      parseLyricsDocument({
+        trackId: "trk_04",
+        format: "elrc",
+        timingSource: "invalid",
+        lines: [],
+      }),
+    ).toThrow("Invalid lyrics document");
   });
 });

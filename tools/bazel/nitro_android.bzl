@@ -577,7 +577,7 @@ def _nitro_strip_aar_libs_impl(ctx):
     tools_dir = tools[0].dirname
     in_aar = ctx.file.aar
 
-    cmd = """set -euo pipefail
+    cmd = r"""set -euo pipefail
 tools_dir="$(cd "$1" && pwd)"
 in_aar="$2"
 out_aar="$3"

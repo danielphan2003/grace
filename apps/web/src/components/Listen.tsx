@@ -628,7 +628,7 @@ export function Listen(props: Props) {
       return;
     }
     const side: "left" | "right" = ratio <= 0.32 ? "left" : "right";
-    const nowMs = Date.now();
+    const nowMs = performance.now();
     const prevTap = lastArtworkTap.current;
     const sameSide = prevTap !== null && prevTap.side === side;
     const elapsedMs = prevTap !== null ? nowMs - prevTap.timeMs : Number.POSITIVE_INFINITY;

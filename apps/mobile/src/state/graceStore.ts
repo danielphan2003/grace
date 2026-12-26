@@ -1,4 +1,4 @@
-// @effect-diagnostics globalFetch:off globalTimers:off globalDate:off -- binds Nitro runtime fetch, offline policy reconciliation, and sleep timer into GraceClientStore.
+// @effect-diagnostics globalFetch:off globalTimers:off globalDate:off globalConsole:off -- binds Nitro runtime fetch, offline policy reconciliation, and sleep timer into GraceClientStore.
 import { useRef, useSyncExternalStore } from "react";
 import {
   coverArtHue,

@@ -1,3 +1,4 @@
+// @effect-diagnostics globalConsole:off -- logs native WebSocket transport send failures outside the Effect runtime.
 import type {
   GraceAudioHost,
   GraceAudioSnapshot,

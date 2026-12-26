@@ -73,7 +73,7 @@ export const formatLongDuration = (totalMs: number): string => {
   const remainingMinutes = minutes % 60;
   return remainingMinutes === 0 ? `${hours} hr` : `${hours} hr ${remainingMinutes} min`;
 };
-interface Props {
+export interface Props {
   state: GracePlayerState;
   mobile: boolean;
   hidden: boolean;

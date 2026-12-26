@@ -1,3 +1,4 @@
+// @effect-diagnostics globalConsole:off -- logs unexpected native GraceUIKit errors outside the Effect runtime.
 import { GraceUIKit, type GraceMenuItem } from "app-graceuikit";
 import { materialIconGlyph, type MaterialIconName } from "./MaterialIcon.tsx";
 

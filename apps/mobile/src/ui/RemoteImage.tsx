@@ -3,10 +3,19 @@ import { useEffect, useState } from "react";
 import { Image, View, type ViewProps } from "nitro-ui-renderer";
 import { ImageLoader, type Image as NativeImage } from "nitro-ui-renderer/hybrids";
 import { gracePlatform } from "../platform/native.ts";
-import { RefCountedLoaderPool } from "./imageLoaderPool.ts";
+import {
+  COVER_LOADER_POOL_OPTIONS,
+  generatedCoverBucket,
+  generatedLoaderPoolTier,
+  RefCountedLoaderPool,
+  remoteLoaderPoolTier,
+  THUMBNAIL_LOADER_POOL_OPTIONS,
+} from "./imageLoaderPool.ts";
 
-const remoteLoaderPool = new RefCountedLoaderPool<ImageLoader>({ maxIdle: 120 });
-const generatedLoaderPool = new RefCountedLoaderPool<ImageLoader>({ maxIdle: 120 });
+const remoteLoaderPool = new RefCountedLoaderPool<ImageLoader>(THUMBNAIL_LOADER_POOL_OPTIONS);
+const remoteCoverLoaderPool = new RefCountedLoaderPool<ImageLoader>(COVER_LOADER_POOL_OPTIONS);
+const generatedLoaderPool = new RefCountedLoaderPool<ImageLoader>(THUMBNAIL_LOADER_POOL_OPTIONS);
+const generatedCoverLoaderPool = new RefCountedLoaderPool<ImageLoader>(COVER_LOADER_POOL_OPTIONS);
 const qrLoaderPool = new RefCountedLoaderPool<ImageLoader>({ maxIdle: 8 });
 const blurLoaderPool = new RefCountedLoaderPool<ImageLoader>({ maxIdle: 16 });
 const eagerImageCache = new WeakMap<ImageLoader, NativeImage>();
@@ -133,10 +142,12 @@ export function RemoteImage({
 }) {
   const [failedUrl, setFailedUrl] = useState<string | null>(null);
   const showFallback = !url || failedUrl === url;
-  const bucket = Math.round(size * 2.5) > 256 ? 384 : 160;
+  const bucket = generatedCoverBucket(size);
+  const generatedPool =
+    generatedLoaderPoolTier(bucket) === "cover" ? generatedCoverLoaderPool : generatedLoaderPool;
   const fallbackKey = showFallback ? `${album}\0${artist}\0${album ? "" : title}\0${bucket}` : null;
   const fallbackLoader = useManagedImageLoader(
-    generatedLoaderPool,
+    generatedPool,
     fallbackKey,
     () =>
       new ImageLoader(
@@ -147,9 +158,11 @@ export function RemoteImage({
       ),
   );
 
+  const remotePool =
+    remoteLoaderPoolTier(size) === "cover" ? remoteCoverLoaderPool : remoteLoaderPool;
   const remoteKey = url ? (url.startsWith("file://") ? url : `${authHeader ?? ""}|${url}`) : null;
   const remoteLoader = useManagedImageLoader(
-    remoteLoaderPool,
+    remotePool,
     remoteKey,
     () =>
       new ImageLoader(

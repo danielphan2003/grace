@@ -1,5 +1,13 @@
 import { describe, expect, it } from "vite-plus/test";
-import { type ManagedDisposable, RefCountedLoaderPool } from "./imageLoaderPool.ts";
+import {
+  COVER_LOADER_POOL_OPTIONS,
+  generatedCoverBucket,
+  generatedLoaderPoolTier,
+  type ManagedDisposable,
+  RefCountedLoaderPool,
+  remoteLoaderPoolTier,
+  THUMBNAIL_LOADER_POOL_OPTIONS,
+} from "./imageLoaderPool.ts";
 
 class FakeLoader implements ManagedDisposable {
   disposed = 0;
@@ -146,5 +154,73 @@ describe("RefCountedLoaderPool", () => {
     fireNextTimer();
     expect(entry.value.disposed).toBe(1);
     expect(timers).toHaveLength(0);
+  });
+
+  it("splits thumbnail and large cover pools across the size thresholds", () => {
+    expect(remoteLoaderPoolTier(48)).toBe("thumbnail");
+    expect(remoteLoaderPoolTier(256)).toBe("thumbnail");
+    expect(remoteLoaderPoolTier(257)).toBe("cover");
+    expect(remoteLoaderPoolTier(1024)).toBe("cover");
+
+    expect(generatedCoverBucket(64)).toBe(160);
+    expect(generatedCoverBucket(102)).toBe(160);
+    expect(generatedCoverBucket(103)).toBe(384);
+    expect(generatedCoverBucket(172)).toBe(384);
+    expect(generatedLoaderPoolTier(160)).toBe("thumbnail");
+    expect(generatedLoaderPoolTier(384)).toBe("cover");
+  });
+
+  it("caps idle large covers at 8 while retaining 120 thumbnails", () => {
+    const cover = createFakePool({
+      maxIdle: COVER_LOADER_POOL_OPTIONS.maxIdle,
+      startClock: 1_000,
+      ...(COVER_LOADER_POOL_OPTIONS.releaseGraceMs === undefined
+        ? {}
+        : { releaseGraceMs: COVER_LOADER_POOL_OPTIONS.releaseGraceMs }),
+      ...(COVER_LOADER_POOL_OPTIONS.abandonedGraceMs === undefined
+        ? {}
+        : { abandonedGraceMs: COVER_LOADER_POOL_OPTIONS.abandonedGraceMs }),
+    });
+    const covers = Array.from({ length: 40 }, (_, index) => {
+      const entry = cover.pool.getOrCreate(`cover-${index}`, () => new FakeLoader());
+      cover.pool.acquire(entry);
+      return entry;
+    });
+    for (const entry of covers) cover.pool.release(entry);
+    cover.advance(COVER_LOADER_POOL_OPTIONS.releaseGraceMs ?? 0);
+    expect(cover.pool.pruneNow()).toBe(32);
+    expect(cover.pool.size).toBe(8);
+    expect(covers.filter((entry) => entry.disposed).length).toBe(32);
+
+    const thumbnail = createFakePool({
+      maxIdle: THUMBNAIL_LOADER_POOL_OPTIONS.maxIdle,
+      startClock: 1_000,
+    });
+    const thumbnails = Array.from({ length: 130 }, (_, index) => {
+      const entry = thumbnail.pool.getOrCreate(`thumb-${index}`, () => new FakeLoader());
+      thumbnail.pool.acquire(entry);
+      return entry;
+    });
+    for (const entry of thumbnails) thumbnail.pool.release(entry);
+    thumbnail.advance(2_000);
+    expect(thumbnail.pool.pruneNow()).toBe(10);
+    expect(thumbnail.pool.size).toBe(120);
+  });
+
+  it("keeps thumbnail and cover entries isolated when a component crosses the threshold", () => {
+    const thumbnail = new RefCountedLoaderPool<FakeLoader>(THUMBNAIL_LOADER_POOL_OPTIONS);
+    const cover = new RefCountedLoaderPool<FakeLoader>(COVER_LOADER_POOL_OPTIONS);
+    const thumbnailEntry = thumbnail.getOrCreate("shared-key", () => new FakeLoader());
+    thumbnail.acquire(thumbnailEntry);
+    const coverEntry = cover.getOrCreate("shared-key", () => new FakeLoader());
+    cover.acquire(coverEntry);
+
+    expect(thumbnailEntry).not.toBe(coverEntry);
+    expect(thumbnailEntry.value).not.toBe(coverEntry.value);
+
+    thumbnail.release(thumbnailEntry);
+    cover.release(coverEntry);
+    expect(thumbnail.size).toBe(1);
+    expect(cover.size).toBe(1);
   });
 });

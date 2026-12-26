@@ -3,7 +3,7 @@ import type { OnDemandEntry } from "@grace/client-runtime";
 import type { TrackId } from "@grace/contracts";
 import { Text, TextInput, View } from "nitro-ui-renderer";
 import type { RootNavigationProp } from "../../navigation/routes.ts";
-import { getGraceStore, useGraceState } from "../../state/graceStore.ts";
+import { getGraceStore, useGraceSelector } from "../../state/graceStore.ts";
 import { GroupedDisclosureRow, GroupedSection } from "../../ui/Grouped.tsx";
 import { M3Button } from "../../ui/M3Button.tsx";
 import { M3LoadingIndicator } from "../../ui/M3LoadingIndicator.tsx";
@@ -15,7 +15,7 @@ import { SheetHeader } from "../../ui/SheetHeader.tsx";
 import { useTheme } from "../../ui/theme.ts";
 import { dismissKeyboard, triggerHaptic } from "../../ui/uikit.ts";
 import { formatClock } from "../player/playerMotion.logic.ts";
-import { findTrackInSnapshot } from "./settings.logic.ts";
+import { useSnapshotTrack } from "./useSnapshotTrack.ts";
 
 function formatMegabytes(bytes: number): string {
   return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
@@ -109,13 +109,11 @@ export function AudioSourceSheet(props: {
   readonly trackId: string;
 }) {
   const store = getGraceStore();
-  const state = useGraceState();
   const theme = useTheme();
   const trackId = props.trackId as TrackId;
 
-  const track = findTrackInSnapshot(state, trackId);
-
-  const entry = state.onDemand[trackId];
+  const track = useSnapshotTrack(trackId);
+  const entry = useGraceSelector((state) => state.onDemand[trackId]);
   const activeVideoId =
     entry?.youtubeVideoId ?? (trackId.startsWith("yt_") ? trackId.slice(3) : undefined);
   const [query, setQuery] = useState(() => (track ? `${track.artist} ${track.title}`.trim() : ""));

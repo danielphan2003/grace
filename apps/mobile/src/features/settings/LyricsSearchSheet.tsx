@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { buildInitialLyricsQuery, formatDuration } from "@grace/client-runtime";
 import type {
   LyricsCandidate,
@@ -8,7 +8,7 @@ import type {
 } from "@grace/contracts";
 import { Text, TextInput, View } from "nitro-ui-renderer";
 import type { RootNavigationProp } from "../../navigation/routes.ts";
-import { getGraceStore, useGraceState } from "../../state/graceStore.ts";
+import { getGraceStore } from "../../state/graceStore.ts";
 import { GroupedSection } from "../../ui/Grouped.tsx";
 import { M3Button } from "../../ui/M3Button.tsx";
 import { M3LoadingIndicator } from "../../ui/M3LoadingIndicator.tsx";
@@ -17,6 +17,7 @@ import { ScrollPage } from "../../ui/ScrollPage.tsx";
 import { SheetHeader } from "../../ui/SheetHeader.tsx";
 import { useTheme } from "../../ui/theme.ts";
 import { dismissKeyboard, triggerHaptic } from "../../ui/uikit.ts";
+import { useSnapshotTrack } from "./useSnapshotTrack.ts";
 
 function formatSyncLabel(level: LyricsSyncLevel): string {
   switch (level) {
@@ -51,17 +52,9 @@ export function LyricsSearchSheet(props: {
   readonly trackId: string;
 }) {
   const store = getGraceStore();
-  const state = useGraceState();
   const theme = useTheme();
 
-  const track = useMemo(
-    () =>
-      (state.currentTrack?.id === props.trackId ? state.currentTrack : null) ??
-      state.queue.find((t) => t.id === props.trackId) ??
-      state.tracks.find((t) => t.id === props.trackId) ??
-      null,
-    [state.currentTrack, state.queue, state.tracks, props.trackId],
-  );
+  const track = useSnapshotTrack(props.trackId);
 
   const [query, setQuery] = useState(() => (track ? buildInitialLyricsQuery(track) : ""));
   const [inputKey, setInputKey] = useState(0);

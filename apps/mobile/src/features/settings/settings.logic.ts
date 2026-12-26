@@ -11,9 +11,29 @@ import {
   type LyricsDisplayPrefs,
   type SeekbarStylePref,
 } from "@grace/client-runtime";
-import type { PlaybackMlSettings, Track } from "@grace/contracts";
+import type {
+  LibraryStats,
+  PlaybackMlSettings,
+  TopTrackStat,
+  Track,
+  TrackId,
+} from "@grace/contracts";
 import type { ShuffleConfig } from "@grace/domain";
 import type { GraceAppearancePref } from "../../ui/theme.ts";
+
+export interface SnapshotTrackFields {
+  readonly currentTrack: Track | null;
+  readonly queue: ReadonlyArray<Track>;
+  readonly tracks: ReadonlyArray<Track>;
+}
+
+export function selectSnapshotTrackFields(state: GraceClientSnapshot): SnapshotTrackFields {
+  return {
+    currentTrack: state.currentTrack,
+    queue: state.queue,
+    tracks: state.tracks,
+  };
+}
 
 export function findTrackInSnapshot(
   state: Pick<GraceClientSnapshot, "currentTrack" | "queue" | "tracks">,
@@ -25,6 +45,67 @@ export function findTrackInSnapshot(
     state.tracks.find((track) => track.id === trackId) ??
     null
   );
+}
+
+export interface LibrarySummary {
+  readonly totalSongs: number;
+  readonly totalAlbums: number;
+  readonly totalArtists: number;
+  readonly totalHours: number;
+}
+
+export function summarizeLibraryStats(
+  tracks: ReadonlyArray<Track>,
+  stats: LibraryStats | null,
+): LibrarySummary {
+  const totalSongs = stats?.trackCount ?? tracks.length;
+  const totalAlbums = stats?.albumCount ?? new Set(tracks.map((track) => track.album)).size;
+  const totalArtists = stats?.artistCount ?? new Set(tracks.map((track) => track.artist)).size;
+  const totalHours = Math.round(
+    tracks.reduce((sum, track) => sum + Math.max(0, track.durationMs), 0) / 3_600_000,
+  );
+  return { totalSongs, totalAlbums, totalArtists, totalHours };
+}
+
+export function buildTopTrackLookup(
+  tracks: ReadonlyArray<Track>,
+  topTracks: ReadonlyArray<Pick<TopTrackStat, "trackId">>,
+  limit = 5,
+): ReadonlyMap<TrackId, Track> {
+  const wanted = new Set<TrackId>();
+  for (const item of topTracks.slice(0, limit)) {
+    if (item.trackId !== undefined) wanted.add(item.trackId);
+  }
+  const lookup = new Map<TrackId, Track>();
+  if (wanted.size === 0) return lookup;
+  for (const track of tracks) {
+    if (wanted.has(track.id)) lookup.set(track.id, track);
+  }
+  return lookup;
+}
+
+export interface ListeningStatsSelection {
+  readonly tracks: ReadonlyArray<Track>;
+  readonly libraryStats: LibraryStats | null;
+  readonly favoriteCount: number;
+  readonly pinnedCount: number;
+  readonly memoryCount: number;
+  readonly telemetryRevision: number;
+  readonly queueLength: number;
+  readonly environments: ReadonlyArray<EnvironmentSummary>;
+}
+
+export function selectListeningStatsState(state: GraceClientSnapshot): ListeningStatsSelection {
+  return {
+    tracks: state.tracks,
+    libraryStats: state.stats,
+    favoriteCount: state.favoriteIds.size,
+    pinnedCount: state.pinnedTrackIds.size,
+    memoryCount: state.memories.length,
+    telemetryRevision: state.telemetryRevision,
+    queueLength: state.queue.length,
+    environments: state.environments,
+  };
 }
 
 export const STREAM_QUALITY_OPTIONS = [

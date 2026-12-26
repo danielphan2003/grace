@@ -1,9 +1,9 @@
-import { useEffect, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import type { ArtistDetailResponse, ArtistDiscographyRelease, Track } from "@grace/contracts";
 import { Image, ScrollView, ScrollViewContent, Text, View } from "nitro-ui-renderer";
 import type { DiscographyFilter, RootNavigationProp } from "../../navigation/routes.ts";
 import { gracePlatform } from "../../platform/native.ts";
-import { getGraceStore, useGraceState } from "../../state/graceStore.ts";
+import { getGraceStore, shallowEqualRecord, useGraceSelector } from "../../state/graceStore.ts";
 import { ContextMenu } from "../../ui/ContextMenu.tsx";
 import { GraceGlassPill, GraceGlassScope } from "../../ui/GraceGlass.ts";
 import { colorWithAlpha } from "../../ui/materialYou.logic.ts";
@@ -35,6 +35,7 @@ import {
   formatAlbumCount,
   formatSongCount,
   groupAlbums,
+  selectDetailTrackState,
   trackRowFlags,
 } from "./libraryList.logic.ts";
 import { TrackRow } from "./TrackRow.tsx";
@@ -48,7 +49,7 @@ export function ArtistDetailScreen(props: {
   readonly artist: string;
 }) {
   const store = getGraceStore();
-  const state = useGraceState();
+  const state = useGraceSelector(selectDetailTrackState, shallowEqualRecord);
   const theme = useTheme();
   const safeInsets = useSafeAreaInsets();
   const windowSize = useWindowSize();
@@ -73,10 +74,17 @@ export function ArtistDetailScreen(props: {
     };
   }, [props.artist, store]);
 
-  const artistTracks = artistTracksFor(state.tracks, props.artist);
-  const artistAlbums = groupAlbums(artistTracks, "", "Newest");
-  const localAlbumsByLower = new Map<string, AlbumSummary>(
-    artistAlbums.map((album) => [album.album.trim().toLowerCase(), album]),
+  const artistTracks = useMemo(
+    () => artistTracksFor(state.tracks, props.artist),
+    [state.tracks, props.artist],
+  );
+  const artistAlbums = useMemo(() => groupAlbums(artistTracks, "", "Newest"), [artistTracks]);
+  const localAlbumsByLower = useMemo(
+    () =>
+      new Map<string, AlbumSummary>(
+        artistAlbums.map((album) => [album.album.trim().toLowerCase(), album]),
+      ),
+    [artistAlbums],
   );
 
   const seedTrack = artistTracks[0] ?? null;
@@ -97,50 +105,68 @@ export function ArtistDetailScreen(props: {
   );
 
   const fadeStops = computeImmersiveFadeStops(HERO_HEIGHT, Math.max(windowSize.height, 700));
-  const bottomPadding = state.currentTrack ? MINI_PLAYER_HEIGHT + 36 : 28;
+  const bottomPadding = state.activeTrackId !== null ? MINI_PLAYER_HEIGHT + 36 : 28;
 
   // Build ordered playable tracks: prioritize matched remote top songs, then remaining library tracks
-  const orderedSongs: Track[] = [];
-  const seenSongIds = new Set<string>();
-  for (const topSong of detail?.topSongs ?? []) {
-    if (!topSong.libraryTrackId) continue;
-    const found = trackById(state.tracks, topSong.libraryTrackId);
-    if (found && !seenSongIds.has(found.id)) {
-      seenSongIds.add(found.id);
-      orderedSongs.push(found);
+  const orderedSongs = useMemo(() => {
+    const ordered: Track[] = [];
+    const seenSongIds = new Set<string>();
+    for (const topSong of detail?.topSongs ?? []) {
+      if (!topSong.libraryTrackId) continue;
+      const found = trackById(state.tracks, topSong.libraryTrackId);
+      if (found && !seenSongIds.has(found.id)) {
+        seenSongIds.add(found.id);
+        ordered.push(found);
+      }
     }
-  }
-  for (const track of artistTracks) {
-    if (!seenSongIds.has(track.id)) {
-      seenSongIds.add(track.id);
-      orderedSongs.push(track);
+    for (const track of artistTracks) {
+      if (!seenSongIds.has(track.id)) {
+        seenSongIds.add(track.id);
+        ordered.push(track);
+      }
     }
-  }
+    return ordered;
+  }, [detail, state.tracks, artistTracks]);
 
-  const visibleSongs = showAllSongs ? orderedSongs : orderedSongs.slice(0, TOP_SONGS_PREVIEW_LIMIT);
-  const hasRemoteTopSongs = Boolean(detail && detail.topSongs.some((s) => s.inLibrary));
+  const visibleSongs = useMemo(
+    () => (showAllSongs ? orderedSongs : orderedSongs.slice(0, TOP_SONGS_PREVIEW_LIMIT)),
+    [showAllSongs, orderedSongs],
+  );
+  const hasRemoteTopSongs = useMemo(
+    () => Boolean(detail && detail.topSongs.some((s) => s.inLibrary)),
+    [detail],
+  );
 
   // Discography releases (merged remote + local, or local-only when offline)
-  const allReleases: ReadonlyArray<ArtistDiscographyRelease> =
-    detail && detail.discography.length > 0
-      ? detail.discography
-      : releasesFromLocalAlbums(artistAlbums);
-  const filterOptions = buildDiscographyFilterOptions(allReleases);
+  const allReleases = useMemo<ReadonlyArray<ArtistDiscographyRelease>>(
+    () =>
+      detail && detail.discography.length > 0
+        ? detail.discography
+        : releasesFromLocalAlbums(artistAlbums),
+    [detail, artistAlbums],
+  );
+  const filterOptions = useMemo(() => buildDiscographyFilterOptions(allReleases), [allReleases]);
   const activeFilter = filterOptions.some((opt) => opt.id === discFilter) ? discFilter : "all";
   const selectedFilterIndex = Math.max(
     0,
     filterOptions.findIndex((opt) => opt.id === activeFilter),
   );
-  const filterItems: ReadonlyArray<M3ButtonGroupItem> = filterOptions.map((opt) => ({
-    label: opt.label,
-  }));
-  const filteredReleases = filterAndSortDiscography(allReleases, activeFilter, "newest");
-  const previewReleases = filteredReleases.slice(0, DISCOGRAPHY_PREVIEW_LIMIT);
-  const previewPairs: Array<readonly [ArtistDiscographyRelease, ArtistDiscographyRelease | null]> =
-    [];
-  for (let i = 0; i < previewReleases.length; i += 2) {
-    previewPairs.push([previewReleases[i]!, previewReleases[i + 1] ?? null]);
-  }
+  const filterItems = useMemo<ReadonlyArray<M3ButtonGroupItem>>(
+    () => filterOptions.map((opt) => ({ label: opt.label })),
+    [filterOptions],
+  );
+  const filteredReleases = useMemo(
+    () => filterAndSortDiscography(allReleases, activeFilter, "newest"),
+    [allReleases, activeFilter],
+  );
+  const previewPairs = useMemo(() => {
+    const previewReleases = filteredReleases.slice(0, DISCOGRAPHY_PREVIEW_LIMIT);
+    const pairs: Array<readonly [ArtistDiscographyRelease, ArtistDiscographyRelease | null]> = [];
+    for (let i = 0; i < previewReleases.length; i += 2) {
+      pairs.push([previewReleases[i]!, previewReleases[i + 1] ?? null]);
+    }
+    return pairs;
+  }, [filteredReleases]);
   const hasMoreReleases = filteredReleases.length > DISCOGRAPHY_PREVIEW_LIMIT;
 
   const onlineMetaParts = [detail?.origin, detail?.activeSince, detail?.monthlyListeners].filter(

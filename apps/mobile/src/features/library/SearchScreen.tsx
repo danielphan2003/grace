@@ -18,7 +18,12 @@ import {
 } from "nitro-ui-renderer";
 import type { RootNavigationProp } from "../../navigation/routes.ts";
 import { useAppPrefs } from "../../state/appPrefs.tsx";
-import { getGraceStore, useActiveBlurredCover, useGraceState } from "../../state/graceStore.ts";
+import {
+  getGraceStore,
+  shallowEqualRecord,
+  useActiveBlurredCover,
+  useGraceSelector,
+} from "../../state/graceStore.ts";
 import { ContextMenu } from "../../ui/ContextMenu.tsx";
 import { FavoriteHeartButton } from "../../ui/FavoriteHeartButton.tsx";
 import { GraceListHost } from "../../ui/GraceListHost.tsx";
@@ -35,10 +40,13 @@ import {
   type AlbumSummary,
   filterAndSortTracks,
   groupAlbums,
+  selectSearchScreenState,
   trackRowFlags,
   tracksByIdFor,
 } from "./libraryList.logic.ts";
 import { TrackRow } from "./TrackRow.tsx";
+
+const EMPTY_STRING_SET: ReadonlySet<string> = new Set();
 
 type SearchRowTypes = {
   readonly heading: {
@@ -80,7 +88,7 @@ export function SearchScreen(props: {
   readonly initialQuery?: string;
 }) {
   const store = getGraceStore();
-  const state = useGraceState();
+  const state = useGraceSelector(selectSearchScreenState, shallowEqualRecord);
   const { sort } = useAppPrefs();
   const theme = useTheme();
   const insets = useSafeAreaInsets();
@@ -132,7 +140,7 @@ export function SearchScreen(props: {
   }, [initialQuery, store]);
 
   const trimmed = query.trim();
-  const canAcquisition = state.effectiveCapabilities.acquisition;
+  const canAcquisition = state.canAcquisition;
 
   // oxlint-disable-next-line grace/no-unreasoned-state-sync -- queries connected servers for lyric matches when the search text settles
   useEffect(() => {
@@ -155,7 +163,7 @@ export function SearchScreen(props: {
   }, [trimmed, store]);
   const activeLyricMatches = lyricMatches.query === trimmed ? lyricMatches.tracks : [];
 
-  const activeTrackId = state.currentTrack?.id ?? null;
+  const activeTrackId = state.activeTrackId;
   const envStateKey = state.environments.map((e) => `${e.id}:${e.status}`).join(",");
   const themeKey = `${theme.dark ? "d" : "l"}:${theme.primary}:${theme.secondaryContainer}:${envStateKey}`;
 
@@ -177,10 +185,12 @@ export function SearchScreen(props: {
 
   const matchingTracks = useMemo(() => {
     if (trimmed.length === 0) return recentTracks;
+    // Songs filter never inspects favoriteIds or pinnedTrackIds, so pass a stable empty set
+    // to keep favorite/pin toggles from recomputing full catalog search/sort.
     const localMatches = filterAndSortTracks({
       tracks: state.tracks,
-      favoriteIds: state.favoriteIds,
-      pinnedTrackIds: state.pinnedTrackIds,
+      favoriteIds: EMPTY_STRING_SET,
+      pinnedTrackIds: EMPTY_STRING_SET,
       filter: "Songs",
       sort,
       query: trimmed,
@@ -198,25 +208,17 @@ export function SearchScreen(props: {
       combined.push(track);
     }
     return combined;
-  }, [
-    trimmed,
-    recentTracks,
-    state.tracks,
-    state.favoriteIds,
-    state.pinnedTrackIds,
-    sort,
-    state.searchIndex,
-    activeLyricMatches,
-  ]);
+  }, [trimmed, recentTracks, state.tracks, sort, state.searchIndex, activeLyricMatches]);
 
   const matchingAlbums = useMemo(() => {
     if (trimmed.length === 0) return [];
     return groupAlbums(state.tracks, trimmed, sort, state.searchIndex).slice(0, 10);
   }, [trimmed, state.tracks, sort, state.searchIndex]);
 
-  const miniReserve = state.currentTrack
-    ? MINI_PLAYER_HEIGHT + Math.max(insets.bottom, 16) + 28
-    : Math.max(insets.bottom, 16) + 20;
+  const miniReserve =
+    activeTrackId !== null
+      ? MINI_PLAYER_HEIGHT + Math.max(insets.bottom, 16) + 28
+      : Math.max(insets.bottom, 16) + 20;
   const bottomSpacerHeight = Math.max(miniReserve, keyboardInset + 20);
 
   const items = useMemo((): ReadonlyArray<ListItem<SearchRowTypes>> => {
@@ -325,7 +327,7 @@ export function SearchScreen(props: {
     matchingTracks,
     matchingAlbums,
     activeTrackId,
-    state.audio.isPlaying,
+    state.isPlaying,
     state.favoriteIds,
     state.pinnedTrackIds,
     state.pinningTrackIds,

@@ -1,7 +1,7 @@
 """Starlark rules for building Nitro UI Android apps in Bazel without Gradle."""
 
 load("@factory_tools//:ndk.bzl", "ANDROID_NDK_HOME")
-load("//tools/bazel:js_rules.bzl", "stage_node_modules_snippet")
+load("//tools/bazel:js_rules.bzl", "stage_node_modules_function_snippet", "stage_node_modules_snippet")
 
 _COMMON_STAGE_SCRIPT = """set -euo pipefail
 tools_dir="$(cd "$1" && pwd)"
@@ -428,21 +428,7 @@ nitro_bundle = rule(
     },
 )
 
-_NITRO_STAGE_NODE_MODULES_SNIPPET = """set -euo pipefail
-_stage_node_modules() {
-  local nm_input="$1"
-  local workdir="$2"
-  if [ -d "$nm_input" ]; then
-    if [ -d "$nm_input/node_modules" ]; then
-      ln -s "$(cd "$nm_input/node_modules" && pwd)" "$workdir/node_modules"
-    else
-      ln -s "$(cd "$nm_input" && pwd)" "$workdir/node_modules"
-    fi
-  else
-    tar -xf "$nm_input" -C "$workdir"
-  fi
-}
-"""
+_NITRO_STAGE_NODE_MODULES_SNIPPET = "set -euo pipefail\n" + stage_node_modules_function_snippet()
 
 _NITRO_COPY_SRCS_SNIPPET = """rels=()
 for f in "$@"; do
@@ -516,7 +502,7 @@ export PATH="$tools_dir:$PATH"
 export HOME="$workdir/.home"
 export XDG_CACHE_HOME="$workdir/.home/.cache"
 export CI=1
-_stage_node_modules "$nm_input" "$workdir"
+stage_node_modules "$nm_input" "$workdir"
 
 cli_dir="$(echo "$workdir"/node_modules/.pnpm/nitro-ui-cli@*/node_modules/nitro-ui-cli)"
 runtime_android="$(echo "$workdir"/node_modules/.pnpm/nitro-ui-runtime@*/node_modules/nitro-ui-runtime/android)"
@@ -955,7 +941,7 @@ export PATH="$tools_dir:$PATH"
 export HOME="$workdir/.home"
 export XDG_CACHE_HOME="$workdir/.home/.cache"
 export CI=1
-_stage_node_modules "$nm_input" "$workdir"
+stage_node_modules "$nm_input" "$workdir"
 """ + _NITRO_COPY_SRCS_SNIPPET + """
 tar -xf "$prepared_tar" -C "$workdir"
 

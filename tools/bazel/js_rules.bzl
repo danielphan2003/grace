@@ -1,15 +1,18 @@
 """Starlark rules for building and testing Bun/Node/Vite+ projects in Bazel."""
 
-# Expects `nm_input`, `workdir`, and `python3` (on PATH) to be set.
-# When `nm_input` is a js_node_modules_tree TreeArtifact, builds a lightweight
+# When the input is a js_node_modules_tree TreeArtifact, builds a lightweight
 # overlay of real writable node_modules dirs + symlinks into the read-only tree
 # while preserving relative pnpm workspace symlinks verbatim.
-def stage_node_modules_snippet():
-    return """export FACTORY_NM_TREE_DIR=""
-if [ -d "$nm_input" ]; then
-  nm_abs="$(readlink -f "$nm_input")"
-  export FACTORY_NM_TREE_DIR="$nm_abs/tree"
-  python3 - "$nm_abs" "$workdir" <<'PY'
+def stage_node_modules_function_snippet():
+    return """stage_node_modules() {
+  local nm_input="$1"
+  local workdir="$2"
+  export FACTORY_NM_TREE_DIR=""
+  if [ -d "$nm_input" ]; then
+    local nm_abs
+    nm_abs="$(readlink -f "$nm_input")"
+    export FACTORY_NM_TREE_DIR="$nm_abs/tree"
+    python3 - "$nm_abs" "$workdir" <<'PY'
 import json
 import os
 import sys
@@ -29,9 +32,15 @@ for entry in plan["links"]:
     else:
         os.symlink(os.path.join(tree_dir, entry[1]), dst)
 PY
-else
-  tar -xf "$nm_input" -C "$workdir"
-fi
+  else
+    tar -xf "$nm_input" -C "$workdir"
+  fi
+}
+"""
+
+# Expects `nm_input`, `workdir`, and `python3` (on PATH) to be set.
+def stage_node_modules_snippet():
+    return stage_node_modules_function_snippet() + """stage_node_modules "$nm_input" "$workdir"
 """
 
 def _js_node_modules_tree_impl(ctx):

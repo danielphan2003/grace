@@ -1,4 +1,4 @@
-// @effect-diagnostics globalTimers:off -- shared playback wakeup clock across web and mobile surfaces.
+// @effect-diagnostics globalTimers:off globalDate:off -- shared playback wakeup clock across web and mobile surfaces tracks elapsed wall time to distinguish ticks from seeks.
 import {
   computeNextClockWakeupMs,
   type ClockSubscriberDemand,
@@ -21,6 +21,7 @@ export class PlaybackClock {
   private snapshot: PlaybackClockSnapshot = { positionMs: 0, activeLyric: idle };
   private prevIsPlaying: boolean | null = null;
   private prevLyricsOffsetMs: number | null = null;
+  private prevRefreshWallMs: number | null = null;
   private listeners = new Map<() => void, ClockSubscriberDemand>();
   private readonly subscriberByDemand = new Map<
     ClockSubscriberDemand,
@@ -58,6 +59,7 @@ export class PlaybackClock {
 
   refresh = (): void => {
     clearTimeout(this.timer);
+    const wallNowMs = Date.now();
     const input = this.read();
     const levels = new Set(this.listeners.values());
     const isPlainLyrics = input.lyrics?.format === "plain";
@@ -72,7 +74,7 @@ export class PlaybackClock {
             : levels.has("mini")
               ? "mini"
               : "none";
-    const { positionMs, lyrics, lyricsOffsetMs, isPlaying } = input;
+    const { positionMs, lyrics, lyricsOffsetMs, isPlaying, playbackRate } = input;
     const activeLyric =
       (demand === "lyrics" || demand === "lyrics-line") && lyrics
         ? findActiveLyricPosition(lyrics, Math.max(0, positionMs + lyricsOffsetMs))
@@ -84,8 +86,15 @@ export class PlaybackClock {
       activeLyric.wordIndex !== previous.activeLyric.wordIndex ||
       activeLyric.partIndex !== previous.activeLyric.partIndex;
     const positionChanged = positionMs !== previous.positionMs;
+    const clampedRate = Number.isFinite(playbackRate)
+      ? Math.max(0.5, Math.min(2, playbackRate))
+      : 1;
+    const elapsedWallMs =
+      this.prevRefreshWallMs === null ? 0 : Math.max(0, wallNowMs - this.prevRefreshWallMs);
+    const expectedDelta = isPlaying ? elapsedWallMs * clampedRate : 0;
+    const positionDelta = positionMs - previous.positionMs;
     const positionJumped =
-      positionMs < previous.positionMs || Math.abs(positionMs - previous.positionMs) > 600;
+      positionDelta < 0 || Math.abs(positionDelta - expectedDelta) > Math.max(750, expectedDelta);
     const wholeSecondChanged =
       Math.floor(Math.max(0, positionMs) / 1_000) !==
         Math.floor(Math.max(0, previous.positionMs) / 1_000) ||
@@ -99,6 +108,7 @@ export class PlaybackClock {
     }
     this.prevIsPlaying = isPlaying;
     this.prevLyricsOffsetMs = lyricsOffsetMs;
+    this.prevRefreshWallMs = wallNowMs;
 
     if (lyricChanged || wholeSecondChanged || playingChanged || positionJumped || offsetChanged) {
       for (const [listener, listenerDemand] of this.listeners) {

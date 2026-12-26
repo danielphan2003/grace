@@ -360,6 +360,274 @@ describe("GraceClientStore environments", () => {
     store.dispose();
   });
 
+  it("skips offline host probes for unpinned tracks while resolving pinned, local, and duplicate media", async () => {
+    const storage = makeStorage();
+    const audio = makeFakeAudio();
+    const prewarmedUrls: Array<string> = [];
+    const prewarmRequests: Array<string> = [];
+    const pinnedIds = new Set<string>(["trk_pinned", "local_pinned"]);
+    const audioCalls: Array<string> = [];
+    const coverCalls: Array<string> = [];
+    let pinnedProbeCalls = 0;
+
+    const localPlain: Track = {
+      ...sampleTrack,
+      id: "local_plain" as TrackId,
+      title: "Local Plain",
+      artist: "Local",
+      album: "Local",
+    };
+    const localPinned: Track = {
+      ...sampleTrack,
+      id: "local_pinned" as TrackId,
+      title: "Local Pinned",
+      artist: "Local",
+      album: "Local",
+    };
+    const localDup: Track = {
+      ...sampleTrack,
+      id: "local_dup_1" as TrackId,
+      title: "midnight city",
+      artist: "m83",
+      album: "Hurry Up",
+      durationMs: 244_000,
+    };
+    const trackPinned: Track = {
+      ...sampleTrack,
+      id: "trk_pinned" as TrackId,
+      title: "Pinned",
+      coverHash: "cov_same",
+    };
+    const trackUnpinned: Track = {
+      ...sampleTrack,
+      id: "trk_unpinned" as TrackId,
+      title: "Unpinned",
+      coverHash: "cov_same",
+    };
+    const trackDup: Track = {
+      ...sampleTrack,
+      id: "trk_dup" as TrackId,
+      title: "Midnight City",
+      artist: "M83",
+      album: "Hurry Up",
+      durationMs: 243_000,
+      coverHash: "cov_dup",
+    };
+
+    const store = new GraceClientStore({
+      storage,
+      audio: {
+        ...audio.host,
+        prewarmUrl: (url) => {
+          prewarmedUrls.push(url);
+        },
+      },
+      isNetworkMetered: () => true,
+      offline: {
+        isTrackPinned: (id) => {
+          pinnedProbeCalls += 1;
+          return pinnedIds.has(id);
+        },
+        getLocalAudioUri: (id) => {
+          audioCalls.push(id);
+          return pinnedIds.has(id) ? `file:///offline/${id}.flac` : null;
+        },
+        getLocalCoverUri: (id) => {
+          coverCalls.push(id);
+          return pinnedIds.has(id) ? `file:///offline_covers/${id}.img` : null;
+        },
+        pinTrack: async (ref) => {
+          pinnedIds.add(ref.id);
+        },
+        unpinTrack: async (id) => {
+          pinnedIds.delete(id);
+        },
+        listPinnedTrackIds: () => [...pinnedIds],
+      },
+      fetch: async (url) => {
+        if (url.includes("/prewarm")) {
+          prewarmRequests.push(url);
+          return jsonResponse({ ok: true });
+        }
+        if (url.endsWith("/api/capabilities")) {
+          return makeCapabilitiesResponse("env_home", "Home");
+        }
+        if (url.includes("/api/sync?")) {
+          return makeSyncResponse([trackPinned, trackUnpinned, trackDup]);
+        }
+        if (url.includes("/api/favorites")) return jsonResponse({ trackIds: [] });
+        if (url.includes("/api/history")) return jsonResponse({ entries: [] });
+        if (url.includes("/api/stats")) return makeStatsResponse({ trackCount: 3 });
+        return jsonResponse({}, 404);
+      },
+    });
+
+    store.setLocalTracks([localPlain, localPinned, localDup], (id) => {
+      if (id === localPinned.id) return null;
+      return `file:///local/${id}.flac`;
+    });
+    store.setLocalCoverResolver((id) => {
+      if (id === localPlain.id || id === localDup.id) return `file:///local_covers/${id}.jpg`;
+      return null;
+    });
+    await store.addEnvironment("https://home.example.com", "tok_home");
+    audioCalls.length = 0;
+    coverCalls.length = 0;
+    pinnedProbeCalls = 0;
+
+    expect(store.getStreamUrlForTrack(trackUnpinned)).toBe(
+      "https://home.example.com/api/tracks/trk_unpinned/stream?format=opus&bitrate=128",
+    );
+    expect(store.getCoverUrlForTrack(trackUnpinned, 128)).toBe(
+      "https://home.example.com/api/covers/cov_same?w=128",
+    );
+    expect(store.isTrackStreamingOpus(trackUnpinned)).toBe(true);
+    expect(audioCalls).toEqual([]);
+    expect(coverCalls).toEqual([]);
+    expect(pinnedProbeCalls).toBe(0);
+
+    expect(store.getStreamUrlForTrack(trackPinned)).toBe("file:///offline/trk_pinned.flac");
+    expect(store.getCoverUrlForTrack(trackPinned, 512)).toBe(
+      "file:///offline_covers/trk_pinned.img?v=cov_same",
+    );
+    expect(store.isTrackStreamingOpus(trackPinned)).toBe(false);
+    expect(audioCalls).toEqual(["trk_pinned"]);
+    expect(coverCalls).toEqual(["trk_pinned"]);
+    expect(pinnedProbeCalls).toBe(0);
+
+    audioCalls.length = 0;
+    coverCalls.length = 0;
+    expect(store.getStreamUrlForTrack(localPlain)).toBe("file:///local/local_plain.flac");
+    expect(store.getCoverUrlForTrack(localPlain)).toBe("file:///local_covers/local_plain.jpg");
+    expect(audioCalls).toEqual([]);
+    expect(coverCalls).toEqual([]);
+    expect(store.getStreamUrlForTrack(localPinned)).toBe("file:///offline/local_pinned.flac");
+    expect(store.getCoverUrlForTrack(localPinned)).toBe("file:///offline_covers/local_pinned.img");
+    expect(audioCalls).toEqual(["local_pinned"]);
+    expect(coverCalls).toEqual(["local_pinned"]);
+
+    audioCalls.length = 0;
+    coverCalls.length = 0;
+    expect(store.getStreamUrlForTrack(trackDup)).toBe("file:///local/local_dup_1.flac");
+    expect(audioCalls).toEqual([]);
+    expect(coverCalls).toEqual([]);
+
+    prewarmedUrls.length = 0;
+    prewarmRequests.length = 0;
+    audioCalls.length = 0;
+    coverCalls.length = 0;
+    pinnedProbeCalls = 0;
+    store.playQueue([trackPinned, trackUnpinned], 0, "Library", true);
+    expect(prewarmRequests.some((url) => url.includes("trk_unpinned"))).toBe(true);
+    expect(prewarmedUrls.some((url) => url.includes("trk_unpinned"))).toBe(true);
+    expect(audioCalls.length).toBeGreaterThan(0);
+    expect(audioCalls.every((id) => id === "trk_pinned")).toBe(true);
+    expect(coverCalls.every((id) => id === "trk_pinned")).toBe(true);
+    expect(pinnedProbeCalls).toBe(0);
+    store.dispose();
+  });
+
+  it("reuses unavailableTrackIds for unchanged inputs and invalidates on pin, duplicate, and status changes", async () => {
+    const storage = makeStorage();
+    const audio = makeFakeAudio();
+    const pinnedIds = new Set<string>();
+    let serverOnline = true;
+
+    const trackPinned: Track = { ...sampleTrack, id: "trk_pinned" as TrackId, title: "Pinned" };
+    const trackDup: Track = {
+      ...sampleTrack,
+      id: "trk_dup" as TrackId,
+      title: "Midnight City",
+      artist: "M83",
+      album: "Hurry Up",
+      durationMs: 243_000,
+    };
+    const trackUncached: Track = {
+      ...sampleTrack,
+      id: "trk_uncached" as TrackId,
+      title: "Cloud Only",
+      artist: "Remote",
+      album: "Cloud",
+    };
+    const localDup: Track = {
+      ...sampleTrack,
+      id: "local_dup_1" as TrackId,
+      title: "midnight   city",
+      artist: "m83",
+      album: "Hurry Up",
+      durationMs: 244_000,
+    };
+
+    const store = new GraceClientStore({
+      storage,
+      audio: audio.host,
+      offline: {
+        isTrackPinned: (id) => pinnedIds.has(id),
+        getLocalAudioUri: (id) => (pinnedIds.has(id) ? `file:///offline/${id}.flac` : null),
+        pinTrack: async (ref) => {
+          pinnedIds.add(ref.id);
+        },
+        unpinTrack: async (id) => {
+          pinnedIds.delete(id);
+        },
+        listPinnedTrackIds: () => [...pinnedIds],
+      },
+      fetch: async (url) => {
+        if (!serverOnline) throw new Error("Network offline");
+        if (url.endsWith("/api/capabilities")) {
+          return makeCapabilitiesResponse("env_home", "Home");
+        }
+        if (url.includes("/api/sync?")) {
+          return makeSyncResponse([trackPinned, trackDup, trackUncached]);
+        }
+        if (url.includes("/api/favorites")) return jsonResponse({ trackIds: [] });
+        if (url.includes("/api/history")) return jsonResponse({ entries: [] });
+        if (url.includes("/api/stats")) return makeStatsResponse({ trackCount: 3 });
+        return jsonResponse({}, 404);
+      },
+    });
+
+    store.setLocalTracks([localDup], (id) => `file:///local_music/${id}.flac`);
+    await store.addEnvironment("https://home.example.com", "tok_home");
+    serverOnline = false;
+    await store.syncEnvironment("env_home");
+
+    const first = store.getSnapshot().unavailableTrackIds;
+    expect(first.has(trackUncached.id)).toBe(true);
+
+    await store.toggleFavorite(trackPinned.id);
+    expect(store.getSnapshot().unavailableTrackIds).toBe(first);
+
+    await store.pinTrack(trackUncached);
+    await store.toggleFavorite(trackPinned.id);
+    const afterPin = store.getSnapshot().unavailableTrackIds;
+    expect(afterPin).not.toBe(first);
+    expect(afterPin.has(trackUncached.id)).toBe(false);
+
+    await store.unpinTrack(trackUncached.id);
+    await store.toggleFavorite(trackPinned.id);
+    const afterUnpin = store.getSnapshot().unavailableTrackIds;
+    expect(afterUnpin).not.toBe(afterPin);
+    expect(afterUnpin.has(trackUncached.id)).toBe(true);
+
+    const localUncachedDup: Track = {
+      ...sampleTrack,
+      id: "local_uncached_dup" as TrackId,
+      title: "Cloud Only",
+      artist: "Remote",
+      album: "Cloud",
+    };
+    store.setLocalTracks([localDup, localUncachedDup], (id) => `file:///local_music/${id}.flac`);
+    const afterDuplicate = store.getSnapshot().unavailableTrackIds;
+    expect(afterDuplicate).not.toBe(afterUnpin);
+    expect(afterDuplicate.has(trackUncached.id)).toBe(false);
+
+    serverOnline = true;
+    await store.syncEnvironment("env_home");
+    expect(store.getSnapshot().unavailableTrackIds.size).toBe(0);
+    store.dispose();
+  });
+
   it("routes capability-scoped operations and persists environment management actions", async () => {
     const storage = makeStorage();
     const audio = makeFakeAudio();

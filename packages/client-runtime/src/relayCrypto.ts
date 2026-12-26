@@ -31,6 +31,10 @@ export function registerNativeAesGcmBackend(backend: NativeAesGcmBackend | undef
   nativeAesGcmBackend = backend;
 }
 
+export function supportsSyncAesGcm(): boolean {
+  return nativeAesGcmBackend !== undefined;
+}
+
 interface SubtleCryptoLike {
   readonly importKey: (
     format: "raw",
@@ -139,6 +143,21 @@ const getNodeBuffer = (): BufferStaticLike | undefined => {
   const buf = (globalThis as unknown as { readonly Buffer?: BufferStaticLike }).Buffer;
   return typeof buf?.from === "function" ? buf : undefined;
 };
+
+type BtoaLike = (data: string) => string;
+type AtobLike = (data: string) => string;
+
+const getBtoa = (): BtoaLike | undefined => {
+  const fn = (globalThis as unknown as { readonly btoa?: unknown }).btoa;
+  return typeof fn === "function" ? (fn as BtoaLike) : undefined;
+};
+
+const getAtob = (): AtobLike | undefined => {
+  const fn = (globalThis as unknown as { readonly atob?: unknown }).atob;
+  return typeof fn === "function" ? (fn as AtobLike) : undefined;
+};
+
+const BTOA_CHUNK_BYTES = 0x8000;
 
 const BASE64_STD_ALPHABET = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
 const BASE64_URL_ALPHABET = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
@@ -298,7 +317,52 @@ function encodeBase64(bytes: Uint8Array, alphabet: string, pad: boolean): string
   return out;
 }
 
-function decodeBase64(str: string): Uint8Array<ArrayBuffer> {
+function encodeBase64WithBtoa(bytes: Uint8Array, btoa: BtoaLike, urlSafe: boolean): string {
+  let binary = "";
+  for (let offset = 0; offset < bytes.length; offset += BTOA_CHUNK_BYTES) {
+    const end = Math.min(offset + BTOA_CHUNK_BYTES, bytes.length);
+    const chunk = bytes.subarray(offset, end);
+    binary += String.fromCharCode.apply(null, chunk as unknown as Array<number>);
+  }
+  const encoded = btoa(binary);
+  if (!urlSafe) return encoded;
+  return encoded.replace(/\+/gu, "-").replace(/\//gu, "_").replace(/=+$/u, "");
+}
+
+function decodeBase64WithAtob(str: string, atob: AtobLike): Uint8Array<ArrayBuffer> {
+  const clean = str.trim();
+  let unpaddedLen = clean.length;
+  while (unpaddedLen > 0 && clean.charCodeAt(unpaddedLen - 1) === 61) {
+    unpaddedLen -= 1;
+  }
+  const padCount = clean.length - unpaddedLen;
+  if (padCount > 2 || unpaddedLen % 4 === 1) {
+    throw new Error("Invalid base64 encoding");
+  }
+  if (unpaddedLen === 0) return new Uint8Array(0);
+  const body = clean.slice(0, unpaddedLen);
+  const normalized = body.replace(/-/gu, "+").replace(/_/gu, "/");
+  const padTo = (4 - (unpaddedLen % 4)) % 4;
+  const padded = padTo === 0 ? normalized : normalized + "=".repeat(padTo);
+  let binary: string;
+  try {
+    binary = atob(padded);
+  } catch {
+    throw new Error("Invalid base64 character");
+  }
+  const outLen = Math.floor((unpaddedLen * 3) / 4);
+  if (binary.length !== outLen) {
+    // atob silently ignores interior whitespace, while the pure-JS decoder rejects it.
+    throw new Error("Invalid base64 character");
+  }
+  const out = new Uint8Array(outLen);
+  for (let i = 0; i < outLen; i += 1) {
+    out[i] = binary.charCodeAt(i);
+  }
+  return out;
+}
+
+function decodeBase64Pure(str: string): Uint8Array<ArrayBuffer> {
   const clean = str.trim();
   let unpaddedLen = clean.length;
   while (unpaddedLen > 0 && clean.charCodeAt(unpaddedLen - 1) === 61) {
@@ -355,6 +419,10 @@ export function bytesToBase64(bytes: Uint8Array): string {
   if (NodeBuf !== undefined) {
     return NodeBuf.from(bytes).toString("base64");
   }
+  const btoa = getBtoa();
+  if (btoa !== undefined) {
+    return encodeBase64WithBtoa(bytes, btoa, false);
+  }
   return encodeBase64(bytes, BASE64_STD_ALPHABET, true);
 }
 
@@ -367,11 +435,25 @@ export function bytesToBase64Url(bytes: Uint8Array): string {
   if (NodeBuf !== undefined) {
     return NodeBuf.from(bytes).toString("base64url");
   }
+  const btoa = getBtoa();
+  if (btoa !== undefined) {
+    return encodeBase64WithBtoa(bytes, btoa, true);
+  }
   return encodeBase64(bytes, BASE64_URL_ALPHABET, false);
 }
 
 export function base64UrlToBytes(str: string): Uint8Array<ArrayBuffer> {
   return decodeBase64(str);
+}
+
+function decodeBase64(str: string): Uint8Array<ArrayBuffer> {
+  if (getNodeBuffer() === undefined) {
+    const atob = getAtob();
+    if (atob !== undefined) {
+      return decodeBase64WithAtob(str, atob);
+    }
+  }
+  return decodeBase64Pure(str);
 }
 
 export function ctEqual(a: Uint8Array, b: Uint8Array): boolean {

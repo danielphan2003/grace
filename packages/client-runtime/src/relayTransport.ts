@@ -10,6 +10,9 @@ import {
   deriveRelayKeys,
   encryptRelayFrame,
   encryptRelayFrameAsync,
+  encryptRelayFrameForVersion,
+  RELAY_FRAME_VERSION_V2,
+  supportsSyncAesGcm,
   utf8Decode,
   utf8Encode,
 } from "./relayCrypto.ts";
@@ -790,13 +793,16 @@ export function createRelayWebSocket(
   const sendEncrypted = (data: string | Uint8Array): void => {
     if (closed || typeof baseWs.send !== "function") return;
     const plainBytes = typeof data === "string" ? utf8Encode(data) : data;
-    const encrypted = encryptRelayFrame(
-      keys.encKey,
-      plainBytes,
-      "ws-c2n",
-      undefined,
-      options?.randomBytes,
-    );
+    const encrypted = supportsSyncAesGcm()
+      ? encryptRelayFrameForVersion(
+          keys.encKey,
+          plainBytes,
+          "ws-c2n",
+          RELAY_FRAME_VERSION_V2,
+          undefined,
+          options?.randomBytes,
+        )
+      : encryptRelayFrame(keys.encKey, plainBytes, "ws-c2n", undefined, options?.randomBytes);
     const wire = bytesToBase64Url(encrypted);
     if (baseWs.readyState === 0) {
       pendingOutbound.push(wire);

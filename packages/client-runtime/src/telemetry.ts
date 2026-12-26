@@ -21,6 +21,7 @@ import {
   classifySongZone,
   createFederatedModelUpdate,
   createPlaybackMlSuite,
+  decomposeLocalTime,
   DEFAULT_FEDERATED_MIN_SAMPLES,
   evaluateAutoSkip,
   fitPlaybackMlSuite,
@@ -155,6 +156,39 @@ interface MlSuggestionOptions extends MlContextOptions {
   readonly excludeTrackIds?: ReadonlySet<TrackId> | undefined;
 }
 
+interface SuggestionCacheEntry {
+  readonly revision: number;
+  readonly tracks: ReadonlyArray<SkipTrackFeatureInput>;
+  readonly tracksLength: number;
+  readonly limit: number;
+  readonly excludeTrackIds: ReadonlySet<TrackId> | undefined;
+  readonly excludeSize: number;
+  readonly excludeSnapshot: ReadonlySet<TrackId> | null;
+  readonly favoriteIds: ReadonlySet<TrackId> | undefined;
+  readonly favoriteIdsSize: number;
+  readonly favoriteAddedAtMs: ReadonlyMap<TrackId, number> | undefined;
+  readonly favoriteAddedAtMsSize: number;
+  readonly activeTrackId: TrackId | null;
+  readonly daypart: string;
+  readonly timeBucket: number;
+  readonly result: Array<TrackSuggestion<SkipTrackFeatureInput>>;
+}
+
+const sameExcludedTrackIds = (
+  cached: SuggestionCacheEntry,
+  excludeTrackIds: ReadonlySet<TrackId> | undefined,
+): boolean => {
+  if (cached.excludeTrackIds === excludeTrackIds) return true;
+  const size = excludeTrackIds?.size ?? 0;
+  if (cached.excludeSize !== size) return false;
+  if (size === 0) return true;
+  if (cached.excludeSnapshot === null || excludeTrackIds === undefined) return false;
+  for (const id of excludeTrackIds) {
+    if (!cached.excludeSnapshot.has(id)) return false;
+  }
+  return true;
+};
+
 /**
  * Offline on-device ML engine (Skip, Shuffle, Suggest). Raw listening logs stay
  * strictly on-device; optional Federated Learning syncs only clipped DP deltas.
@@ -183,6 +217,7 @@ export class PlaybackTelemetryEngine {
   private revision = 0;
   private eventsPersistDirty = false;
   private eventsPersistTimer: unknown = undefined;
+  private suggestionCache: SuggestionCacheEntry | null = null;
 
   constructor(options: {
     readonly storage: GraceStorageHost;
@@ -209,11 +244,16 @@ export class PlaybackTelemetryEngine {
     return this.settings;
   }
 
+  invalidateSuggestionCache(): void {
+    this.suggestionCache = null;
+  }
+
   setSettings(patch: Partial<PlaybackMlSettings>): PlaybackMlSettings {
     this.settings = writeStoredMlSettings(this.storage, {
       ...this.settings,
       ...patch,
     });
+    this.invalidateSuggestionCache();
     this.revision += 1;
     return this.settings;
   }
@@ -281,6 +321,7 @@ export class PlaybackTelemetryEngine {
     }
     if (changed) {
       this.persistTasteAffinities();
+      this.invalidateSuggestionCache();
       this.revision += 1;
     }
   }
@@ -550,22 +591,67 @@ export class PlaybackTelemetryEngine {
     options?: MlSuggestionOptions,
   ): Array<TrackSuggestion<T>> {
     if (!this.settings.smartSuggestions || tracks.length === 0) return [];
-    return suggestTracksForContext(
+    const nowMs = options?.nowMs ?? Date.now();
+    const limit = options?.limit ?? 8;
+    const excludeTrackIds = options?.excludeTrackIds;
+    const excludeSize = excludeTrackIds?.size ?? 0;
+    const favoriteIds = options?.favoriteIds;
+    const favoriteAddedAtMs = options?.favoriteAddedAtMs;
+    const activeTrackId = this.getActiveTrackId();
+    const tzOffsetMin = getLocalTzOffsetMin(nowMs);
+    const daypart = decomposeLocalTime(nowMs, tzOffsetMin).daypart;
+    const timeBucket = Math.floor(nowMs / 30_000);
+    const cached = this.suggestionCache;
+    if (
+      cached !== null &&
+      cached.revision === this.revision &&
+      cached.tracks === tracks &&
+      cached.tracksLength === tracks.length &&
+      cached.limit === limit &&
+      sameExcludedTrackIds(cached, excludeTrackIds) &&
+      cached.favoriteIds === favoriteIds &&
+      cached.favoriteIdsSize === (favoriteIds?.size ?? 0) &&
+      cached.favoriteAddedAtMs === favoriteAddedAtMs &&
+      cached.favoriteAddedAtMsSize === (favoriteAddedAtMs?.size ?? 0) &&
+      cached.activeTrackId === activeTrackId &&
+      cached.daypart === daypart &&
+      cached.timeBucket === timeBucket
+    ) {
+      return cached.result as Array<TrackSuggestion<T>>;
+    }
+    const result = suggestTracksForContext(
       this.model,
       tracks,
       this.buildContext({
-        nowMs: options?.nowMs,
+        nowMs,
         queueLength: tracks.length,
-        favoriteIds: options?.favoriteIds,
-        favoriteAddedAtMs: options?.favoriteAddedAtMs,
+        favoriteIds,
+        favoriteAddedAtMs,
       }),
       {
-        limit: options?.limit ?? 8,
-        ...(options?.excludeTrackIds !== undefined
-          ? { excludeTrackIds: options.excludeTrackIds }
-          : {}),
+        limit,
+        ...(excludeTrackIds !== undefined ? { excludeTrackIds } : {}),
       },
     );
+    this.suggestionCache = {
+      revision: this.revision,
+      tracks,
+      tracksLength: tracks.length,
+      limit,
+      excludeTrackIds,
+      excludeSize,
+      excludeSnapshot:
+        excludeTrackIds !== undefined && excludeTrackIds.size > 0 ? new Set(excludeTrackIds) : null,
+      favoriteIds,
+      favoriteIdsSize: favoriteIds?.size ?? 0,
+      favoriteAddedAtMs,
+      favoriteAddedAtMsSize: favoriteAddedAtMs?.size ?? 0,
+      activeTrackId,
+      daypart,
+      timeBucket,
+      result: result as Array<TrackSuggestion<SkipTrackFeatureInput>>,
+    };
+    return result;
   }
 
   rerankRadioCandidates<T extends SkipTrackFeatureInput>(
@@ -638,6 +724,7 @@ export class PlaybackTelemetryEngine {
           globalModel: this.globalModel,
           historyPriors: this.historyPriors,
         });
+        this.invalidateSuggestionCache();
         this.revision += 1;
         return true;
       } catch {
@@ -695,6 +782,7 @@ export class PlaybackTelemetryEngine {
       if (remoteGlobal && isCompatibleFederatedWeights(remoteGlobal.weights)) {
         const hadNewer = remoteGlobal.round > this.model.federatedRound;
         applyFederatedGlobalModel(this.model, remoteGlobal, { resetPendingSamples: false });
+        this.invalidateSuggestionCache();
         this.globalModel = remoteGlobal;
         this.lastFederatedSyncMs = nowMs;
         pulled = hadNewer;
@@ -720,6 +808,7 @@ export class PlaybackTelemetryEngine {
         const updatedGlobal = await api.submitFederatedModelUpdate(update);
         if (updatedGlobal && isCompatibleFederatedWeights(updatedGlobal.weights)) {
           applyFederatedGlobalModel(this.model, updatedGlobal, { resetPendingSamples: true });
+          this.invalidateSuggestionCache();
           this.globalModel = updatedGlobal;
           this.lastFederatedSyncMs = Date.now();
           uploaded = updatedGlobal.accepted !== false;
@@ -769,6 +858,7 @@ export class PlaybackTelemetryEngine {
     } catch {
       // Ignore storage failures.
     }
+    this.invalidateSuggestionCache();
     this.revision += 1;
   }
 
@@ -790,6 +880,7 @@ export class PlaybackTelemetryEngine {
       const removed = this.events.splice(0, this.events.length - MAX_LOCAL_EVENTS);
       for (const r of removed) this.eventIds.delete(r.eventId);
     }
+    this.invalidateSuggestionCache();
     this.revision += 1;
     this.scheduleLocalEventsPersist();
   }

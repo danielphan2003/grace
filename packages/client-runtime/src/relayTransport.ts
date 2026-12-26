@@ -43,7 +43,7 @@ export interface RelayHttpResponseHead {
 
 export interface RelayWebSocketLike {
   readonly addEventListener: (
-    type: "message" | "close" | "error",
+    type: "message" | "close" | "error" | "open",
     listener: (event: { readonly data?: unknown }) => void,
   ) => void;
   readonly close: () => void;
@@ -779,8 +779,10 @@ export function createRelayWebSocket(
   const messageListeners = new Set<(event: { readonly data?: unknown }) => void>();
   const closeListeners = new Set<(event: { readonly data?: unknown }) => void>();
   const errorListeners = new Set<(event: { readonly data?: unknown }) => void>();
+  const openListeners = new Set<(event: { readonly data?: unknown }) => void>();
   const pendingOutbound: Array<string> = [];
   let closed = false;
+  let opened = baseWs.readyState !== 0;
 
   const flushPending = () => {
     if (closed || typeof baseWs.send !== "function") return;
@@ -811,17 +813,24 @@ export function createRelayWebSocket(
     }
   };
 
-  if (typeof baseWs.send === "function") {
-    if (baseWs.readyState === 0) {
-      const addAnyListener = baseWs.addEventListener as (
-        this: RelayWebSocketLike,
-        type: string,
-        listener: (event: { readonly data?: unknown }) => void,
-      ) => void;
-      addAnyListener.call(baseWs, "open", () => {
-        flushPending();
-      });
+  const notifyOpened = (event: { readonly data?: unknown }) => {
+    opened = true;
+    flushPending();
+    for (const listener of openListeners) {
+      listener(event);
     }
+  };
+  if (baseWs.readyState === 0) {
+    const addAnyListener = baseWs.addEventListener as (
+      this: RelayWebSocketLike,
+      type: string,
+      listener: (event: { readonly data?: unknown }) => void,
+    ) => void;
+    addAnyListener.call(baseWs, "open", (event) => {
+      notifyOpened(event);
+    });
+  }
+  if (typeof baseWs.send === "function") {
     if (options?.ticket) {
       sendEncrypted(JSON.stringify({ type: "auth", ticket: options.ticket }));
     }
@@ -874,6 +883,11 @@ export function createRelayWebSocket(
         messageListeners.add(listener);
       } else if (type === "close") {
         closeListeners.add(listener);
+      } else if (type === "open") {
+        if (opened && !closed) {
+          listener({});
+        }
+        openListeners.add(listener);
       } else {
         errorListeners.add(listener);
       }

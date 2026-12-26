@@ -27,10 +27,12 @@ import {
   DeviceCodePollInput,
   DeviceCodePollResponse,
   DiscoveryLyricsResponse,
+  EnvironmentCapabilities,
   FavoritesResponse,
   HistoryExportResponse,
   LogoutResponse,
   MemoryId,
+  MetadataCandidate,
   MobileExchangeInput,
   MobileExchangeResponse,
   MutationResponse,
@@ -85,6 +87,7 @@ const decodeDeviceCodeCreateResponse = Schema.decodeUnknownSync(DeviceCodeCreate
 const decodeDeviceCodePollInput = Schema.decodeUnknownSync(DeviceCodePollInput);
 const decodeDeviceCodePollResponse = Schema.decodeUnknownSync(DeviceCodePollResponse);
 const decodeDiscoveryLyricsResponse = Schema.decodeUnknownSync(DiscoveryLyricsResponse);
+const decodeEnvironmentCapabilitiesSchema = Schema.decodeSync(EnvironmentCapabilities);
 const decodeFavoritesResponse = Schema.decodeUnknownSync(FavoritesResponse);
 const decodeGraceHttpBadRequestError = Schema.decodeUnknownSync(GraceHttpBadRequestError);
 const decodeGraceHttpConflictError = Schema.decodeUnknownSync(GraceHttpConflictError);
@@ -94,6 +97,7 @@ const decodeHistoryExportResponse = Schema.decodeUnknownSync(HistoryExportRespon
 const decodeLogoutResponse = Schema.decodeUnknownSync(LogoutResponse);
 const decodeMobileExchangeInput = Schema.decodeUnknownSync(MobileExchangeInput);
 const decodeMobileExchangeResponse = Schema.decodeUnknownSync(MobileExchangeResponse);
+const decodeMetadataCandidate = Schema.decodeSync(MetadataCandidate);
 const decodeMutationResponse = Schema.decodeUnknownSync(MutationResponse);
 const decodeOnDemandCatalogSearchResponse = Schema.decodeUnknownSync(OnDemandCatalogSearchResponse);
 const decodeOnDemandCatalogSong = Schema.decodeUnknownSync(OnDemandCatalogSong);
@@ -434,6 +438,47 @@ describe("@grace/contracts", () => {
       }
     }),
   );
+
+  it("decodes older server payloads and normalizes metadata candidates", () => {
+    const legacyFavorites = decodeFavoritesResponse({ trackIds: ["trk_01"] });
+    expect(legacyFavorites.favoritedAtMs).toEqual({});
+
+    const legacyCapabilities = decodeEnvironmentCapabilitiesSchema({
+      environmentId: "env_legacy",
+      name: "Legacy",
+      kind: "remote",
+      version: "1",
+      features: { streaming: true },
+    });
+    expect(legacyCapabilities.features.streaming).toBe(true);
+    expect(legacyCapabilities.features.transcode).toBe(false);
+    expect(legacyCapabilities.features.liveSync).toBe(false);
+    expect(legacyCapabilities.features.acquisition).toBe(false);
+    expect(legacyCapabilities.features.sonicRadio).toBe(false);
+    expect(legacyCapabilities.features.scan).toBe(false);
+    expect(legacyCapabilities.features.openSubsonic).toBe(false);
+
+    const candidate = decodeMetadataCandidate({
+      id: "itunes:1",
+      source: "itunes",
+      title: "Song",
+      artist: "Artist",
+      album: "",
+      albumArtist: "",
+      durationMs: 0,
+      releaseType: "single",
+      isCompilation: false,
+      isDeluxe: false,
+      artworkUrl: "",
+      artworkThumbUrl: "",
+      score: 1,
+    });
+    expect(candidate.album).toBe("Single");
+    expect(candidate.albumArtist).toBe("Artist");
+    expect(candidate.durationMs).toBeUndefined();
+    expect(candidate.artworkUrl).toBeUndefined();
+    expect(candidate.artworkThumbUrl).toBeUndefined();
+  });
 });
 
 describe("GraceHttpApi", () => {

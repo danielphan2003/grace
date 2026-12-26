@@ -1,3 +1,4 @@
+import * as Effect from "effect/Effect";
 import * as Schema from "effect/Schema";
 
 import {
@@ -134,7 +135,9 @@ export type DiscoveryLyricsResponse = typeof DiscoveryLyricsResponse.Type;
 
 export const FavoritesResponse = Schema.Struct({
   trackIds: Schema.Array(TrackId),
-  favoritedAtMs: Schema.Record(Schema.String, Schema.Int),
+  favoritedAtMs: Schema.Record(Schema.String, Schema.Int).pipe(
+    Schema.withDecodingDefaultKey(Effect.succeed({})),
+  ),
 });
 export interface FavoritesResponse extends Schema.Schema.Type<typeof FavoritesResponse> {}
 

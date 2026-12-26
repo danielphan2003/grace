@@ -306,7 +306,8 @@ describe("GraceClientStore playback", () => {
         if (url.includes("/api/sync?")) {
           return makeSyncResponse([trackA]);
         }
-        if (url.includes("/api/favorites")) return jsonResponse({ trackIds: [] });
+        if (url.includes("/api/favorites"))
+          return jsonResponse({ trackIds: [], favoritedAtMs: {} });
         if (url.includes("/api/history")) return jsonResponse({ entries: [] });
         if (url.includes("/api/stats")) {
           return makeStatsResponse();

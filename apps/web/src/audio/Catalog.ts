@@ -486,9 +486,10 @@ export class Catalog {
           readIdbCursorRecord(keys.idbCursorKey),
         ]);
         if (!saved) return;
-        const snapshot = parseSyncDeltaResponse(await saved.json()) as PersistedCatalogSnapshot;
-        const snapshotGen = isNonEmptyString(snapshot.snapshotGeneration)
-          ? snapshot.snapshotGeneration
+        const rawSnapshot = (await saved.json()) as PersistedCatalogSnapshot;
+        const snapshot = parseSyncDeltaResponse(rawSnapshot) as PersistedCatalogSnapshot;
+        const snapshotGen = isNonEmptyString(rawSnapshot.snapshotGeneration)
+          ? rawSnapshot.snapshotGeneration
           : undefined;
         let parsedDeltaLog: ParsedDeltaLog | null = null;
         if (snapshotGen !== undefined && deltaSaved) {

@@ -350,6 +350,46 @@ describe("Playback ML Suite (Skip, Shuffle, Suggest) and Federated Learning", ()
         consecutiveAutoSkips: 2,
       }).shouldAutoSkip,
     ).toBe(false);
+
+    // Never auto-skips a currently favorited track.
+    expect(
+      evaluateAutoSkip({
+        model: suite,
+        track: { ...track, isFavorite: true },
+        context,
+        trigger: "auto_shuffle",
+        settings: enabled,
+        consecutiveAutoSkips: 0,
+      }).shouldAutoSkip,
+    ).toBe(false);
+
+    // Two skips alone are not enough evidence to auto-skip.
+    const lightSuite = createPlaybackMlSuite();
+    for (let i = 0; i < 2; i += 1) {
+      observePlaybackTelemetry(
+        lightSuite,
+        makeEvent({
+          eventId: `light_skip_${i}`,
+          trackId: "trk_light" as TrackId,
+          endedAtMs: ts + i * 30_000,
+          endedPositionMs: 8_000,
+          completionRatio: 0.04,
+          outcome: "skipped",
+          skipSource: "in_app",
+          playTrigger: "auto_shuffle",
+        }),
+      );
+    }
+    expect(
+      evaluateAutoSkip({
+        model: lightSuite,
+        track: { ...track, id: "trk_light" as TrackId },
+        context,
+        trigger: "auto_shuffle",
+        settings: enabled,
+        consecutiveAutoSkips: 0,
+      }).shouldAutoSkip,
+    ).toBe(false);
   });
 
   it("supports privacy-preserving Federated Learning (local_only blocks upload, DP delta has zero raw logs, FedAvg transfers learning)", () => {

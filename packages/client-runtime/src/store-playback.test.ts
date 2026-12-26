@@ -409,6 +409,136 @@ describe("GraceClientStore playback", () => {
     store.dispose();
   });
 
+  it("never auto-skips on manual previous() or next(), while still auto-skipping on natural forward advance", () => {
+    const storage = makeStorage();
+    const fake = makeFakeAudio();
+    let nextCalls = 0;
+    let prevCalls = 0;
+    const audio: GraceAudioHost = {
+      ...fake.host,
+      next: () => {
+        nextCalls += 1;
+      },
+      previous: () => {
+        prevCalls += 1;
+      },
+    };
+
+    const trackSober: Track = { ...sampleTrack, id: "trk_sober" as TrackId, title: "Sober" };
+    const trackDangerous: Track = {
+      ...sampleTrack,
+      id: "trk_dangerous" as TrackId,
+      title: "Dangerous Woman",
+    };
+    const trackThird: Track = { ...sampleTrack, id: "trk_third" as TrackId, title: "Third" };
+
+    const store = new GraceClientStore({
+      storage,
+      audio,
+      fetch: async () => jsonResponse({}, 404),
+    });
+    store.setMlSettings({ autoSkipHighRisk: true, autoSkipThreshold: 0.7 });
+
+    // Force evaluateAutoSkip to flag trackSober as high-risk.
+    const telemetry = (
+      store as unknown as {
+        telemetry: {
+          evaluateAutoSkip: (
+            track: Track,
+            trigger: string,
+            ctx: unknown,
+          ) => {
+            shouldAutoSkip: boolean;
+            skipProbability: number;
+            confidence: number;
+            reason: string | null;
+          };
+        };
+      }
+    ).telemetry;
+    const originalEval = telemetry.evaluateAutoSkip.bind(telemetry);
+    telemetry.evaluateAutoSkip = (track, trigger, ctx) =>
+      track.id === trackSober.id
+        ? { shouldAutoSkip: true, skipProbability: 0.92, confidence: 0.9, reason: "high risk" }
+        : originalEval(track, trigger, ctx);
+
+    store.playQueue([trackSober, trackDangerous, trackThird], 1, "Favorites", true);
+    fake.emitSnapshot(
+      makeAudioSnapshot({
+        isPlaying: true,
+        positionMs: 1_000,
+        durationMs: trackDangerous.durationMs,
+        currentIndex: 1,
+        activeTrackId: trackDangerous.id,
+      }),
+    );
+
+    // Pressing previous() to go back to high-risk trackSober must NOT auto-skip forward again.
+    store.previous();
+    expect(prevCalls).toBe(1);
+    expect(nextCalls).toBe(0);
+    fake.emitSnapshot(
+      makeAudioSnapshot({
+        isPlaying: true,
+        positionMs: 0,
+        durationMs: trackSober.durationMs,
+        currentIndex: 0,
+        activeTrackId: trackSober.id,
+      }),
+    );
+    expect(store.getSnapshot().currentTrack?.id).toBe(trackSober.id);
+    expect(store.getSnapshot().queueIndex).toBe(0);
+    expect(nextCalls).toBe(0);
+
+    // Pressing manual next() into a high-risk track must also NOT auto-skip past it.
+    store.playQueue([trackThird, trackSober, trackDangerous], 0, "Favorites", true);
+    fake.emitSnapshot(
+      makeAudioSnapshot({
+        isPlaying: true,
+        positionMs: 1_000,
+        durationMs: trackThird.durationMs,
+        currentIndex: 0,
+        activeTrackId: trackThird.id,
+      }),
+    );
+    store.next();
+    expect(nextCalls).toBe(1);
+    fake.emitSnapshot(
+      makeAudioSnapshot({
+        isPlaying: true,
+        positionMs: 0,
+        durationMs: trackSober.durationMs,
+        currentIndex: 1,
+        activeTrackId: trackSober.id,
+      }),
+    );
+    expect(store.getSnapshot().currentTrack?.id).toBe(trackSober.id);
+    expect(nextCalls).toBe(1);
+
+    // Natural forward advance (no manual skip source) into trackSober DOES still auto-skip forward.
+    store.playQueue([trackThird, trackSober, trackDangerous], 0, "Favorites", true);
+    fake.emitSnapshot(
+      makeAudioSnapshot({
+        isPlaying: true,
+        positionMs: trackThird.durationMs - 200,
+        durationMs: trackThird.durationMs,
+        currentIndex: 0,
+        activeTrackId: trackThird.id,
+      }),
+    );
+    fake.emitSnapshot(
+      makeAudioSnapshot({
+        isPlaying: true,
+        positionMs: 0,
+        durationMs: trackSober.durationMs,
+        currentIndex: 1,
+        activeTrackId: trackSober.id,
+      }),
+    );
+    expect(nextCalls).toBe(2);
+    store.dispose();
+  });
+
   it("populates and persists favorite timestamps on sync and toggleFavorite, and applies tiered shuffle", async () => {
     vi.useFakeTimers();
     const nowMs = Date.UTC(2026, 6, 15, 12, 0, 0);

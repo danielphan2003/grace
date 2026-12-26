@@ -88,6 +88,8 @@ registerNativeAesGcmBackend({
 });
 
 const MAX_RESPONSE_CHUNK_BYTES = 128 * 1024;
+const HTTP_RESPONSE_WINDOW_FRAMES = 16;
+const MAX_WS_BUFFERED_AMOUNT = 4 * 1024 * 1024;
 const TUNNEL_GZIP_MIN_BYTES = 512;
 const INITIAL_RECONNECT_DELAY_MS = 1_000;
 const MAX_RECONNECT_DELAY_MS = 30_000;
@@ -182,7 +184,8 @@ interface RelayNodeClientOptions {
   }>;
   readonly subscribeUserSync: (
     user: UserIdentity,
-    onMessage: (message: WsServerMessage) => void,
+    onMessage: (message: string) => void,
+    onOverflow: () => void,
   ) => () => void;
   readonly handleWsClientMessage: (
     user: UserIdentity,
@@ -210,6 +213,43 @@ interface RelayedWsSession {
   unsubscribe: (() => void) | undefined;
   chain: Promise<void>;
 }
+
+interface HttpFlowState {
+  sent: number;
+  acked: number;
+  waiters: Array<() => void>;
+}
+
+const waitForFlowWindow = (flow: HttpFlowState, signal: AbortSignal): Promise<boolean> => {
+  if (signal.aborted) return Promise.resolve(false);
+  if (flow.sent - flow.acked < HTTP_RESPONSE_WINDOW_FRAMES) return Promise.resolve(true);
+  return new Promise<boolean>((resolve) => {
+    let settled = false;
+    const onAbort = () => {
+      if (settled) return;
+      settled = true;
+      resolve(false);
+    };
+    const wake = () => {
+      if (settled) return;
+      if (signal.aborted) {
+        settled = true;
+        signal.removeEventListener("abort", onAbort);
+        resolve(false);
+        return;
+      }
+      if (flow.sent - flow.acked < HTTP_RESPONSE_WINDOW_FRAMES) {
+        settled = true;
+        signal.removeEventListener("abort", onAbort);
+        resolve(true);
+        return;
+      }
+      flow.waiters.push(wake);
+    };
+    signal.addEventListener("abort", onAbort, { once: true });
+    flow.waiters.push(wake);
+  });
+};
 
 const SKIPPED_REQUEST_HEADERS = new Set([
   "host",
@@ -255,12 +295,14 @@ function startRelayNodeClient(options: RelayNodeClientOptions): RelayNodeHandle 
 
   let stopped = false;
   let connected = false;
+  let flowControlSupported = false;
   let retryAttempt = 0;
   let currentWs: WebSocket | null = null;
   let reconnectTimer: ReturnType<typeof setTimeout> | undefined;
   let keepaliveTimer: ReturnType<typeof setInterval> | undefined;
 
   const inflightAbort = new Map<string, AbortController>();
+  const inflightFlow = new Map<string, HttpFlowState>();
   const wsSessions = new Map<string, RelayedWsSession>();
 
   const clearTimers = () => {
@@ -279,6 +321,7 @@ function startRelayNodeClient(options: RelayNodeClientOptions): RelayNodeHandle 
       controller.abort();
     }
     inflightAbort.clear();
+    inflightFlow.clear();
     for (const session of wsSessions.values()) {
       session.closed = true;
       session.unsubscribe?.();
@@ -303,10 +346,30 @@ function startRelayNodeClient(options: RelayNodeClientOptions): RelayNodeHandle 
     if (stopped || ws !== currentWs || ws.readyState !== WebSocket.OPEN) {
       return false;
     }
+    if (ws.bufferedAmount > MAX_WS_BUFFERED_AMOUNT) {
+      return false;
+    }
     try {
       ws.send(payload);
       return true;
     } catch {
+      return false;
+    }
+  };
+
+  const sendEncryptedWsJson = (ws: WebSocket, streamId: string, encoded: string): boolean => {
+    if (ws.bufferedAmount > MAX_WS_BUFFERED_AMOUNT) {
+      return false;
+    }
+    try {
+      const encrypted = encryptRelayFrame(encKey, utf8Encode(encoded), "ws-n2c", undefined, rand);
+      return sendJson(ws, {
+        type: "ws_n2c",
+        streamId,
+        frame: bytesToBase64Url(encrypted),
+      });
+    } catch (err) {
+      options.onError?.(err);
       return false;
     }
   };
@@ -316,17 +379,7 @@ function startRelayNodeClient(options: RelayNodeClientOptions): RelayNodeHandle 
     streamId: string,
     message: WsServerMessage,
   ): void => {
-    try {
-      const encoded = JSON.stringify(message);
-      const encrypted = encryptRelayFrame(encKey, utf8Encode(encoded), "ws-n2c", undefined, rand);
-      sendJson(ws, {
-        type: "ws_n2c",
-        streamId,
-        frame: bytesToBase64Url(encrypted),
-      });
-    } catch (err) {
-      options.onError?.(err);
-    }
+    sendEncryptedWsJson(ws, streamId, JSON.stringify(message));
   };
 
   const handleHttpReq = async (
@@ -347,6 +400,8 @@ function startRelayNodeClient(options: RelayNodeClientOptions): RelayNodeHandle 
 
     const controller = new AbortController();
     inflightAbort.set(reqId, controller);
+    const flow: HttpFlowState = { sent: 0, acked: 0, waiters: [] };
+    inflightFlow.set(reqId, flow);
 
     try {
       const hasBody =
@@ -417,12 +472,24 @@ function startRelayNodeClient(options: RelayNodeClientOptions): RelayNodeHandle 
         rand,
       );
       if (!sendBinary(ws, encodeRelayBinaryFrame(BIN_OP_HTTP_FRAME, reqId, headFrame))) {
+        controller.abort();
         return;
       }
 
       let seq = 0;
-      const emitChunk = (chunk: Uint8Array): boolean => {
+      const emitChunk = async (chunk: Uint8Array): Promise<boolean> => {
         for (let offset = 0; offset < chunk.byteLength; offset += MAX_RESPONSE_CHUNK_BYTES) {
+          if (controller.signal.aborted || ws.bufferedAmount > MAX_WS_BUFFERED_AMOUNT) {
+            controller.abort();
+            return false;
+          }
+          if (flowControlSupported && flow.sent - flow.acked >= HTTP_RESPONSE_WINDOW_FRAMES) {
+            const ready = await waitForFlowWindow(flow, controller.signal);
+            if (!ready || controller.signal.aborted || ws.bufferedAmount > MAX_WS_BUFFERED_AMOUNT) {
+              controller.abort();
+              return false;
+            }
+          }
           const slice = chunk.subarray(
             offset,
             Math.min(offset + MAX_RESPONSE_CHUNK_BYTES, chunk.byteLength),
@@ -436,7 +503,9 @@ function startRelayNodeClient(options: RelayNodeClientOptions): RelayNodeHandle 
             rand,
           );
           seq += 1;
+          flow.sent += 1;
           if (!sendBinary(ws, encodeRelayBinaryFrame(BIN_OP_HTTP_FRAME, reqId, encrypted))) {
+            controller.abort();
             return false;
           }
         }
@@ -445,26 +514,45 @@ function startRelayNodeClient(options: RelayNodeClientOptions): RelayNodeHandle 
 
       if (envelope.method !== "HEAD") {
         if (bufferedBody !== undefined) {
-          if (bufferedBody.byteLength > 0 && !emitChunk(bufferedBody)) {
+          if (bufferedBody.byteLength > 0 && !(await emitChunk(bufferedBody))) {
             return;
           }
         } else if (localResponse.body !== null) {
           const reader = localResponse.body.getReader();
+          let abortListener: (() => void) | undefined;
+          const aborted = new Promise<{ readonly done: true; readonly value: undefined }>(
+            (resolve) => {
+              if (controller.signal.aborted) {
+                resolve({ done: true, value: undefined });
+                return;
+              }
+              abortListener = () => resolve({ done: true, value: undefined });
+              controller.signal.addEventListener("abort", abortListener, { once: true });
+            },
+          );
           try {
             while (!controller.signal.aborted) {
-              const next = await reader.read();
+              const next = await Promise.race([reader.read(), aborted]);
+              if (controller.signal.aborted) break;
               if (next.done) break;
-              if (next.value.byteLength > 0 && !emitChunk(next.value)) {
+              if (next.value.byteLength > 0 && !(await emitChunk(next.value))) {
                 await reader.cancel().catch(() => {});
                 return;
               }
             }
+            if (controller.signal.aborted) {
+              await reader.cancel().catch(() => {});
+              return;
+            }
           } finally {
+            if (abortListener !== undefined) {
+              controller.signal.removeEventListener("abort", abortListener);
+            }
             reader.releaseLock();
           }
         } else {
           const fallbackBytes = new Uint8Array(await localResponse.arrayBuffer());
-          if (fallbackBytes.byteLength > 0 && !emitChunk(fallbackBytes)) {
+          if (fallbackBytes.byteLength > 0 && !(await emitChunk(fallbackBytes))) {
             return;
           }
         }
@@ -490,6 +578,8 @@ function startRelayNodeClient(options: RelayNodeClientOptions): RelayNodeHandle 
       }
     } finally {
       inflightAbort.delete(reqId);
+      inflightFlow.delete(reqId);
+      flow.waiters = [];
     }
   };
 
@@ -576,11 +666,21 @@ function startRelayNodeClient(options: RelayNodeClientOptions): RelayNodeHandle 
             }),
           );
 
-          activeSession.unsubscribe = options.subscribeUserSync(user, (msg) => {
-            if (!activeSession.closed && ws === currentWs) {
-              sendEncryptedWsMessage(ws, streamId, msg);
-            }
-          });
+          activeSession.unsubscribe = options.subscribeUserSync(
+            user,
+            (encoded) => {
+              if (!activeSession.closed && ws === currentWs) {
+                if (!sendEncryptedWsJson(ws, streamId, encoded)) {
+                  closeRelayedSession(ws, streamId);
+                }
+              }
+            },
+            () => {
+              if (!activeSession.closed && ws === currentWs) {
+                closeRelayedSession(ws, streamId);
+              }
+            },
+          );
           return;
         }
 
@@ -632,6 +732,7 @@ function startRelayNodeClient(options: RelayNodeClientOptions): RelayNodeHandle 
         return;
       }
       connected = true;
+      flowControlSupported = false;
       retryAttempt = 0;
       if (keepaliveTimer !== undefined) {
         clearInterval(keepaliveTimer);
@@ -672,6 +773,30 @@ function startRelayNodeClient(options: RelayNodeClientOptions): RelayNodeHandle 
       switch (msg.type) {
         case "pong":
           return;
+        case "relay_capabilities": {
+          if (Array.isArray(msg.features) && msg.features.includes("http_ack")) {
+            flowControlSupported = true;
+          }
+          return;
+        }
+        case "http_ack": {
+          if (
+            typeof msg.reqId !== "string" ||
+            typeof msg.frames !== "number" ||
+            !Number.isFinite(msg.frames)
+          ) {
+            return;
+          }
+          const flow = inflightFlow.get(msg.reqId);
+          if (flow === undefined) return;
+          flow.acked += Math.max(0, Math.floor(msg.frames));
+          const waiters = flow.waiters;
+          flow.waiters = [];
+          for (const wake of waiters) {
+            wake();
+          }
+          return;
+        }
         case "http_req": {
           if (typeof msg.reqId !== "string" || typeof msg.payloadBase64 !== "string") return;
           try {
@@ -679,6 +804,11 @@ function startRelayNodeClient(options: RelayNodeClientOptions): RelayNodeHandle 
           } catch {
             sendJson(ws, { type: "http_err", reqId: msg.reqId, message: "decryption_failed" });
           }
+          return;
+        }
+        case "http_cancel": {
+          if (typeof msg.reqId !== "string") return;
+          inflightAbort.get(msg.reqId)?.abort();
           return;
         }
         case "ws_open": {
@@ -704,6 +834,7 @@ function startRelayNodeClient(options: RelayNodeClientOptions): RelayNodeHandle 
     ws.addEventListener("close", (event) => {
       if (ws !== currentWs) return;
       connected = false;
+      flowControlSupported = false;
       currentWs = null;
       if (keepaliveTimer !== undefined) {
         clearInterval(keepaliveTimer);
@@ -802,11 +933,14 @@ export const acquireWithHandler = Effect.fn("RelayNodeClient.acquireWithHandler"
                 })),
               ),
             ),
-          subscribeUserSync: (user, onMessage) => {
+          subscribeUserSync: (user, onMessage, onOverflow) => {
             const fiber = runFork(
-              hub
-                .streamForUser(user.id)
-                .pipe(Stream.runForEach((msg) => Effect.sync(() => onMessage(msg)))),
+              hub.streamForUser(user.id).pipe(
+                Stream.runForEach((encoded) => Effect.sync(() => onMessage(encoded))),
+                Effect.catchTags({
+                  SlowConsumerError: () => Effect.sync(() => onOverflow()),
+                }),
+              ),
             );
             return () => {
               fiber.interruptUnsafe();

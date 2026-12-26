@@ -55,6 +55,7 @@ import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as Path from "effect/Path";
 import * as Schema from "effect/Schema";
+import * as Socket from "effect/socket/Socket";
 import * as Stream from "effect/Stream";
 import * as HttpEffect from "effect/http/HttpEffect";
 import * as HttpRouter from "effect/http/HttpRouter";
@@ -1822,11 +1823,12 @@ const apiRoutes = Effect.gen(function* () {
       Effect.gen(function* () {
         const { write } = yield* socket.writer;
         const { pull } = yield* socket.reader;
-        const send = (message: WsServerMessage) =>
-          encodeWsServerMessage(message).pipe(
-            Effect.flatMap((encoded) => write(encoded)),
+        const sendEncoded = (encoded: string) =>
+          write(encoded).pipe(
             Effect.catchCause((cause) => Effect.logError("liveWs send failed", cause)),
           );
+        const send = (message: WsServerMessage) =>
+          encodeWsServerMessage(message).pipe(Effect.flatMap(sendEncoded));
 
         yield* send(
           WsServerMessage.cases.Hello.make({
@@ -1838,8 +1840,6 @@ const apiRoutes = Effect.gen(function* () {
             capabilities: serverCapabilities,
           }),
         );
-
-        yield* hub.streamForUser(user.id).pipe(Stream.runForEach(send), Effect.forkScoped);
 
         const handleFrame = Effect.fnUntraced(function* (raw: string | Uint8Array) {
           const text = typeof raw === "string" ? raw : textDecoder.decode(raw);
@@ -1864,13 +1864,22 @@ const apiRoutes = Effect.gen(function* () {
           yield* hub.publishQueue(saved);
         });
 
-        yield* pull.pipe(
+        const syncStream = hub.streamForUser(user.id).pipe(
+          Stream.runForEach(sendEncoded),
+          Effect.catchTags({
+            SlowConsumerError: () =>
+              write(new Socket.CloseEvent(1013, "slow_consumer")).pipe(Effect.ignore),
+          }),
+        );
+        const pullLoop = pull.pipe(
           Effect.flatMap((batch) =>
             Effect.forEach(batch, (chunk) => handleFrame(chunk), { discard: true }),
           ),
           Effect.forever,
           Effect.catchCause((cause) => Effect.logError("liveWs connection failed", cause)),
         );
+
+        yield* Effect.raceFirst(syncStream, pullLoop);
       }).pipe(Effect.catchCause((cause) => Effect.logError("liveWs session failed", cause))),
     );
 

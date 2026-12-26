@@ -860,8 +860,10 @@ describe("@grace/server", () => {
           .pipe(Stream.take(1), Stream.runCollect, Effect.forkChild);
         yield* Effect.yieldNow;
         yield* hub.publishFavorites(userIdentity.id, [track.id]);
-        const messages = yield* Fiber.join(collected);
-        expect(messages).toEqual([{ _tag: "FavoritesUpdated", trackIds: [track.id] }]);
+        const rawMessages = yield* Fiber.join(collected);
+        expect(rawMessages).toHaveLength(1);
+        const messages = yield* decodeWsServerMessage(JSON.parse(rawMessages[0]!));
+        expect(messages).toEqual({ _tag: "FavoritesUpdated", trackIds: [track.id] });
       }).pipe(Effect.provide(testServicesLayer)),
   );
 

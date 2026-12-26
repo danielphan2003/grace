@@ -61,6 +61,7 @@ import {
   STORAGE_KEY_LINKED_ENVIRONMENTS,
   writeEnvironmentFilter,
   writeLinkedEnvironments,
+  type EnvironmentConnectionStatus,
   type EnvironmentId,
   type LinkedEnvironmentConfig,
 } from "./environments.ts";
@@ -205,6 +206,15 @@ export class GraceClientStore {
     readonly trackOrigins: ReadonlyMap<TrackId, TrackOrigin>;
     readonly trackEnvironments: ReadonlyMap<TrackId, EnvironmentId>;
     readonly localDuplicateMap: ReadonlyMap<TrackId, TrackId>;
+  } | null = null;
+  private unavailableTracksCache: {
+    readonly primaryRemoteEnvId: EnvironmentId | null;
+    readonly pinnedTrackIds: ReadonlySet<TrackId>;
+    readonly localDuplicateMap: ReadonlyMap<TrackId, TrackId>;
+    readonly unavailableSessions: ReadonlyArray<
+      readonly [EnvironmentId, EnvironmentConnectionStatus, ReadonlyArray<Track>]
+    >;
+    readonly unavailableTrackIds: ReadonlySet<TrackId>;
   } | null = null;
 
   private listeners = new Set<() => void>();
@@ -901,30 +911,51 @@ export class GraceClientStore {
     }
 
     let unavailableTrackIds: ReadonlySet<TrackId> = EMPTY_TRACK_ID_SET;
-    let hasAnyUnavailableEnv = false;
+    const unavailableSessions: Array<
+      readonly [EnvironmentId, EnvironmentConnectionStatus, ReadonlyArray<Track>]
+    > = [];
     for (const session of this.remoteSessions.values()) {
       if (isRemoteEnvUnavailable(session.status)) {
-        hasAnyUnavailableEnv = true;
-        break;
+        unavailableSessions.push([session.config.id, session.status, session.tracks]);
       }
     }
-    if (hasAnyUnavailableEnv) {
-      const nextUnavailable = new Set<TrackId>();
-      for (const session of this.remoteSessions.values()) {
-        if (!isRemoteEnvUnavailable(session.status)) continue;
-        const envId = session.config.id;
-        for (let i = 0; i < session.tracks.length; i += 1) {
-          const scopedId = scopedTrackIdForEnvironment(
-            envId,
-            session.tracks[i]!.id,
-            this.primaryRemoteEnvId,
-          );
-          if (!pinnedTrackIds.has(scopedId) && !localDuplicateMap.has(scopedId)) {
-            nextUnavailable.add(scopedId);
+    if (unavailableSessions.length > 0) {
+      const cached = this.unavailableTracksCache;
+      if (
+        cached !== null &&
+        cached.primaryRemoteEnvId === this.primaryRemoteEnvId &&
+        cached.pinnedTrackIds === pinnedTrackIds &&
+        cached.localDuplicateMap === localDuplicateMap &&
+        cached.unavailableSessions.length === unavailableSessions.length &&
+        cached.unavailableSessions.every((entry, idx) => {
+          const current = unavailableSessions[idx]!;
+          return entry[0] === current[0] && entry[1] === current[1] && entry[2] === current[2];
+        })
+      ) {
+        unavailableTrackIds = cached.unavailableTrackIds;
+      } else {
+        const nextUnavailable = new Set<TrackId>();
+        for (const [envId, _status, tracks] of unavailableSessions) {
+          for (let i = 0; i < tracks.length; i += 1) {
+            const scopedId = scopedTrackIdForEnvironment(
+              envId,
+              tracks[i]!.id,
+              this.primaryRemoteEnvId,
+            );
+            if (!pinnedTrackIds.has(scopedId) && !localDuplicateMap.has(scopedId)) {
+              nextUnavailable.add(scopedId);
+            }
           }
         }
+        unavailableTrackIds = nextUnavailable;
+        this.unavailableTracksCache = {
+          primaryRemoteEnvId: this.primaryRemoteEnvId,
+          pinnedTrackIds,
+          localDuplicateMap,
+          unavailableSessions,
+          unavailableTrackIds,
+        };
       }
-      unavailableTrackIds = nextUnavailable;
     }
 
     const mergedFavs = new Set<TrackId>();
@@ -2067,11 +2098,15 @@ export class GraceClientStore {
     if (origin.environmentId === LOCAL_ENVIRONMENT_ID) {
       return (
         this.localCoverUriResolver?.(origin.rawTrackId) ??
-        this.offline?.getLocalCoverUri?.(track.id) ??
+        (this.state.pinnedTrackIds.has(track.id)
+          ? (this.offline?.getLocalCoverUri?.(track.id) ?? null)
+          : null) ??
         null
       );
     }
-    const localCover = this.offline?.getLocalCoverUri?.(track.id) ?? null;
+    const localCover = this.state.pinnedTrackIds.has(track.id)
+      ? (this.offline?.getLocalCoverUri?.(track.id) ?? null)
+      : null;
     if (localCover) {
       return track.coverHash && !localCover.includes("?")
         ? `${localCover}?v=${encodeURIComponent(track.coverHash)}`
@@ -2231,7 +2266,9 @@ export class GraceClientStore {
     if (origin.environmentId === LOCAL_ENVIRONMENT_ID) {
       return (
         this.localTrackUriResolver?.(origin.rawTrackId) ??
-        this.offline?.getLocalAudioUri(origin.rawTrackId) ??
+        (this.state.pinnedTrackIds.has(track.id)
+          ? (this.offline?.getLocalAudioUri(origin.rawTrackId) ?? null)
+          : null) ??
         null
       );
     }
@@ -2240,12 +2277,16 @@ export class GraceClientStore {
     if (localDupId !== undefined) {
       const localDupUri =
         this.localTrackUriResolver?.(localDupId) ??
-        this.offline?.getLocalAudioUri(localDupId) ??
+        (this.state.pinnedTrackIds.has(localDupId)
+          ? (this.offline?.getLocalAudioUri(localDupId) ?? null)
+          : null) ??
         null;
       if (localDupUri) return localDupUri;
     }
 
-    const pinnedUri = this.offline?.getLocalAudioUri(track.id) ?? null;
+    const pinnedUri = this.state.pinnedTrackIds.has(track.id)
+      ? (this.offline?.getLocalAudioUri(track.id) ?? null)
+      : null;
     if (pinnedUri) return pinnedUri;
 
     const api = this.getApiForTrack(track.id);
@@ -2263,7 +2304,7 @@ export class GraceClientStore {
   isTrackStreamingOpus(track: Track): boolean {
     if (this.getTrackOrigin(track.id).environmentId === LOCAL_ENVIRONMENT_ID) return false;
     if (this.localDuplicateMap.has(track.id)) return false;
-    if (this.offline?.isTrackPinned(track.id)) return false;
+    if (this.state.pinnedTrackIds.has(track.id)) return false;
     return this.shouldUseMeteredOpus(track);
   }
 
@@ -2329,7 +2370,7 @@ export class GraceClientStore {
     if (origin.environmentId === LOCAL_ENVIRONMENT_ID) return;
     if (isOnDemandTrackId(origin.rawTrackId)) return;
     if (this.localDuplicateMap.has(track.id)) return;
-    if (this.offline?.isTrackPinned(track.id)) return;
+    if (this.state.pinnedTrackIds.has(track.id)) return;
 
     const api = this.getApiForTrack(track.id);
     if (!api) return;
@@ -2585,15 +2626,19 @@ export class GraceClientStore {
 
       const trackIds: Array<TrackId> = [];
       let mappedIndex = -1;
+      let primaryTrackIds: Set<TrackId> | null = null;
       for (let i = 0; i < this.state.queue.length; i += 1) {
         const track = this.state.queue[i]!;
         const origin = this.getTrackOrigin(track.id);
         if (origin.environmentId !== this.primaryRemoteEnvId) continue;
-        if (
-          isOnDemandTrackId(origin.rawTrackId) &&
-          !primary.tracks.some((t) => t.id === origin.rawTrackId)
-        ) {
-          continue;
+        if (isOnDemandTrackId(origin.rawTrackId)) {
+          if (primaryTrackIds === null) {
+            primaryTrackIds = new Set<TrackId>();
+            for (let j = 0; j < primary.tracks.length; j += 1) {
+              primaryTrackIds.add(primary.tracks[j]!.id);
+            }
+          }
+          if (!primaryTrackIds.has(origin.rawTrackId)) continue;
         }
         if (i === this.state.queueIndex) {
           mappedIndex = trackIds.length;
@@ -2996,6 +3041,7 @@ export class GraceClientStore {
       session.syncCursor = cursor;
       session.favoriteIds = mergedFavorites;
       session.favoriteAddedAtMs = nextFavTimestamps;
+      this.telemetry.invalidateSuggestionCache();
       if (serverMemories !== null) {
         session.memories = [...serverMemories].sort((a, b) => b.heardAtMs - a.heardAtMs);
       }
@@ -3187,6 +3233,7 @@ export class GraceClientStore {
               const merged = this.mergePendingFavoritesForEnv(session.config.id, msg.trackIds);
               session.favoriteIds = merged;
               this.persistSessionFavorites(session.config.id, session);
+              this.telemetry.invalidateSuggestionCache();
               this.emitMergedState();
             } else if (msg._tag === "FavoriteToggled") {
               const nextIds = new Set(session.favoriteIds);
@@ -3203,6 +3250,7 @@ export class GraceClientStore {
                 ...nextIds,
               ]);
               this.persistSessionFavorites(session.config.id, session);
+              this.telemetry.invalidateSuggestionCache();
               this.emitMergedState();
             } else if (msg._tag === "MemoryRecorded") {
               session.memories = [
@@ -4179,6 +4227,7 @@ export class GraceClientStore {
         scopedStorageKey(LOCAL_ENVIRONMENT_ID, "favoriteTimestamps.v1"),
         this.localFavoriteAddedAtMs,
       );
+      this.telemetry.invalidateSuggestionCache();
       this.emitMergedState();
       return;
     }
@@ -4194,6 +4243,7 @@ export class GraceClientStore {
       }
       this.persistSessionFavorites(origin.environmentId, session);
     }
+    this.telemetry.invalidateSuggestionCache();
     this.emitMergedState();
 
     const api = session?.api;
@@ -4419,6 +4469,7 @@ export class GraceClientStore {
         session.favoriteAddedAtMs.delete(odId);
       }
       this.persistSessionFavorites(cap.envId, session);
+      this.telemetry.invalidateSuggestionCache();
       this.emitMergedState();
     };
     if (session) {
@@ -4426,6 +4477,7 @@ export class GraceClientStore {
       session.favoriteAddedAtMs.set(odId, Date.now());
       this.persistSessionFavorites(cap.envId, session);
     }
+    this.telemetry.invalidateSuggestionCache();
     this.emitMergedState();
 
     try {

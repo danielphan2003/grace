@@ -132,7 +132,30 @@ export interface SimilarTracksResponse {
   readonly tracks: ReadonlyArray<Track>;
 }
 
-const looksLikeHtml = (body: string): boolean => body.trimStart().toLowerCase().startsWith("<");
+const isTrimStartWhitespace = (code: number): boolean =>
+  code === 0x09 ||
+  code === 0x0a ||
+  code === 0x0b ||
+  code === 0x0c ||
+  code === 0x0d ||
+  code === 0x20 ||
+  code === 0xa0 ||
+  code === 0x1680 ||
+  (code >= 0x2000 && code <= 0x200a) ||
+  code === 0x2028 ||
+  code === 0x2029 ||
+  code === 0x202f ||
+  code === 0x205f ||
+  code === 0x3000 ||
+  code === 0xfeff;
+
+const looksLikeHtml = (body: string): boolean => {
+  let index = 0;
+  while (index < body.length && isTrimStartWhitespace(body.charCodeAt(index))) {
+    index += 1;
+  }
+  return index < body.length && body.charCodeAt(index) === 0x3c;
+};
 
 const extractErrorMessage = (body: string, fallback: string): string => {
   const trimmed = body.trim();

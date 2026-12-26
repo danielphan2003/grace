@@ -187,6 +187,32 @@ describe("@grace/client-runtime environmentRegistry", () => {
     ).toEqual([localMatch.id, localMismatchDuration.id]);
   });
 
+  it("skips local duplicate matching when there is no local library", () => {
+    const remote = makeTrack("trk_remote", {
+      title: "Song",
+      artist: "Artist",
+      album: "Album",
+    });
+    const otherRemote = makeTrack("trk_other", {
+      title: "Other",
+      artist: "Artist",
+      album: "Album",
+    });
+    const merged = mergeEnvironmentLibraries(
+      [
+        { environmentId: "env_a", status: "connected", tracks: [remote] },
+        { environmentId: "env_b", status: "offline", tracks: [otherRemote] },
+      ],
+      { primaryRemoteEnvId: "env_a" },
+    );
+    expect(merged.localDuplicateMap.size).toBe(0);
+    expect(merged.tracks).toHaveLength(2);
+    expect(merged.unavailableTrackIds.size).toBe(1);
+    expect(
+      merged.unavailableTrackIds.has(scopedTrackIdForEnvironment("env_b", otherRemote.id, "env_a")),
+    ).toBe(true);
+  });
+
   it("selects best connected environment by capability preferring primary", () => {
     const localSummary: EnvironmentSummary = {
       id: LOCAL_ENVIRONMENT_ID,

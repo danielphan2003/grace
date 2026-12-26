@@ -28,7 +28,6 @@ import {
   bytesToBase64Url,
   decryptRelayFrame,
   deriveRelayKeys,
-  encryptRelayFrame,
   encryptRelayFrameForVersion,
   generateRelayKey,
   registerNativeAesGcmBackend,
@@ -207,6 +206,7 @@ interface RelayedWsSession {
   readonly streamId: string;
   user: UserIdentity | null;
   closed: boolean;
+  frameVersion: RelayFrameVersion;
   unsubscribe: (() => void) | undefined;
   chain: Promise<void>;
 }
@@ -315,10 +315,18 @@ function startRelayNodeClient(options: RelayNodeClientOptions): RelayNodeHandle 
     ws: WebSocket,
     streamId: string,
     message: WsServerMessage,
+    version: RelayFrameVersion,
   ): void => {
     try {
       const encoded = JSON.stringify(message);
-      const encrypted = encryptRelayFrame(encKey, utf8Encode(encoded), "ws-n2c", undefined, rand);
+      const encrypted = encryptRelayFrameForVersion(
+        encKey,
+        utf8Encode(encoded),
+        "ws-n2c",
+        version,
+        undefined,
+        rand,
+      );
       sendJson(ws, {
         type: "ws_n2c",
         streamId,
@@ -497,6 +505,7 @@ function startRelayNodeClient(options: RelayNodeClientOptions): RelayNodeHandle 
     streamId,
     user: null,
     closed: false,
+    frameVersion: RELAY_FRAME_VERSION,
     unsubscribe: undefined,
     chain: Promise.resolve(),
   });
@@ -528,13 +537,20 @@ function startRelayNodeClient(options: RelayNodeClientOptions): RelayNodeHandle 
       .then(async () => {
         if (activeSession.closed || ws !== currentWs) return;
         let plainText: string;
+        let frameVersion: RelayFrameVersion = RELAY_FRAME_VERSION;
         try {
           const frameBytes = base64UrlToBytes(encodedFrame);
+          if (frameBytes[0] === RELAY_FRAME_VERSION_V2) {
+            frameVersion = RELAY_FRAME_VERSION_V2;
+          }
           const plainBytes = decryptRelayFrame(encKey, frameBytes, "ws-c2n");
           plainText = utf8Decode(plainBytes);
         } catch {
           closeRelayedSession(ws, streamId);
           return;
+        }
+        if (frameVersion === RELAY_FRAME_VERSION_V2) {
+          activeSession.frameVersion = RELAY_FRAME_VERSION_V2;
         }
 
         if (activeSession.user === null) {
@@ -574,11 +590,12 @@ function startRelayNodeClient(options: RelayNodeClientOptions): RelayNodeHandle 
               environmentId: helloState.environmentId,
               capabilities: options.capabilities,
             }),
+            activeSession.frameVersion,
           );
 
           activeSession.unsubscribe = options.subscribeUserSync(user, (msg) => {
             if (!activeSession.closed && ws === currentWs) {
-              sendEncryptedWsMessage(ws, streamId, msg);
+              sendEncryptedWsMessage(ws, streamId, msg, activeSession.frameVersion);
             }
           });
           return;
@@ -586,7 +603,7 @@ function startRelayNodeClient(options: RelayNodeClientOptions): RelayNodeHandle 
 
         await options.handleWsClientMessage(activeSession.user, plainText, (reply) => {
           if (!activeSession.closed && ws === currentWs) {
-            sendEncryptedWsMessage(ws, streamId, reply);
+            sendEncryptedWsMessage(ws, streamId, reply, activeSession.frameVersion);
           }
         });
       })

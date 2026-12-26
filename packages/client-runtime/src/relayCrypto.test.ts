@@ -15,14 +15,49 @@ import {
   encodeLengthPrefixedFrame,
   encryptRelayFrame,
   encryptRelayFrameAsync,
+  encryptRelayFrameForVersion,
   generateRelayKey,
   hmacSha256,
+  registerNativeAesGcmBackend,
   RELAY_FRAME_VERSION,
   RELAY_FRAME_VERSION_V2,
   sha256,
+  supportsSyncAesGcm,
   utf8Decode,
   utf8Encode,
+  type NativeAesGcmBackend,
 } from "./relayCrypto.ts";
+
+const makeFakeSyncAesBackend = (): NativeAesGcmBackend => ({
+  encrypt(key, nonce, plaintext, aad) {
+    const out = new Uint8Array(plaintext.length + 16);
+    for (let i = 0; i < plaintext.length; i += 1) {
+      out[i] =
+        plaintext[i]! ^ key[i % key.length]! ^ nonce[i % nonce.length]! ^ aad[i % aad.length]!;
+    }
+    for (let i = 0; i < 16; i += 1) {
+      out[plaintext.length + i] = key[i]! ^ nonce[i]! ^ aad[i % aad.length]!;
+    }
+    return out;
+  },
+  decrypt(key, nonce, ciphertextWithTag, aad) {
+    const plaintextLen = ciphertextWithTag.length - 16;
+    if (plaintextLen < 0) throw new Error("Invalid ciphertext");
+    for (let i = 0; i < 16; i += 1) {
+      const expected = key[i]! ^ nonce[i]! ^ aad[i % aad.length]!;
+      if (ciphertextWithTag[plaintextLen + i] !== expected) throw new Error("Invalid tag");
+    }
+    const out = new Uint8Array(plaintextLen);
+    for (let i = 0; i < plaintextLen; i += 1) {
+      out[i] =
+        ciphertextWithTag[i]! ^
+        key[i % key.length]! ^
+        nonce[i % nonce.length]! ^
+        aad[i % aad.length]!;
+    }
+    return out;
+  },
+});
 
 const hexToBytes = (hex: string): Uint8Array<ArrayBuffer> => {
   const clean = hex.replace(/\s+/gu, "");
@@ -219,6 +254,104 @@ describe("relayCrypto", () => {
     const sample = utf8Encode(text);
     expect(ctEqual(base64ToBytes(bytesToBase64(sample)), sample)).toBe(true);
     expect(ctEqual(base64UrlToBytes(bytesToBase64Url(sample)), sample)).toBe(true);
+  });
+
+  it("tracks native sync AES-GCM availability and decrypts v1 and v2 frames seamlessly", () => {
+    const key = generateRelayKey((len) => new Uint8Array(len).fill(17));
+    const { encKey } = deriveRelayKeys(key);
+    const nonce = new Uint8Array(12).fill(4);
+    const payload = utf8Encode("sync aes-gcm v2 frame");
+    const v1Frame = encryptRelayFrame(encKey, payload, "ws-n2c", nonce);
+
+    expect(supportsSyncAesGcm()).toBe(false);
+    let v2Frame: Uint8Array<ArrayBuffer>;
+    try {
+      registerNativeAesGcmBackend(makeFakeSyncAesBackend());
+      expect(supportsSyncAesGcm()).toBe(true);
+      v2Frame = encryptRelayFrameForVersion(
+        encKey,
+        payload,
+        "ws-n2c",
+        RELAY_FRAME_VERSION_V2,
+        nonce,
+      );
+      expect(v2Frame[0]).toBe(RELAY_FRAME_VERSION_V2);
+      expect(utf8Decode(decryptRelayFrame(encKey, v2Frame, "ws-n2c"))).toBe(
+        "sync aes-gcm v2 frame",
+      );
+      expect(utf8Decode(decryptRelayFrame(encKey, v1Frame, "ws-n2c"))).toBe(
+        "sync aes-gcm v2 frame",
+      );
+
+      const tampered = new Uint8Array(v2Frame);
+      tampered[tampered.length - 1] = (tampered[tampered.length - 1] ?? 0) ^ 0x01;
+      expect(() => decryptRelayFrame(encKey, tampered, "ws-n2c")).toThrow(
+        "Relay decryption failed",
+      );
+    } finally {
+      registerNativeAesGcmBackend(undefined);
+    }
+    expect(supportsSyncAesGcm()).toBe(false);
+    expect(() => decryptRelayFrame(encKey, v2Frame!, "ws-n2c")).toThrow("Relay decryption failed");
+  });
+
+  it("uses btoa/atob fast paths when Buffer is absent and preserves base64 semantics", () => {
+    const sample = new Uint8Array(70_000);
+    for (let i = 0; i < sample.length; i += 1) {
+      sample[i] = (i * 31 + 7) & 0xff;
+    }
+    const expectedStd = bytesToBase64(sample);
+    const expectedUrl = bytesToBase64Url(sample);
+    expect(expectedStd).toMatch(/[+/]/u);
+    expect(expectedUrl).not.toContain("+");
+    expect(expectedUrl).not.toContain("/");
+    expect(expectedUrl).not.toContain("=");
+
+    const globals = globalThis as unknown as {
+      Buffer?: unknown;
+      btoa?: unknown;
+      atob?: unknown;
+    };
+    const savedBuffer = globals.Buffer;
+    const savedBtoa = globals.btoa;
+    const savedAtob = globals.atob;
+    try {
+      globals.Buffer = undefined;
+      expect(bytesToBase64(sample)).toBe(expectedStd);
+      expect(bytesToBase64Url(sample)).toBe(expectedUrl);
+      expect(bytesToBase64(new Uint8Array(0))).toBe("");
+      expect(ctEqual(base64ToBytes(expectedStd), sample)).toBe(true);
+      expect(ctEqual(base64UrlToBytes(expectedUrl), sample)).toBe(true);
+      expect(base64ToBytes("").length).toBe(0);
+      expect(base64ToBytes(" AA== ").length).toBe(1);
+
+      const edgeBytes = new Uint8Array([0xfb, 0xff, 0xbf, 0x00, 0x10]);
+      const edgeUrl = bytesToBase64Url(edgeBytes);
+      expect(edgeUrl).not.toContain("+");
+      expect(edgeUrl).not.toContain("/");
+      expect(edgeUrl).not.toContain("=");
+      expect(ctEqual(base64UrlToBytes(edgeUrl), edgeBytes)).toBe(true);
+      expect(ctEqual(base64ToBytes(edgeUrl), edgeBytes)).toBe(true);
+      expect(ctEqual(base64ToBytes(bytesToBase64(edgeBytes)), edgeBytes)).toBe(true);
+
+      expect(() => base64ToBytes("A")).toThrow("Invalid base64 encoding");
+      expect(() => base64ToBytes("A===")).toThrow("Invalid base64 encoding");
+      expect(() => base64ToBytes("AA=A")).toThrow("Invalid base64 character");
+      expect(() => base64ToBytes("A A")).toThrow("Invalid base64 character");
+      expect(() => base64ToBytes("!!!!")).toThrow("Invalid base64 character");
+
+      globals.btoa = undefined;
+      globals.atob = undefined;
+      expect(bytesToBase64(sample)).toBe(expectedStd);
+      expect(bytesToBase64Url(sample)).toBe(expectedUrl);
+      expect(ctEqual(base64ToBytes(expectedStd), sample)).toBe(true);
+      expect(() => base64ToBytes("A A")).toThrow("Invalid base64 character");
+      expect(() => base64ToBytes("A")).toThrow("Invalid base64 encoding");
+    } finally {
+      globals.Buffer = savedBuffer;
+      globals.btoa = savedBtoa;
+      globals.atob = savedAtob;
+    }
   });
 
   it("encrypts and decrypts v2 AES-256-GCM relay frames via WebCrypto and rejects tampering", async () => {

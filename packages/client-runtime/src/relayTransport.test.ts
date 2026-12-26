@@ -9,9 +9,15 @@ import {
   encodeLengthPrefixedFrame,
   encryptRelayFrame,
   encryptRelayFrameAsync,
+  encryptRelayFrameForVersion,
   generateRelayKey,
+  registerNativeAesGcmBackend,
+  RELAY_FRAME_VERSION,
+  RELAY_FRAME_VERSION_V2,
+  supportsSyncAesGcm,
   utf8Decode,
   utf8Encode,
+  type NativeAesGcmBackend,
 } from "./relayCrypto.ts";
 import {
   buildRelayClientWsUrl,
@@ -417,6 +423,7 @@ describe("relayTransport", () => {
 
     const authFrameBytes =
       typeof sentWire[0] === "string" ? base64UrlToBytes(sentWire[0]) : sentWire[0]!;
+    expect(authFrameBytes[0]).toBe(RELAY_FRAME_VERSION);
     expect(
       JSON.parse(utf8Decode(decryptRelayFrame(keys.encKey, authFrameBytes, "ws-c2n"))),
     ).toEqual({
@@ -468,6 +475,110 @@ describe("relayTransport", () => {
 
     ws.close();
     expect(ws.readyState).toBe(3);
+  });
+
+  it("sends v2 WS frames when a native sync AES-GCM backend is registered and decrypts v1 and v2 replies", () => {
+    const relay = makeTestRelay();
+    const keys = deriveRelayKeys(relay.e2eeKey);
+    const fakeBackend: NativeAesGcmBackend = {
+      encrypt(key, nonce, plaintext, aad) {
+        const out = new Uint8Array(plaintext.length + 16);
+        for (let i = 0; i < plaintext.length; i += 1) {
+          out[i] =
+            plaintext[i]! ^ key[i % key.length]! ^ nonce[i % nonce.length]! ^ aad[i % aad.length]!;
+        }
+        for (let i = 0; i < 16; i += 1) {
+          out[plaintext.length + i] = key[i]! ^ nonce[i]! ^ aad[i % aad.length]!;
+        }
+        return out;
+      },
+      decrypt(key, nonce, ciphertextWithTag, aad) {
+        const plaintextLen = ciphertextWithTag.length - 16;
+        if (plaintextLen < 0) throw new Error("Invalid ciphertext");
+        for (let i = 0; i < 16; i += 1) {
+          const expected = key[i]! ^ nonce[i]! ^ aad[i % aad.length]!;
+          if (ciphertextWithTag[plaintextLen + i] !== expected) throw new Error("Invalid tag");
+        }
+        const out = new Uint8Array(plaintextLen);
+        for (let i = 0; i < plaintextLen; i += 1) {
+          out[i] =
+            ciphertextWithTag[i]! ^
+            key[i % key.length]! ^
+            nonce[i % nonce.length]! ^
+            aad[i % aad.length]!;
+        }
+        return out;
+      },
+    };
+    const sentWire: Array<string | Uint8Array> = [];
+    const handlers = new Map<string, Array<(ev: { readonly data?: unknown }) => void>>();
+    let state = 1;
+
+    try {
+      registerNativeAesGcmBackend(fakeBackend);
+      expect(supportsSyncAesGcm()).toBe(true);
+      const ws = createRelayWebSocket(
+        relay,
+        () => ({
+          get readyState() {
+            return state;
+          },
+          addEventListener(type: string, listener: (ev: { readonly data?: unknown }) => void) {
+            const list = handlers.get(type) ?? [];
+            list.push(listener);
+            handlers.set(type, list);
+          },
+          send(data) {
+            sentWire.push(data);
+          },
+          close() {
+            state = 3;
+          },
+        }),
+        { ticket: "ws_v2_ticket", randomBytes: makeFixedRandom(0x55) },
+      );
+
+      expect(sentWire).toHaveLength(1);
+      const authFrameBytes =
+        typeof sentWire[0] === "string" ? base64UrlToBytes(sentWire[0]) : sentWire[0]!;
+      expect(authFrameBytes[0]).toBe(RELAY_FRAME_VERSION_V2);
+      expect(
+        JSON.parse(utf8Decode(decryptRelayFrame(keys.encKey, authFrameBytes, "ws-c2n"))),
+      ).toEqual({ type: "auth", ticket: "ws_v2_ticket" });
+
+      const received: Array<string> = [];
+      ws.addEventListener("message", (event) => {
+        received.push(String(event.data));
+      });
+
+      const v1Reply = encryptRelayFrame(
+        keys.encKey,
+        utf8Encode(JSON.stringify({ _tag: "Pong", serverTimeMs: 1 })),
+        "ws-n2c",
+        undefined,
+        makeFixedRandom(0x11),
+      );
+      const v2Reply = encryptRelayFrameForVersion(
+        keys.encKey,
+        utf8Encode(JSON.stringify({ _tag: "Hello", environmentId: "env_v2" })),
+        "ws-n2c",
+        RELAY_FRAME_VERSION_V2,
+        undefined,
+        makeFixedRandom(0x22),
+      );
+      expect(v2Reply[0]).toBe(RELAY_FRAME_VERSION_V2);
+      for (const listener of handlers.get("message") ?? []) {
+        listener({ data: bytesToBase64Url(v1Reply) });
+        listener({ data: v2Reply });
+      }
+      expect(received).toHaveLength(2);
+      expect(JSON.parse(received[0]!)).toEqual({ _tag: "Pong", serverTimeMs: 1 });
+      expect(JSON.parse(received[1]!)).toEqual({ _tag: "Hello", environmentId: "env_v2" });
+      ws.close();
+    } finally {
+      registerNativeAesGcmBackend(undefined);
+    }
+    expect(supportsSyncAesGcm()).toBe(false);
   });
 
   it("decompresses gzip-encoded v2 AES-GCM tunnel responses transparently", async () => {

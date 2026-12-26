@@ -216,6 +216,71 @@ describe("GraceClientStore sync", () => {
     }
   });
 
+  it("pushes only queue entries available on the primary server, including matching on-demand tracks", async () => {
+    vi.useFakeTimers();
+    try {
+      const storage = makeStorage();
+      const audio = makeFakeAudio();
+      const putQueues: Array<{ readonly trackIds: Array<string>; readonly currentIndex: number }> =
+        [];
+      const odMissing: Track = {
+        ...sampleTrack,
+        id: "od_missing" as TrackId,
+        codec: "opus",
+        sizeBytes: 0,
+      };
+      const odPresent: Track = {
+        ...sampleTrack,
+        id: "od_present" as TrackId,
+        codec: "opus",
+        sizeBytes: 0,
+      };
+      const store = new GraceClientStore({
+        storage,
+        audio: audio.host,
+        fetch: async (url, init) => {
+          if (url.endsWith("/api/queue") && init?.method === "PUT") {
+            const body = JSON.parse(String(init.body)) as {
+              readonly trackIds: Array<string>;
+              readonly currentIndex: number;
+            };
+            putQueues.push(body);
+            return jsonResponse({
+              userId: "usr_1",
+              trackIds: body.trackIds,
+              currentIndex: body.currentIndex,
+              positionMs: 0,
+              isPlaying: false,
+              revision: 1,
+              membershipRevision: 1,
+              updatedAtMs: 1,
+            });
+          }
+          if (url.includes("/api/sync?")) {
+            return makeSyncResponse([sampleTrack, odPresent], { cursor: 1 });
+          }
+          if (url.includes("/api/favorites")) return jsonResponse({ trackIds: [] });
+          if (url.includes("/api/history")) return jsonResponse({ entries: [] });
+          if (url.includes("/api/stats")) return makeStatsResponse({ trackCount: 2 });
+          if (url.endsWith("/api/queue")) return jsonResponse(null, 404);
+          return jsonResponse({}, 404);
+        },
+      });
+      store.setConnection({ serverUrl: "https://grace.c-137.me", token: "tok_test" });
+      await store.syncAll();
+
+      store.playQueue([sampleTrack, odMissing, odPresent], 0, "Mixed", false);
+      await vi.advanceTimersByTimeAsync(350);
+
+      expect(putQueues).toHaveLength(1);
+      expect(putQueues[0]?.trackIds).toEqual([sampleTrack.id, odPresent.id]);
+      expect(putQueues[0]?.currentIndex).toBe(0);
+      store.dispose();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it("ignores WS QueueStateUpdated echoes while buffering or during an in-flight PATCH", async () => {
     vi.useFakeTimers();
     const storage = makeStorage();

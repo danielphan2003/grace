@@ -8,6 +8,7 @@ import {
   jsonResponse,
   flushMicrotasks,
   makeAudioSnapshot,
+  makeStatsPayload,
   makeStatsResponse,
   makeSyncResponse,
   makeFakeAudio,
@@ -194,6 +195,43 @@ describe("GraceClientStore", () => {
       "Server returned an HTML sign-in page",
     );
     store.dispose();
+  });
+
+  it("recognizes HTML error bodies with leading whitespace while accepting whitespace-prefixed JSON", async () => {
+    const storage = makeStorage();
+    const audio = makeFakeAudio();
+    const jsonStore = new GraceClientStore({
+      storage,
+      audio: audio.host,
+      fetch: async () => ({
+        ok: true,
+        status: 200,
+        json: async () => {
+          throw new SyntaxError("unused");
+        },
+        text: async () => ` \n\t ${JSON.stringify(makeStatsPayload())}`,
+      }),
+    });
+    await jsonStore.connectWithToken("https://grace.c-137.me", "grc_test");
+    expect(jsonStore.getSnapshot().serverUrl).toBe("https://grace.c-137.me");
+    jsonStore.dispose();
+
+    const htmlStore = new GraceClientStore({
+      storage: makeStorage(),
+      audio: audio.host,
+      fetch: async () => ({
+        ok: true,
+        status: 200,
+        json: async () => {
+          throw new SyntaxError("unused");
+        },
+        text: async () => " \n\t <!doctype html><html><body>Sign in</body></html>",
+      }),
+    });
+    await expect(htmlStore.connectWithToken("https://grace.c-137.me", "grc_test")).rejects.toThrow(
+      "Server returned an HTML sign-in page",
+    );
+    htmlStore.dispose();
   });
 
   it("pins offline covers and lyrics, falls back offline, and invalidates stale or deleted pins on sync", async () => {

@@ -27,7 +27,18 @@ import {
   type GraceFetchFn,
   type GraceHttpRequestInit,
 } from "../../../../packages/client-runtime/src/host.ts";
-import { generateRelayKey } from "../../../../packages/client-runtime/src/relayCrypto.ts";
+import {
+  base64UrlToBytes,
+  bytesToBase64Url,
+  decryptRelayFrame,
+  encryptRelayFrame,
+  encryptRelayFrameForVersion,
+  generateRelayKey,
+  RELAY_FRAME_VERSION,
+  RELAY_FRAME_VERSION_V2,
+  utf8Decode,
+  utf8Encode,
+} from "../../../../packages/client-runtime/src/relayCrypto.ts";
 import {
   createRelayGraceFetch,
   createRelayWebFetch,
@@ -639,6 +650,109 @@ describe("Grace E2EE Relay and Node", () => {
           }
           const pongMsg = yield* decodeWsServerMessage(JSON.parse(wsEvents[1]!) as unknown);
           expect(pongMsg._tag).toBe("Pong");
+
+          // Raw v2 and legacy v1 clients both complete auth + Ping/Pong; replies match the peer version.
+          const legacyUrl = `${relayUrl.replace(/^http/u, "ws")}/api/relay/client/${encodeURIComponent(identity.nodeId)}?auth=${identity.keys.clientAuthProof}`;
+          const exchangeRawWs = (
+            frameVersion: typeof RELAY_FRAME_VERSION | typeof RELAY_FRAME_VERSION_V2,
+          ) =>
+            Effect.gen(function* () {
+              const rawTicketRes = yield* Effect.promise(() =>
+                relayGraceFetch("/api/auth/ws-ticket", {
+                  method: "POST",
+                  headers: authHeaders,
+                }),
+              );
+              expect(rawTicketRes.status).toBe(200);
+              const rawTicket = (yield* decodeWsTicketResponse(
+                yield* Effect.promise(() => rawTicketRes.json()),
+              )).ticket;
+              let nonceCounter = 1;
+              const randomBytes = (len: number) => {
+                nonceCounter += 1;
+                return new Uint8Array(len).fill(nonceCounter);
+              };
+              const encryptForVersion = (payload: string) => {
+                const plaintext = utf8Encode(payload);
+                if (frameVersion === RELAY_FRAME_VERSION_V2) {
+                  return encryptRelayFrameForVersion(
+                    identity.keys.encKey,
+                    plaintext,
+                    "ws-c2n",
+                    RELAY_FRAME_VERSION_V2,
+                    undefined,
+                    randomBytes,
+                  );
+                }
+                return encryptRelayFrame(
+                  identity.keys.encKey,
+                  plaintext,
+                  "ws-c2n",
+                  undefined,
+                  randomBytes,
+                );
+              };
+              const frames = yield* Effect.callback<ReadonlyArray<Uint8Array>, string>((resume) => {
+                const received: Array<Uint8Array> = [];
+                const ws = new WebSocket(legacyUrl);
+                const sendPlain = (payload: string) => {
+                  ws.send(bytesToBase64Url(encryptForVersion(payload)));
+                };
+                ws.addEventListener("open", () => {
+                  sendPlain(JSON.stringify({ type: "auth", ticket: rawTicket }));
+                });
+                ws.addEventListener("message", (event) => {
+                  if (typeof event.data !== "string") {
+                    resume(Effect.fail("Expected text relay WebSocket frame"));
+                    return;
+                  }
+                  received.push(base64UrlToBytes(event.data));
+                  if (received.length === 1) {
+                    sendPlain(JSON.stringify({ _tag: "Ping" }));
+                  } else if (received.length >= 2) {
+                    ws.close();
+                    resume(Effect.succeed(received));
+                  }
+                });
+                ws.addEventListener("error", () => {
+                  resume(Effect.fail("Raw relay WebSocket error"));
+                });
+                ws.addEventListener("close", (event) => {
+                  if (received.length < 2) {
+                    const closeData = event as {
+                      readonly code?: unknown;
+                      readonly reason?: unknown;
+                    };
+                    resume(
+                      Effect.fail(
+                        `Raw relay WebSocket closed early after ${received.length} frames (code=${String(closeData.code)}, reason=${String(closeData.reason)})`,
+                      ),
+                    );
+                  }
+                });
+                return Effect.sync(() => ws.close());
+              }).pipe(Effect.timeout("5 seconds"));
+              return { frames, frameVersion };
+            });
+
+          for (const version of [RELAY_FRAME_VERSION_V2, RELAY_FRAME_VERSION] as const) {
+            const raw = yield* exchangeRawWs(version);
+            expect(raw.frames).toHaveLength(2);
+            expect(raw.frames[0]![0]).toBe(version);
+            expect(raw.frames[1]![0]).toBe(version);
+            const rawHello = yield* decodeWsServerMessage(
+              JSON.parse(
+                utf8Decode(decryptRelayFrame(identity.keys.encKey, raw.frames[0]!, "ws-n2c")),
+              ) as unknown,
+            );
+            expect(rawHello._tag).toBe("Hello");
+            const rawPong = yield* decodeWsServerMessage(
+              JSON.parse(
+                utf8Decode(decryptRelayFrame(identity.keys.encKey, raw.frames[1]!, "ws-n2c")),
+              ) as unknown,
+            );
+            expect(rawPong._tag).toBe("Pong");
+          }
         }).pipe(Effect.provide(BunServices.layer)),
       ),
   );

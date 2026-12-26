@@ -870,7 +870,48 @@ const fillHiddenSpan = (span: string, fit: string): string => {
   return pieces.map((piece, i) => (i === firstTextIdx ? fit : i % 2 === 1 ? piece : "")).join("");
 };
 
-const uncensor = (text: string, reference: ReferenceLyrics): string => {
+const FIX_SPACE_WORD_RE = /[A-Za-z\u00c0-\u024f']+/gu;
+const EMPTY_FIX_SPACE_SET: ReadonlySet<string> = new Set();
+
+interface FixSpaceTokenIndex {
+  readonly words: ReadonlySet<string>;
+  readonly pairs: ReadonlySet<string>;
+}
+
+const EMPTY_FIX_SPACE_INDEX: FixSpaceTokenIndex = {
+  words: EMPTY_FIX_SPACE_SET,
+  pairs: EMPTY_FIX_SPACE_SET,
+};
+
+const isFixSpaceWordChar = (code: number): boolean =>
+  (code >= 0x41 && code <= 0x5a) ||
+  (code >= 0x61 && code <= 0x7a) ||
+  (code >= 0xc0 && code <= 0x24f) ||
+  code === 0x27;
+
+const tokenizeFixSpaceWords = (value: string): Array<string> =>
+  (value.replaceAll("’", "'").match(FIX_SPACE_WORD_RE) ?? []).map((w) => w.toLowerCase());
+
+const buildFixSpaceIndex = (
+  tokenLines: ReadonlyArray<ReadonlyArray<string>>,
+): FixSpaceTokenIndex => {
+  const words = new Set<string>();
+  const pairs = new Set<string>();
+  let prev: string | undefined;
+  for (const lineTokens of tokenLines) {
+    for (const word of lineTokens) {
+      words.add(word);
+      if (prev !== undefined) {
+        pairs.add(`${prev}\0${word}`);
+      }
+      prev = word;
+    }
+  }
+  return { words, pairs };
+};
+
+export const uncensor = (text: string, reference: ReferenceLyrics): string => {
+  if (!text.includes("*")) return text;
   const matches = [...text.matchAll(HIDDEN_RE)].filter((m) => {
     const raw = m[0];
     if (!raw.includes("*")) return false;
@@ -951,51 +992,120 @@ const uncensor = (text: string, reference: ReferenceLyrics): string => {
   return out + text.slice(last);
 };
 
-const fixSpaces = (text: string, reference: ReferenceLyrics): string => {
-  const joins = [...text.matchAll(JOIN_RE)];
-  if (joins.length === 0 || !reference) return text;
-  const stamps = collectStamps(text);
-  const timed = isTimedReference(reference);
+export const fixSpaces = (text: string, reference: ReferenceLyrics): string => {
+  if (!reference) return text;
+  let stamps: Array<readonly [number, number]> | undefined;
+  let stampIdx = 0;
+  let currentMs: number | null = null;
+  let timed = false;
+  let refLines:
+    | ReadonlyArray<{
+        readonly start: number;
+        readonly end: number;
+        readonly tokens: ReadonlyArray<string>;
+      }>
+    | undefined;
+  let globalIndex: FixSpaceTokenIndex | undefined;
+  let cachedMs: number | undefined;
+  let cachedActive: Array<number> = [];
+  let cachedIndex: FixSpaceTokenIndex | undefined;
   let out = "";
   let last = 0;
-  for (const m of joins) {
-    const pos = m.index ?? 0;
-    const left = /[A-Za-z\u00c0-\u024f']+$/u.exec(text.slice(0, pos));
-    const right = /^[A-Za-z\u00c0-\u024f']+/u.exec(text.slice(pos + m[0].length));
-    if (!left || !right) continue;
-    let ms: number | null = null;
-    for (const [p, t] of stamps) {
-      if (p < pos) ms = t;
-      else break;
-    }
-    const near =
-      timed && Array.isArray(reference) && ms !== null
-        ? reference
-            .filter((l) => l.start - 2_000 <= ms! && ms! <= l.end + 2_000)
-            .map((l) => l.text)
-            .join(" ")
-        : typeof reference === "string"
-          ? reference
-          : reference.map((l) => l.text).join("\n");
-    const seen = (near.replaceAll("’", "'").match(/[A-Za-z\u00c0-\u024f']+/gu) ?? []).map((w) =>
-      w.toLowerCase(),
-    );
-    const a = left[0].toLowerCase();
-    const b = right[0].toLowerCase();
-    if (seen.includes(a + b)) continue;
-    let adjacent = false;
-    for (let i = 0; i + 1 < seen.length; i++) {
-      if (seen[i] === a && seen[i + 1] === b) {
-        adjacent = true;
-        break;
+
+  const getGlobalIndex = (): FixSpaceTokenIndex => {
+    if (globalIndex === undefined) {
+      if (typeof reference === "string") {
+        globalIndex = buildFixSpaceIndex([tokenizeFixSpaceWords(reference)]);
+      } else {
+        globalIndex = buildFixSpaceIndex((refLines ?? []).map((line) => line.tokens));
       }
     }
-    if (!adjacent) continue;
+    return globalIndex;
+  };
+
+  const getWindowIndex = (ms: number): FixSpaceTokenIndex => {
+    if (cachedMs === ms && cachedIndex !== undefined) return cachedIndex;
+    const lines = refLines!;
+    const active: Array<number> = [];
+    let sameWindow = cachedIndex !== undefined;
+    for (let i = 0; i < lines.length; i += 1) {
+      const line = lines[i]!;
+      if (line.start <= ms && ms <= line.end) {
+        if (sameWindow && cachedActive[active.length] !== i) {
+          sameWindow = false;
+        }
+        active.push(i);
+      }
+    }
+    if (sameWindow && active.length === cachedActive.length && cachedIndex !== undefined) {
+      cachedMs = ms;
+      return cachedIndex;
+    }
+    cachedMs = ms;
+    cachedActive = active;
+    if (active.length === 0) {
+      cachedIndex = EMPTY_FIX_SPACE_INDEX;
+    } else {
+      cachedIndex = buildFixSpaceIndex(active.map((i) => lines[i]!.tokens));
+    }
+    return cachedIndex;
+  };
+
+  for (const m of text.matchAll(JOIN_RE)) {
+    const pos = m.index ?? 0;
+    let leftStart = pos;
+    while (leftStart > 0 && isFixSpaceWordChar(text.charCodeAt(leftStart - 1))) {
+      leftStart -= 1;
+    }
+    if (leftStart === pos) continue;
+    const rightStart = pos + m[0].length;
+    let rightEnd = rightStart;
+    while (rightEnd < text.length && isFixSpaceWordChar(text.charCodeAt(rightEnd))) {
+      rightEnd += 1;
+    }
+    if (rightEnd === rightStart) continue;
+
+    if (stamps === undefined) {
+      stamps = collectStamps(text);
+      timed = isTimedReference(reference);
+      if (Array.isArray(reference)) {
+        const tokenized: Array<{
+          readonly start: number;
+          readonly end: number;
+          readonly tokens: ReadonlyArray<string>;
+        }> = [];
+        for (const line of reference) {
+          const tokens = tokenizeFixSpaceWords(line.text);
+          if (tokens.length > 0) {
+            tokenized.push({
+              start: line.start - 2_000,
+              end: line.end + 2_000,
+              tokens,
+            });
+          }
+        }
+        refLines = tokenized;
+      }
+    }
+
+    while (stampIdx < stamps.length && stamps[stampIdx]![0] < pos) {
+      currentMs = stamps[stampIdx]![1];
+      stampIdx += 1;
+    }
+
+    const index =
+      timed && refLines !== undefined && currentMs !== null
+        ? getWindowIndex(currentMs)
+        : getGlobalIndex();
+    const a = text.slice(leftStart, pos).toLowerCase();
+    const b = text.slice(rightStart, rightEnd).toLowerCase();
+    if (index.words.has(a + b)) continue;
+    if (!index.pairs.has(`${a}\0${b}`)) continue;
     const at = pos + (m[1]!.startsWith("</span>") ? "</span>".length : 0);
     out += `${text.slice(last, at)} `;
     last = at;
   }
-  return out + text.slice(last);
+  return last === 0 ? text : out + text.slice(last);
 };
 
 const repair = (text: string, reference: ReferenceLyrics): string =>

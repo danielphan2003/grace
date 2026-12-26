@@ -94,6 +94,19 @@ const UNWANTED_YT_TOKENS = [
   "vietsub",
   "color coded",
   "lyrics",
+  "lyric video",
+  "eng sub",
+  "sub espanol",
+  "traducida",
+  "han rom eng",
+  "가사번역",
+  "가사",
+  "번역",
+  "해석",
+  "자막",
+  "和訳",
+  "歌詞",
+  "中字",
 ];
 
 type CachedAudio = {

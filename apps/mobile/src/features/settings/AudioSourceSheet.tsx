@@ -118,6 +118,7 @@ export function AudioSourceSheet(props: {
     entry?.youtubeVideoId ?? (trackId.startsWith("yt_") ? trackId.slice(3) : undefined);
   const [query, setQuery] = useState(() => (track ? `${track.artist} ${track.title}`.trim() : ""));
   const [searchExpanded, setSearchExpanded] = useState(false);
+  const [selectionError, setSelectionError] = useState<string | null>(null);
 
   // oxlint-disable-next-line grace/no-unreasoned-state-sync -- fetches current server upgrade progress and resumes polling when sheet opens
   useEffect(() => {
@@ -245,6 +246,13 @@ export function AudioSourceSheet(props: {
       </GroupedSection>
 
       <GroupedSection title="YouTube stream">
+        {selectionError ? (
+          <View layout={{ paddingHorizontal: 16, paddingTop: 12, paddingBottom: 4 }}>
+            <Text fontSize={13} color={theme.danger}>
+              {selectionError}
+            </Text>
+          </View>
+        ) : null}
         {candidates.length === 0 ? (
           <View layout={{ padding: 16, gap: 10, alignItems: "center" }}>
             <Text fontSize={14} color={theme.muted} textAlign="center">
@@ -271,7 +279,10 @@ export function AudioSourceSheet(props: {
                 key={candidate.id}
                 onPress={() => {
                   triggerHaptic("selection");
-                  void store.selectOnDemandCandidate(trackId, candidate.id);
+                  setSelectionError(null);
+                  void store.selectOnDemandCandidate(trackId, candidate.id).then((err) => {
+                    if (err) setSelectionError(err);
+                  });
                 }}
                 layout={{
                   flexDirection: "row",

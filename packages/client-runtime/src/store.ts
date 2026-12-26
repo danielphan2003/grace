@@ -2867,7 +2867,15 @@ export class GraceClientStore {
 
   private onDemandStreamUrlFor(api: GraceApiClient, track: Track, origin: TrackOrigin): string {
     const entry = this.state.onDemand[track.id] ?? this.state.onDemand[origin.rawTrackId];
-    const ytId = entry?.youtubeVideoId ?? youtubeVideoIdForRawId(origin.rawTrackId) ?? "";
+    if (entry?.youtubeVideoId) {
+      return api.onDemandStreamUrl(entry.youtubeVideoId);
+    }
+    const isSavedInLibrary =
+      this.state.tracks.some((t) => t.id === track.id) || this.state.favoriteIds.has(track.id);
+    if (isSavedInLibrary) {
+      return api.streamUrl(origin.rawTrackId);
+    }
+    const ytId = youtubeVideoIdForRawId(origin.rawTrackId) ?? "";
     return ytId ? api.onDemandStreamUrl(ytId) : api.streamUrl(origin.rawTrackId);
   }
 
@@ -5618,7 +5626,7 @@ export class GraceClientStore {
     }
   }
 
-  async selectOnDemandCandidate(trackId: TrackId, videoId: string): Promise<void> {
+  async selectOnDemandCandidate(trackId: TrackId, videoId: string): Promise<string | null> {
     const existing = this.state.onDemand[trackId];
     const candidate = existing?.youtubeCandidates.find((item) => item.id === videoId);
     const queueTrack =
@@ -5645,6 +5653,7 @@ export class GraceClientStore {
           streamCodec: "YouTube",
           upgradeStatus: "no_match",
         };
+    const wasPlayingOrErrored = this.state.audio.isPlaying || Boolean(this.state.audio.error);
     this.emit({ onDemand: { ...this.state.onDemand, [trackId]: updatedEntry } });
 
     const inQueueIdx = this.state.queue.findIndex((t) => t.id === trackId);
@@ -5655,7 +5664,7 @@ export class GraceClientStore {
           refs,
           this.state.queueIndex,
           this.latestAudioPositionMs,
-          this.state.audio.isPlaying,
+          wasPlayingOrErrored,
         );
       } else {
         this.syncUpcomingAudioQueue(this.state.queue, this.state.queueIndex);
@@ -5678,14 +5687,30 @@ export class GraceClientStore {
           favorite: this.state.favoriteIds.has(trackId),
         });
       } catch (error) {
+        const message =
+          error instanceof Error ? error.message : "Could not save On Demand candidate";
         const { [trackId]: _discarded, ...restOnDemand } = this.state.onDemand;
         this.emit({
           onDemand: existing ? { ...this.state.onDemand, [trackId]: existing } : restOnDemand,
-          statusMessage:
-            error instanceof Error ? error.message : "Could not save On Demand candidate",
+          statusMessage: message,
         });
+        if (inQueueIdx >= 0) {
+          const rollbackRefs = this.state.queue.map((t) => this.buildAudioTrackRef(t));
+          if (inQueueIdx === this.state.queueIndex) {
+            this.audio.setQueue(
+              rollbackRefs,
+              this.state.queueIndex,
+              this.latestAudioPositionMs,
+              this.state.audio.isPlaying,
+            );
+          } else {
+            this.syncUpcomingAudioQueue(this.state.queue, this.state.queueIndex);
+          }
+        }
+        return message;
       }
     }
+    return null;
   }
 
   async retryOnDemandUpgrade(track: Track, searchQuery?: string): Promise<void> {

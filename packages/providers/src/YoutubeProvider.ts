@@ -45,6 +45,22 @@ export interface YoutubeSearchResult {
   readonly webpageUrl: string;
 }
 
+export class YoutubeVideoUnavailableError extends Error {
+  readonly videoId: string;
+  readonly reason: string;
+
+  constructor(videoId: string, reason = "Video unavailable") {
+    super(reason);
+    this.name = "YoutubeVideoUnavailableError";
+    this.videoId = videoId;
+    this.reason = reason;
+  }
+}
+
+function isPermanentPlayabilityStatus(status: string | undefined): boolean {
+  return status === "UNPLAYABLE" || status === "ERROR";
+}
+
 interface DirectStream {
   url: string;
   contentLength: number | undefined;
@@ -164,8 +180,12 @@ export class YoutubeProvider implements MusicProvider {
   private async resolve(id: string, skipped: ReadonlySet<string>) {
     let lastError: unknown;
     let failed = false;
+    let attemptedCount = 0;
+    let unplayableCount = 0;
+    let unplayableReason: string | undefined;
     for (const profile of profiles) {
       if (skipped.has(profile)) continue;
+      attemptedCount += 1;
       // ANDROID_VR intermittently answers LOGIN_REQUIRED with an empty streaming_data on a
       // cold session. Refresh the session once before falling back to a profile whose URL
       // only serves the leading bytes of the file (IOS stops at 1 MiB).
@@ -180,7 +200,21 @@ export class YoutubeProvider implements MusicProvider {
             ...(token ? { po_token: token } : {}),
           });
           const format = audioFormats(info).find((f) => f.url || f.signature_cipher || f.cipher);
-          if (!format) continue;
+          if (!format) {
+            const playability = info.playability_status;
+            if (isPermanentPlayabilityStatus(playability?.status)) {
+              unplayableCount += 1;
+              if (
+                unplayableReason === undefined &&
+                typeof playability?.reason === "string" &&
+                playability.reason.trim().length > 0
+              ) {
+                unplayableReason = playability.reason.trim();
+              }
+              break;
+            }
+            continue;
+          }
           const raw =
             format.url && !new URL(format.url).searchParams.has("n")
               ? format.url
@@ -206,6 +240,12 @@ export class YoutubeProvider implements MusicProvider {
         }
       }
     }
+    if (
+      unplayableCount >= 2 ||
+      (unplayableCount > 0 && unplayableCount === attemptedCount && !failed)
+    ) {
+      throw new YoutubeVideoUnavailableError(id, unplayableReason ?? "Video unavailable");
+    }
     if (failed) {
       throw lastError instanceof Error
         ? lastError
@@ -220,6 +260,8 @@ export class YoutubeProvider implements MusicProvider {
     let exceededLimit = false;
     let lastError: unknown;
     let failed = false;
+    let unplayableCount = 0;
+    let unplayableReason: string | undefined;
     for (const profile of ["WEB", "YTMUSIC"] as const) {
       let limitExceeded = false;
       try {
@@ -229,7 +271,20 @@ export class YoutubeProvider implements MusicProvider {
         const config =
           info.player_config?.media_common_config.media_ustreamer_request_config
             ?.video_playback_ustreamer_config;
-        if (!raw || !config) continue;
+        if (!raw || !config) {
+          const playability = info.playability_status;
+          if (isPermanentPlayabilityStatus(playability?.status)) {
+            unplayableCount += 1;
+            if (
+              unplayableReason === undefined &&
+              typeof playability?.reason === "string" &&
+              playability.reason.trim().length > 0
+            ) {
+              unplayableReason = playability.reason.trim();
+            }
+          }
+          continue;
+        }
         const url = mediaUrl(raw);
         const formats = audioFormats(info).map(buildSabrFormat);
         const audio = formats[0];
@@ -300,6 +355,9 @@ export class YoutubeProvider implements MusicProvider {
       }
     }
     if (exceededLimit) throw new Error("Audio exceeds limit");
+    if (unplayableCount >= 2 || (unplayableCount > 0 && !failed)) {
+      throw new YoutubeVideoUnavailableError(id, unplayableReason ?? "Video unavailable");
+    }
     if (failed) throw new Error("Audio unavailable", { cause: lastError });
     throw new Error("Audio unavailable");
   }

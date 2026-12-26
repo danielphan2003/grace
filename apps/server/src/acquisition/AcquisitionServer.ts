@@ -23,7 +23,11 @@ import {
   ToolManager,
   type ManagedTool,
 } from "@grace/providers/tools";
-import type { YoutubeProvider, YoutubeSearchResult } from "@grace/providers/youtube";
+import {
+  YoutubeVideoUnavailableError,
+  type YoutubeProvider,
+  type YoutubeSearchResult,
+} from "@grace/providers/youtube";
 import { defaultGraceDataDir } from "../cli/NodeConfig.ts";
 import { asJsonRecord, readJsonBody } from "./LibraryImporter.ts";
 import { isSafePeerUsername } from "./LibraryImporterResolve.ts";
@@ -1262,7 +1266,8 @@ const proxyDirectYoutubeStream = async (
       let resolved: Awaited<ReturnType<YoutubeProvider["stream"]>>;
       try {
         resolved = await youtube.stream(id, skipped);
-      } catch {
+      } catch (error) {
+        if (error instanceof YoutubeVideoUnavailableError) throw error;
         return clientAbort.signal.aborted;
       }
       if (clientAbort.signal.aborted) return true;
@@ -1731,7 +1736,8 @@ const downloadYoutubeAudio = async (
     const data = await getYoutube()
       .then((youtube) => youtube.download(id, MAX_AUDIO_BYTES))
       .then((bytes) => Buffer.from(bytes.buffer, bytes.byteOffset, bytes.byteLength))
-      .catch(async () => {
+      .catch(async (error) => {
+        if (error instanceof YoutubeVideoUnavailableError) throw error;
         const executable = await optionalYtDlp();
         if (!executable) throw new Error("Audio unavailable");
         return runBoundedBytes(
@@ -2293,6 +2299,22 @@ const handleAcquisitionRequest = async (
     json(response, { error: "not found" }, 404);
   } catch (error) {
     if (!response.headersSent) {
+      if (error instanceof YoutubeVideoUnavailableError) {
+        response.writeHead(410, {
+          "content-type": "application/json; charset=utf-8",
+          "cache-control": "no-store",
+          "x-grace-youtube-unplayable": "1",
+          "x-content-type-options": "nosniff",
+        });
+        response.end(
+          JSON.stringify({
+            error: "video unavailable",
+            permanent: true,
+            reason: error.reason,
+          }),
+        );
+        return;
+      }
       const message =
         error instanceof Error &&
         (error.message === "invalid video id" || error.message === "disallowed cover host")

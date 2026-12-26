@@ -267,7 +267,9 @@ export const proxyYoutubeStreamById = Effect.fn("Routes.proxyYoutubeStreamById")
     catch: () => "acquisition_unreachable" as const,
   }).pipe(Effect.option);
   if (Option.isNone(upstream)) return httpBadGateway("audio unavailable");
-  const headers: Record<string, string> = { "cache-control": "private, max-age=86400" };
+  const headers: Record<string, string> = {
+    "cache-control": upstream.value.status >= 400 ? "no-store" : "private, max-age=86400",
+  };
   for (const name of [
     "accept-ranges",
     "content-length",
@@ -276,6 +278,7 @@ export const proxyYoutubeStreamById = Effect.fn("Routes.proxyYoutubeStreamById")
     "x-grace-audio-codec",
     "x-grace-audio-source",
     "x-grace-youtube-client",
+    "x-grace-youtube-unplayable",
   ]) {
     const value = upstream.value.headers.get(name);
     if (value !== null) headers[name] = value;
@@ -283,6 +286,17 @@ export const proxyYoutubeStreamById = Effect.fn("Routes.proxyYoutubeStreamById")
   if (request.method === "HEAD" || upstream.value.body === null) {
     void upstream.value.body?.cancel().catch(() => {});
     return HttpServerResponse.empty({ status: upstream.value.status, headers });
+  }
+  if (upstream.value.status >= 400) {
+    const bodyText = yield* Effect.tryPromise({
+      try: () => upstream.value.text(),
+      catch: () => "",
+    }).pipe(Effect.orElseSucceed(() => ""));
+    delete headers["content-length"];
+    return HttpServerResponse.text(bodyText, {
+      status: upstream.value.status,
+      headers,
+    });
   }
   return HttpServerResponse.stream(
     Stream.fromReadableStream({
@@ -1445,6 +1459,141 @@ const apiRoutes = Effect.gen(function* () {
     }),
   );
 
+  const youtubeAutoHealInflight = new Map<string, Promise<string | null>>();
+  const youtubeAutoHealCooldown = new Map<string, number>();
+  const YOUTUBE_AUTO_HEAL_COOLDOWN_MS = 5 * 60_000;
+  const YOUTUBE_VIDEO_ID_PATTERN = /^[A-Za-z0-9_-]{11}$/u;
+
+  const healUnplayableYoutubeTrack = Effect.fn("Routes.healUnplayableYoutubeTrack")(function* (
+    track: Track,
+    brokenVideoId: string,
+  ) {
+    if (acquisitionBaseUrl === undefined) return null;
+    const key = `${track.id}:${brokenVideoId}`;
+    const now = yield* Clock.currentTimeMillis;
+    const cooledUntil = youtubeAutoHealCooldown.get(key);
+    if (cooledUntil !== undefined && cooledUntil > now) return null;
+
+    const existingJob = youtubeAutoHealInflight.get(key);
+    if (existingJob !== undefined) {
+      return yield* Effect.tryPromise({
+        try: () => existingJob,
+        catch: () => null,
+      }).pipe(Effect.orElseSucceed(() => null));
+    }
+
+    let finishJob!: (value: string | null) => void;
+    const sharedPromise = new Promise<string | null>((resolve) => {
+      finishJob = resolve;
+    });
+    youtubeAutoHealInflight.set(key, sharedPromise);
+    let resolvedValue: string | null = null;
+    return yield* Effect.gen(function* () {
+      const matchUrl = new URL("/youtube/match", acquisitionBaseUrl);
+      matchUrl.searchParams.set("title", track.title);
+      if (track.artist.trim().length > 0) matchUrl.searchParams.set("artist", track.artist);
+      if (track.album.trim().length > 0) matchUrl.searchParams.set("album", track.album);
+      if (track.durationMs > 0) matchUrl.searchParams.set("durationMs", String(track.durationMs));
+      const matchResponse = yield* Effect.tryPromise({
+        try: () =>
+          fetch(matchUrl, {
+            method: "GET",
+            redirect: "error",
+            signal: AbortSignal.timeout(10_000),
+          }),
+        catch: () => null,
+      }).pipe(Effect.orElseSucceed(() => null));
+      let replacement: { readonly id: string; readonly durationMs: number } | null = null;
+      if (matchResponse !== null && matchResponse.ok) {
+        const payload = yield* Effect.tryPromise({
+          try: () =>
+            matchResponse.json() as Promise<{
+              best?: { id?: unknown; durationMs?: unknown } | null;
+              candidates?: ReadonlyArray<{ id?: unknown; durationMs?: unknown }>;
+            }>,
+          catch: () => null,
+        }).pipe(Effect.orElseSucceed(() => null));
+        if (payload !== null) {
+          const seen = new Set<string>([brokenVideoId]);
+          const rawCandidates = [
+            ...(payload.best ? [payload.best] : []),
+            ...(Array.isArray(payload.candidates) ? payload.candidates : []),
+          ];
+          const candidates: Array<{ id: string; durationMs: number }> = [];
+          for (const item of rawCandidates) {
+            const id = typeof item.id === "string" ? item.id.trim() : "";
+            if (!YOUTUBE_VIDEO_ID_PATTERN.test(id) || seen.has(id)) continue;
+            seen.add(id);
+            const durationMs =
+              typeof item.durationMs === "number" && Number.isFinite(item.durationMs)
+                ? Math.max(0, Math.round(item.durationMs))
+                : 0;
+            candidates.push({ id, durationMs });
+            if (candidates.length >= 3) break;
+          }
+          for (const candidate of candidates) {
+            const probe = yield* Effect.tryPromise({
+              try: () =>
+                fetch(
+                  new URL(
+                    `/youtube/${encodeURIComponent(candidate.id)}/stream`,
+                    acquisitionBaseUrl,
+                  ),
+                  {
+                    method: "GET",
+                    headers: { range: "bytes=0-1" },
+                    redirect: "error",
+                    signal: AbortSignal.timeout(15_000),
+                  },
+                ),
+              catch: () => null,
+            }).pipe(Effect.orElseSucceed(() => null));
+            if (probe !== null) {
+              void probe.body?.cancel().catch(() => {});
+              if (probe.status === 200 || probe.status === 206) {
+                replacement = candidate;
+                break;
+              }
+            }
+          }
+        }
+      }
+      if (replacement === null) {
+        if (youtubeAutoHealCooldown.size >= 512) {
+          const oldest = youtubeAutoHealCooldown.keys().next().value;
+          if (oldest !== undefined) youtubeAutoHealCooldown.delete(oldest);
+        }
+        youtubeAutoHealCooldown.set(key, now + YOUTUBE_AUTO_HEAL_COOLDOWN_MS);
+        return null;
+      }
+      const repairedTrack = Track.make({
+        ...track,
+        durationMs: track.durationMs > 0 ? track.durationMs : replacement.durationMs,
+        updatedAtMs: now,
+      });
+      const persisted = yield* store
+        .upsertTrack({
+          track: repairedTrack,
+          filePath: `youtube://${replacement.id}`,
+          mtimeMs: now,
+        })
+        .pipe(Effect.option);
+      if (Option.isSome(persisted)) {
+        yield* hub.publishLibrary(persisted.value);
+      }
+      youtubeAutoHealCooldown.delete(key);
+      resolvedValue = replacement.id;
+      return replacement.id;
+    }).pipe(
+      Effect.ensuring(
+        Effect.sync(() => {
+          youtubeAutoHealInflight.delete(key);
+          finishJob(resolvedValue);
+        }),
+      ),
+    );
+  });
+
   const streamTrack = Effect.gen(function* () {
     const request = yield* HttpServerRequest.HttpServerRequest;
     yield* auth.authenticateRequest(request);
@@ -1456,11 +1605,15 @@ const apiRoutes = Effect.gen(function* () {
       return httpNotFound("track not found");
     }
     if (found.value.filePath.startsWith("youtube://")) {
-      return yield* proxyYoutubeStreamById(
-        request,
-        acquisitionBaseUrl,
-        found.value.filePath.slice("youtube://".length),
-      );
+      const videoId = found.value.filePath.slice("youtube://".length);
+      const firstResponse = yield* proxyYoutubeStreamById(request, acquisitionBaseUrl, videoId);
+      if (firstResponse.status === 410 && acquisitionBaseUrl !== undefined) {
+        const healedId = yield* healUnplayableYoutubeTrack(found.value.track, videoId);
+        if (healedId !== null) {
+          return yield* proxyYoutubeStreamById(request, acquisitionBaseUrl, healedId);
+        }
+      }
+      return firstResponse;
     }
     const url = requestUrl(request);
     return yield* media.streamTrack(

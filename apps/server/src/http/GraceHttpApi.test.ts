@@ -14,7 +14,12 @@ import * as HttpRouter from "effect/http/HttpRouter";
 import * as HttpServerRequest from "effect/http/HttpServerRequest";
 
 import { sanitizeApiRequestUrl } from "./Routes.ts";
-import { makeTestHttpLayer } from "../testing/app.testkit.ts";
+import {
+  closeLoopbackServer,
+  makeTestHttpLayer,
+  serverUrl,
+  startLoopbackServer,
+} from "../testing/app.testkit.ts";
 import { describe, expect, it } from "../testing/effectTest.ts";
 
 type WebHandler = Pick<ReturnType<typeof HttpRouter.toWebHandler>, "handler">;
@@ -245,5 +250,128 @@ describe("GraceHttpApi routes", () => {
         }),
       (webHandler) => Effect.promise(() => webHandler.dispose()),
     ),
+  );
+
+  it.effect(
+    "auto-heals permanently unplayable youtube:// tracks on stream and returns 410 when no replacement works",
+    () =>
+      Effect.acquireUseRelease(
+        Effect.promise(async () => {
+          const requestedStreams: string[] = [];
+          const acqServer = await startLoopbackServer((req, res) => {
+            const url = new URL(req.url ?? "/", "http://127.0.0.1");
+            if (url.pathname === "/youtube/match") {
+              const title = url.searchParams.get("title") ?? "";
+              if (title === "MIMI") {
+                res.writeHead(200, { "content-type": "application/json" });
+                res.end(
+                  JSON.stringify({
+                    best: { id: "H8esUZUbEPk", durationMs: 208000 },
+                    candidates: [
+                      { id: "w-h_zEFQII8", durationMs: 0 },
+                      { id: "H8esUZUbEPk", durationMs: 208000 },
+                    ],
+                  }),
+                );
+                return;
+              }
+              res.writeHead(200, { "content-type": "application/json" });
+              res.end(JSON.stringify({ best: null, candidates: [] }));
+              return;
+            }
+            if (url.pathname === "/youtube/w-h_zEFQII8/stream") {
+              requestedStreams.push("w-h_zEFQII8");
+              res.writeHead(410, {
+                "content-type": "application/json",
+                "x-grace-youtube-unplayable": "1",
+              });
+              res.end(JSON.stringify({ error: "video unavailable", permanent: true }));
+              return;
+            }
+            if (url.pathname === "/youtube/H8esUZUbEPk/stream") {
+              requestedStreams.push("H8esUZUbEPk");
+              res.writeHead(200, {
+                "content-type": "audio/mp4",
+                "x-grace-audio-codec": "aac",
+              });
+              res.end(Buffer.from("healed-audio"));
+              return;
+            }
+            if (url.pathname === "/youtube/DeadVideo01/stream") {
+              requestedStreams.push("DeadVideo01");
+              res.writeHead(410, {
+                "content-type": "application/json",
+                "x-grace-youtube-unplayable": "1",
+              });
+              res.end(JSON.stringify({ error: "video unavailable", permanent: true }));
+              return;
+            }
+            res.writeHead(404);
+            res.end();
+          });
+          const webHandler = HttpRouter.toWebHandler(
+            makeTestHttpLayer({ acquisitionUrl: Option.some(serverUrl(acqServer)) }),
+          );
+          return { acqServer, webHandler, requestedStreams };
+        }),
+        ({ webHandler, requestedStreams }) =>
+          Effect.gen(function* () {
+            const saveHealable = yield* webRequest(webHandler, "/api/discovery/save", {
+              method: "POST",
+              headers: { "content-type": "application/json" },
+              body: JSON.stringify({
+                trackId: "od_yt_w-h_zEFQII8",
+                youtubeVideoId: "w-h_zEFQII8",
+                title: "MIMI",
+                artist: "youra, Cosmic Boy",
+                album: "GAUSSIAN",
+                durationMs: 0,
+              }),
+            });
+            expect(saveHealable.status).toBe(200);
+
+            const healedStream = yield* webRequest(
+              webHandler,
+              "/api/tracks/od_yt_w-h_zEFQII8/stream",
+            );
+            expect(healedStream.status).toBe(200);
+            expect(yield* Effect.promise(() => healedStream.text())).toBe("healed-audio");
+
+            // Second request streams the persisted replacement directly without hitting the broken ID again.
+            requestedStreams.length = 0;
+            const secondStream = yield* webRequest(
+              webHandler,
+              "/api/tracks/od_yt_w-h_zEFQII8/stream",
+            );
+            expect(secondStream.status).toBe(200);
+            expect(requestedStreams).toEqual(["H8esUZUbEPk"]);
+
+            const saveUnhealable = yield* webRequest(webHandler, "/api/discovery/save", {
+              method: "POST",
+              headers: { "content-type": "application/json" },
+              body: JSON.stringify({
+                trackId: "od_yt_DeadVideo01",
+                youtubeVideoId: "DeadVideo01",
+                title: "Completely Missing",
+                artist: "Nobody",
+                album: "Void",
+                durationMs: 0,
+              }),
+            });
+            expect(saveUnhealable.status).toBe(200);
+
+            const deadStream = yield* webRequest(
+              webHandler,
+              "/api/tracks/od_yt_DeadVideo01/stream",
+            );
+            expect(deadStream.status).toBe(410);
+            expect(deadStream.headers.get("cache-control")).toBe("no-store");
+          }),
+        ({ acqServer, webHandler }) =>
+          Effect.promise(async () => {
+            await webHandler.dispose();
+            await closeLoopbackServer(acqServer);
+          }),
+      ),
   );
 });

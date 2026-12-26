@@ -123,12 +123,25 @@ export function PlayerSeekBar(props: {
   return (
     <View layout={{ width: "100%", gap: 4 }}>
       {props.error ? (
-        <M3Button
-          variant="outlined"
-          icon="refresh"
-          label={`${props.error} · Retry`}
-          onPress={() => store.togglePlayPause()}
-        />
+        <View layout={{ flexDirection: "row", gap: 8, alignItems: "center" }}>
+          <View layout={{ flex: 1 }}>
+            <M3Button
+              variant="outlined"
+              icon="refresh"
+              label={`${props.error} · Retry`}
+              onPress={() => store.togglePlayPause()}
+            />
+          </View>
+          {props.onCodecPress ? (
+            <M3Button
+              variant="tonal"
+              icon="tune"
+              label="Source"
+              contentDescription="Switch audio source"
+              onPress={props.onCodecPress}
+            />
+          ) : null}
+        </View>
       ) : null}
 
       <M3Slider

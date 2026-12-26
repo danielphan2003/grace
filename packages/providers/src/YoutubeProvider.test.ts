@@ -10,7 +10,7 @@ import {
 
 import { evaluatePlayer, initializeBotGuard } from "./BotGuard.ts";
 import { PoTokenMinter, type TokenSession } from "./PoTokenMinter.ts";
-import { YoutubeProvider } from "./YoutubeProvider.ts";
+import { YoutubeProvider, YoutubeVideoUnavailableError } from "./YoutubeProvider.ts";
 
 const videoId = "testVideo01";
 const format = {
@@ -362,4 +362,18 @@ test("download reports the byte limit when every profile exceeds it", async () =
 test("stream rejects instead of returning null when every profile errors", async () => {
   const youtube = new YoutubeProvider(fakeFetch(() => new Response(null, { status: 403 })));
   await expect(youtube.stream(videoId)).rejects.toBeInstanceOf(Error);
+});
+
+test("stream throws YoutubeVideoUnavailableError when profiles report UNPLAYABLE", async () => {
+  const youtube = new YoutubeProvider(
+    fakeFetch(() =>
+      Response.json({
+        playabilityStatus: {
+          status: "UNPLAYABLE",
+          reason: "Video unavailable",
+        },
+      }),
+    ),
+  );
+  await expect(youtube.stream(videoId)).rejects.toBeInstanceOf(YoutubeVideoUnavailableError);
 });

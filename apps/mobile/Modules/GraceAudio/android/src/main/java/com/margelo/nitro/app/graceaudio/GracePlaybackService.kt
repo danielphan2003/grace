@@ -37,6 +37,8 @@ import androidx.media3.datasource.okhttp.OkHttpDataSource
 import androidx.media3.exoplayer.DefaultLoadControl
 import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
+import androidx.media3.exoplayer.upstream.DefaultLoadErrorHandlingPolicy
+import androidx.media3.exoplayer.upstream.LoadErrorHandlingPolicy
 import androidx.media3.session.CommandButton
 import androidx.media3.session.DefaultMediaNotificationProvider
 import androidx.media3.session.MediaSession
@@ -977,7 +979,20 @@ object GraceAudioController {
         .setFlags(CacheDataSource.FLAG_IGNORE_CACHE_ON_ERROR)
     } ?: okFactory
     val dsFactory = DefaultDataSource.Factory(ctx, upstreamOrCached)
-    val mediaSourceFactory = DefaultMediaSourceFactory(dsFactory)
+    val mediaSourceFactory = DefaultMediaSourceFactory(dsFactory).setLoadErrorHandlingPolicy(
+      object : DefaultLoadErrorHandlingPolicy() {
+        override fun getRetryDelayMsFor(loadErrorInfo: LoadErrorHandlingPolicy.LoadErrorInfo): Long {
+          val httpStatus = extractHttpStatusCode(loadErrorInfo.exception)
+          if (httpStatus in setOf(401, 403, 404, 410)) {
+            return C.TIME_UNSET
+          }
+          if (httpStatus in setOf(502, 503, 504) && loadErrorInfo.errorCount >= 2) {
+            return C.TIME_UNSET
+          }
+          return super.getRetryDelayMsFor(loadErrorInfo)
+        }
+      },
+    )
     // Match OG Grace's proven LoadControl: fast start (250ms/500ms) and safe memory envelope for lossless FLAC.
     val loadControl = DefaultLoadControl.Builder()
       .setBufferDurationsMs(30_000, 120_000, 250, 500)
@@ -1124,6 +1139,7 @@ object GraceAudioController {
           path.isNullOrBlank() || !File(path).exists()
         }.getOrDefault(false)
 
+        val maxRetries = if (httpStatus in setOf(502, 503, 504)) 1 else RETRY_DELAYS_MS.size
         if (!isAuthError && !isPermanentHttpStatus && !isMissingLocalFile && idx in 0 until created.mediaItemCount) {
           if (!isLocal && !hasInternetConnection()) {
             lastError = "Waiting for connection..."
@@ -1132,7 +1148,7 @@ object GraceAudioController {
             publishState()
             return
           }
-          if (retryAttempt < RETRY_DELAYS_MS.size) {
+          if (retryAttempt < maxRetries) {
             val attempt = retryAttempt++
             val delayMs = RETRY_DELAYS_MS[attempt]
             retryResumePosMs = pos
@@ -1163,7 +1179,15 @@ object GraceAudioController {
           return
         }
 
-        lastError = error.localizedMessage ?: "Audio playback error"
+        cancelAutoRetry()
+        created.playWhenReady = false
+        lastError = when (httpStatus) {
+          401 -> "Sign in again to play"
+          403 -> "Playback not authorized"
+          404, 410 -> "Audio unavailable"
+          502, 503, 504 -> "Stream unavailable"
+          else -> error.localizedMessage ?: "Audio playback error"
+        }
         publishState()
       }
     })

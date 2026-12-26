@@ -14,6 +14,27 @@ interface Props<T> {
   estimateHeight?: number;
 }
 
+export interface ScrollRestoreResult {
+  readonly mounted: boolean;
+  readonly restore: number | null;
+}
+
+export function restoreScrollPosition(
+  node: { scrollTop: number },
+  options: {
+    readonly mounted: boolean;
+    readonly target: number;
+    readonly virtual: boolean;
+  },
+): ScrollRestoreResult {
+  if (!options.mounted && options.target === 0) {
+    return { mounted: true, restore: null };
+  }
+  node.scrollTop = options.target;
+  const settled = !options.virtual || node.scrollTop === options.target;
+  return { mounted: true, restore: settled ? null : options.target };
+}
+
 // Each row has the same CSS block size in track lists. Measure one grid row,
 // including at large text sizes, so scrolling changes only the visible slice
 // and its two spacers. Variable-height lists measure the rendered rows.
@@ -50,12 +71,17 @@ export function WindowedList<T>({
   const count = tracks.length;
   const virtual = count > 80;
   const restore = useRef<number | null>(null);
+  const mounted = useRef(false);
   // oxlint-disable-next-line grace/no-unreasoned-state-sync -- restore the DOM scroll position when a library view mounts
   useLayoutEffect(() => {
     const node = scroll.current!;
-    restore.current = position?.get(view) ?? 0;
-    node.scrollTop = restore.current;
-    if (!virtual || node.scrollTop === restore.current) restore.current = null;
+    const next = restoreScrollPosition(node, {
+      mounted: mounted.current,
+      target: position?.get(view) ?? 0,
+      virtual,
+    });
+    mounted.current = next.mounted;
+    restore.current = next.restore;
   }, [view, position, reset]);
   // oxlint-disable-next-line grace/no-unreasoned-state-sync -- synchronize the visible grid window with scroll, font and viewport geometry
   useLayoutEffect(() => {

@@ -155,6 +155,7 @@ import {
   WEB_TRANSIENT_CACHE_DEFAULT_BYTES,
 } from "@grace/domain";
 
+import { LruCache } from "../lib/lruCache.ts";
 import { getNetworkProfile, OpfsAudioCache } from "./OpfsCache.ts";
 import { type AudioEngineSnapshot, type ReplayGainMode, WebAudioEngine } from "./WebAudioEngine.ts";
 
@@ -351,28 +352,50 @@ const isUnupgradedOnDemandId = (id: string): boolean => {
   return isOnDemandTrackId(raw);
 };
 
+const LYRICS_CACHE_MAX_ENTRIES = 128;
+
+const tracksByIdCache = new WeakMap<ReadonlyArray<Track>, ReadonlyMap<TrackId, Track>>();
+
+export const tracksByIdFor = (tracks: ReadonlyArray<Track>): ReadonlyMap<TrackId, Track> => {
+  const cached = tracksByIdCache.get(tracks);
+  if (cached !== undefined) return cached;
+  const byId = new Map<TrackId, Track>();
+  for (const track of tracks) byId.set(track.id, track);
+  tracksByIdCache.set(tracks, byId);
+  return byId;
+};
+
 export const computeDesiredPolicyPins = (
   policy: OfflinePolicy,
   tracks: ReadonlyArray<Track>,
   favoriteIds: ReadonlySet<TrackId>,
   recentTrackIds: ReadonlyArray<TrackId>,
   recentLimit = 25,
+  trackLookup?: ReadonlyMap<TrackId, unknown>,
 ): Set<TrackId> => {
   if (policy === "custom") return new Set();
-  const valid = new Set(
-    tracks.filter((t) => !isLocalTrackId(t.id) && !isUnupgradedOnDemandId(t.id)).map((t) => t.id),
-  );
+  const valid = trackLookup
+    ? null
+    : new Set(
+        tracks
+          .filter((t) => !isLocalTrackId(t.id) && !isUnupgradedOnDemandId(t.id))
+          .map((t) => t.id),
+      );
+  const isValid = (id: TrackId): boolean =>
+    trackLookup !== undefined
+      ? trackLookup.has(id) && !isLocalTrackId(id) && !isUnupgradedOnDemandId(id)
+      : valid!.has(id);
   const desired = new Set<TrackId>();
   if (policy === "favorites" || policy === "favorites_recent") {
     for (const id of favoriteIds) {
-      if (valid.has(id)) desired.add(id);
+      if (isValid(id)) desired.add(id);
     }
   }
   if (policy === "recent" || policy === "favorites_recent") {
     let added = 0;
     for (const id of recentTrackIds) {
       if (added >= recentLimit) break;
-      if (valid.has(id)) {
+      if (isValid(id)) {
         desired.add(id);
         added += 1;
       }
@@ -618,10 +641,10 @@ export class GracePlayerStore {
   private telemetryFlushTimer: ReturnType<typeof setTimeout> | null = null;
   private readonly upgradePolls = new Map<string, number>();
   private readonly onDemandEnvByTrackId = new Map<TrackId, EnvironmentId>();
-  private readonly lyricsCache = new Map<
+  private readonly lyricsCache = new LruCache<
     TrackId,
     { readonly updatedAtMs: number; readonly doc: LyricsDocument | null }
-  >();
+  >(LYRICS_CACHE_MAX_ENTRIES);
   private lyricsFetchInFlight: {
     readonly trackId: TrackId;
     readonly updatedAtMs: number;
@@ -1504,12 +1527,14 @@ export class GracePlayerStore {
   private async reconcileOfflinePolicyBody(epoch: number): Promise<void> {
     const policy = this.state.offlinePolicy;
     if (policy === "custom" || epoch !== this.policyReconcileEpoch) return;
-    const byId = new Map(this.state.tracks.map((t) => [t.id, t]));
+    const byId = tracksByIdFor(this.state.tracks);
     const desired = computeDesiredPolicyPins(
       policy,
       this.state.tracks,
       this.state.favoriteIds,
       this.state.recentTrackIds,
+      25,
+      this.state.searchIndex,
     );
 
     let managedChanged = false;
@@ -5104,7 +5129,7 @@ export class GracePlayerStore {
     try {
       const response = await targetSession.api.getSimilarTracks(seedRawId, 25);
       const source: SimilarTracksSource = response.source;
-      const byId = new Map(this.state.tracks.map((t) => [t.id, t]));
+      const byId = tracksByIdFor(this.state.tracks);
       const similar: Array<Track> = [];
       const seen = new Set<TrackId>([seed.id]);
       for (const parsed of response.tracks) {

@@ -22,7 +22,7 @@ import { isPrivateOrLocalOrigin, OpfsAudioCache } from "./OpfsCache.ts";
 import { audioRevisionOf, PlaybackClock } from "@grace/client-runtime";
 import { Catalog } from "./Catalog.ts";
 import { jitteredReconnectDelayMs, LiveSync } from "./LiveSync.ts";
-import { computeDesiredPolicyPins, GracePlayerStore } from "./GracePlayerStore.ts";
+import { computeDesiredPolicyPins, GracePlayerStore, tracksByIdFor } from "./GracePlayerStore.ts";
 import {
   completePairHashIfPresent,
   disconnectRemote,
@@ -4005,7 +4005,64 @@ describe("Wave 5 Round 5 fixes", () => {
     expect(stalePins.map((t) => t.id)).toEqual([tPin.id]);
   });
 
-  it("3. reconciles queue metadata updates and deleted tracks across Catalog deltas without breaking position or duplicates", async () => {
+  it("3. skips catalog scans with no cached records or pins and only records revisions for cached or pinned tracks", async () => {
+    const { stores } = setupRound5Env();
+    const cache = new OpfsAudioCache();
+    const untouchable = new Proxy([] as Array<Track>, {
+      get() {
+        throw new Error("tracks should not be read when cache and pins are empty");
+      },
+      has() {
+        throw new Error("tracks should not be read when cache and pins are empty");
+      },
+      ownKeys() {
+        throw new Error("tracks should not be read when cache and pins are empty");
+      },
+    }) as unknown as ReadonlyArray<Track>;
+    expect(await cache.evictStaleForTracks(untouchable)).toEqual(new Set());
+
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async () => new Response(new Uint8Array([1, 2, 3, 4]), { status: 200 })),
+    );
+    const pinned: Track = {
+      ...track,
+      id: tid("pin-only"),
+      updatedAtMs: 100,
+      audioUpdatedAtMs: 100,
+      sizeBytes: 4,
+    };
+    const cached: Track = {
+      ...track,
+      id: tid("cache-only"),
+      updatedAtMs: 100,
+      audioUpdatedAtMs: 100,
+      sizeBytes: 4,
+    };
+    const untouched: Track = {
+      ...track,
+      id: tid("untouched"),
+      updatedAtMs: 100,
+      audioUpdatedAtMs: 100,
+      sizeBytes: 4,
+    };
+    await cache.setPinned(pinned, true);
+    await cache.write(cached.id, new Uint8Array([1, 2, 3, 4]).buffer, audioRevisionOf(cached));
+    expect(stores.get("grace-pins-v1")!.size).toBeGreaterThan(0);
+
+    const pinnedUpdated: Track = { ...pinned, updatedAtMs: 200, audioUpdatedAtMs: 200 };
+    const evicted = await cache.evictStaleForTracks([pinnedUpdated, cached, untouched]);
+    expect(evicted.size).toBe(0);
+    const internals = cache as unknown as {
+      knownTrackRevisions: Map<TrackId, unknown>;
+    };
+    expect(internals.knownTrackRevisions.get(pinned.id)).toBe(audioRevisionOf(pinnedUpdated));
+    expect(internals.knownTrackRevisions.has(cached.id)).toBe(true);
+    expect(internals.knownTrackRevisions.has(untouched.id)).toBe(false);
+    expect(await cache.hasCachedTrack(pinned.id)).toBe(false);
+  });
+
+  it("4. reconciles queue metadata updates and deleted tracks across Catalog deltas without breaking position or duplicates", async () => {
     const { audios, sockets } = setupRound5Env();
     vi.stubGlobal("navigator", { onLine: true, connection: { type: "wifi" } });
 
@@ -6803,6 +6860,165 @@ describe("Wave 8 Round 8 shuffle after remote queue update", () => {
     expect([...computeDesiredPolicyPins("favorites_recent", tracks, favorites, recent, 2)]).toEqual(
       [tid("a"), tid("c"), tid("d"), tid("b")],
     );
+  });
+
+  it("computes desired offline policy pins identically with a lookup map", () => {
+    const tracks: ReadonlyArray<Track> = [
+      { ...track, id: tid("lookup-a") },
+      { ...track, id: tid("lookup-b") },
+      { ...track, id: tid("lookup-c") },
+      { ...track, id: tid("local_lookup") },
+      { ...track, id: tid("od_yt_lookup") },
+      { ...track, id: tid("env_home::od_yt_lookup_scoped") },
+    ];
+    const lookup = new Map(tracks.map((item) => [item.id, item.title]));
+    const favorites = new Set([
+      tid("lookup-a"),
+      tid("lookup-c"),
+      tid("local_lookup"),
+      tid("od_yt_lookup"),
+      tid("env_home::od_yt_lookup_scoped"),
+      tid("lookup-missing"),
+    ]);
+    const recent = [
+      tid("lookup-b"),
+      tid("od_yt_lookup"),
+      tid("lookup-c"),
+      tid("env_home::od_yt_lookup_scoped"),
+      tid("lookup-missing"),
+    ];
+    for (const policy of ["favorites", "recent", "favorites_recent", "custom"] as const) {
+      for (const limit of [1, 2, 25]) {
+        expect([
+          ...computeDesiredPolicyPins(policy, tracks, favorites, recent, limit, lookup),
+        ]).toEqual([...computeDesiredPolicyPins(policy, tracks, favorites, recent, limit)]);
+      }
+    }
+    expect([
+      ...computeDesiredPolicyPins("favorites_recent", tracks, favorites, recent, 25, lookup),
+    ]).toEqual([tid("lookup-a"), tid("lookup-c"), tid("lookup-b")]);
+  });
+
+  it("caches track lookup maps by tracks array identity", () => {
+    const first = { ...track, id: tid("index-a") };
+    const second = { ...track, id: tid("index-b") };
+    const tracks = [first, second];
+    const cached = tracksByIdFor(tracks);
+    expect(cached.get(first.id)).toBe(first);
+    expect(tracksByIdFor(tracks)).toBe(cached);
+    const third = { ...track, id: tid("index-c") };
+    const nextTracks = [...tracks, third];
+    const next = tracksByIdFor(nextTracks);
+    expect(next).not.toBe(cached);
+    expect(next.get(third.id)).toBe(third);
+  });
+
+  it("bounds the GracePlayerStore lyrics cache and refetches evicted lyrics", async () => {
+    const localMap = new Map<string, string>();
+    vi.stubGlobal("localStorage", {
+      getItem: (k: string) => localMap.get(k) ?? null,
+      setItem: (k: string, v: string) => void localMap.set(k, v),
+      removeItem: (k: string) => void localMap.delete(k),
+    });
+    vi.stubGlobal("document", { hidden: false, addEventListener: vi.fn() });
+    vi.stubGlobal("window", { addEventListener: vi.fn(), removeEventListener: vi.fn() });
+    vi.stubGlobal("location", { href: "https://grace.test/", protocol: "https:" });
+    vi.stubGlobal("caches", {
+      open: async () => ({
+        keys: async () => [],
+        match: async () => undefined,
+        put: async () => undefined,
+        delete: async () => false,
+      }),
+      match: async () => undefined,
+    });
+    vi.stubGlobal(
+      "WebSocket",
+      class {
+        static OPEN = 1;
+        readyState = 1;
+        addEventListener = vi.fn();
+        send = vi.fn();
+        close = vi.fn();
+      },
+    );
+    vi.stubGlobal(
+      "AudioContext",
+      class {
+        state = "running";
+        sampleRate = 48_000;
+        currentTime = 0;
+        createGain() {
+          return { connect: vi.fn(), gain: { setTargetAtTime: vi.fn() } };
+        }
+        createBufferSource() {
+          return {
+            playbackRate: { value: 1, setValueAtTime: vi.fn() },
+            start: vi.fn(),
+            stop: vi.fn(),
+            connect: vi.fn(),
+            disconnect: vi.fn(),
+            addEventListener: vi.fn(),
+          };
+        }
+        async decodeAudioData() {
+          return { duration: 2, length: 4, numberOfChannels: 2 };
+        }
+        async suspend() {}
+        async resume() {}
+      },
+    );
+    const requested: Array<string> = [];
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (input: string) => {
+        const url = String(input);
+        requested.push(url);
+        if (url.endsWith("/lyrics")) {
+          const rawId = decodeURIComponent(url.split("/")[3] ?? "");
+          return Response.json({
+            trackId: rawId,
+            format: "lrc",
+            lines: [{ voice: "lead", startMs: 0, endMs: 1000, text: `Lyric ${rawId}`, words: [] }],
+          });
+        }
+        return Response.json({});
+      }),
+    );
+    const store = new GracePlayerStore();
+    const internals = store as unknown as {
+      lyricsCache: {
+        readonly size: number;
+        has(id: TrackId): boolean;
+        get(
+          id: TrackId,
+        ): { readonly updatedAtMs: number; readonly doc: LyricsDocument | null } | undefined;
+      };
+      loadLyricsFor: (item: Track, force?: boolean, allowNetwork?: boolean) => Promise<void>;
+    };
+    for (let i = 0; i < 129; i += 1) {
+      await internals.loadLyricsFor(
+        { ...track, id: tid(`lyr-${i}`), hasLyrics: false, updatedAtMs: 100 },
+        false,
+        false,
+      );
+    }
+    expect(internals.lyricsCache.size).toBe(128);
+    expect(internals.lyricsCache.has(tid("lyr-0"))).toBe(false);
+    expect(internals.lyricsCache.has(tid("lyr-1"))).toBe(true);
+
+    await internals.loadLyricsFor(
+      { ...track, id: tid("lyr-0"), hasLyrics: true, updatedAtMs: 200 },
+      false,
+      true,
+    );
+    expect(requested).toContain("/api/tracks/lyr-0/lyrics");
+    expect(internals.lyricsCache.size).toBe(128);
+    expect(internals.lyricsCache.has(tid("lyr-0"))).toBe(true);
+    expect(internals.lyricsCache.has(tid("lyr-1"))).toBe(false);
+    const entry = internals.lyricsCache.get(tid("lyr-0"));
+    expect(entry?.updatedAtMs).toBe(200);
+    expect(entry?.doc?.lines[0]?.text).toBe("Lyric lyr-0");
   });
 
   it("persists shuffleConfig and lyricsPrefs and applies tiered shuffle order on playShuffleAll", async () => {

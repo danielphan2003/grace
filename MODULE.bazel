@@ -165,6 +165,7 @@ js_deps.pnpm_install(
         "//:packages/client-runtime/package.json",
         "//:packages/contracts/package.json",
         "//:packages/domain/package.json",
+        "//:packages/lyrics-alignment/package.json",
         "//:packages/providers/package.json",
         "//:patches/nitro-ui-bundler@0.6.1.patch",
         "//:patches/nitro-ui-cli@0.6.1.patch",

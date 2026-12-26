@@ -382,6 +382,9 @@ importers:
       '@grace/contracts':
         specifier: workspace:*
         version: link:../../packages/contracts
+      '@grace/lyrics-alignment':
+        specifier: workspace:*
+        version: link:../../packages/lyrics-alignment
       '@grace/providers':
         specifier: workspace:*
         version: link:../../packages/providers
@@ -471,6 +474,19 @@ importers:
       '@grace/contracts':
         specifier: workspace:*
         version: link:../contracts
+
+  packages/lyrics-alignment:
+    dependencies:
+      effect:
+        specifier: 'catalog:'
+        version: 4.2.1
+    devDependencies:
+      '@types/bun':
+        specifier: 'catalog:'
+        version: 1.5.0
+      '@types/node':
+        specifier: 'catalog:'
+        version: 26.6.11
 
   packages/providers:
     dependencies:

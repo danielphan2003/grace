@@ -244,8 +244,8 @@ android_binary(
         "applicationId": "me.c137.grace",
         "minSdkVersion": "28",
         "targetSdkVersion": "36",
-        "versionCode": "26122508",
-        "versionName": "0.5.46",
+        "versionCode": "26122509",
+        "versionName": "0.5.47",
     },
     nocompress_extensions = [".js"],
     proguard_specs = [
@@ -275,6 +275,18 @@ sh_test(
     data = [
         ":app.apk",
         ":nitro_jni_classes",
+    ],
+)
+
+kt_android_local_test(
+    name = "artwork_hue_extractor_test",
+    size = "small",
+    srcs = ["app/src/test/java/com/margelo/nitro/app/graceplatform/ArtworkHueExtractorTest.kt"],
+    custom_package = "com.margelo.nitro.app.graceplatform",
+    test_class = "com.margelo.nitro.app.graceplatform.ArtworkHueExtractorTest",
+    deps = [
+        ":runtime_lib",
+        "@maven//:junit_junit",
     ],
 )
 
@@ -318,6 +330,7 @@ kt_android_local_test(
 test_suite(
     name = "unit_tests",
     tests = [
+        ":artwork_hue_extractor_test",
         ":queue_diff_planner_test",
         ":recognize_audio_engine_test",
         ":volume_hold_skip_machine_test",

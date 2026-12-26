@@ -30,7 +30,7 @@ import {
   graceAudio,
   gracePlatform,
 } from "../platform/native.ts";
-import { DEFAULT_GRACE_HUE } from "../ui/materialYou.logic.ts";
+import { DEFAULT_GRACE_HUE, NEUTRAL_ARTWORK_HUE } from "../ui/materialYou.logic.ts";
 import { useBlurredCoverLoader } from "../ui/RemoteImage.tsx";
 import type { GraceAppearancePref } from "../ui/theme.ts";
 import { applyAppearanceMode } from "../ui/uikit.ts";
@@ -998,9 +998,13 @@ function syncActiveArtworkHue(
     .extractImageHue(coverUrl, auth)
     .then((hue) => {
       if (seq !== artworkHueReqSeq) return;
-      const resolved = Number.isFinite(hue) && hue >= 0 ? hue : seed;
-      hueCache.set(cacheKey, resolved);
-      setActiveArtworkHue(resolved);
+      const valid = Number.isFinite(hue) && (hue >= 0 || hue === NEUTRAL_ARTWORK_HUE);
+      if (valid) {
+        hueCache.set(cacheKey, hue);
+        setActiveArtworkHue(hue);
+      } else {
+        setActiveArtworkHue(seed);
+      }
     })
     .catch(() => {
       if (seq === artworkHueReqSeq) setActiveArtworkHue(seed);

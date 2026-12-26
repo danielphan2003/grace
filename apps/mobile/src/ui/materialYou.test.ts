@@ -7,7 +7,9 @@ import {
   contrastRatio,
   DEFAULT_GRACE_HUE,
   hslToHex,
+  isNeutralArtworkHue,
   lerpHex,
+  NEUTRAL_ARTWORK_HUE,
 } from "./materialYou.logic.ts";
 
 describe("materialYou", () => {
@@ -50,6 +52,57 @@ describe("materialYou", () => {
       expect(contrastRatio(palette.surfaceContainerHighest, surface)).toBeGreaterThan(highContrast);
     });
   }
+
+  it("builds pure neutral monochrome palettes for achromatic artwork", () => {
+    expect(isNeutralArtworkHue(NEUTRAL_ARTWORK_HUE)).toBe(true);
+    expect(isNeutralArtworkHue(-1)).toBe(false);
+    expect(isNeutralArtworkHue(0)).toBe(false);
+    expect(isNeutralArtworkHue(DEFAULT_GRACE_HUE)).toBe(false);
+
+    const expectGrayscale = (hex: string) => {
+      expect(hex).toMatch(/^#[0-9A-F]{6}$/);
+      expect(hex.slice(1, 3)).toBe(hex.slice(3, 5));
+      expect(hex.slice(3, 5)).toBe(hex.slice(5, 7));
+    };
+
+    for (const dark of [true, false]) {
+      const palette = buildArtworkPalette(dark, NEUTRAL_ARTWORK_HUE);
+      for (const token of [
+        palette.primary,
+        palette.onPrimary,
+        palette.primaryContainer,
+        palette.onPrimaryContainer,
+        palette.secondaryContainer,
+        palette.onSecondaryContainer,
+        palette.surface,
+        palette.onSurface,
+        palette.onSurfaceVariant,
+        palette.surfaceContainerLowest,
+        palette.surfaceContainerLow,
+        palette.surfaceContainer,
+        palette.surfaceContainerHigh,
+        palette.surfaceContainerHighest,
+        palette.outline,
+        palette.outlineVariant,
+      ]) {
+        expectGrayscale(token);
+      }
+
+      expect(contrastRatio(palette.primary, palette.surface)).toBeGreaterThanOrEqual(5);
+      expect(contrastRatio(palette.onPrimary, palette.primary)).toBeGreaterThanOrEqual(4.5);
+      expect(contrastRatio(palette.secondaryContainer, palette.surface)).toBeGreaterThanOrEqual(
+        dark ? 2 : 1.35,
+      );
+      expect(
+        contrastRatio(palette.onSecondaryContainer, palette.secondaryContainer),
+      ).toBeGreaterThanOrEqual(dark ? 6.5 : 7);
+      const highContrast = contrastRatio(palette.surfaceContainerHigh, palette.surface);
+      expect(highContrast).toBeGreaterThanOrEqual(dark ? 1.45 : 1.15);
+      expect(contrastRatio(palette.surfaceContainerHighest, palette.surface)).toBeGreaterThan(
+        highContrast,
+      );
+    }
+  });
 
   it("builds theme tokens and Android navigation chrome config JSON", () => {
     const palette = buildArtworkPalette(true, DEFAULT_GRACE_HUE);

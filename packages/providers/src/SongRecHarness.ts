@@ -15,6 +15,7 @@ const PCM16_MAX = 32768;
 const PCM16_CLIP_THRESHOLD = 32767;
 const FFMPEG_TIMEOUT_MS = 30_000;
 const FFMPEG_MAX_BUFFER_BYTES = 2 * 1024 * 1024;
+const IS_LITTLE_ENDIAN = new Uint8Array(new Uint16Array([1]).buffer)[0] === 1;
 
 export type ProfileGroup = "internal" | "mic" | "negative";
 export type CapturePath = "internal" | "mic";
@@ -480,9 +481,16 @@ export function parsePcmWav(bytes: Uint8Array): WavHeaderInfo {
   if (dataStart < 0) throw new Error("WAV buffer is missing data chunk");
 
   const sampleCount = Math.floor(dataBytes / 2);
-  const samples = new Int16Array(sampleCount);
-  for (let i = 0; i < sampleCount; i++) {
-    samples[i] = view.getInt16(dataStart + i * 2, true);
+  let samples: Int16Array;
+  if (IS_LITTLE_ENDIAN) {
+    const copyStart = bytes.byteOffset + dataStart;
+    const copy = bytes.buffer.slice(copyStart, copyStart + sampleCount * 2);
+    samples = new Int16Array(copy);
+  } else {
+    samples = new Int16Array(sampleCount);
+    for (let i = 0; i < sampleCount; i++) {
+      samples[i] = view.getInt16(dataStart + i * 2, true);
+    }
   }
 
   return { sampleRate, channels, bitsPerSample, dataBytes, samples };

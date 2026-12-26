@@ -5,10 +5,12 @@ import * as HttpApiGroup from "effect/http-api/HttpApiGroup";
 import * as HttpApiSchema from "effect/http-api/HttpApiSchema";
 
 import {
+  AlbumMetadataResponse,
   ApplyTrackLyricsRequest,
   ApplyTrackLyricsResponse,
   ApplyTrackMetadataRequest,
   ApplyTrackMetadataResponse,
+  ArtistDetailResponse,
   CreateMusicMemoryInput,
   DeviceCodeApproveResponse,
   DeviceCodePollResponse,
@@ -486,6 +488,23 @@ export class GraceLibraryHttpApi extends HttpApiGroup.make("library")
       payload: YoutubeMusicCommit,
       success: YoutubeMusicReport,
       error: BodyErrors,
+    }),
+  )
+  .add(
+    HttpApiEndpoint.get("artistDetail", "/api/artists/:name", {
+      params: { name: Schema.NonEmptyString },
+      success: ArtistDetailResponse,
+      error: [...BodyErrors, GraceHttpBadGatewayError],
+    }),
+  )
+  .add(
+    HttpApiEndpoint.get("albumMetadata", "/api/albums/metadata", {
+      query: {
+        artist: Schema.NonEmptyString,
+        album: Schema.NonEmptyString,
+      },
+      success: AlbumMetadataResponse,
+      error: [...BodyErrors, GraceHttpBadGatewayError],
     }),
   ) {}
 

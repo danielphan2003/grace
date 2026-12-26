@@ -84,6 +84,14 @@ export class LibraryStoreError extends Schema.TaggedError<LibraryStoreError>()(
   }
 }
 
+const MetadataCacheRow = Schema.Struct({
+  cache_key: Schema.String,
+  payload_json: Schema.String,
+  fetched_at_ms: Schema.Number,
+  expires_at_ms: Schema.Number,
+});
+const decodeMetadataCacheRows = Schema.decodeUnknownEffect(Schema.Array(MetadataCacheRow));
+
 export interface UpsertTrackInput {
   readonly track: Track;
   readonly filePath: string;
@@ -147,6 +155,13 @@ export interface ApiTokenSummary {
   readonly label: string;
   readonly createdAtMs: number;
   readonly lastUsedAtMs: number | null;
+}
+
+export interface MetadataCacheEntry {
+  readonly cacheKey: string;
+  readonly payloadJson: string;
+  readonly fetchedAtMs: number;
+  readonly expiresAtMs: number;
 }
 
 export interface AlbumSummary {
@@ -434,6 +449,21 @@ export class LibraryStore extends Context.Service<
       album: string,
       artist?: string,
     ) => Effect.Effect<ReadonlyArray<Track>, LibraryStoreError>;
+    readonly listTracksByArtist: (
+      artist: string,
+    ) => Effect.Effect<ReadonlyArray<Track>, LibraryStoreError>;
+    readonly getArtistMetadataCache: (
+      cacheKey: string,
+    ) => Effect.Effect<Option.Option<MetadataCacheEntry>, LibraryStoreError>;
+    readonly setArtistMetadataCache: (
+      entry: MetadataCacheEntry,
+    ) => Effect.Effect<void, LibraryStoreError>;
+    readonly getAlbumMetadataCache: (
+      cacheKey: string,
+    ) => Effect.Effect<Option.Option<MetadataCacheEntry>, LibraryStoreError>;
+    readonly setAlbumMetadataCache: (
+      entry: MetadataCacheEntry,
+    ) => Effect.Effect<void, LibraryStoreError>;
     readonly upsertUser: (input: UpsertUserInput) => Effect.Effect<UserRecord, LibraryStoreError>;
     readonly getUserMutationEpoch: () => number;
     readonly getUserByUsername: (
@@ -3025,6 +3055,91 @@ const make = Effect.gen(function* () {
             .pipe(Effect.flatMap(decodeTrackRows));
     return rows.map(rowToTrack);
   }, storeError("LibraryStore.listTracksByAlbum"));
+
+  const listTracksByArtist = Effect.fn("LibraryStore.listTracksByArtist")(function* (
+    artist: string,
+  ) {
+    const target = artist.trim().toLowerCase();
+    if (target.length === 0) return [];
+    const rows = yield* reader
+      .unsafe(
+        `SELECT ${TRACK_COLUMNS} FROM tracks WHERE LOWER(artist) = ? OR (artists_json IS NOT NULL AND INSTR(LOWER(artists_json), ?) > 0) ORDER BY album ASC, disc_number ASC, track_number ASC, title ASC`,
+        [target, target],
+      )
+      .pipe(Effect.flatMap(decodeTrackRows));
+    return rows
+      .map(rowToTrack)
+      .filter(
+        (track) =>
+          track.artist.trim().toLowerCase() === target ||
+          (track.artists !== undefined &&
+            track.artists.some((name) => name.trim().toLowerCase() === target)),
+      );
+  }, storeError("LibraryStore.listTracksByArtist"));
+
+  const getArtistMetadataCache = Effect.fn("LibraryStore.getArtistMetadataCache")(function* (
+    cacheKey: string,
+  ) {
+    const rows = yield* reader`
+      SELECT cache_key, payload_json, fetched_at_ms, expires_at_ms
+      FROM artist_metadata_cache
+      WHERE cache_key = ${cacheKey}
+      LIMIT 1
+    `.pipe(Effect.flatMap(decodeMetadataCacheRows));
+    const row = rows[0];
+    if (row === undefined) return Option.none();
+    return Option.some({
+      cacheKey: row.cache_key,
+      payloadJson: row.payload_json,
+      fetchedAtMs: row.fetched_at_ms,
+      expiresAtMs: row.expires_at_ms,
+    });
+  }, storeError("LibraryStore.getArtistMetadataCache"));
+
+  const setArtistMetadataCache = Effect.fn("LibraryStore.setArtistMetadataCache")(function* (
+    entry: MetadataCacheEntry,
+  ) {
+    yield* writer`
+      INSERT INTO artist_metadata_cache (cache_key, payload_json, fetched_at_ms, expires_at_ms)
+      VALUES (${entry.cacheKey}, ${entry.payloadJson}, ${entry.fetchedAtMs}, ${entry.expiresAtMs})
+      ON CONFLICT(cache_key) DO UPDATE SET
+        payload_json = excluded.payload_json,
+        fetched_at_ms = excluded.fetched_at_ms,
+        expires_at_ms = excluded.expires_at_ms
+    `;
+  }, storeError("LibraryStore.setArtistMetadataCache"));
+
+  const getAlbumMetadataCache = Effect.fn("LibraryStore.getAlbumMetadataCache")(function* (
+    cacheKey: string,
+  ) {
+    const rows = yield* reader`
+      SELECT cache_key, payload_json, fetched_at_ms, expires_at_ms
+      FROM album_metadata_cache
+      WHERE cache_key = ${cacheKey}
+      LIMIT 1
+    `.pipe(Effect.flatMap(decodeMetadataCacheRows));
+    const row = rows[0];
+    if (row === undefined) return Option.none();
+    return Option.some({
+      cacheKey: row.cache_key,
+      payloadJson: row.payload_json,
+      fetchedAtMs: row.fetched_at_ms,
+      expiresAtMs: row.expires_at_ms,
+    });
+  }, storeError("LibraryStore.getAlbumMetadataCache"));
+
+  const setAlbumMetadataCache = Effect.fn("LibraryStore.setAlbumMetadataCache")(function* (
+    entry: MetadataCacheEntry,
+  ) {
+    yield* writer`
+      INSERT INTO album_metadata_cache (cache_key, payload_json, fetched_at_ms, expires_at_ms)
+      VALUES (${entry.cacheKey}, ${entry.payloadJson}, ${entry.fetchedAtMs}, ${entry.expiresAtMs})
+      ON CONFLICT(cache_key) DO UPDATE SET
+        payload_json = excluded.payload_json,
+        fetched_at_ms = excluded.fetched_at_ms,
+        expires_at_ms = excluded.expires_at_ms
+    `;
+  }, storeError("LibraryStore.setAlbumMetadataCache"));
 
   const upsertUser = Effect.fn("LibraryStore.upsertUser")(function* (input: UpsertUserInput) {
     const now = yield* Clock.currentTimeMillis;
@@ -5679,6 +5794,11 @@ const make = Effect.gen(function* () {
     listAlbums,
     findTrackByTitleArtist,
     listTracksByAlbum,
+    listTracksByArtist,
+    getArtistMetadataCache,
+    setArtistMetadataCache,
+    getAlbumMetadataCache,
+    setAlbumMetadataCache,
     upsertUser,
     getUserMutationEpoch: () => userMutationEpoch,
     getUserByUsername,

@@ -3,6 +3,7 @@ import { NavigationContainer } from "nitro-ui-navigation";
 import { View } from "nitro-ui-renderer";
 import { AlbumDetailScreen } from "./features/library/AlbumDetailScreen.tsx";
 import { ArtistDetailScreen } from "./features/library/ArtistDetailScreen.tsx";
+import { ArtistDiscographyScreen } from "./features/library/ArtistDiscographyScreen.tsx";
 import { buildAlbumSharedKey } from "./features/library/libraryList.logic.ts";
 import { LibraryScreen } from "./features/library/LibraryScreen.tsx";
 import { MemoryDetailScreen } from "./features/library/MemoryDetailScreen.tsx";
@@ -85,6 +86,7 @@ const ConnectedNavigator = memo(function ConnectedNavigator() {
     activeRouteName === "Search" ||
     activeRouteName === "AlbumDetail" ||
     activeRouteName === "ArtistDetail" ||
+    activeRouteName === "ArtistDiscography" ||
     activeRouteName === "MemoryDetail";
 
   const playbackDetent = sheetDetentFor(740, windowSize.height, 0.9);
@@ -129,7 +131,7 @@ const ConnectedNavigator = memo(function ConnectedNavigator() {
             <RootStack.Screen
               name="AlbumDetail"
               options={({ route }) => ({
-                headerShown: true,
+                headerShown: false,
                 title: route.params.album,
                 sharedElementId: buildAlbumSharedKey(route.params.album, route.params.artist),
               })}
@@ -147,12 +149,29 @@ const ConnectedNavigator = memo(function ConnectedNavigator() {
             <RootStack.Screen
               name="ArtistDetail"
               options={({ route }) => ({
-                headerShown: true,
+                headerShown: false,
                 title: route.params.artist,
               })}
             >
               {({ navigation, route }) => (
                 <ArtistDetailScreen navigation={navigation} artist={route.params.artist} />
+              )}
+            </RootStack.Screen>
+
+            <RootStack.Screen
+              name="ArtistDiscography"
+              options={({ route }) => ({
+                headerShown: false,
+                title: route.params.artist,
+              })}
+            >
+              {({ navigation, route }) => (
+                <ArtistDiscographyScreen
+                  navigation={navigation}
+                  artist={route.params.artist}
+                  initialFilter={route.params.initialFilter}
+                  releases={route.params.releases}
+                />
               )}
             </RootStack.Screen>
 

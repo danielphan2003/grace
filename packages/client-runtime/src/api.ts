@@ -1,8 +1,10 @@
 import type {
+  AlbumMetadataResponse,
   ApplyTrackLyricsRequest,
   ApplyTrackLyricsResponse,
   ApplyTrackMetadataRequest,
   ApplyTrackMetadataResponse,
+  ArtistDetailResponse,
   CreateMusicMemoryInput,
   FederatedGlobalModelResponse,
   FederatedModelUpdateInput,
@@ -900,6 +902,44 @@ export class GraceApiClient {
       },
     );
     return { source: response.source, tracks: response.tracks };
+  }
+
+  async getArtistDetail(
+    name: string,
+    signal?: GraceAbortSignal,
+  ): Promise<ArtistDetailResponse | null> {
+    const trimmed = name.trim();
+    if (!trimmed) return null;
+    try {
+      const { library } = this.clients();
+      return await this.runWithSignal(library.artistDetail({ params: { name: trimmed } }), signal, {
+        label: "Could not load artist details",
+      });
+    } catch {
+      return null;
+    }
+  }
+
+  async getAlbumMetadata(
+    artist: string,
+    album: string,
+    signal?: GraceAbortSignal,
+  ): Promise<AlbumMetadataResponse | null> {
+    const cleanArtist = artist.trim();
+    const cleanAlbum = album.trim();
+    if (!cleanArtist || !cleanAlbum) return null;
+    try {
+      const { library } = this.clients();
+      return await this.runWithSignal(
+        library.albumMetadata({ query: { artist: cleanArtist, album: cleanAlbum } }),
+        signal,
+        {
+          label: "Could not load album metadata",
+        },
+      );
+    } catch {
+      return null;
+    }
   }
 
   async fetchTrackMetadataCandidates(

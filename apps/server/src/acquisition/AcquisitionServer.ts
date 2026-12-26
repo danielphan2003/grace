@@ -37,6 +37,7 @@ import {
   lookupBestLyrics,
   searchLyricsCandidates,
 } from "./LyricsFetcher.ts";
+import { fetchAlbumMetadata, fetchArtistMetadata } from "./ArtistAlbumMetadata.ts";
 import { rankItunesCatalogResults, resolveMetadataCandidates } from "./MetadataResolver.ts";
 
 type CatalogSong = {
@@ -69,7 +70,12 @@ const ALLOWED_COVER_HOSTS = [
   /^is\d+-ssl\.mzstatic\.com$/u,
   /^i\.ytimg\.com$/u,
   /^lh3\.googleusercontent\.com$/u,
+  /^yt3\.googleusercontent\.com$/u,
+  /^yt3\.ggpht\.com$/u,
   /^(?:e-|c)?cdns?-images\.dzcdn\.net$/u,
+  /^upload\.wikimedia\.org$/u,
+  /^coverartarchive\.org$/u,
+  /^(?:ia\d+\.us\.)?archive\.org$/u,
 ];
 
 const UNWANTED_YT_TOKENS = [
@@ -1989,6 +1995,37 @@ const handleAcquisitionRequest = async (
         }
         json(response, { error: "recognition unavailable" }, 503);
       }
+      return;
+    }
+
+    if (request.method === "GET" && url.pathname === "/artist/metadata") {
+      const name = url.searchParams.get("name")?.trim() ?? "";
+      if (name.length === 0 || name.length > MAX_QUERY_LENGTH) {
+        json(response, { error: "invalid artist name" }, 400);
+        return;
+      }
+      const metadata = await fetchArtistMetadata(name, {
+        youtubeArtist: (artistName) =>
+          getYoutube().then((provider) => provider.getMusicArtistProfile(artistName)),
+      });
+      json(response, metadata, 200);
+      return;
+    }
+
+    if (request.method === "GET" && url.pathname === "/album/metadata") {
+      const artist = url.searchParams.get("artist")?.trim() ?? "";
+      const album = url.searchParams.get("album")?.trim() ?? "";
+      if (
+        artist.length === 0 ||
+        album.length === 0 ||
+        artist.length > MAX_QUERY_LENGTH ||
+        album.length > MAX_QUERY_LENGTH
+      ) {
+        json(response, { error: "invalid artist or album" }, 400);
+        return;
+      }
+      const metadata = await fetchAlbumMetadata(artist, album);
+      json(response, metadata, 200);
       return;
     }
 

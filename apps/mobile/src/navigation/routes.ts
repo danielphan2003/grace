@@ -1,13 +1,20 @@
+import type { ArtistDiscographyRelease } from "@grace/contracts";
 import type { StackNavigationProp } from "nitro-ui-navigation";
 import { createSheetStackNavigator } from "./createSheetStackNavigator.tsx";
 
 export type PlayerTab = "cover" | "queue" | "lyrics";
+export type DiscographyFilter = "all" | "library" | "album" | "ep";
 
 export type RootStackParamList = {
   Library: undefined;
   Search: { readonly initialQuery?: string } | undefined;
   AlbumDetail: { readonly album: string; readonly artist: string; readonly seedTrackId: string };
   ArtistDetail: { readonly artist: string };
+  ArtistDiscography: {
+    readonly artist: string;
+    readonly initialFilter?: DiscographyFilter;
+    readonly releases?: ReadonlyArray<ArtistDiscographyRelease>;
+  };
   MemoryDetail: { readonly memoryId: string };
   Settings: undefined;
   SettingsEnvironments: undefined;

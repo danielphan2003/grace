@@ -10,8 +10,10 @@ import {
   generateWaveformBars,
   GraceApiClient,
   isLikelyInstrumentalTrack,
+  parseAlbumMetadataResponse,
   parseApplyTrackLyricsResponse,
   parseApplyTrackMetadataResponse,
+  parseArtistDetailResponse,
   parseMetadataCandidate,
   parseTrackLyricsCandidatesResponse,
   parseTrackMetadataCandidatesResponse,
@@ -551,5 +553,61 @@ describe("@grace/client-runtime", () => {
       "Untagged line",
     );
     expect(resolveLyricTranslation({ translation: "Legacy line" }, ["en-US"])).toBe("Legacy line");
+  });
+
+  it("parses artist detail and album metadata responses and degrades cleanly on errors", async () => {
+    const artistPayload = {
+      name: "Nadia Vance",
+      bio: "Composer and producer.",
+      topSongs: [{ title: "Glass Meridian", inLibrary: true, libraryTrackId: "trk_1" }],
+      discography: [{ title: "Glass Meridian", year: 2024, type: "album", inLibrary: true }],
+      similarArtists: [{ name: "Ryuji Sato", inLibrary: false }],
+    };
+    const albumPayload = {
+      artist: "Nadia Vance",
+      album: "Glass Meridian",
+      releaseDate: "2024-10-18",
+      label: "4AD",
+    };
+
+    expect(parseArtistDetailResponse(artistPayload).name).toBe("Nadia Vance");
+    expect(parseAlbumMetadataResponse(albumPayload).label).toBe("4AD");
+
+    const client = new GraceApiClient({
+      getConnection: () => ({ serverUrl: "https://music.example.test", token: "tok_123" }),
+      fetch: async (url) => {
+        if (url.includes("/api/artists/")) {
+          return {
+            ok: true,
+            status: 200,
+            json: async () => artistPayload,
+            text: async () => JSON.stringify(artistPayload),
+          };
+        }
+        if (url.includes("/api/albums/metadata")) {
+          return {
+            ok: true,
+            status: 200,
+            json: async () => albumPayload,
+            text: async () => JSON.stringify(albumPayload),
+          };
+        }
+        throw new Error("offline");
+      },
+    });
+
+    const artist = await client.getArtistDetail("Nadia Vance");
+    expect(artist?.discography[0]?.title).toBe("Glass Meridian");
+    const album = await client.getAlbumMetadata("Nadia Vance", "Glass Meridian");
+    expect(album?.releaseDate).toBe("2024-10-18");
+
+    const offlineClient = new GraceApiClient({
+      getConnection: () => ({ serverUrl: "https://music.example.test", token: "tok_123" }),
+      fetch: async () => {
+        throw new Error("network down");
+      },
+    });
+    expect(await offlineClient.getArtistDetail("Nadia Vance")).toBeNull();
+    expect(await offlineClient.getAlbumMetadata("Nadia Vance", "Glass Meridian")).toBeNull();
   });
 });

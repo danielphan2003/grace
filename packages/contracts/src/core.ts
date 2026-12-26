@@ -178,6 +178,65 @@ export const SimilarTracksResponse = Schema.Struct({
 });
 export interface SimilarTracksResponse extends Schema.Schema.Type<typeof SimilarTracksResponse> {}
 
+export const ArtistReleaseType = Schema.Literals(["album", "ep", "single"]);
+export type ArtistReleaseType = typeof ArtistReleaseType.Type;
+
+export const ArtistTopSong = Schema.Struct({
+  title: Schema.NonEmptyString,
+  album: Schema.optionalKey(Schema.String),
+  durationMs: Schema.optionalKey(Schema.Int.pipe(Schema.check(Schema.isGreaterThanOrEqualTo(0)))),
+  coverUrl: Schema.optionalKey(Schema.String),
+  inLibrary: Schema.Boolean,
+  libraryTrackId: Schema.optionalKey(TrackId),
+});
+export interface ArtistTopSong extends Schema.Schema.Type<typeof ArtistTopSong> {}
+
+export const ArtistDiscographyRelease = Schema.Struct({
+  title: Schema.NonEmptyString,
+  year: Schema.optionalKey(Schema.Int),
+  type: ArtistReleaseType,
+  trackCount: Schema.optionalKey(Schema.Int.pipe(Schema.check(Schema.isGreaterThanOrEqualTo(0)))),
+  coverUrl: Schema.optionalKey(Schema.String),
+  inLibrary: Schema.Boolean,
+  libraryAlbumKey: Schema.optionalKey(Schema.String),
+});
+export interface ArtistDiscographyRelease extends Schema.Schema.Type<
+  typeof ArtistDiscographyRelease
+> {}
+
+export const SimilarArtistSummary = Schema.Struct({
+  name: Schema.NonEmptyString,
+  avatarUrl: Schema.optionalKey(Schema.String),
+  inLibrary: Schema.Boolean,
+});
+export interface SimilarArtistSummary extends Schema.Schema.Type<typeof SimilarArtistSummary> {}
+
+export const ArtistDetailResponse = Schema.Struct({
+  name: Schema.NonEmptyString,
+  portraitUrl: Schema.optionalKey(Schema.String),
+  bio: Schema.optionalKey(Schema.String),
+  origin: Schema.optionalKey(Schema.String),
+  activeSince: Schema.optionalKey(Schema.String),
+  monthlyListeners: Schema.optionalKey(Schema.String),
+  genres: Schema.optionalKey(Schema.Array(Schema.NonEmptyString)),
+  topSongs: Schema.Array(ArtistTopSong),
+  discography: Schema.Array(ArtistDiscographyRelease),
+  similarArtists: Schema.Array(SimilarArtistSummary),
+  fetchedAtMs: Schema.optionalKey(Schema.Int),
+});
+export interface ArtistDetailResponse extends Schema.Schema.Type<typeof ArtistDetailResponse> {}
+
+export const AlbumMetadataResponse = Schema.Struct({
+  artist: Schema.NonEmptyString,
+  album: Schema.NonEmptyString,
+  releaseDate: Schema.optionalKey(Schema.String),
+  label: Schema.optionalKey(Schema.String),
+  note: Schema.optionalKey(Schema.String),
+  coverUrl: Schema.optionalKey(Schema.String),
+  fetchedAtMs: Schema.optionalKey(Schema.Int),
+});
+export interface AlbumMetadataResponse extends Schema.Schema.Type<typeof AlbumMetadataResponse> {}
+
 export const MetadataReleaseType = Schema.Literals([
   "album",
   "ep",
@@ -1106,6 +1165,8 @@ export const decodeMusicMemory = Schema.decodeUnknownEffect(MusicMemory);
 export const decodeCreateMusicMemoryInput = Schema.decodeUnknownEffect(CreateMusicMemoryInput);
 export const decodeMusicMemoriesResponse = Schema.decodeUnknownEffect(MusicMemoriesResponse);
 export const decodeSimilarTracksResponse = Schema.decodeUnknownEffect(SimilarTracksResponse);
+export const decodeArtistDetailResponse = Schema.decodeUnknownEffect(ArtistDetailResponse);
+export const decodeAlbumMetadataResponse = Schema.decodeUnknownEffect(AlbumMetadataResponse);
 export const decodeTrackMetadataCandidatesRequest = Schema.decodeUnknownEffect(
   TrackMetadataCandidatesRequest,
 );

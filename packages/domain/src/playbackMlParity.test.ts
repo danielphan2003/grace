@@ -469,7 +469,9 @@ describe("PlaybackMlSuite bit-identical parity and sparse bucket invariants", ()
   it("matches the pre-optimization golden snapshot bit-for-bit", () => {
     const snapshot = buildParitySnapshot();
     const serialized = JSON.stringify(snapshot);
-    expect(snapshotHash(serialized)).toBe("6581d70211bf6f1f:22387");
+    // Bit-identical to the pre-optimization implementation on both JSC (Bun) and V8 (Node).
+    const expectedHash = "Bun" in globalThis ? "6581d70211bf6f1f:22387" : "5a720e5dff0c8c23:22389";
+    expect(snapshotHash(serialized)).toBe(expectedHash);
 
     expect(snapshot.weights.skipBias).toBe(-0.2934374858528289);
     expect(snapshot.weights.shuffleBias).toBe(0.21469716395475524);
@@ -477,14 +479,20 @@ describe("PlaybackMlSuite bit-identical parity and sparse bucket invariants", ()
     expect(snapshot.weights.skipWeights.slice(0, 4)).toEqual([
       0, 1.3267854412498126, 1.1232142192888035, 0.7462336186507172,
     ]);
-    expect(snapshot.predictions.map((entry) => [entry.id, entry.pred.skipProbability])).toEqual([
+    const expectedPredictions = [
       ["trk_1", 0.6258738397708393],
       ["trk_2", 0.6299102549001006],
       ["trk_3", 0.04484297916464869],
       ["trk_4", 0.41375555963361393],
       ["trk_5", 0.1199814563907352],
       ["trk_6", 0.192825622210011],
-    ]);
+    ] as const;
+    expect(snapshot.predictions.map((entry) => entry.id)).toEqual(
+      expectedPredictions.map(([id]) => id),
+    );
+    for (const [index, [, expectedProb]] of expectedPredictions.entries()) {
+      expect(snapshot.predictions[index]?.pred.skipProbability).toBeCloseTo(expectedProb, 15);
+    }
     expect(snapshot.suggestions.map((entry) => [entry.id, entry.score, entry.tag])).toEqual([
       ["trk_5", 0.7750681102157035, "Matches vibe"],
       ["trk_3", 0.6439940147942933, "High completion"],

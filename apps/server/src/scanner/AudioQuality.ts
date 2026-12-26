@@ -71,7 +71,48 @@ export const audioEncoding = async (
   return undefined;
 };
 
+const FLAC_HEADER_SLICE_BYTES = 64 * 1024;
+
+const positiveFinite = (value: number | null | undefined): value is number =>
+  typeof value === "number" && Number.isFinite(value) && value > 0;
+
+const inspectFlacFastPath = async (path: string) => {
+  if (!path.toLowerCase().endsWith(".flac")) return undefined;
+  const file = Bun.file(path);
+  const sizeBytes = file.size;
+  if (!positiveFinite(sizeBytes)) return undefined;
+  const header = new Uint8Array(
+    await file.slice(0, Math.min(FLAC_HEADER_SLICE_BYTES, sizeBytes)).arrayBuffer(),
+  );
+  const meta = parseFlacMetadata(header);
+  if (meta === undefined) return undefined;
+  const { sampleRateHz, bitDepth, channels, durationMs } = meta;
+  if (
+    !positiveFinite(sampleRateHz) ||
+    !positiveFinite(bitDepth) ||
+    !positiveFinite(channels) ||
+    !positiveFinite(durationMs)
+  )
+    return undefined;
+  const bitrateKbps = Math.round((sizeBytes * 8) / durationMs);
+  if (!positiveFinite(bitrateKbps)) return undefined;
+  const score = 1_000_000 + bitDepth * 10_000 + Math.round(sampleRateHz / 100);
+  return {
+    codec: "flac" as const,
+    bitDepth,
+    lossless: true,
+    sampleRateHz,
+    channels,
+    durationMs,
+    bitrateKbps,
+    score,
+  };
+};
+
 export const inspectAudio = async (path: string) => {
+  const fastFlac = await inspectFlacFastPath(path);
+  if (fastFlac !== undefined) return fastFlac;
+
   const input = new Mediabunny.Input({
     source: new Mediabunny.FilePathSource(path),
     formats: audioFormats,
@@ -85,15 +126,39 @@ export const inspectAudio = async (path: string) => {
     if (lossless && !encoding.bitDepth) return null;
     const sampleRateHz = await track.getSampleRate();
     const channels = await track.getNumberOfChannels();
-    // Count encoded audio packets only. Cover art, padding and container
-    // metadata can otherwise make a low-bitrate file appear better.
-    const stats = await track.computePacketStats();
-    const durationMs = Math.round((1000 * stats.packetCount) / stats.averagePacketRate);
-    const bitrateKbps = Math.round(stats.averageBitrate / 1000);
-    if (
-      ![sampleRateHz, channels, durationMs, bitrateKbps].every((n) => Number.isFinite(n) && n > 0)
-    )
-      return null;
+
+    let durationMs: number;
+    let bitrateKbps: number;
+    if (lossless) {
+      // Lossless scoring ignores bitrate, so metadata duration avoids a full packet scan.
+      let durationSec = await track.getDurationFromMetadata();
+      if (!positiveFinite(durationSec)) {
+        const computed = await track.computeDuration();
+        durationSec = positiveFinite(computed) ? computed : null;
+      }
+      if (positiveFinite(durationSec)) {
+        durationMs = Math.round(durationSec * 1_000);
+        const averageBitrate = await track.getAverageBitrate();
+        if (positiveFinite(averageBitrate)) {
+          bitrateKbps = Math.round(averageBitrate / 1_000);
+        } else {
+          const sizeBytes = Bun.file(path).size;
+          bitrateKbps = positiveFinite(sizeBytes) ? Math.round((sizeBytes * 8) / durationMs) : 0;
+        }
+      } else {
+        const stats = await track.computePacketStats();
+        durationMs = Math.round((1_000 * stats.packetCount) / stats.averagePacketRate);
+        bitrateKbps = Math.round(stats.averageBitrate / 1_000);
+      }
+    } else {
+      // Count encoded audio packets only. Cover art, padding and container
+      // metadata can otherwise make a low-bitrate file appear better.
+      const stats = await track.computePacketStats();
+      durationMs = Math.round((1_000 * stats.packetCount) / stats.averagePacketRate);
+      bitrateKbps = Math.round(stats.averageBitrate / 1_000);
+    }
+
+    if (![sampleRateHz, channels, durationMs, bitrateKbps].every(positiveFinite)) return null;
     const score = lossless
       ? 1_000_000 + (encoding.bitDepth ?? 0) * 10_000 + Math.round(sampleRateHz / 100)
       : bitrateKbps;

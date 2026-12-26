@@ -12,10 +12,12 @@ import * as TestClock from "effect/testing/TestClock";
 
 import * as LibraryStore from "../library/LibraryStore.ts";
 import { FIXTURES_TRACKS_DIR, makeTestServicesLayer } from "../testing/app.testkit.ts";
+import * as AudioQuality from "./AudioQuality.ts";
 import * as FlacParser from "./FlacParser.ts";
 import * as LibraryScanner from "./LibraryScanner.ts";
 import * as LibraryWatcher from "./LibraryWatcher.ts";
 import * as LyricsParser from "./LyricsParser.ts";
+import * as Romanizer from "./Romanizer.ts";
 
 const runFfmpeg = (args: ReadonlyArray<string>): Promise<void> =>
   new Promise((resolve, reject) => {
@@ -95,8 +97,58 @@ describe("@grace/server/scanner", () => {
       expect(parsed?.replayGainTrackPeak).toBeCloseTo(0.921, 3);
       expect(parsed?.picture?.mimeType).toBe("image/png");
       expect((parsed?.picture?.data.length ?? 0) > 100).toBe(true);
+      expect(parsed?.channels).toBe(1);
     }).pipe(Effect.provide(BunServices.layer)),
   );
+
+  it.effect("fast-paths FLAC quality inspection and falls back cleanly for corrupt headers", () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const fixture = path.join(FIXTURES_TRACKS_DIR, "01-grace-note.flac");
+      const fixtureSize = NodeFS.statSync(fixture).size;
+      const quality = yield* Effect.promise(() => AudioQuality.inspectAudio(fixture));
+      expect(quality).toMatchObject({
+        codec: "flac",
+        lossless: true,
+        bitDepth: 16,
+        sampleRateHz: 44_100,
+        channels: 1,
+        durationMs: 2_000,
+        bitrateKbps: Math.round((fixtureSize * 8) / 2_000),
+      });
+
+      const tempDir = yield* fs.makeTempDirectoryScoped({ prefix: "grace-audio-quality-" });
+      const original = yield* fs.readFile(fixture);
+      const corruptPath = path.join(tempDir, "corrupt.flac");
+      const corrupt = new Uint8Array(64);
+      corrupt.set(original.subarray(0, 42), 0);
+      corrupt[4] = 0x80;
+      corrupt[5] = 0;
+      corrupt[6] = 0;
+      corrupt[7] = 34;
+      corrupt.fill(0, 8, 42);
+      yield* fs.writeFile(corruptPath, corrupt);
+      expect(yield* Effect.promise(() => AudioQuality.inspectAudio(corruptPath))).toBeNull();
+
+      const truncatedPath = path.join(tempDir, "truncated.flac");
+      yield* fs.writeFile(truncatedPath, original.subarray(0, 20));
+      expect(yield* Effect.promise(() => AudioQuality.inspectAudio(truncatedPath))).toBeNull();
+    }).pipe(Effect.provide(BunServices.layer)),
+  );
+
+  it("caches pinyin lookups without changing Chinese romanization output", () => {
+    const text = "如果我离开三个月 然后我彻底关掉手机";
+    const expected = "ru guo wo li kai san ge yue ran hou wo che di guan diao shou ji";
+    expect(Romanizer.romanizeLyricLine(text)).toBe(expected);
+    for (let i = 0; i < 200; i += 1) {
+      expect(Romanizer.romanizeLyricLine(text)).toBe(expected);
+      expect(Romanizer.charToPinyin("无")).toBe("wu");
+      expect(Romanizer.charToPinyin("情")).toBe("qing");
+      expect(Romanizer.charToPinyin("画")).toBe("hua");
+      expect(Romanizer.charToPinyin("A")).toBe("");
+    }
+  });
 
   it("parses TTML duet/background/romanization/translation and ELRC word timings", () => {
     const ttml = `<?xml version="1.0" encoding="UTF-8"?>
@@ -662,6 +714,68 @@ describe("@grace/server/scanner", () => {
             expect(refreshed.hasLyrics).toBe(true);
             expect(refreshed.updatedAtMs).toBeGreaterThan(initial.updatedAtMs);
             expect(refreshed.audioUpdatedAtMs).toBe(initial.audioUpdatedAtMs);
+          }
+        }).pipe(Effect.provide(layer));
+      }).pipe(Effect.provide(BunServices.layer)),
+  );
+
+  it.effect(
+    "uses MP3 metadata duration when available and falls back to packet duration when absent",
+    () =>
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const tempDir = yield* fs.makeTempDirectoryScoped({ prefix: "grace-scan-mp3-duration-" });
+        const normalPath = path.join(tempDir, "01-normal.mp3");
+        const fallbackPath = path.join(tempDir, "02-fallback.mp3");
+        yield* Effect.promise(() =>
+          Promise.all([
+            makeSineFixture({
+              frequency: 440,
+              durationSec: 2,
+              codec: "libmp3lame",
+              bitrate: "128k",
+              quiet: true,
+              metadata: ["title=Normal MP3", "artist=Duration Test"],
+              outputPath: normalPath,
+            }),
+            makeSineFixture({
+              frequency: 520,
+              durationSec: 2,
+              codec: "libmp3lame",
+              bitrate: "128k",
+              quiet: true,
+              metadata: ["title=Fallback MP3", "artist=Duration Test"],
+              outputPath: fallbackPath,
+            }),
+          ]),
+        );
+
+        const fallbackBytes = yield* fs.readFile(fallbackPath);
+        const head = new TextDecoder("latin1").decode(
+          fallbackBytes.subarray(0, Math.min(fallbackBytes.length, 4096)),
+        );
+        const infoOffset = head.indexOf("Info");
+        const xingOffset = head.indexOf("Xing");
+        const headerOffset = infoOffset >= 0 ? infoOffset : xingOffset;
+        expect(headerOffset).toBeGreaterThanOrEqual(0);
+        const patched = new Uint8Array(fallbackBytes);
+        patched.set([0x58, 0x69, 0x6e, 0x67], headerOffset);
+        patched.fill(0, headerOffset + 4, headerOffset + 8);
+        yield* fs.writeFile(fallbackPath, patched);
+
+        const layer = makeTestServicesLayer({ musicDir: tempDir });
+        yield* Effect.gen(function* () {
+          const scanner = yield* LibraryScanner.LibraryScanner;
+          const store = yield* LibraryStore.LibraryStore;
+          const summary = yield* scanner.scanNow();
+          expect(summary.indexedTracks).toBe(2);
+          const tracks = yield* store.searchTracks("");
+          expect(tracks).toHaveLength(2);
+          for (const track of tracks) {
+            expect(track.codec).toBe("mp3");
+            expect(track.durationMs).toBeGreaterThanOrEqual(1_900);
+            expect(track.durationMs).toBeLessThan(2_200);
           }
         }).pipe(Effect.provide(layer));
       }).pipe(Effect.provide(BunServices.layer)),

@@ -13,6 +13,7 @@ import {
 } from "@grace/contracts";
 import * as Clock from "effect/Clock";
 import * as Context from "effect/Context";
+import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
@@ -432,11 +433,14 @@ const probeWithMediabunny = async (
     formats: audioFormats,
   });
   try {
-    const [durationSec, audioTrack, tags] = await Promise.all([
-      input.computeDuration(),
+    const [audioTrack, tags] = await Promise.all([
       input.getPrimaryAudioTrack(),
       input.getMetadataTags(),
     ]);
+    let durationSec = await input.getDurationFromMetadata();
+    if (durationSec === null || !Number.isFinite(durationSec) || durationSec <= 0) {
+      durationSec = await input.computeDuration();
+    }
     const durationMs =
       Number.isFinite(durationSec) && durationSec > 0 ? Math.round(durationSec * 1_000) : 0;
     if (audioTrack === null && durationMs === 0) {
@@ -534,7 +538,7 @@ const readExact = Effect.fnUntraced(function* (file: FileSystem.File, length: nu
   return offset === length ? buffer : buffer.subarray(0, offset);
 });
 
-const readFlacMetadataBytes = Effect.fnUntraced(function* (
+const readFlacMetadataBlocks = Effect.fnUntraced(function* (
   fs: FileSystem.FileSystem,
   absPath: string,
 ) {
@@ -546,10 +550,7 @@ const readFlacMetadataBytes = Effect.fnUntraced(function* (
         return undefined;
       }
 
-      const keptBlocks: Array<{
-        readonly blockType: number;
-        readonly payload: Uint8Array;
-      }> = [];
+      const blocks: Array<FlacParser.FlacMetadataBlock> = [];
       let seenPicture = false;
 
       while (true) {
@@ -563,7 +564,7 @@ const readFlacMetadataBytes = Effect.fnUntraced(function* (
         if (shouldKeep) {
           const payload = blockLength > 0 ? yield* readExact(file, blockLength) : new Uint8Array(0);
           if (payload.length < blockLength) break;
-          keptBlocks.push({ blockType, payload });
+          blocks.push({ blockType, payload });
           if (blockType === 6) seenPicture = true;
         } else if (blockLength > 0) {
           yield* file.seek(BigInt(blockLength), "current");
@@ -572,31 +573,7 @@ const readFlacMetadataBytes = Effect.fnUntraced(function* (
         if (isLast) break;
       }
 
-      if (keptBlocks.length === 0) {
-        return undefined;
-      }
-
-      let totalSize = 4;
-      for (const block of keptBlocks) {
-        totalSize += 4 + block.payload.length;
-      }
-
-      const combined = new Uint8Array(totalSize);
-      combined.set(magic, 0);
-      let cursor = 4;
-      for (let i = 0; i < keptBlocks.length; i += 1) {
-        const block = keptBlocks[i];
-        if (block === undefined) continue;
-        const lastFlag = i === keptBlocks.length - 1 ? 0x80 : 0;
-        const len = block.payload.length;
-        combined[cursor] = lastFlag | (block.blockType & 0x7f);
-        combined[cursor + 1] = (len >>> 16) & 0xff;
-        combined[cursor + 2] = (len >>> 8) & 0xff;
-        combined[cursor + 3] = len & 0xff;
-        combined.set(block.payload, cursor + 4);
-        cursor += 4 + len;
-      }
-      return combined;
+      return blocks.length === 0 ? undefined : blocks;
     }),
   );
 });
@@ -776,6 +753,40 @@ const make = Effect.gen(function* () {
       return resolved;
     };
 
+    const coverSemaphore = yield* Semaphore.make(4);
+    const coverJobs = new Map<string, Deferred.Deferred<void, LibraryStore.LibraryStoreError>>();
+    // Per-row helper already covered by the enclosing LibraryScanner.scanNow span.
+    const storeCover = Effect.fnUntraced(function* (
+      hash: string,
+      data: Uint8Array,
+      mimeType: string,
+    ) {
+      if (knownCoverHashes.has(hash)) return;
+      const inFlight = coverJobs.get(hash);
+      if (inFlight !== undefined) {
+        yield* Deferred.await(inFlight);
+        return;
+      }
+      const job = Deferred.makeUnsafe<void, LibraryStore.LibraryStoreError>();
+      coverJobs.set(hash, job);
+      const work = Effect.gen(function* () {
+        const existingCover = yield* store.getCoverMeta(hash);
+        if (Option.isNone(existingCover)) {
+          const optimized = yield* coverSemaphore.withPermits(1)(
+            Effect.promise(() => CoverVariants.optimizeCanonicalCover(data, mimeType)),
+          );
+          yield* store.upsertCover({
+            hash,
+            mimeType: optimized.mimeType,
+            data: optimized.data,
+            sizeBytes: optimized.data.byteLength,
+          });
+        }
+        knownCoverHashes.add(hash);
+      });
+      yield* work.pipe(Effect.onExit((exit) => Deferred.done(job, exit).pipe(Effect.asVoid)));
+    });
+
     let indexedTracks = 0;
     let skippedUnchanged = 0;
     let lyricsIndexed = 0;
@@ -830,10 +841,10 @@ const make = Effect.gen(function* () {
         Effect.fnUntraced(function* ({ file, sidecarStat }) {
           let meta: ProbedTrackMetadata | undefined;
           if (file.codec === "flac") {
-            const flacHeaderBytes = yield* readFlacMetadataBytes(fs, file.absPath);
+            const flacBlocks = yield* readFlacMetadataBlocks(fs, file.absPath);
             const flacMeta =
-              flacHeaderBytes !== undefined
-                ? FlacParser.parseFlacMetadata(flacHeaderBytes)
+              flacBlocks !== undefined
+                ? FlacParser.parseFlacMetadataFromBlocks(flacBlocks)
                 : undefined;
             if (flacMeta !== undefined) {
               meta = {
@@ -845,35 +856,43 @@ const make = Effect.gen(function* () {
             meta = yield* Effect.promise(() => probeNonFlacTrack(file.absPath, file.sizeBytes));
           }
 
+          let coverHash: string | undefined;
+          let hasEmbeddedPicture = false;
+          if (meta?.picture !== undefined) {
+            const picture = meta.picture;
+            const hash = sha256Hex(picture.data).slice(0, 24);
+            yield* storeCover(hash, picture.data, picture.mimeType);
+            coverHash = hash;
+            hasEmbeddedPicture = true;
+            coversExtracted += 1;
+            meta = { ...meta, picture: undefined };
+          }
+
           const sidecarContent = Option.isSome(sidecarStat)
             ? yield* fs.readFileString(sidecarStat.value.path)
             : undefined;
 
-          return { file, sidecarStat, meta, sidecarContent };
+          return { file, sidecarStat, meta, sidecarContent, coverHash, hasEmbeddedPicture };
         }),
         { concurrency: SCAN_STAT_CONCURRENCY },
       );
 
-      // Deduplicate and optimize unique covers across the batch before committing SQLite rows.
-      const pendingCovers = new Map<
-        string,
-        { readonly rawBytes: Uint8Array; readonly rawMimeType: string }
-      >();
-      const entryCoverHashes: Array<string | undefined> = [];
-
-      for (const { file, meta } of probedEntries) {
+      const batchItems: Array<LibraryStore.BatchTrackUpsertItem> = [];
+      for (let i = 0; i < probedEntries.length; i += 1) {
+        const entry = probedEntries[i];
+        if (entry === undefined) continue;
+        const {
+          file,
+          sidecarStat,
+          meta,
+          sidecarContent,
+          coverHash: embeddedCoverHash,
+          hasEmbeddedPicture,
+        } = entry;
+        const { mtimeMs, sizeBytes } = file;
         const dirPath = path.dirname(file.absPath);
-        if (meta?.picture !== undefined) {
-          const hash = sha256Hex(meta.picture.data).slice(0, 24);
-          if (!knownCoverHashes.has(hash) && !pendingCovers.has(hash)) {
-            pendingCovers.set(hash, {
-              rawBytes: meta.picture.data,
-              rawMimeType: meta.picture.mimeType,
-            });
-          }
-          entryCoverHashes.push(hash);
-          coversExtracted += 1;
-        } else {
+        let coverHash = embeddedCoverHash;
+        if (!hasEmbeddedPicture) {
           let cached = folderCoverHashCache.get(dirPath);
           if (cached === undefined) {
             const folderStat = getFolderCoverStat(dirPath);
@@ -881,12 +900,7 @@ const make = Effect.gen(function* () {
               const folderData = yield* fs.readFile(folderStat.value.path);
               if (folderData.length > 0) {
                 const hash = sha256Hex(folderData).slice(0, 24);
-                if (!knownCoverHashes.has(hash) && !pendingCovers.has(hash)) {
-                  pendingCovers.set(hash, {
-                    rawBytes: folderData,
-                    rawMimeType: folderStat.value.mimeType,
-                  });
-                }
+                yield* storeCover(hash, folderData, folderStat.value.mimeType);
                 cached = hash;
                 coversExtracted += 1;
               } else {
@@ -897,40 +911,8 @@ const make = Effect.gen(function* () {
             }
             folderCoverHashCache.set(dirPath, cached);
           }
-          entryCoverHashes.push(cached ?? undefined);
+          coverHash = cached ?? undefined;
         }
-      }
-
-      if (pendingCovers.size > 0) {
-        yield* Effect.forEach(
-          [...pendingCovers.entries()],
-          Effect.fnUntraced(function* ([hash, { rawBytes, rawMimeType }]) {
-            const existingCover = yield* store.getCoverMeta(hash);
-            if (Option.isNone(existingCover)) {
-              const optimized = yield* Effect.promise(() =>
-                CoverVariants.optimizeCanonicalCover(rawBytes, rawMimeType),
-              );
-              yield* store.upsertCover({
-                hash,
-                mimeType: optimized.mimeType,
-                data: optimized.data,
-                sizeBytes: optimized.data.byteLength,
-              });
-            }
-            knownCoverHashes.add(hash);
-          }),
-          { concurrency: 4, discard: true },
-        );
-      }
-
-      const batchItems: Array<LibraryStore.BatchTrackUpsertItem> = [];
-      for (let i = 0; i < probedEntries.length; i += 1) {
-        const entry = probedEntries[i];
-        if (entry === undefined) continue;
-        const { file, sidecarStat, meta, sidecarContent } = entry;
-        const { mtimeMs, sizeBytes } = file;
-        const dirPath = path.dirname(file.absPath);
-        const hasEmbeddedPicture = meta?.picture !== undefined;
         const folderStat = hasEmbeddedPicture ? Option.none() : getFolderCoverStat(dirPath);
         const sourceFingerprint = buildSourceFingerprint(
           sidecarStat,
@@ -941,7 +923,6 @@ const make = Effect.gen(function* () {
         const trackId = deterministicTrackId(file.relPath);
         const baseTitle = path.basename(file.relPath, path.extname(file.relPath));
         const parentDirName = path.basename(dirPath);
-        const coverHash = entryCoverHashes[i];
         const trackArtists =
           meta?.artists !== undefined && meta.artists.length > 0
             ? meta.artists

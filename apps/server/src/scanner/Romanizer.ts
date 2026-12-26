@@ -505,6 +505,7 @@ const romanizeKanaText = (text: string): string => {
 // Zero-dependency Mandarin pinyin lookup via ICU zh-CN-u-co-pinyin collation.
 // Each pair is "<first-boundary-hanzi><pinyin>" sorted in ICU pinyin order.
 const PINYIN_COLLATOR = new Intl.Collator("zh-CN-u-co-pinyin", { sensitivity: "base" });
+const comparePinyin = PINYIN_COLLATOR.compare;
 const PINYIN_ANCHORS: ReadonlyArray<readonly [string, string]> = (
   "阿a,哎ai,安an,肮ang,凹ao,丷ba,挀bai,扳ban,邦bang,勹bao,卑bei,奔ben,伻beng,屄bi,边bian,灬biao,憋bie,汃bin,冫bing,癶bo,峬bu," +
   "嚓ca,偲cai,参can,仓cang,撡cao,冊ce,嵾cen,曽ceng,叉cha,芆chai,辿chan,伥chang,抄chao,车che,抻chen,阷cheng,吃chi,充chong,抽chou,出chu,歘chua,揣chuai,巛chuan,刅chuang,吹chui,旾chun,逴chuo,呲ci,匆cong,凑cou,粗cu,汆cuan,崔cui,邨cun,搓cuo," +
@@ -529,22 +530,43 @@ const PINYIN_ANCHORS: ReadonlyArray<readonly [string, string]> = (
 )
   .split(",")
   .map((entry) => [entry.slice(0, 1), entry.slice(1)] as const);
+const PINYIN_ANCHOR_CHARS = PINYIN_ANCHORS.map(([ch]) => ch);
+const PINYIN_ANCHOR_VALUES = PINYIN_ANCHORS.map(([, pinyin]) => pinyin);
+const PINYIN_CACHE_LIMIT = 32_768;
+const pinyinCache = new Map<string, string>();
+
+const isHanziChar = (ch: string): boolean => {
+  const code = ch.charCodeAt(0);
+  return (code >= 0x3400 && code <= 0x4dbf) || (code >= 0x4e00 && code <= 0x9fff);
+};
+
+const isAsciiWordChar = (ch: string): boolean => {
+  const code = ch.charCodeAt(0);
+  return (
+    (code >= 0x30 && code <= 0x39) ||
+    (code >= 0x41 && code <= 0x5a) ||
+    (code >= 0x61 && code <= 0x7a)
+  );
+};
 
 export const charToPinyin = (ch: string): string => {
-  if (!HAN_RE.test(ch)) return "";
+  const cached = pinyinCache.get(ch);
+  if (cached !== undefined) return cached;
+  if (!isHanziChar(ch)) return "";
   let lo = 0;
-  let hi = PINYIN_ANCHORS.length - 1;
+  let hi = PINYIN_ANCHOR_CHARS.length - 1;
   let ans = "";
   while (lo <= hi) {
     const mid = (lo + hi) >> 1;
-    const anchor = PINYIN_ANCHORS[mid]!;
-    if (PINYIN_COLLATOR.compare(anchor[0], ch) <= 0) {
-      ans = anchor[1];
+    if (comparePinyin(PINYIN_ANCHOR_CHARS[mid]!, ch) <= 0) {
+      ans = PINYIN_ANCHOR_VALUES[mid]!;
       lo = mid + 1;
     } else {
       hi = mid - 1;
     }
   }
+  if (pinyinCache.size >= PINYIN_CACHE_LIMIT) pinyinCache.clear();
+  pinyinCache.set(ch, ans);
   return ans;
 };
 
@@ -552,24 +574,27 @@ const romanizeHanziText = (text: string): string => {
   let out = "";
   let prevWasHanzi = false;
   let prevWasWord = false;
+  let endsWithSpace = false;
   for (const ch of text) {
-    if (HAN_RE.test(ch)) {
+    if (isHanziChar(ch)) {
       const py = charToPinyin(ch);
       if (py.length > 0) {
-        if ((prevWasHanzi || prevWasWord) && !out.endsWith(" ")) {
+        if ((prevWasHanzi || prevWasWord) && !endsWithSpace) {
           out += " ";
         }
         out += py;
+        endsWithSpace = false;
         prevWasHanzi = true;
         prevWasWord = false;
         continue;
       }
     }
-    const isWord = /[A-Za-z0-9]/u.test(ch);
-    if (prevWasHanzi && isWord && !out.endsWith(" ")) {
+    const isWord = isAsciiWordChar(ch);
+    if (prevWasHanzi && isWord && !endsWithSpace) {
       out += " ";
     }
     out += ch;
+    endsWithSpace = ch === " ";
     prevWasHanzi = false;
     prevWasWord = isWord;
   }

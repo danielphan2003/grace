@@ -304,7 +304,7 @@ describe("@grace/server/acquisition/LosslessUpgrader", () => {
         sampleRateHz: 44100,
         lossless: true,
         codec: "flac",
-        bitrateKbps: 121,
+        bitrateKbps: 156,
       });
       expect(improvesQuality(quality, { ...quality, bitrateKbps: 2000 })).toBe(false);
       expect(improvesQuality(quality, { ...quality, bitDepth: 24 })).toBe(true);

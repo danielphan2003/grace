@@ -103,6 +103,51 @@ test("BgUtils and the isolated DOM shim exchange a synthetic challenge and mint 
   }
 });
 
+const statefulPlayerBase = (tag: string) => `
+const __tag = ${JSON.stringify(tag)};
+const exportedVars = (() => {
+  let calls = 0;
+  return {
+    nsigFunction: (n, sp, s) => {
+      calls += 1;
+      return {
+        get: key => key === "n" ? calls + ":" + n + ":" + sp + ":" + s : key === sp ? s + ":" + calls : undefined
+      };
+    }
+  };
+})();`;
+
+const playerCall = (
+  n: string,
+  sp: string,
+  s: string,
+) => `function process(n = "", sp = "", s = "") {
+  const ctor = exportedVars.nsigFunction(n, sp, s);
+  return { n: ctor.get("n"), sig: ctor.get(sp) };
+}
+return process(${JSON.stringify(n)}, ${JSON.stringify(sp)}, ${JSON.stringify(s)});`;
+
+test("reuses a persistent BotGuard player VM while isolating per-call arguments", async () => {
+  const base = statefulPlayerBase("reuse");
+  const first = await evaluatePlayer(`${base}\n${playerCall("first", "sig", "s1")}`);
+  const second = await evaluatePlayer(`${base}\n${playerCall("second", "sig", "s2")}`);
+  expect(first).toEqual({ n: "1:first:sig:s1", sig: "s1:1" });
+  expect(second).toEqual({ n: "2:second:sig:s2", sig: "s2:2" });
+});
+
+test("disposes a failed BotGuard player VM and recovers on the next call", async () => {
+  const base = statefulPlayerBase("recovery");
+  const before = await evaluatePlayer(`${base}\n${playerCall("before", "sig", "s1")}`);
+  expect(before).toEqual({ n: "1:before:sig:s1", sig: "s1:1" });
+  const failing = `${base}\nfunction process(n = "", sp = "", s = "") {
+  throw new Error("player failure");
+}
+return process("bad", "", "");`;
+  await expect(evaluatePlayer(failing)).rejects.toThrow("player failure");
+  const after = await evaluatePlayer(`${base}\n${playerCall("after", "sig", "s3")}`);
+  expect(after).toEqual({ n: "1:after:sig:s3", sig: "s3:1" });
+});
+
 test("airgapped initialization degrades to cold tokens", async () => {
   const tokens = new PoTokenMinter(() =>
     initializeBotGuard(fakeFetch(() => new Response(null, { status: 503 }))),

@@ -6,7 +6,7 @@ import { colorWithAlpha } from "../../ui/materialYou.logic.ts";
 import { Pressable } from "../../ui/Pressable.tsx";
 import { RemoteImage } from "../../ui/RemoteImage.tsx";
 import { useTheme } from "../../ui/theme.ts";
-import { triggerHaptic } from "../../ui/uikit.ts";
+import { copyText, triggerHaptic } from "../../ui/uikit.ts";
 import { type AlbumSummary, buildAlbumSharedKey } from "./libraryList.logic.ts";
 
 export const AlbumCard = memo(function AlbumCard(props: {
@@ -25,6 +25,11 @@ export const AlbumCard = memo(function AlbumCard(props: {
       onPress={() => {
         triggerHaptic("selection");
         props.onPress();
+      }}
+      onLongPress={() => {
+        if (!album.album.trim()) return;
+        triggerHaptic("confirm");
+        copyText(album.album);
       }}
       layout={{
         flex: 1,

@@ -36,7 +36,7 @@ import {
   type GracePlayerState,
 } from "../audio/GracePlayerStore.ts";
 import { LOCAL_AUDIO_ACCEPT, supportsDirectoryPicker } from "../audio/LocalLibrary.ts";
-import { createLongPressHandlers } from "../lib/longPress.ts";
+import { copyToClipboard, createLongPressHandlers } from "../lib/longPress.ts";
 import { pickLocalFiles } from "../lib/fileInput.ts";
 import type { MenuAnchor } from "./Menu.tsx";
 import { CoverArt } from "./CoverArt.tsx";
@@ -603,6 +603,7 @@ export function Library(props: Props) {
     : searching
       ? "Search"
       : tab;
+  const headerLongPress = createLongPressHandlers(() => copyToClipboard(name));
   const shuffle = (ignoreTiering = false) => {
     if (!list.length) return;
     void player.playFromList(
@@ -660,7 +661,7 @@ export function Library(props: Props) {
         {group ? (
           <>
             {previous}
-            <h1 className="truncate" title={name}>
+            <h1 className="truncate" title={name} {...headerLongPress}>
               {name}
             </h1>
           </>

@@ -32,7 +32,7 @@ import {
 import { gracePlayerStore as player, type GracePlayerState } from "../audio/GracePlayerStore.ts";
 import { resolveEnvApiUrl, resolveRemoteApiUrl } from "../audio/webAuth.ts";
 import { getWebPlayerPrefsSnapshot, subscribeWebPlayerPrefs } from "../audio/webHost.ts";
-import { createLongPressHandlers } from "../lib/longPress.ts";
+import { copyToClipboard, createLongPressHandlers } from "../lib/longPress.ts";
 import { CoverArt } from "./CoverArt.tsx";
 import { KaraokeLyrics } from "./KaraokeLyrics.tsx";
 import { formatTrackArtist, trackArtists } from "./Library.tsx";
@@ -496,6 +496,8 @@ function useSwipe(
 
 function Sheet({ state, track, mobile, layer, back, onGroup, clearQueue }: Props) {
   const swipe = useSwipe({ mode: "sheet", dismiss: back });
+  const titleLongPress = createLongPressHandlers(() => copyToClipboard(track.title));
+  const artistLongPress = createLongPressHandlers(() => copyToClipboard(formatTrackArtist(track)));
   return (
     <section {...swipe} className="sheet" aria-label={layer ?? undefined}>
       <div className="track-head">
@@ -505,8 +507,8 @@ function Sheet({ state, track, mobile, layer, back, onGroup, clearQueue }: Props
         <button className="entry" onClick={back}>
           <CoverArt track={track} />
           <span className="meta">
-            <strong>{track.title}</strong>
-            <small>{formatTrackArtist(track)}</small>
+            <strong {...titleLongPress}>{track.title}</strong>
+            <small {...artistLongPress}>{formatTrackArtist(track)}</small>
           </span>
         </button>
         <PlayButton state={state} />
@@ -691,10 +693,13 @@ export function Listen(props: Props) {
       )}
     </div>
   );
+  const titleLongPress = createLongPressHandlers(() => copyToClipboard(track.title));
+  const artistLongPress = createLongPressHandlers(() => copyToClipboard(formatTrackArtist(track)));
+  const albumLongPress = createLongPressHandlers(() => copyToClipboard(track.album));
   const info = (
     <span className="meta">
-      <strong>{track.title}</strong>
-      <small>{formatTrackArtist(track)}</small>
+      <strong {...titleLongPress}>{track.title}</strong>
+      <small {...artistLongPress}>{formatTrackArtist(track)}</small>
     </span>
   );
   return (
@@ -741,6 +746,7 @@ export function Listen(props: Props) {
             className="album-link"
             title={track.album}
             aria-label={"View " + track.album}
+            {...albumLongPress}
             onClick={() => onGroup("album", track)}
           >
             <Disc3 />
@@ -755,12 +761,14 @@ export function Listen(props: Props) {
               <strong
                 className={track.title.length > 12 ? "song-text long" : "song-text"}
                 title={track.title}
+                {...titleLongPress}
               >
                 {track.title}
               </strong>
               <div className="byline">
                 <button
                   className="artist"
+                  {...artistLongPress}
                   onClick={() => onGroup("artist", track, trackArtists(track)[0])}
                 >
                   <span className="truncate">{formatTrackArtist(track)}</span>

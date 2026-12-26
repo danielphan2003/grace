@@ -9,6 +9,7 @@ import type {
 import { Text, TextInput, View } from "nitro-ui-renderer";
 import type { RootNavigationProp } from "../../navigation/routes.ts";
 import { getGraceStore } from "../../state/graceStore.ts";
+import { CopyableText } from "../../ui/CopyableText.tsx";
 import { GroupedSection } from "../../ui/Grouped.tsx";
 import { M3Button } from "../../ui/M3Button.tsx";
 import { M3LoadingIndicator } from "../../ui/M3LoadingIndicator.tsx";
@@ -204,16 +205,26 @@ export function RefetchMetadataSheet(props: {
             cornerRadius={12}
           />
           <View layout={{ flex: 1, gap: 2 }}>
-            <Text fontSize={16} fontWeight="bold" color={theme.foreground} numberOfLines={1}>
+            <CopyableText
+              fontSize={16}
+              fontWeight="bold"
+              color={theme.foreground}
+              numberOfLines={1}
+            >
               {track.title}
-            </Text>
-            <Text fontSize={13} color={theme.muted} numberOfLines={1}>
+            </CopyableText>
+            <CopyableText fontSize={13} color={theme.muted} numberOfLines={1}>
               {track.artist}
-            </Text>
+            </CopyableText>
             <View layout={{ flexDirection: "row", alignItems: "center", gap: 6, marginTop: 2 }}>
-              <Text fontSize={12} color={theme.muted} numberOfLines={1} layout={{ flexShrink: 1 }}>
+              <CopyableText
+                fontSize={12}
+                color={theme.muted}
+                numberOfLines={1}
+                layout={{ flexShrink: 1 }}
+              >
                 {track.album}
-              </Text>
+              </CopyableText>
               {response?.current.isCompilation ? (
                 <View
                   layout={{ paddingHorizontal: 8, paddingVertical: 2 }}

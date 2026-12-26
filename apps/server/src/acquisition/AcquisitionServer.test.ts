@@ -9,7 +9,14 @@ import * as Effect from "effect/Effect";
 
 import { closeLoopbackServer, listenLoopbackServer } from "../testing/app.testkit.ts";
 import { describe, expect, it } from "../testing/effectTest.ts";
-import { createAcquisitionServer, statDiskYoutubeAudio } from "./AcquisitionServer.ts";
+import {
+  buildYoutubeMatchQueries,
+  createAcquisitionServer,
+  matchYoutubeForSongWithSearch,
+  primaryArtistCredit,
+  scoreYoutubeCandidate,
+  statDiskYoutubeAudio,
+} from "./AcquisitionServer.ts";
 
 const VIDEO_ID = "dQw4w9WgXcQ";
 
@@ -242,4 +249,82 @@ describe("@grace/server/acquisition/AcquisitionServer YouTube disk cache", () =>
       expect(server.listening).toBe(true);
     }),
   );
+
+  it("extracts primary artist and falls back when multi-artist YouTube queries return empty", async () => {
+    const artist = "Harmonie, Thế Anh Shinichi, Jayden, Phạm Huyền Trân, Trần Thế Anh";
+    const title = "Hơn Cả Nắm Tay";
+    expect(primaryArtistCredit(artist)).toBe("Harmonie");
+    expect(buildYoutubeMatchQueries(artist, title)).toEqual([
+      `${artist} ${title} audio`,
+      `Harmonie ${title}`,
+      `Harmonie ${title} audio`,
+    ]);
+
+    const seenQueries: string[] = [];
+    const matched = await matchYoutubeForSongWithSearch(artist, title, 0, async (query) => {
+      seenQueries.push(query);
+      if (query.includes("Jayden")) return [];
+      return [
+        {
+          id: "AdUwCd1A7IM",
+          title: "Chính Em Mà",
+          channel: "Harmonie - Topic",
+          durationMs: 205_000,
+          webpageUrl: "https://www.youtube.com/watch?v=AdUwCd1A7IM",
+        },
+        {
+          id: "Us6Ictt9oCI",
+          title: "Hơn Cả Nắm Tay - Harmonie ft. Thế Anh Shinichi (Prod. Jayden)",
+          channel: "Chang",
+          durationMs: 214_000,
+          webpageUrl: "https://www.youtube.com/watch?v=Us6Ictt9oCI",
+        },
+        {
+          id: "Mm7YXdp1Yr8",
+          title: "Hơn Cả Nắm Tay (feat. Thế Anh Shinichi)",
+          channel: "Harmonie - Topic",
+          durationMs: 214_000,
+          webpageUrl: "https://www.youtube.com/watch?v=Mm7YXdp1Yr8",
+        },
+      ];
+    });
+
+    expect(seenQueries).toEqual([`${artist} ${title} audio`, `Harmonie ${title}`]);
+    expect(matched.best?.id).toBe("Mm7YXdp1Yr8");
+    expect(matched.candidates.map((candidate) => candidate.id)).toEqual([
+      "Mm7YXdp1Yr8",
+      "Us6Ictt9oCI",
+      "AdUwCd1A7IM",
+    ]);
+  });
+
+  it("never lets a Topic channel bonus outrank a matching title", () => {
+    const artist = "Harmonie, Thế Anh Shinichi, Jayden, Phạm Huyền Trân, Trần Thế Anh";
+    const title = "Hơn Cả Nắm Tay";
+    const wrongSongTopic = scoreYoutubeCandidate(
+      {
+        id: "AdUwCd1A7IM",
+        title: "Chính Em Mà",
+        channel: "Harmonie - Topic",
+        durationMs: 205_000,
+        webpageUrl: "https://www.youtube.com/watch?v=AdUwCd1A7IM",
+      },
+      artist,
+      title,
+      0,
+    );
+    const rightSongNonTopic = scoreYoutubeCandidate(
+      {
+        id: "Us6Ictt9oCI",
+        title: "Hơn Cả Nắm Tay - Harmonie ft. Thế Anh Shinichi (Prod. Jayden)",
+        channel: "Chang",
+        durationMs: 214_000,
+        webpageUrl: "https://www.youtube.com/watch?v=Us6Ictt9oCI",
+      },
+      artist,
+      title,
+      0,
+    );
+    expect(rightSongNonTopic).toBeGreaterThan(wrongSongTopic);
+  });
 });

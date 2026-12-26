@@ -22,13 +22,7 @@ import {
   ToolManager,
   type ManagedTool,
 } from "@grace/providers/tools";
-import {
-  initializeBotGuard,
-  PoTokenMinter,
-  timedYoutubeFetch,
-  YoutubeProvider,
-  type YoutubeSearchResult,
-} from "@grace/providers/youtube";
+import type { YoutubeProvider, YoutubeSearchResult } from "@grace/providers/youtube";
 import { defaultGraceDataDir } from "../cli/NodeConfig.ts";
 import { asJsonRecord, readJsonBody } from "./LibraryImporter.ts";
 import { isSafePeerUsername } from "./LibraryImporterResolve.ts";
@@ -229,19 +223,36 @@ const resolveBgutilPot = async (): Promise<string | undefined> => {
   return Bun.which("bgutil-pot") ?? undefined;
 };
 
-const poTokenMinter = new PoTokenMinter(async () => {
-  const bgutilPot = await resolveBgutilPot();
-  if (bgutilPot) {
-    try {
-      return await createBgutilPotSession(bgutilPot);
-    } catch {
-      // Fall through to the in-process BotGuard sandbox when bgutil-pot fails.
-    }
-  }
-  return initializeBotGuard(timedYoutubeFetch);
-});
+let youtubeInstance: YoutubeProvider | undefined;
+let youtubePromise: Promise<YoutubeProvider> | undefined;
 
-const youtube = new YoutubeProvider(timedYoutubeFetch, poTokenMinter);
+const getYoutube = (): Promise<YoutubeProvider> => {
+  if (youtubePromise !== undefined) return youtubePromise;
+  youtubePromise = import("@grace/providers/youtube")
+    .then((mod) => {
+      const poTokenMinter = new mod.PoTokenMinter(async () => {
+        const bgutilPot = await resolveBgutilPot();
+        if (bgutilPot) {
+          try {
+            return await createBgutilPotSession(bgutilPot);
+          } catch {
+            // Fall through to the in-process BotGuard sandbox when bgutil-pot fails.
+          }
+        }
+        return mod.initializeBotGuard(mod.timedYoutubeFetch);
+      });
+      const instance = new mod.YoutubeProvider(mod.timedYoutubeFetch, poTokenMinter);
+      youtubeInstance = instance;
+      void instance.tokens.start();
+      return instance;
+    })
+    .catch((error) => {
+      youtubePromise = undefined;
+      throw error;
+    });
+  return youtubePromise;
+};
+
 const soulseek = createSoulseekProvider(process.env, config.downloadsDir);
 const buildRecognitionProviders = (overrides?: RemoteRecognitionCredentials) => {
   const acrHost = overrides?.acrcloud?.host ?? process.env.GRACE_ACRCLOUD_HOST;
@@ -305,11 +316,7 @@ const recognitionForRequest = (
     new ProviderRegistry("server", buildRecognitionProviders(overrides)),
   );
 };
-const registry = new ProviderRegistry(
-  "server",
-  soulseek ? [youtube, soulseek, ...recognitionProviders] : [youtube, ...recognitionProviders],
-);
-const recognition = new RecognitionService(registry);
+const recognition = new RecognitionService(new ProviderRegistry("server", recognitionProviders));
 
 const optionalYtDlp = async () => {
   const managed = await tools.resolveExecutable("yt-dlp");
@@ -431,10 +438,14 @@ const json = (
 };
 
 const reWarmPoTokens = (): void => {
-  void youtube.tokens.start().then(() => {
-    if (!youtube.tokens.warm) return youtube.tokens.start();
-    return undefined;
-  });
+  void getYoutube()
+    .then((youtube) =>
+      youtube.tokens.start().then(() => {
+        if (!youtube.tokens.warm) return youtube.tokens.start();
+        return undefined;
+      }),
+    )
+    .catch(() => {});
 };
 
 const runBoundedBytes = async (
@@ -804,6 +815,7 @@ const searchYoutube = async (
     return cached.results;
   }
   try {
+    const youtube = await getYoutube();
     const fastResults = await youtube.search(query, clamped);
     if (fastResults.length > 0) {
       setBoundedTtlEntry(
@@ -926,7 +938,11 @@ const matchYoutubeForSong = async (
   );
   const best = ranked[0] ?? null;
   if (best !== null) {
-    youtube.prefetch([best.id]);
+    void getYoutube()
+      .then((youtube) => {
+        youtube.prefetch([best.id]);
+      })
+      .catch(() => {});
     prefetchYoutubeAudio(best.id);
   }
   return { best, candidates: ranked };
@@ -1030,6 +1046,7 @@ const proxyDirectYoutubeStream = async (
   response.once("close", onClientClose);
 
   try {
+    const youtube = await getYoutube();
     while (!clientAbort.signal.aborted) {
       const resolved = await youtube.stream(id, skipped);
       if (clientAbort.signal.aborted) return true;
@@ -1393,8 +1410,8 @@ const downloadYoutubeAudio = async (id: string): Promise<CachedAudio> => {
   if (inflight !== undefined) return inflight;
 
   const job = (async (): Promise<CachedAudio> => {
-    const data = await youtube
-      .download(id, MAX_AUDIO_BYTES)
+    const data = await getYoutube()
+      .then((youtube) => youtube.download(id, MAX_AUDIO_BYTES))
       .then((bytes) => Buffer.from(bytes.buffer, bytes.byteOffset, bytes.byteLength))
       .catch(async () => {
         const executable = await optionalYtDlp();
@@ -1537,6 +1554,13 @@ const server = NodeHttp.createServer(async (request, response) => {
 
     if (request.method === "GET" && url.pathname === "/providers/status") {
       const hasFfmpeg = Boolean(Bun.which("ffmpeg"));
+      const youtube = await getYoutube();
+      const registry = new ProviderRegistry(
+        "server",
+        soulseek
+          ? [youtube, soulseek, ...recognitionProviders]
+          : [youtube, ...recognitionProviders],
+      );
       json(response, {
         providers: registry.status(),
         recognitionAvailable: recognition.available,
@@ -2020,7 +2044,6 @@ export function startAcquisitionServer(): void {
   };
 
   server.listen(config.port, config.host, () => {
-    void youtube.tokens.start();
     if (process.env.GRACE_AUTO_UPDATE_TOOLS !== "false") {
       runAutoToolUpdate();
       toolUpdateTimer = setInterval(runAutoToolUpdate, TOOL_UPDATE_INTERVAL_MS);
@@ -2030,7 +2053,7 @@ export function startAcquisitionServer(): void {
 
   const shutdown = (): void => {
     if (toolUpdateTimer) clearInterval(toolUpdateTimer);
-    youtube.tokens.dispose();
+    youtubeInstance?.tokens.dispose();
     soulseek?.dispose();
     server.close();
   };

@@ -2,13 +2,8 @@
 import * as NodeFSP from "node:fs/promises";
 import * as NodePath from "node:path";
 
-import {
-  FileAttribute,
-  SlskClient,
-  fsShareProvider,
-  type SearchResult,
-  type SlskClientOptions,
-} from "slsk-client";
+import { FileAttribute, SlskClient, type SearchResult, type SlskClientOptions } from "slsk-client";
+import { createConcurrentShareProvider } from "./ConcurrentShareProvider.ts";
 import type { MusicProvider } from "./index.ts";
 
 export interface SoulseekProvider extends MusicProvider {
@@ -154,7 +149,11 @@ export class NativeSoulseekProvider implements SoulseekProvider {
       downloadTimeout: 120_000,
       ...(musicDir
         ? {
-            shares: fsShareProvider({ folders: [musicDir], root: "music", followSymlinks: false }),
+            shares: createConcurrentShareProvider({
+              folders: [musicDir],
+              root: "music",
+              followSymlinks: false,
+            }),
             uploads: { slots: 1, queueLimit: 10 },
           }
         : {}),

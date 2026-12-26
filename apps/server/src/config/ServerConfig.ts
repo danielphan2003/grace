@@ -18,7 +18,7 @@ import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 
-export const DEFAULT_VERSION = "0.3.0";
+import { DEFAULT_VERSION } from "../version.ts";
 
 export const resolveBundledWebDistDir = (execPath = process.execPath): Option.Option<string> => {
   const execDir = NodePath.dirname(NodePath.resolve(execPath));

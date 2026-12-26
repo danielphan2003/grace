@@ -2,10 +2,11 @@
 # Build: bazel build -c opt --android_platforms=@rules_android//:arm64-v8a //apps/mobile/android:app
 # Test:  bazel test //apps/mobile/android:unit_tests //apps/mobile/android:jni_classes_test
 
-load("@rules_android//android:rules.bzl", "aar_import", "android_binary")
+load("@rules_android//android:rules.bzl", "aar_import", "android_binary", "android_library")
 load("@rules_cc//cc:defs.bzl", "cc_import")
-load("@rules_kotlin//kotlin:android.bzl", "kt_android_library", "kt_android_local_test")
+load("@rules_kotlin//kotlin:android.bzl", "kt_android_library")
 load("@rules_kotlin//kotlin:core.bzl", "kt_javac_options")
+load("@rules_kotlin//kotlin:jvm.bzl", "kt_jvm_library", "kt_jvm_test")
 load("@rules_shell//shell:sh_test.bzl", "sh_test")
 load("//tools/bazel:nitro_android.bzl", "nitro_bundle", "nitro_cmake_native", "nitro_prepare", "nitro_strip_aar_libs")
 
@@ -185,13 +186,10 @@ kt_android_library(
         ":nitro_runtime_srcjar",
         ":runtime_build_config",
     ],
-    assets = [":nitro_main_js"],
-    assets_dir = "assets",
     custom_package = "com.margelo.nitroui.runtime",
     javac_opts = ":runtime_javac_options",
     manifest = ":nitro_runtime_manifest",
     resource_files = [
-        ":nitro_bundle_res",
         ":nitro_runtime_res",
     ],
     deps = [
@@ -236,6 +234,27 @@ kt_android_library(
     ],
 )
 
+genrule(
+    name = "nitro_bundle_assets_manifest",
+    outs = ["NitroBundleAssetsAndroidManifest.xml"],
+    cmd = """cat > $@ <<'XML'
+<?xml version="1.0" encoding="utf-8"?>
+<manifest package="com.margelo.nitroui.assets" />
+XML
+""",
+)
+
+# JS bundle and generated drawable/font assets are only needed at APK packaging time,
+# keeping runtime_lib and app_lib decoupled from nitro_bundle.
+android_library(
+    name = "nitro_bundle_assets",
+    assets = [":nitro_main_js"],
+    assets_dir = "assets",
+    custom_package = "com.margelo.nitroui.assets",
+    manifest = ":nitro_bundle_assets_manifest",
+    resource_files = [":nitro_bundle_res"],
+)
+
 android_binary(
     name = "app",
     custom_package = "me.c137.grace",
@@ -257,6 +276,7 @@ android_binary(
     visibility = ["//visibility:public"],
     deps = [
         ":app_lib",
+        ":nitro_bundle_assets",
         ":nitro_cxx_shared_native",
         ":nitro_hermesvm_native",
         ":nitro_jsi_native",
@@ -278,51 +298,66 @@ sh_test(
     ],
 )
 
-kt_android_local_test(
+kt_jvm_library(
+    name = "artwork_hue_extractor_lib",
+    srcs = ["//:apps/mobile/Modules/GracePlatform/android/src/main/java/com/margelo/nitro/app/graceplatform/ArtworkHueExtractor.kt"],
+)
+
+kt_jvm_library(
+    name = "queue_diff_planner_lib",
+    srcs = ["//:apps/mobile/Modules/GraceAudio/android/src/main/java/com/margelo/nitro/app/graceaudio/QueueDiffPlanner.kt"],
+)
+
+kt_jvm_library(
+    name = "volume_hold_skip_machine_lib",
+    srcs = ["//:apps/mobile/Modules/GraceAudio/android/src/main/java/com/margelo/nitro/app/graceaudio/VolumeHoldSkipMachine.kt"],
+)
+
+kt_jvm_library(
+    name = "recognize_audio_engine_lib",
+    srcs = ["app/src/main/java/me/c137/grace/RecognizeAudioEngine.kt"],
+)
+
+kt_jvm_test(
     name = "artwork_hue_extractor_test",
     size = "small",
     srcs = ["app/src/test/java/com/margelo/nitro/app/graceplatform/ArtworkHueExtractorTest.kt"],
-    custom_package = "com.margelo.nitro.app.graceplatform",
     test_class = "com.margelo.nitro.app.graceplatform.ArtworkHueExtractorTest",
     deps = [
-        ":runtime_lib",
+        ":artwork_hue_extractor_lib",
         "@maven//:junit_junit",
     ],
 )
 
-kt_android_local_test(
+kt_jvm_test(
     name = "recognize_audio_engine_test",
     size = "small",
     srcs = ["app/src/test/java/me/c137/grace/RecognizeAudioEngineTest.kt"],
-    associates = [":app_lib"],
-    custom_package = "me.c137.grace",
+    associates = [":recognize_audio_engine_lib"],
     test_class = "me.c137.grace.RecognizeAudioEngineTest",
     deps = [
-        ":runtime_lib",
         "@maven//:junit_junit",
     ],
 )
 
-kt_android_local_test(
+kt_jvm_test(
     name = "volume_hold_skip_machine_test",
     size = "small",
     srcs = ["app/src/test/java/com/margelo/nitro/app/graceaudio/VolumeHoldSkipMachineTest.kt"],
-    custom_package = "me.c137.grace",
     test_class = "com.margelo.nitro.app.graceaudio.VolumeHoldSkipMachineTest",
     deps = [
-        ":runtime_lib",
+        ":volume_hold_skip_machine_lib",
         "@maven//:junit_junit",
     ],
 )
 
-kt_android_local_test(
+kt_jvm_test(
     name = "queue_diff_planner_test",
     size = "small",
     srcs = ["app/src/test/java/com/margelo/nitro/app/graceaudio/QueueDiffPlannerTest.kt"],
-    custom_package = "me.c137.grace",
     test_class = "com.margelo.nitro.app.graceaudio.QueueDiffPlannerTest",
     deps = [
-        ":runtime_lib",
+        ":queue_diff_planner_lib",
         "@maven//:junit_junit",
     ],
 )

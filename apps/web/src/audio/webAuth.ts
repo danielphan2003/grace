@@ -592,11 +592,11 @@ export const resolveRemoteWsUrl = (ticket?: string): string =>
 export const resolveEnvWsUrl = (envId: EnvironmentId, ticket?: string): string =>
   buildWsUrl(getRemoteConnectionById(envId)?.serverUrl ?? "", ticket);
 
-const dynamicGlobalFetch: typeof globalThis.fetch = (input, init) => globalThis.fetch(input, init);
+const dynamicGlobalFetch: typeof globalThis.fetch = (...args) => globalThis.fetch(...args);
 const relayFetchCache = new Map<string, typeof globalThis.fetch>();
 
 const getFetchForRelay = (relay: RelayConfig | undefined): typeof globalThis.fetch => {
-  if (relay === undefined) return globalThis.fetch;
+  if (relay === undefined) return dynamicGlobalFetch;
   const key = `${relay.relayUrl}\0${relay.nodeId}\0${relay.e2eeKey}`;
   const cached = relayFetchCache.get(key);
   if (cached !== undefined) return cached;
@@ -606,7 +606,7 @@ const getFetchForRelay = (relay: RelayConfig | undefined): typeof globalThis.fet
 };
 
 export const getFetchForEnv = (envId?: EnvironmentId): typeof globalThis.fetch => {
-  if (!envId || envId === LOCAL_ENVIRONMENT_ID) return globalThis.fetch;
+  if (!envId || envId === LOCAL_ENVIRONMENT_ID) return dynamicGlobalFetch;
   const conn = getRemoteConnectionById(envId);
   return getFetchForRelay(conn?.relay);
 };

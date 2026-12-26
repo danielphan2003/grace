@@ -26,6 +26,7 @@ import { computeDesiredPolicyPins, GracePlayerStore } from "./GracePlayerStore.t
 import {
   completePairHashIfPresent,
   disconnectRemote,
+  getFetchForEnv,
   getRemoteConnection,
   getRemoteConnections,
   parsePairingLink,
@@ -535,6 +536,242 @@ describe("WebAudioEngine hardening", () => {
     expect(engine.getSnapshot().isPlaying).toBe(true);
     engine.pause();
     expect(created[0]?.pause).toHaveBeenCalledOnce();
+  });
+});
+
+describe("WebAudioEngine streaming TTFA", () => {
+  const createStreamAudioClass = () => {
+    const instances: Array<{
+      src: string;
+      preload: string;
+      volume: number;
+      playbackRate: number;
+      currentTime: number;
+      duration: number;
+      readyState: number;
+      listeners: Map<string, Set<() => void>>;
+      play: ReturnType<typeof vi.fn>;
+      pause: ReturnType<typeof vi.fn>;
+      dispatch: (event: string) => void;
+    }> = [];
+    class MockAudio {
+      src = "";
+      preload = "";
+      volume = 1;
+      playbackRate = 1;
+      currentTime = 0;
+      duration = 300;
+      readyState = 1;
+      listeners = new Map<string, Set<() => void>>();
+      play = vi.fn(async () => undefined);
+      pause = vi.fn();
+      load = vi.fn();
+      removeAttribute = vi.fn();
+      addEventListener = vi.fn((event: string, cb: () => void) => {
+        let set = this.listeners.get(event);
+        if (!set) {
+          set = new Set();
+          this.listeners.set(event, set);
+        }
+        set.add(cb);
+      });
+      removeEventListener = vi.fn((event: string, cb: () => void) => {
+        this.listeners.get(event)?.delete(cb);
+      });
+      dispatch(event: string) {
+        for (const cb of Array.from(this.listeners.get(event) ?? [])) cb();
+      }
+      constructor() {
+        instances.push(this);
+      }
+    }
+    return { MockAudio, instances };
+  };
+
+  const createDecodeContext = (decodeSpy: ReturnType<typeof vi.fn>) => {
+    class Context {
+      state = "running";
+      sampleRate = 48_000;
+      currentTime = 0;
+      createGain() {
+        return { connect: vi.fn(), gain: { setTargetAtTime: vi.fn() } };
+      }
+      createBufferSource() {
+        return {
+          playbackRate: { value: 1 },
+          start: vi.fn(),
+          stop: vi.fn(),
+          connect: vi.fn(),
+          disconnect: vi.fn(),
+          addEventListener: vi.fn(),
+        };
+      }
+      decodeAudioData = decodeSpy;
+      async suspend() {}
+      async resume() {}
+    }
+    return Context;
+  };
+
+  it("streams uncached same-origin tracks via audio element without fetching or decoding", async () => {
+    const decodeSpy = vi.fn(async () => ({ duration: 150, length: 4, numberOfChannels: 2 }));
+    vi.stubGlobal("AudioContext", createDecodeContext(decodeSpy));
+    vi.stubGlobal("navigator", { maxTouchPoints: 0 });
+    const { MockAudio, instances } = createStreamAudioClass();
+    vi.stubGlobal("Audio", MockAudio);
+    const fetchMock = vi.fn(async () => new Response(new ArrayBuffer(4)));
+    vi.stubGlobal("fetch", fetchMock);
+
+    const coldTrack: Track = {
+      ...track,
+      id: tid("cold-flac"),
+      codec: "flac",
+      durationMs: 150_000,
+      sizeBytes: 23_000_000,
+      replayGainTrackDb: -6.1,
+    };
+    const cache = new OpfsAudioCache();
+    const hasSpy = vi.spyOn(cache, "hasCachedTrack");
+    const engine = new WebAudioEngine(cache, vi.fn(), vi.fn());
+    await engine.loadAndPlay(coldTrack, undefined, 30_000);
+    expect(hasSpy).toHaveBeenCalledWith(coldTrack.id, "/api/tracks/cold-flac/stream");
+    expect(decodeSpy).not.toHaveBeenCalled();
+    expect(fetchMock).not.toHaveBeenCalled();
+    expect(instances).toHaveLength(1);
+    expect(instances[0]?.src).toBe("/api/tracks/cold-flac/stream");
+    expect(instances[0]?.preload).toBe("auto");
+    expect(instances[0]?.play).toHaveBeenCalledOnce();
+    expect(instances[0]?.volume).toBeLessThan(0.85);
+    expect(instances[0]?.volume).toBeGreaterThan(0);
+    instances[0]?.dispatch("loadedmetadata");
+    expect(instances[0]?.currentTime).toBe(30);
+    expect(engine.getSnapshot().isPlaying).toBe(true);
+    expect(engine.getSnapshot().isLoading).toBe(false);
+  });
+
+  it("keeps cached tracks on the WebAudio decode path", async () => {
+    const decodeSpy = vi.fn(async () => ({ duration: 150, length: 4, numberOfChannels: 2 }));
+    vi.stubGlobal("AudioContext", createDecodeContext(decodeSpy));
+    vi.stubGlobal("navigator", { maxTouchPoints: 0 });
+    const { MockAudio, instances } = createStreamAudioClass();
+    vi.stubGlobal("Audio", MockAudio);
+    const cache = new OpfsAudioCache();
+    const cachedTrack: Track = {
+      ...track,
+      id: tid("warm-flac"),
+      durationMs: 150_000,
+      sizeBytes: 23_000_000,
+    };
+    await cache.write(cachedTrack.id, new ArrayBuffer(4));
+    expect(await cache.hasCachedTrack(cachedTrack.id)).toBe(true);
+    const engine = new WebAudioEngine(cache, vi.fn(), vi.fn());
+    await engine.loadAndPlay(cachedTrack);
+    expect(decodeSpy).toHaveBeenCalledOnce();
+    expect(instances).toHaveLength(0);
+    expect(engine.getSnapshot().isPlaying).toBe(true);
+  });
+
+  it("cancels a stale uncached stream start when the track changes mid-check", async () => {
+    const decodeSpy = vi.fn(async () => ({ duration: 150, length: 4, numberOfChannels: 2 }));
+    vi.stubGlobal("AudioContext", createDecodeContext(decodeSpy));
+    vi.stubGlobal("navigator", { maxTouchPoints: 0 });
+    const { MockAudio, instances } = createStreamAudioClass();
+    vi.stubGlobal("Audio", MockAudio);
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async () => new Response(new ArrayBuffer(4))),
+    );
+    const cache = new OpfsAudioCache();
+    let releaseFirst!: () => void;
+    const firstGate = new Promise<void>((resolve) => {
+      releaseFirst = resolve;
+    });
+    const original = cache.hasCachedTrack.bind(cache);
+    vi.spyOn(cache, "hasCachedTrack").mockImplementationOnce(async (id, url) => {
+      await firstGate;
+      return original(id, url);
+    });
+    const first: Track = { ...track, id: tid("skip-first"), durationMs: 150_000 };
+    const second: Track = { ...track, id: tid("skip-second"), durationMs: 150_000 };
+    const engine = new WebAudioEngine(cache, vi.fn(), vi.fn());
+    const firstLoad = engine.loadAndPlay(first);
+    await Promise.resolve();
+    const secondLoad = engine.loadAndPlay(second);
+    releaseFirst();
+    await Promise.all([firstLoad, secondLoad]);
+    expect(instances).toHaveLength(1);
+    expect(instances[0]?.src).toBe("/api/tracks/skip-second/stream");
+    expect(engine.getLoadedTrackId()).toBe(second.id);
+    expect(engine.getSnapshot().isPlaying).toBe(true);
+  });
+
+  it("supports pause, resume, seek, and stream error reporting on uncached streams", async () => {
+    const decodeSpy = vi.fn(async () => ({ duration: 150, length: 4, numberOfChannels: 2 }));
+    vi.stubGlobal("AudioContext", createDecodeContext(decodeSpy));
+    vi.stubGlobal("navigator", { maxTouchPoints: 0 });
+    const { MockAudio, instances } = createStreamAudioClass();
+    vi.stubGlobal("Audio", MockAudio);
+    const engine = new WebAudioEngine(new OpfsAudioCache(), vi.fn(), vi.fn());
+    const coldTrack: Track = { ...track, id: tid("controls"), durationMs: 150_000 };
+    await engine.loadAndPlay(coldTrack);
+    const audio = instances[0]!;
+    engine.seekTo(45_000);
+    expect(audio.currentTime).toBe(45);
+    engine.pause();
+    expect(audio.pause).toHaveBeenCalledOnce();
+    expect(engine.getSnapshot().isPlaying).toBe(false);
+    audio.play.mockClear();
+    engine.resume();
+    expect(audio.play).toHaveBeenCalledOnce();
+    expect(engine.getSnapshot().isPlaying).toBe(true);
+    audio.dispatch("error");
+    expect(engine.getSnapshot().isPlaying).toBe(false);
+    expect(engine.getSnapshot().isLoading).toBe(false);
+    expect(engine.getSnapshot().errorMessage).toBe("Could not play audio stream.");
+    expect(audio.pause).toHaveBeenCalled();
+  });
+
+  it("uses authenticated fetchStream for remote tracks over the PCM budget", async () => {
+    const decodeSpy = vi.fn(async () => ({ duration: 300, length: 4, numberOfChannels: 2 }));
+    vi.stubGlobal("AudioContext", createDecodeContext(decodeSpy));
+    const { MockAudio, instances } = createStreamAudioClass();
+    vi.stubGlobal("Audio", MockAudio);
+    vi.stubGlobal("URL", {
+      createObjectURL: vi.fn(() => "blob:grace-remote"),
+      revokeObjectURL: vi.fn(),
+    });
+    const fetchStream = vi.fn(async () => new Response(new Uint8Array([1, 2, 3, 4])));
+    const remoteTrack: Track = {
+      ...track,
+      id: tid("remote-large"),
+      durationMs: 300_000,
+      sizeBytes: 50_000_000,
+    };
+    const engine = new WebAudioEngine(
+      new OpfsAudioCache(),
+      vi.fn(),
+      vi.fn(),
+      (t) => `https://remote.example/api/tracks/${t.id}/stream`,
+      undefined,
+      { fetchStream },
+    );
+    await engine.loadAndPlay(remoteTrack);
+    expect(fetchStream).toHaveBeenCalledOnce();
+    expect(instances).toHaveLength(1);
+    expect(instances[0]?.src).toBe("blob:grace-remote");
+    expect(decodeSpy).not.toHaveBeenCalled();
+    expect(engine.getSnapshot().isPlaying).toBe(true);
+  });
+
+  it("binds local fetchers returned by getFetchForEnv so detached calls work", async () => {
+    const request = vi.fn(async () => new Response("ok"));
+    vi.stubGlobal("fetch", request);
+    const fetchFn = getFetchForEnv();
+    expect(fetchFn).not.toBe(request);
+    const target = { fetchFn };
+    const res = await target.fetchFn("https://grace.test/api/health");
+    expect(res.ok).toBe(true);
+    expect(request).toHaveBeenCalledWith("https://grace.test/api/health");
   });
 });
 

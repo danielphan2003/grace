@@ -5,8 +5,8 @@ import {
   ApplyTrackLyricsResponse,
   decodeApplyTrackLyricsRequest,
   decodeApplyTrackMetadataRequest,
-  YoutubeMusicCommit,
-  YoutubeMusicInput,
+  parseYoutubeMusicCommit,
+  parseYoutubeMusicInput,
   decodeCreateMusicMemoryInput,
   decodeDeviceCodeApproveRequest,
   decodeDeviceCodePollRequest,
@@ -207,8 +207,16 @@ export const rangeNotSatisfiableResponse = (
 const encodeWsServerMessage = Schema.encodeEffect(Schema.fromJsonString(WsServerMessage));
 const decodeShazamInput = Schema.decodeUnknownEffect(ShazamImportInput);
 const decodeIdentifyInput = Schema.decodeUnknownEffect(IdentifySongInput);
-const decodeYoutubeMusicInput = Schema.decodeUnknownEffect(YoutubeMusicInput);
-const decodeYoutubeMusicCommit = Schema.decodeUnknownEffect(YoutubeMusicCommit);
+const decodeYoutubeMusicInput = (body: unknown) =>
+  Effect.try({
+    try: () => parseYoutubeMusicInput(body),
+    catch: (error) => error as Schema.SchemaError,
+  });
+const decodeYoutubeMusicCommit = (body: unknown) =>
+  Effect.try({
+    try: () => parseYoutubeMusicCommit(body),
+    catch: (error) => error as Schema.SchemaError,
+  });
 const decodeWsClientMessageJson = Schema.decodeUnknownEffect(
   Schema.fromJsonString(WsClientMessage),
 );

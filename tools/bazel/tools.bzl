@@ -65,6 +65,7 @@ filegroup(
 )
 """.format(exported = exported_lines),
     )
+    return rctx.repo_metadata(reproducible = True)
 
 _factory_tools_repo = repository_rule(
     implementation = _factory_tools_impl,

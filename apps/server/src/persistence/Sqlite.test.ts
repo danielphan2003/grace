@@ -143,7 +143,9 @@ describe("@grace/server/persistence/Sqlite", () => {
             AND name IN ('idx_tracks_missing_lyrics_updated', 'idx_tracks_cover_hash')
         `;
         const partialSql = new Map(partialIndexes.map((row) => [row.name, row.sql]));
-        expect(partialSql.get("idx_tracks_missing_lyrics_updated")).toContain("WHERE has_lyrics = 0");
+        expect(partialSql.get("idx_tracks_missing_lyrics_updated")).toContain(
+          "WHERE has_lyrics = 0",
+        );
         expect(partialSql.get("idx_tracks_cover_hash")).toContain("WHERE cover_hash IS NOT NULL");
         const missingLyricsPlan = yield* writer<{ readonly detail: string }>`
           EXPLAIN QUERY PLAN

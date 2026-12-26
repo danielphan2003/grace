@@ -1105,6 +1105,31 @@ const clampLimit = (limit: number, max: number): number => Math.max(1, Math.min(
 
 const clampOffset = (offset: number): number => Math.max(0, Math.floor(offset));
 
+const readCacheEntry = <A>(cache: Map<string, A>, key: string): A | undefined => {
+  const value = cache.get(key);
+  if (value === undefined) return undefined;
+  cache.delete(key);
+  cache.set(key, value);
+  return value;
+};
+
+const writeCacheEntry = <A>(
+  cache: Map<string, A>,
+  key: string,
+  value: A,
+  maxEntries: number,
+): void => {
+  if (cache.has(key)) {
+    cache.delete(key);
+  } else if (cache.size >= maxEntries) {
+    const oldest = cache.keys().next().value;
+    if (oldest !== undefined) {
+      cache.delete(oldest);
+    }
+  }
+  cache.set(key, value);
+};
+
 const makeUserIdentity = (
   userId: string,
   username: string | null,
@@ -1120,6 +1145,7 @@ const makeUserIdentity = (
 
 const TOKEN_TOUCH_INTERVAL_MS = 5 * 60 * 1_000;
 const MAX_TOKEN_TOUCH_CACHE = 4096;
+const MAX_STATS_CACHE_ENTRIES = 64;
 
 const make = Effect.gen(function* () {
   const writer = yield* SqlClient.SqlClient;
@@ -1149,10 +1175,14 @@ const make = Effect.gen(function* () {
   let statsGeneration = 0;
   let userMutationEpoch = 0;
   const tokenLastTouchAt = new Map<string, number>();
+  const cachedListeningStats = new Map<string, ListeningStatsResponse>();
+  const cachedHistoryMlPriors = new Map<string, HistoryMlPriorsResponse>();
 
   const invalidateStats = () => {
     statsGeneration += 1;
     cachedStats = undefined;
+    cachedListeningStats.clear();
+    cachedHistoryMlPriors.clear();
   };
 
   const recordTokenTouch = (tokenId: string, nowMs: number) => {
@@ -1300,9 +1330,12 @@ const make = Effect.gen(function* () {
     const maxRows =
       userId !== undefined
         ? yield* sql`
-            SELECT COALESCE(MAX(cursor), 0) AS cursor
-            FROM sync_events
-            WHERE user_id IS NULL OR user_id = ${userId}
+            SELECT COALESCE(MAX(m), 0) AS cursor
+            FROM (
+              SELECT MAX(cursor) AS m FROM sync_events WHERE user_id IS NULL
+              UNION ALL
+              SELECT MAX(cursor) AS m FROM sync_events WHERE user_id = ${userId}
+            )
           `.pipe(Effect.flatMap(decodeCursorRows))
         : yield* sql`
             SELECT COALESCE(MAX(cursor), 0) AS cursor FROM sync_events
@@ -2616,6 +2649,20 @@ const make = Effect.gen(function* () {
   });
 
   const matchSong = Effect.fn("LibraryStore.matchSong")(function* (artist: string, title: string) {
+    const fastRows = yield* reader
+      .unsafe(
+        `SELECT ${TRACK_COLUMNS}
+         FROM tracks
+         WHERE LOWER(title) = LOWER(?) AND LOWER(artist) = LOWER(?)
+         ORDER BY id ASC
+         LIMIT 1`,
+        [title, artist],
+      )
+      .pipe(Effect.flatMap(decodeTrackRows));
+    const fastRow = fastRows[0];
+    if (fastRow !== undefined) {
+      return Option.some(rowToTrack(fastRow));
+    }
     const catalog = yield* songCatalog(reader);
     const id = catalog.get(ShazamImport.songKey(artist, title));
     return id ? yield* getTrack(id) : Option.none<Track>();
@@ -3624,6 +3671,16 @@ const make = Effect.gen(function* () {
   ) {
     const now = yield* Clock.currentTimeMillis;
     const dayMs = 86_400_000;
+    const clampedTzMin = Math.max(-840, Math.min(840, Math.trunc(tzOffsetMin)));
+    const tzOffsetMs = clampedTzMin * 60_000;
+    const todayBucket = Math.floor((now + tzOffsetMs) / dayMs);
+    const timeBucket = range === "all" ? todayBucket : Math.floor(now / 60_000);
+    const cacheKey = `${userId}\0${range}\0${clampedTzMin}\0${timeBucket}`;
+    const cached = readCacheEntry(cachedListeningStats, cacheKey);
+    if (cached !== undefined) {
+      return cached;
+    }
+    const generation = statsGeneration;
     const sinceMs =
       range === "7d"
         ? now - 7 * dayMs
@@ -3634,8 +3691,6 @@ const make = Effect.gen(function* () {
             : range === "365d"
               ? now - 365 * dayMs
               : 0;
-    const clampedTzMin = Math.max(-840, Math.min(840, Math.trunc(tzOffsetMin)));
-    const tzOffsetMs = clampedTzMin * 60_000;
 
     const totalsRows = yield* reader`
       SELECT
@@ -3723,7 +3778,6 @@ const make = Effect.gen(function* () {
       LIMIT 366
     `.pipe(Effect.flatMap(decodeDayBucketRows));
 
-    const todayBucket = Math.floor((now + tzOffsetMs) / dayMs);
     let streakDays = 0;
     const latestBucket = dayRows[0]?.day_bucket;
     if (latestBucket !== undefined && latestBucket >= todayBucket - 1) {
@@ -3738,7 +3792,7 @@ const make = Effect.gen(function* () {
       }
     }
 
-    return ListeningStatsResponse.make({
+    const response = ListeningStatsResponse.make({
       range,
       totalPlays: totals?.total_plays ?? 0,
       totalDurationMs: totals?.total_duration_ms ?? 0,
@@ -3776,6 +3830,10 @@ const make = Effect.gen(function* () {
       ),
       recentPlays: recentRows.map(rowToPlayEventEntry),
     });
+    if (generation === statsGeneration) {
+      writeCacheEntry(cachedListeningStats, cacheKey, response, MAX_STATS_CACHE_ENTRIES);
+    }
+    return response;
   }, storeError("LibraryStore.getListeningStats"));
 
   const decodeStoredFederatedModel = Effect.fn("LibraryStore.decodeStoredFederatedModel")(
@@ -3968,6 +4026,12 @@ const make = Effect.gen(function* () {
     tzOffsetMin = 0,
   ) {
     const clampedTz = Math.max(-840, Math.min(840, Math.trunc(tzOffsetMin)));
+    const cacheKey = `${userId}\0${clampedTz}`;
+    const cached = readCacheEntry(cachedHistoryMlPriors, cacheKey);
+    if (cached !== undefined) {
+      return cached;
+    }
+    const generation = statsGeneration;
     const rows = yield* reader<{
       readonly track_id: string | null;
       readonly artist: string;
@@ -4154,7 +4218,7 @@ const make = Effect.gen(function* () {
         }),
       );
 
-    return HistoryMlPriorsResponse.make({
+    const response = HistoryMlPriorsResponse.make({
       totalPlays: rows.length,
       earliestPlayAtMs,
       latestPlayAtMs,
@@ -4171,6 +4235,10 @@ const make = Effect.gen(function* () {
           }
         : {}),
     });
+    if (generation === statsGeneration) {
+      writeCacheEntry(cachedHistoryMlPriors, cacheKey, response, MAX_STATS_CACHE_ENTRIES);
+    }
+    return response;
   }, storeError("LibraryStore.getHistoryMlPriors"));
 
   const applyMutation = Effect.fn("LibraryStore.applyMutation")(function* (
@@ -4320,19 +4388,45 @@ const make = Effect.gen(function* () {
   ) {
     const safeFrom = clampOffset(fromCursor);
     const clampedLimit = clampLimit(limit, 200);
-    const rows = yield* reader`
-      SELECT
-        cursor,
-        event_tag,
-        entity_id,
-        user_id,
-        payload_json,
-        (SELECT COALESCE(MAX(cursor), 0) FROM sync_events WHERE user_id IS NULL OR user_id = ${userId}) AS server_max_cursor
-      FROM sync_events
-      WHERE cursor > ${safeFrom} AND (user_id IS NULL OR user_id = ${userId})
-      ORDER BY cursor ASC
-      LIMIT ${clampedLimit + 1}
-    `.pipe(Effect.flatMap(decodeFullSyncEventRows));
+    const pageLimit = clampedLimit + 1;
+    const rows = yield* reader
+      .unsafe(
+        `SELECT
+          feed.cursor,
+          feed.event_tag,
+          feed.entity_id,
+          feed.user_id,
+          feed.payload_json,
+          max_cursor.cursor AS server_max_cursor
+        FROM (
+          SELECT cursor, event_tag, entity_id, user_id, payload_json FROM (
+            SELECT cursor, event_tag, entity_id, user_id, payload_json
+            FROM sync_events
+            WHERE user_id IS NULL AND cursor > ?
+            ORDER BY cursor ASC
+            LIMIT ?
+          )
+          UNION ALL
+          SELECT cursor, event_tag, entity_id, user_id, payload_json FROM (
+            SELECT cursor, event_tag, entity_id, user_id, payload_json
+            FROM sync_events
+            WHERE user_id = ? AND cursor > ?
+            ORDER BY cursor ASC
+            LIMIT ?
+          )
+          ORDER BY cursor ASC
+          LIMIT ?
+        ) AS feed
+        CROSS JOIN (
+          SELECT COALESCE(MAX(m), 0) AS cursor FROM (
+            SELECT MAX(cursor) AS m FROM sync_events WHERE user_id IS NULL
+            UNION ALL
+            SELECT MAX(cursor) AS m FROM sync_events WHERE user_id = ?
+          )
+        ) AS max_cursor`,
+        [safeFrom, pageLimit, userId, safeFrom, pageLimit, pageLimit, userId],
+      )
+      .pipe(Effect.flatMap(decodeFullSyncEventRows));
 
     const hasMore = rows.length > clampedLimit;
     const page = hasMore ? rows.slice(0, clampedLimit) : rows;

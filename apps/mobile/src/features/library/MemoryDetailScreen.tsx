@@ -2,6 +2,7 @@ import { useMemo } from "react";
 import { Text, View } from "nitro-ui-renderer";
 import type { RootNavigationProp } from "../../navigation/routes.ts";
 import { getGraceStore, useGraceState } from "../../state/graceStore.ts";
+import { CopyableText } from "../../ui/CopyableText.tsx";
 import { GroupedSection } from "../../ui/Grouped.tsx";
 import { M3Button } from "../../ui/M3Button.tsx";
 import { MaterialIcon } from "../../ui/MaterialIcon.tsx";
@@ -53,7 +54,7 @@ export function MemoryDetailScreen(props: {
             cornerRadius={20}
           />
           <View layout={{ alignSelf: "stretch", alignItems: "center", gap: 4 }}>
-            <Text
+            <CopyableText
               fontSize={20}
               fontWeight="bold"
               color={theme.foreground}
@@ -61,10 +62,10 @@ export function MemoryDetailScreen(props: {
               numberOfLines={0}
             >
               {memory.recognizedTitle}
-            </Text>
-            <Text fontSize={14} color={theme.muted} textAlign="center" numberOfLines={0}>
+            </CopyableText>
+            <CopyableText fontSize={14} color={theme.muted} textAlign="center" numberOfLines={0}>
               {memory.recognizedArtist}
-            </Text>
+            </CopyableText>
           </View>
 
           {memory.placeLabel ? (

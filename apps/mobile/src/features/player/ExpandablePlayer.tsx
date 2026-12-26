@@ -38,6 +38,7 @@ import {
   useSleepTimer,
 } from "../../state/graceStore.ts";
 import { ContextMenu } from "../../ui/ContextMenu.tsx";
+import { CopyableText } from "../../ui/CopyableText.tsx";
 import { FavoriteHeartButton } from "../../ui/FavoriteHeartButton.tsx";
 import { GraceGlassScope, GraceGlassPill } from "../../ui/GraceGlass.ts";
 import { GraceListHost } from "../../ui/GraceListHost.tsx";
@@ -2678,15 +2679,8 @@ export function ExpandablePlayer(props: ExpandablePlayerProps) {
             triggerHaptic("selection");
             switchPlayerTab("cover");
           }}
-          layout={{
-            flex: 1,
-            flexDirection: "row",
-            alignItems: "center",
-            gap: 10,
-            minHeight: 48,
-            paddingRight: 4,
-          }}
-          style={{ cornerRadius: 14 }}
+          layout={{ minHeight: 48, justifyContent: "center" }}
+          style={{ cornerRadius: 10 }}
         >
           <View ref={subHeaderThumbRef} layout={{ width: 42, height: 42 }}>
             <RemoteImage
@@ -2700,15 +2694,32 @@ export function ExpandablePlayer(props: ExpandablePlayerProps) {
               cornerRadius={9}
             />
           </View>
-          <View layout={{ flex: 1, gap: 1 }}>
-            <Text fontSize={15} fontWeight="bold" color={theme.foreground} numberOfLines={1}>
-              {track.title}
-            </Text>
-            <Text fontSize={13} color={theme.muted} numberOfLines={1}>
-              {track.artist}
-            </Text>
-          </View>
         </Pressable>
+        <View layout={{ flex: 1, gap: 1, paddingRight: 4 }}>
+          <CopyableText
+            fontSize={15}
+            fontWeight="bold"
+            color={theme.foreground}
+            numberOfLines={1}
+            onPress={() => {
+              triggerHaptic("selection");
+              switchPlayerTab("cover");
+            }}
+          >
+            {track.title}
+          </CopyableText>
+          <CopyableText
+            fontSize={13}
+            color={theme.muted}
+            numberOfLines={1}
+            onPress={() => {
+              triggerHaptic("selection");
+              switchPlayerTab("cover");
+            }}
+          >
+            {track.artist}
+          </CopyableText>
+        </View>
         <View layout={{ flexDirection: "row", alignItems: "center", gap: 0 }}>
           <M3Button
             variant="icon"

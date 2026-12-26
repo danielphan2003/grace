@@ -79,3 +79,36 @@ export function createLongPressHandlers(onLongPress: (anchor: MenuAnchor) => voi
     },
   };
 }
+
+export function copyToClipboard(text: string): void {
+  const value = text.trim();
+  if (!value) return;
+  const clipboard = typeof navigator !== "undefined" ? navigator.clipboard : undefined;
+  if (clipboard !== undefined && typeof clipboard.writeText === "function") {
+    void clipboard.writeText(value).catch(() => {
+      fallbackCopyToClipboard(value);
+    });
+    return;
+  }
+  fallbackCopyToClipboard(value);
+}
+
+function fallbackCopyToClipboard(value: string): void {
+  if (typeof document === "undefined") return;
+  try {
+    const textarea = document.createElement("textarea");
+    textarea.value = value;
+    textarea.setAttribute("readonly", "");
+    textarea.style.position = "fixed";
+    textarea.style.opacity = "0";
+    document.body.appendChild(textarea);
+    try {
+      textarea.select();
+      document.execCommand("copy");
+    } finally {
+      textarea.remove();
+    }
+  } catch {
+    // Clipboard access can be blocked by the browser; copy stays best-effort.
+  }
+}

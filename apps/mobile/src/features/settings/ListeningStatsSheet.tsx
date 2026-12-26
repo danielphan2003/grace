@@ -4,6 +4,7 @@ import type { ListeningStatsRange, ListeningStatsResponse } from "@grace/contrac
 import { Text, View } from "nitro-ui-renderer";
 import type { RootNavigationProp } from "../../navigation/routes.ts";
 import { getGraceStore, shallowEqualRecord, useGraceSelector } from "../../state/graceStore.ts";
+import { CopyableText } from "../../ui/CopyableText.tsx";
 import { GroupedRow, GroupedSection } from "../../ui/Grouped.tsx";
 import { M3Button } from "../../ui/M3Button.tsx";
 import { M3ButtonGroup } from "../../ui/M3ButtonGroup.tsx";
@@ -213,16 +214,15 @@ export function ListeningStatsSheet(props: { readonly navigation: RootNavigation
                 const itemAuthHeader = track
                   ? store.getAuthHeaderForTrack(track)
                   : fallbackAuthHeader;
+                const playTrack = () => {
+                  if (!track) return;
+                  triggerHaptic("selection");
+                  store.playQueue([track], 0, "Listening stats", true);
+                  props.navigation.goBack();
+                };
                 return (
-                  <Pressable
+                  <View
                     key={`${item.trackId ?? item.title}-${idx}`}
-                    disabled={!track}
-                    onPress={() => {
-                      if (!track) return;
-                      triggerHaptic("selection");
-                      store.playQueue([track], 0, "Listening stats", true);
-                      props.navigation.goBack();
-                    }}
                     layout={{
                       flexDirection: "row",
                       alignItems: "center",
@@ -232,32 +232,46 @@ export function ListeningStatsSheet(props: { readonly navigation: RootNavigation
                       gap: 12,
                     }}
                   >
-                    <RemoteImage
-                      url={coverUrl}
-                      authHeader={itemAuthHeader}
-                      album={item.album}
-                      artist={item.artist}
-                      title={item.title}
-                      size={40}
-                      cornerRadius={10}
-                    />
+                    <Pressable
+                      disabled={!track}
+                      onPress={playTrack}
+                      layout={{ width: 40, height: 40 }}
+                      style={{ cornerRadius: 10 }}
+                    >
+                      <RemoteImage
+                        url={coverUrl}
+                        authHeader={itemAuthHeader}
+                        album={item.album}
+                        artist={item.artist}
+                        title={item.title}
+                        size={40}
+                        cornerRadius={10}
+                      />
+                    </Pressable>
                     <View layout={{ flex: 1, gap: 2 }}>
-                      <Text
+                      <CopyableText
                         fontSize={15}
                         fontWeight="medium"
                         color={theme.foreground}
                         numberOfLines={1}
+                        copyValue={item.title}
+                        onPress={playTrack}
                       >
                         {item.title || "Untitled"}
-                      </Text>
-                      <Text fontSize={13} color={theme.muted} numberOfLines={1}>
+                      </CopyableText>
+                      <CopyableText
+                        fontSize={13}
+                        color={theme.muted}
+                        numberOfLines={1}
+                        onPress={playTrack}
+                      >
                         {item.artist}
-                      </Text>
+                      </CopyableText>
                     </View>
                     <Text fontSize={13} fontWeight="semibold" color={theme.primary}>
                       {`${item.playCount}x`}
                     </Text>
-                  </Pressable>
+                  </View>
                 );
               })}
             </GroupedSection>
@@ -279,6 +293,7 @@ export function ListeningStatsSheet(props: { readonly navigation: RootNavigation
                   key={item.artist}
                   icon="person"
                   title={item.artist}
+                  copyValue={item.artist}
                   subtitle={`${item.playCount} ${item.playCount === 1 ? "play" : "plays"}`}
                   detail={formatListenDuration(item.durationMs)}
                 />

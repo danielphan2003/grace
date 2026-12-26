@@ -1,11 +1,12 @@
 import type { MouseEvent, PointerEvent } from "react";
 import { afterEach, describe, expect, it, vi } from "vite-plus/test";
 import { computePointMenuPlacement, type MenuAnchor } from "../components/Menu.tsx";
-import { createLongPressHandlers } from "./longPress.ts";
+import { copyToClipboard, createLongPressHandlers } from "./longPress.ts";
 
 describe("web context menu positioning and long-press", () => {
   afterEach(() => {
     vi.useRealTimers();
+    vi.unstubAllGlobals();
   });
 
   it("opens point-anchored menus down-and-right from cursor when space allows", () => {
@@ -95,5 +96,31 @@ describe("web context menu positioning and long-press", () => {
     } as unknown as PointerEvent<HTMLElement>);
     vi.advanceTimersByTime(500);
     expect(received).toHaveLength(1);
+  });
+
+  it("copies trimmed text and ignores empty values", () => {
+    const writeText = vi.fn().mockResolvedValue(undefined);
+    vi.stubGlobal("navigator", { clipboard: { writeText } });
+
+    copyToClipboard("  Grace  ");
+    copyToClipboard("   ");
+
+    expect(writeText).toHaveBeenCalledOnce();
+    expect(writeText).toHaveBeenCalledWith("Grace");
+  });
+
+  it("swallows clipboard write rejections", async () => {
+    const writeText = vi.fn().mockRejectedValue(new Error("denied"));
+    vi.stubGlobal("navigator", { clipboard: { writeText } });
+
+    expect(() => copyToClipboard("Grace")).not.toThrow();
+    expect(writeText).toHaveBeenCalledWith("Grace");
+    await Promise.resolve();
+  });
+
+  it("stays silent when clipboard access is unavailable", () => {
+    vi.stubGlobal("navigator", {});
+
+    expect(() => copyToClipboard("Grace")).not.toThrow();
   });
 });

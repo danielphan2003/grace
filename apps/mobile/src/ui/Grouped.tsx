@@ -1,8 +1,10 @@
 import { Children, memo, type ReactNode } from "react";
 import { Text, View } from "nitro-ui-renderer";
+import { CopyableText } from "./CopyableText.tsx";
 import { MaterialIcon, type MaterialIconName } from "./MaterialIcon.tsx";
 import { Pressable } from "./Pressable.tsx";
 import { useTheme } from "./theme.ts";
+import { copyText, triggerHaptic } from "./uikit.ts";
 
 const GROUPED_ROW_LAYOUT = {
   flexDirection: "row",
@@ -99,6 +101,7 @@ export const GroupedRow = memo(function GroupedRow(props: {
   readonly icon?: MaterialIconName;
   readonly iconColor?: string;
   readonly title: string;
+  readonly copyValue?: string;
   readonly subtitle?: string;
   readonly detail?: string;
   readonly chevron?: boolean;
@@ -129,20 +132,43 @@ export const GroupedRow = memo(function GroupedRow(props: {
         ? theme.tertiaryText
         : theme.muted;
 
+  const copyValue = props.copyValue?.trim();
+  const copyable = copyValue !== undefined && copyValue.length > 0;
+  const titleLayout = props.subtitle === undefined ? FLEX_ONE_LAYOUT : undefined;
+  const title =
+    copyable && props.onPress === undefined ? (
+      <CopyableText
+        fontSize={15}
+        color={titleColor}
+        numberOfLines={1}
+        copyValue={copyValue}
+        layout={titleLayout}
+      >
+        {props.title}
+      </CopyableText>
+    ) : (
+      <Text fontSize={15} color={titleColor} numberOfLines={1} layout={titleLayout}>
+        {props.title}
+      </Text>
+    );
+  const longPress =
+    copyable && props.onPress !== undefined
+      ? () => {
+          triggerHaptic("confirm");
+          copyText(copyValue);
+        }
+      : undefined;
+
   const labelContent = (
     <>
       {props.icon === undefined ? null : (
         <MaterialIcon name={props.icon} size={22} color={iconColor} />
       )}
       {props.subtitle === undefined ? (
-        <Text fontSize={15} color={titleColor} numberOfLines={1} layout={FLEX_ONE_LAYOUT}>
-          {props.title}
-        </Text>
+        title
       ) : (
         <View layout={TITLE_COLUMN_LAYOUT}>
-          <Text fontSize={15} color={titleColor} numberOfLines={1}>
-            {props.title}
-          </Text>
+          {title}
           <Text fontSize={13} color={secondaryColor} numberOfLines={2}>
             {props.subtitle}
           </Text>
@@ -181,6 +207,7 @@ export const GroupedRow = memo(function GroupedRow(props: {
       <View layout={GROUPED_ROW_ACCESSORY_OUTER_LAYOUT} style={rowStyle}>
         <Pressable
           onPress={props.onPress}
+          onLongPress={longPress}
           disabled={disabled}
           layout={GROUPED_ROW_ACCESSORY_PRESSABLE_LAYOUT}
         >
@@ -194,6 +221,7 @@ export const GroupedRow = memo(function GroupedRow(props: {
   return (
     <Pressable
       onPress={props.onPress}
+      onLongPress={longPress}
       disabled={disabled}
       layout={GROUPED_ROW_LAYOUT}
       style={rowStyle}

@@ -2,6 +2,7 @@ import { useState } from "react";
 import { Text, TextInput, View } from "nitro-ui-renderer";
 import type { RootNavigationProp } from "../../navigation/routes.ts";
 import { getGraceStore } from "../../state/graceStore.ts";
+import { CopyableText } from "../../ui/CopyableText.tsx";
 import { GroupedSection } from "../../ui/Grouped.tsx";
 import { M3Button } from "../../ui/M3Button.tsx";
 import { RemoteImage } from "../../ui/RemoteImage.tsx";
@@ -76,12 +77,17 @@ export function SaveMemorySheet(props: {
             cornerRadius={12}
           />
           <View layout={{ flex: 1, gap: 2 }}>
-            <Text fontSize={16} fontWeight="bold" color={theme.foreground} numberOfLines={1}>
+            <CopyableText
+              fontSize={16}
+              fontWeight="bold"
+              color={theme.foreground}
+              numberOfLines={1}
+            >
               {track.title}
-            </Text>
-            <Text fontSize={13} color={theme.muted} numberOfLines={1}>
+            </CopyableText>
+            <CopyableText fontSize={13} color={theme.muted} numberOfLines={1}>
               {track.artist}
-            </Text>
+            </CopyableText>
           </View>
         </View>
       </GroupedSection>

@@ -5,12 +5,13 @@ import type { RootNavigationProp } from "../../navigation/routes.ts";
 import { gracePlatform } from "../../platform/native.ts";
 import { useAppPrefs } from "../../state/appPrefs.tsx";
 import { getGraceStore, useAppVisible, useGraceSelector } from "../../state/graceStore.ts";
+import { ContextMenu } from "../../ui/ContextMenu.tsx";
 import { GroupedRow, GroupedSection } from "../../ui/Grouped.tsx";
 import type { MaterialIconName } from "../../ui/MaterialIcon.tsx";
 import { NavigationBar } from "../../ui/NavigationBar.tsx";
 import { ScrollPage } from "../../ui/ScrollPage.tsx";
 import { useTheme } from "../../ui/theme.ts";
-import { showNativeMenu, triggerHaptic } from "../../ui/uikit.ts";
+import { type NativeMenuAction, triggerHaptic } from "../../ui/uikit.ts";
 import { loadListeningStats } from "./ListeningStatsSheet.tsx";
 import {
   filterSettingsEntries,
@@ -26,11 +27,20 @@ import {
   summarizeRecognitionBrief,
 } from "./settings.logic.ts";
 
+interface SettingsRowMenuSpec {
+  readonly title: string;
+  readonly items: ReadonlyArray<NativeMenuAction>;
+  readonly onSelect: (actionId: string) => void;
+}
+
 interface SettingsRowSpec extends SettingsSearchEntry {
   readonly icon: MaterialIconName;
   readonly chevron?: boolean;
-  readonly onPress: () => void;
+  readonly onPress?: () => void;
+  readonly menu?: SettingsRowMenuSpec;
 }
+
+const NOOP_PRESS = () => {};
 
 export function SettingsScreen(props: { readonly navigation: RootNavigationProp }) {
   const { navigation } = props;
@@ -176,45 +186,42 @@ export function SettingsScreen(props: { readonly navigation: RootNavigationProp 
               : "Up to date"
             : "High-res check",
         keywords: "cover art artwork low-res upgrade high-res quality",
-        onPress: () => {
-          triggerHaptic("selection");
-          showNativeMenu(
-            "Cover art",
-            [
-              {
-                id: "upgrade",
-                title: coverStatus?.running ? "Upgrading now..." : "Upgrade low-res covers",
-                subtitle:
-                  coverStatus && coverStatus.lowResCount > 0
-                    ? `${coverStatus.lowResCount} low-res cover${coverStatus.lowResCount === 1 ? "" : "s"} found`
-                    : "Check for sharper official artwork",
-                icon: "auto_awesome",
-                disabled: Boolean(coverStatus?.running),
-              },
-              {
-                id: "refresh",
-                title: "Refresh status",
-                icon: "refresh",
-              },
-            ],
-            (actionId) => {
-              if (actionId === "upgrade") {
-                triggerHaptic("selection");
-                void store
-                  .triggerCoverUpgrade()
-                  .then((next) => {
-                    if (next) setCoverStatus(next);
-                    triggerHaptic("confirm");
-                  })
-                  .catch(() => {
-                    triggerHaptic("reject");
-                  });
-              } else if (actionId === "refresh") {
-                triggerHaptic("selection");
-                refreshCoverStatus();
-              }
+        menu: {
+          title: "Cover art",
+          items: [
+            {
+              id: "upgrade",
+              title: coverStatus?.running ? "Upgrading now..." : "Upgrade low-res covers",
+              subtitle:
+                coverStatus && coverStatus.lowResCount > 0
+                  ? `${coverStatus.lowResCount} low-res cover${coverStatus.lowResCount === 1 ? "" : "s"} found`
+                  : "Check for sharper official artwork",
+              icon: "auto_awesome",
+              disabled: Boolean(coverStatus?.running),
             },
-          );
+            {
+              id: "refresh",
+              title: "Refresh status",
+              icon: "refresh",
+            },
+          ],
+          onSelect: (actionId) => {
+            if (actionId === "upgrade") {
+              triggerHaptic("selection");
+              void store
+                .triggerCoverUpgrade()
+                .then((next) => {
+                  if (next) setCoverStatus(next);
+                  triggerHaptic("confirm");
+                })
+                .catch(() => {
+                  triggerHaptic("reject");
+                });
+            } else if (actionId === "refresh") {
+              triggerHaptic("selection");
+              refreshCoverStatus();
+            }
+          },
         },
       });
       rows.push({
@@ -280,16 +287,31 @@ export function SettingsScreen(props: { readonly navigation: RootNavigationProp 
   const connectionRows = filtered.filter((row) => row.section === "connections");
   const systemRows = filtered.filter((row) => row.section === "system");
 
-  const renderRow = (row: SettingsRowSpec) => (
-    <GroupedRow
-      key={row.id}
-      icon={row.icon}
-      title={row.title}
-      detail={row.detail}
-      chevron={row.chevron ?? true}
-      onPress={row.onPress}
-    />
-  );
+  const renderRow = (row: SettingsRowSpec) => {
+    const groupedRow = (
+      <GroupedRow
+        key={row.id}
+        icon={row.icon}
+        title={row.title}
+        detail={row.detail}
+        chevron={row.chevron ?? true}
+        onPress={row.onPress ?? (row.menu ? NOOP_PRESS : undefined)}
+      />
+    );
+    if (!row.menu) return groupedRow;
+    return (
+      <ContextMenu
+        key={row.id}
+        opensOnTap
+        menuGravity="end"
+        title={row.menu.title}
+        items={row.menu.items}
+        onSelect={row.menu.onSelect}
+      >
+        {groupedRow}
+      </ContextMenu>
+    );
+  };
 
   return (
     <ScrollPage gap={22} paddingTop={16}>

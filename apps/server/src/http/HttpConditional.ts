@@ -6,7 +6,7 @@ import * as Effect from "effect/Effect";
 import type * as HttpServerRequest from "effect/http/HttpServerRequest";
 import * as HttpServerResponse from "effect/http/HttpServerResponse";
 
-const GZIP_MIN_BYTES = 512;
+export const GZIP_MIN_BYTES = 512;
 const GZIP_CACHE_MAX_ENTRIES = 64;
 const GZIP_CACHE_MAX_BYTES = 4 * 1024 * 1024;
 export const textEncoder = new TextEncoder();

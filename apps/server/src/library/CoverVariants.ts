@@ -16,6 +16,8 @@ const ALLOWED_COVER_WIDTHS = [128, 256, 512, 1024] as const;
 export type CoverWidth = (typeof ALLOWED_COVER_WIDTHS)[number];
 export type CoverFormat = "avif" | "webp" | "jpeg";
 export const COVER_VARIANT_CACHE_MAX_BYTES = 64 * 1024 * 1024;
+export const COVER_VARIANT_MEMORY_CACHE_MAX_BYTES = 64 * 1024 * 1024;
+const COVER_VARIANT_TOUCH_THROTTLE_MS = 5 * 60 * 1_000;
 export const CANONICAL_COVER_OPTIMIZE_MIN_BYTES = 16 * 1024;
 export const CANONICAL_COVER_MAX_WIDTH = 1024 as const;
 const COVER_FFMPEG_TIMEOUT_MS = 15_000;
@@ -50,6 +52,24 @@ const inFlightVariants = new Map<
   Promise<Exit.Exit<Option.Option<CoverVariantResult>, unknown>>
 >();
 const dirCaches = new Map<string, DirectoryCacheState>();
+interface VariantMemoryCacheEntry {
+  readonly bytes: Uint8Array;
+  readonly contentType: string;
+}
+const variantMemoryCache = new Map<string, VariantMemoryCacheEntry>();
+let variantMemoryCacheBytes = 0;
+const variantGenerations = new Map<string, number>();
+
+export const getCoverVariantMemoryCacheStats = () => ({
+  entries: variantMemoryCache.size,
+  totalBytes: variantMemoryCacheBytes,
+  maxBytes: COVER_VARIANT_MEMORY_CACHE_MAX_BYTES,
+});
+
+export const clearCoverVariantMemoryCache = (): void => {
+  variantMemoryCache.clear();
+  variantMemoryCacheBytes = 0;
+};
 
 const createPermitPool = (limit: number) => {
   let active = 0;
@@ -90,6 +110,81 @@ const resolveCoverCacheDir = (dbPath: string): string =>
   NodePath.join(resolveCacheRoot(dbPath), "cover-variants");
 
 const sanitizeSegment = (raw: string): string => raw.replace(/[^a-zA-Z0-9_-]/gu, "_");
+
+const getVariantGeneration = (hashKey: string): number => variantGenerations.get(hashKey) ?? 0;
+
+const variantKeyMatchesHash = (key: string, hashKey: string): boolean =>
+  NodePath.basename(key).startsWith(`${hashKey}-`);
+
+const getMemoryCachedVariant = (destPath: string): VariantMemoryCacheEntry | undefined => {
+  const hit = variantMemoryCache.get(destPath);
+  if (hit === undefined) return undefined;
+  variantMemoryCache.delete(destPath);
+  variantMemoryCache.set(destPath, hit);
+  return hit;
+};
+
+const putMemoryCachedVariant = (destPath: string, entry: VariantMemoryCacheEntry): void => {
+  const bytes = entry.bytes.byteLength;
+  if (bytes > COVER_VARIANT_MEMORY_CACHE_MAX_BYTES) return;
+  const existing = variantMemoryCache.get(destPath);
+  if (existing !== undefined) {
+    variantMemoryCache.delete(destPath);
+    variantMemoryCacheBytes = Math.max(0, variantMemoryCacheBytes - existing.bytes.byteLength);
+  }
+  while (
+    variantMemoryCache.size > 0 &&
+    variantMemoryCacheBytes + bytes > COVER_VARIANT_MEMORY_CACHE_MAX_BYTES
+  ) {
+    const oldest = variantMemoryCache.keys().next().value;
+    if (oldest === undefined) break;
+    const evicted = variantMemoryCache.get(oldest);
+    variantMemoryCache.delete(oldest);
+    if (evicted !== undefined) {
+      variantMemoryCacheBytes = Math.max(0, variantMemoryCacheBytes - evicted.bytes.byteLength);
+    }
+  }
+  variantMemoryCache.set(destPath, entry);
+  variantMemoryCacheBytes += bytes;
+};
+
+export const invalidateCoverVariants = async (
+  dbPath: string | undefined,
+  hash: string,
+): Promise<void> => {
+  const hashKey = sanitizeSegment(hash);
+  if (hashKey.length === 0) return;
+  variantGenerations.set(hashKey, getVariantGeneration(hashKey) + 1);
+  for (const key of variantMemoryCache.keys()) {
+    if (!variantKeyMatchesHash(key, hashKey)) continue;
+    const entry = variantMemoryCache.get(key);
+    variantMemoryCache.delete(key);
+    if (entry !== undefined) {
+      variantMemoryCacheBytes = Math.max(0, variantMemoryCacheBytes - entry.bytes.byteLength);
+    }
+  }
+  for (const key of inFlightVariants.keys()) {
+    if (variantKeyMatchesHash(key, hashKey)) inFlightVariants.delete(key);
+  }
+  if (dbPath === undefined) return;
+  const cacheDir = resolveCoverCacheDir(dbPath);
+  const state = dirCaches.get(NodePath.resolve(cacheDir));
+  const removals: Array<Promise<unknown>> = [];
+  for (const width of ALLOWED_COVER_WIDTHS) {
+    for (const format of ["avif", "webp", "jpeg"] as const) {
+      const filePath = NodePath.resolve(variantFilePath(dbPath, hash, width, format));
+      if (state !== undefined) {
+        const existing = state.files.get(filePath);
+        if (existing !== undefined) {
+          state.files.delete(filePath);
+          state.totalBytes = Math.max(0, state.totalBytes - existing.size);
+        }
+      }
+      removals.push(NodeFSP.unlink(filePath).catch(() => undefined));
+    }
+  }
+  await Promise.all(removals);
+};
 
 const variantFilePath = (
   dbPath: string,
@@ -351,6 +446,19 @@ export const recordCacheTouch = (dirPath: string, filePath: string, mtimeMs: num
   if (existing === undefined) return;
   state.files.delete(resolvedFile);
   state.files.set(resolvedFile, { size: existing.size, mtimeMs });
+};
+
+const touchCachedVariant = (dirPath: string, filePath: string, nowMs: number): void => {
+  const state = dirCaches.get(NodePath.resolve(dirPath));
+  const resolvedFile = NodePath.resolve(filePath);
+  const existing = state?.files.get(resolvedFile);
+  const shouldTouchDisk =
+    existing !== undefined && nowMs - existing.mtimeMs >= COVER_VARIANT_TOUCH_THROTTLE_MS;
+  recordCacheTouch(dirPath, resolvedFile, nowMs);
+  if (shouldTouchDisk) {
+    const nowSec = nowMs / 1_000;
+    void NodeFSP.utimes(resolvedFile, nowSec, nowSec).catch(() => undefined);
+  }
 };
 
 export const evictDirectoryLru = async (
@@ -655,6 +763,7 @@ const runCoverTranscode = async (
   format: CoverFormat,
   destPath: string,
   nowMs: number,
+  isStale: () => boolean,
 ): Promise<Uint8Array | null> => {
   const dir = NodePath.dirname(destPath);
   await NodeFSP.mkdir(dir, { recursive: true });
@@ -666,8 +775,16 @@ const runCoverTranscode = async (
     if (bytes === null) {
       return null;
     }
+    if (isStale()) {
+      await NodeFSP.unlink(tmpPath).catch(() => undefined);
+      return null;
+    }
 
     await NodeFSP.rename(tmpPath, destPath);
+    if (isStale()) {
+      await NodeFSP.unlink(destPath).catch(() => undefined);
+      return null;
+    }
     void recordCacheWrite(
       dir,
       destPath,
@@ -689,9 +806,7 @@ const readCachedVariantBytes = async (
 ): Promise<Uint8Array | undefined> => {
   try {
     const buf = await NodeFSP.readFile(destPath);
-    const nowSec = nowMs / 1_000;
-    void NodeFSP.utimes(destPath, nowSec, nowSec).catch(() => undefined);
-    recordCacheTouch(NodePath.dirname(destPath), destPath, nowMs);
+    touchCachedVariant(NodePath.dirname(destPath), destPath, nowMs);
     return new Uint8Array(buf.buffer, buf.byteOffset, buf.byteLength);
   } catch {
     return undefined;
@@ -707,6 +822,11 @@ export const statCachedVariant = Effect.fn("CoverVariants.statCachedVariant")(fu
   const nowMs = yield* Clock.currentTimeMillis;
   ensureCacheInitialized(resolveCoverCacheDir(dbPath), nowMs);
   const destPath = variantFilePath(dbPath, hash, width, format);
+  const cached = getMemoryCachedVariant(destPath);
+  if (cached !== undefined) {
+    touchCachedVariant(NodePath.dirname(destPath), destPath, nowMs);
+    return cached.bytes.byteLength;
+  }
   return yield* Effect.promise(async () => {
     try {
       const info = await NodeFSP.stat(destPath);
@@ -732,11 +852,28 @@ export const getOrCreateVariant = Effect.fn("CoverVariants.getOrCreateVariant")(
   const nowMs = yield* Clock.currentTimeMillis;
   ensureCacheInitialized(resolveCoverCacheDir(options.dbPath), nowMs);
   const destPath = variantFilePath(options.dbPath, options.hash, options.width, options.format);
+  const dirPath = NodePath.dirname(destPath);
+  const hashKey = sanitizeSegment(options.hash);
+  const generation = getVariantGeneration(hashKey);
+  const isStale = () => getVariantGeneration(hashKey) !== generation;
+  const memoryCached = getMemoryCachedVariant(destPath);
+  if (memoryCached !== undefined) {
+    touchCachedVariant(dirPath, destPath, nowMs);
+    return Option.some<CoverVariantResult>({
+      bytes: memoryCached.bytes,
+      contentType: memoryCached.contentType,
+      isFallback: false,
+    });
+  }
   const cached = yield* Effect.promise(() => readCachedVariantBytes(destPath, nowMs));
   if (cached !== undefined) {
+    const contentType = coverVariantMimeType(options.format);
+    if (!isStale()) {
+      putMemoryCachedVariant(destPath, { bytes: cached, contentType });
+    }
     return Option.some<CoverVariantResult>({
       bytes: cached,
-      contentType: coverVariantMimeType(options.format),
+      contentType,
       isFallback: false,
     });
   }
@@ -746,7 +883,8 @@ export const getOrCreateVariant = Effect.fn("CoverVariants.getOrCreateVariant")(
     if (existing !== undefined) {
       return existing as Promise<Exit.Exit<Option.Option<CoverVariantResult>, E>>;
     }
-    const job: Promise<Exit.Exit<Option.Option<CoverVariantResult>, E>> = (async () => {
+    let job: Promise<Exit.Exit<Option.Option<CoverVariantResult>, E>>;
+    job = (async () => {
       const originalExit = await Effect.runPromiseExit(options.loadOriginal);
       if (Exit.isFailure(originalExit)) {
         return Exit.failCause(originalExit.cause);
@@ -767,13 +905,18 @@ export const getOrCreateVariant = Effect.fn("CoverVariants.getOrCreateVariant")(
             originalMime === "image/avif" &&
             isValidAvifPayload(original.value.data)))
       ) {
-        return Exit.succeed(
-          Option.some<CoverVariantResult>({
-            bytes: original.value.data,
-            contentType: originalMime,
-            isFallback: false,
-          }),
-        );
+        const result: CoverVariantResult = {
+          bytes: original.value.data,
+          contentType: originalMime,
+          isFallback: false,
+        };
+        if (!isStale()) {
+          putMemoryCachedVariant(destPath, {
+            bytes: result.bytes,
+            contentType: result.contentType,
+          });
+        }
+        return Exit.succeed(Option.some(result));
       }
       const transcoded = await runCoverTranscode(
         original.value.data,
@@ -782,15 +925,21 @@ export const getOrCreateVariant = Effect.fn("CoverVariants.getOrCreateVariant")(
         options.format,
         destPath,
         nowMs,
+        isStale,
       );
       if (transcoded !== null) {
-        return Exit.succeed(
-          Option.some<CoverVariantResult>({
-            bytes: transcoded,
-            contentType: coverVariantMimeType(options.format),
-            isFallback: false,
-          }),
-        );
+        const result: CoverVariantResult = {
+          bytes: transcoded,
+          contentType: coverVariantMimeType(options.format),
+          isFallback: false,
+        };
+        if (!isStale()) {
+          putMemoryCachedVariant(destPath, {
+            bytes: result.bytes,
+            contentType: result.contentType,
+          });
+        }
+        return Exit.succeed(Option.some(result));
       }
       return Exit.succeed(
         Option.some<CoverVariantResult>({
@@ -800,7 +949,9 @@ export const getOrCreateVariant = Effect.fn("CoverVariants.getOrCreateVariant")(
         }),
       );
     })().finally(() => {
-      inFlightVariants.delete(destPath);
+      if (inFlightVariants.get(destPath) === job) {
+        inFlightVariants.delete(destPath);
+      }
     });
     inFlightVariants.set(destPath, job);
     return job;

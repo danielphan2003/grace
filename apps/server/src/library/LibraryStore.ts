@@ -65,6 +65,7 @@ import * as SqlClient from "effect/sql/SqlClient";
 
 import * as ServerConfig from "../config/ServerConfig.ts";
 import * as Sqlite from "../persistence/Sqlite.ts";
+import * as CoverVariants from "./CoverVariants.ts";
 import * as LyricsCodec from "./LyricsCodec.ts";
 import * as YoutubeMusicImport from "./YoutubeMusicImport.ts";
 import * as SearchText from "./SearchText.ts";
@@ -128,6 +129,13 @@ export interface CoverMeta {
 export interface CompactStorageSummary {
   readonly compressedLyrics: number;
   readonly externalizedCovers: number;
+}
+
+export interface CoverCacheStats {
+  readonly metaEntries: number;
+  readonly bytesEntries: number;
+  readonly bytesTotal: number;
+  readonly maxBytes: number;
 }
 
 export interface UserRecord extends UserIdentity {
@@ -391,6 +399,10 @@ export class LibraryStore extends Context.Service<
     readonly getCoverMeta: (
       hash: string,
     ) => Effect.Effect<Option.Option<CoverMeta>, LibraryStoreError>;
+    readonly getCoverCacheStats: () => Effect.Effect<CoverCacheStats>;
+    readonly getStatsGeneration: () => Effect.Effect<number>;
+    readonly getMaxPlayEventId: () => Effect.Effect<number, LibraryStoreError>;
+    readonly getGlobalSyncCursor: () => Effect.Effect<SyncCursor, LibraryStoreError>;
     readonly syncDelta: (
       fromCursor: number,
       limit?: number,
@@ -505,6 +517,13 @@ export class LibraryStore extends Context.Service<
     readonly listMemories: (
       userId: string,
     ) => Effect.Effect<ReadonlyArray<MusicMemory>, LibraryStoreError>;
+    readonly findRecentListenMemory: (
+      userId: string,
+      title: string,
+      artist: string,
+      sinceMs: number,
+      untilMs?: number,
+    ) => Effect.Effect<Option.Option<MusicMemory>, LibraryStoreError>;
     readonly deleteMemory: (
       userId: string,
       memoryId: MemoryId,
@@ -1120,6 +1139,8 @@ const makeUserIdentity = (
 
 const TOKEN_TOUCH_INTERVAL_MS = 5 * 60 * 1_000;
 const MAX_TOKEN_TOUCH_CACHE = 4096;
+const COVER_META_CACHE_MAX_ENTRIES = 4096;
+const COVER_BYTES_CACHE_MAX_BYTES = 32 * 1024 * 1024;
 
 const make = Effect.gen(function* () {
   const writer = yield* SqlClient.SqlClient;
@@ -1149,11 +1170,76 @@ const make = Effect.gen(function* () {
   let statsGeneration = 0;
   let userMutationEpoch = 0;
   const tokenLastTouchAt = new Map<string, number>();
+  let coverCacheGeneration = 0;
+  const coverMetaCache = new Map<string, CoverMeta | null>();
+  const coverBytesCache = new Map<string, CoverAsset>();
+  let coverBytesTotalBytes = 0;
 
   const invalidateStats = () => {
     statsGeneration += 1;
     cachedStats = undefined;
   };
+
+  const getCachedCoverMeta = (hash: string): CoverMeta | null | undefined => {
+    const hit = coverMetaCache.get(hash);
+    if (hit === undefined) return undefined;
+    coverMetaCache.delete(hash);
+    coverMetaCache.set(hash, hit);
+    return hit;
+  };
+
+  const putCachedCoverMeta = (hash: string, meta: CoverMeta | null): void => {
+    const existing = coverMetaCache.get(hash);
+    if (existing !== undefined) coverMetaCache.delete(hash);
+    while (coverMetaCache.size >= COVER_META_CACHE_MAX_ENTRIES) {
+      const oldest = coverMetaCache.keys().next().value;
+      if (oldest === undefined) break;
+      coverMetaCache.delete(oldest);
+    }
+    coverMetaCache.set(hash, meta);
+  };
+
+  const getCachedCover = (hash: string): CoverAsset | undefined => {
+    const hit = coverBytesCache.get(hash);
+    if (hit === undefined) return undefined;
+    coverBytesCache.delete(hash);
+    coverBytesCache.set(hash, hit);
+    return hit;
+  };
+
+  const putCachedCover = (hash: string, cover: CoverAsset): void => {
+    const bytes = cover.data.byteLength;
+    if (bytes > COVER_BYTES_CACHE_MAX_BYTES) return;
+    const existing = coverBytesCache.get(hash);
+    if (existing !== undefined) {
+      coverBytesCache.delete(hash);
+      coverBytesTotalBytes = Math.max(0, coverBytesTotalBytes - existing.data.byteLength);
+    }
+    while (coverBytesCache.size > 0 && coverBytesTotalBytes + bytes > COVER_BYTES_CACHE_MAX_BYTES) {
+      const oldest = coverBytesCache.keys().next().value;
+      if (oldest === undefined) break;
+      const evicted = coverBytesCache.get(oldest);
+      coverBytesCache.delete(oldest);
+      if (evicted !== undefined) {
+        coverBytesTotalBytes = Math.max(0, coverBytesTotalBytes - evicted.data.byteLength);
+      }
+    }
+    coverBytesCache.set(hash, cover);
+    coverBytesTotalBytes += bytes;
+  };
+
+  const invalidateCoverCaches = Effect.fn("LibraryStore.invalidateCoverCaches")(function* (
+    hash: string,
+  ) {
+    coverCacheGeneration += 1;
+    coverMetaCache.delete(hash);
+    const cached = coverBytesCache.get(hash);
+    if (cached !== undefined) {
+      coverBytesCache.delete(hash);
+      coverBytesTotalBytes = Math.max(0, coverBytesTotalBytes - cached.data.byteLength);
+    }
+    yield* Effect.promise(() => CoverVariants.invalidateCoverVariants(dbPath, hash));
+  });
 
   const recordTokenTouch = (tokenId: string, nowMs: number) => {
     if (tokenLastTouchAt.has(tokenId)) {
@@ -1946,6 +2032,7 @@ const make = Effect.gen(function* () {
         VALUES (${cover.hash}, ${cover.mimeType}, ${EMPTY_BLOB}, ${cover.sizeBytes})
         ON CONFLICT(hash) DO NOTHING
       `;
+      yield* invalidateCoverCaches(cover.hash);
       return;
     }
     yield* writer`
@@ -1953,6 +2040,7 @@ const make = Effect.gen(function* () {
         VALUES (${cover.hash}, ${cover.mimeType}, ${cover.data}, ${cover.sizeBytes})
         ON CONFLICT(hash) DO NOTHING
       `;
+    yield* invalidateCoverCaches(cover.hash);
   }, storeError("LibraryStore.upsertCover"));
 
   const replaceCover = Effect.fn("LibraryStore.replaceCover")(function* (cover: CoverAsset) {
@@ -1965,6 +2053,7 @@ const make = Effect.gen(function* () {
         SET mime_type = ${cover.mimeType}, data = ${EMPTY_BLOB}, size_bytes = ${cover.sizeBytes}
         WHERE hash = ${cover.hash}
       `;
+      yield* invalidateCoverCaches(cover.hash);
       return;
     }
     yield* writer`
@@ -1972,6 +2061,7 @@ const make = Effect.gen(function* () {
         SET mime_type = ${cover.mimeType}, data = ${cover.data}, size_bytes = ${cover.sizeBytes}
         WHERE hash = ${cover.hash}
       `;
+    yield* invalidateCoverCaches(cover.hash);
   }, storeError("LibraryStore.replaceCover"));
 
   const listOptimizableCoverHashes = Effect.fn("LibraryStore.listOptimizableCoverHashes")(
@@ -2005,6 +2095,9 @@ const make = Effect.gen(function* () {
         }
       });
     }
+    yield* Effect.forEach(orphans, (orphan) => invalidateCoverCaches(orphan.hash), {
+      discard: true,
+    });
     return orphans.length;
   }, storeError("LibraryStore.deleteOrphanedCovers"));
 
@@ -2117,6 +2210,9 @@ const make = Effect.gen(function* () {
             }
           }),
         );
+        for (const row of legacyCovers) {
+          yield* invalidateCoverCaches(row.hash);
+        }
         externalizedCovers += legacyCovers.length;
       }
     }
@@ -2129,18 +2225,27 @@ const make = Effect.gen(function* () {
   }, storeError("LibraryStore.compactStorage"));
 
   const getCover = Effect.fn("LibraryStore.getCover")(function* (hash: string) {
+    const cached = getCachedCover(hash);
+    if (cached !== undefined) {
+      return Option.some(cached);
+    }
+    const generation = coverCacheGeneration;
     const rows = yield* reader`
         SELECT hash, mime_type, data, size_bytes FROM covers WHERE hash = ${hash} LIMIT 1
       `.pipe(Effect.flatMap(decodeCoverRows));
     const row = rows[0];
     if (row === undefined) return Option.none();
     if (row.data.byteLength > 0) {
-      return Option.some({
+      const cover: CoverAsset = {
         hash: row.hash,
         mimeType: row.mime_type,
         data: row.data,
         sizeBytes: row.size_bytes > 0 ? row.size_bytes : row.data.byteLength,
-      });
+      };
+      if (coverCacheGeneration === generation) {
+        putCachedCover(hash, cover);
+      }
+      return Option.some(cover);
     }
     if (coversDir === undefined) {
       return Option.none();
@@ -2149,15 +2254,24 @@ const make = Effect.gen(function* () {
     if (fileData === undefined) {
       return Option.none();
     }
-    return Option.some({
+    const cover: CoverAsset = {
       hash: row.hash,
       mimeType: row.mime_type,
       data: fileData,
       sizeBytes: fileData.byteLength,
-    });
+    };
+    if (coverCacheGeneration === generation) {
+      putCachedCover(hash, cover);
+    }
+    return Option.some(cover);
   }, storeError("LibraryStore.getCover"));
 
   const getCoverMeta = Effect.fn("LibraryStore.getCoverMeta")(function* (hash: string) {
+    const cached = getCachedCoverMeta(hash);
+    if (cached !== undefined) {
+      return cached === null ? Option.none() : Option.some(cached);
+    }
+    const generation = coverCacheGeneration;
     const rows = yield* reader`
         SELECT
           hash,
@@ -2168,13 +2282,43 @@ const make = Effect.gen(function* () {
         LIMIT 1
       `.pipe(Effect.flatMap(decodeCoverMetaRows));
     const row = rows[0];
-    if (row === undefined) return Option.none();
-    return Option.some({
+    if (row === undefined) {
+      if (coverCacheGeneration === generation) {
+        putCachedCoverMeta(hash, null);
+      }
+      return Option.none();
+    }
+    const meta: CoverMeta = {
       hash: row.hash,
       mimeType: row.mime_type,
       sizeBytes: row.size_bytes,
-    });
+    };
+    if (coverCacheGeneration === generation) {
+      putCachedCoverMeta(hash, meta);
+    }
+    return Option.some(meta);
   }, storeError("LibraryStore.getCoverMeta"));
+
+  const getCoverCacheStats = () =>
+    Effect.sync((): CoverCacheStats => ({
+      metaEntries: coverMetaCache.size,
+      bytesEntries: coverBytesCache.size,
+      bytesTotal: coverBytesTotalBytes,
+      maxBytes: COVER_BYTES_CACHE_MAX_BYTES,
+    }));
+
+  const getStatsGeneration = () => Effect.sync(() => statsGeneration);
+
+  const getMaxPlayEventId = Effect.fn("LibraryStore.getMaxPlayEventId")(function* () {
+    const rows = yield* reader<{ readonly max_id: number }>`
+      SELECT COALESCE(MAX(id), 0) AS max_id FROM play_events
+    `;
+    return rows[0]?.max_id ?? 0;
+  }, storeError("LibraryStore.getMaxPlayEventId"));
+
+  const getGlobalSyncCursor = Effect.fn("LibraryStore.getGlobalSyncCursor")(function* () {
+    return SyncCursor.make(yield* readMaxSyncCursor(reader));
+  }, storeError("LibraryStore.getGlobalSyncCursor"));
 
   const syncDelta = Effect.fn("LibraryStore.syncDelta")(function* (
     fromCursor: number,
@@ -2734,6 +2878,50 @@ const make = Effect.gen(function* () {
       }),
     );
   }, storeError("LibraryStore.listMemories"));
+
+  const findRecentListenMemory = Effect.fn("LibraryStore.findRecentListenMemory")(function* (
+    userId: string,
+    title: string,
+    artist: string,
+    sinceMs: number,
+    untilMs = Number.MAX_SAFE_INTEGER,
+  ) {
+    const rows = yield* reader`
+        SELECT
+          id, user_id, track_id, recognized_title, recognized_artist,
+          heard_at_ms, place_label, note, source
+        FROM music_memories
+        WHERE user_id = ${userId}
+          AND heard_at_ms >= ${sinceMs}
+          AND heard_at_ms <= ${untilMs}
+          AND source = 'listen'
+        ORDER BY heard_at_ms DESC
+      `.pipe(Effect.flatMap(decodeMemoryRows));
+    const targetTitle = title.toLowerCase();
+    const targetArtist = artist.toLowerCase();
+    for (const row of rows) {
+      if (
+        row.recognized_title.toLowerCase() !== targetTitle ||
+        row.recognized_artist.toLowerCase() !== targetArtist
+      ) {
+        continue;
+      }
+      return Option.some(
+        yield* decodeMusicMemory({
+          id: MemoryId.make(row.id),
+          userId: row.user_id,
+          ...(row.track_id !== null ? { trackId: row.track_id } : {}),
+          recognizedTitle: row.recognized_title,
+          recognizedArtist: row.recognized_artist,
+          heardAtMs: row.heard_at_ms,
+          ...(row.place_label !== null ? { placeLabel: row.place_label } : {}),
+          ...(row.note !== null ? { note: row.note } : {}),
+          source: row.source,
+        }),
+      );
+    }
+    return Option.none<MusicMemory>();
+  }, storeError("LibraryStore.findRecentListenMemory"));
 
   const deleteMemory = Effect.fn("LibraryStore.deleteMemory")(function* (
     userId: string,
@@ -4637,6 +4825,10 @@ const make = Effect.gen(function* () {
     compactStorage,
     getCover,
     getCoverMeta,
+    getCoverCacheStats,
+    getStatsGeneration,
+    getMaxPlayEventId,
+    getGlobalSyncCursor,
     syncDelta,
     listArtists,
     listAlbums,
@@ -4669,6 +4861,7 @@ const make = Effect.gen(function* () {
     importShazam,
     recordMemory,
     listMemories,
+    findRecentListenMemory,
     deleteMemory,
     recordPlay,
     listHistory,

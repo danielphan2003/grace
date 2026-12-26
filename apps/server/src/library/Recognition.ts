@@ -52,15 +52,17 @@ export const identify = Effect.fn("Recognition.identify")(function* (
   const track = Option.getOrUndefined(yield* store.matchSong(song.artist, song.title));
   let memory: MusicMemory | undefined;
   if (input.saveMemory) {
-    const existing = yield* store.listMemories(userId);
-    const duplicate = existing.find(
-      (item) =>
-        item.source === "listen" &&
-        item.recognizedTitle.toLowerCase() === song.title.toLowerCase() &&
-        item.recognizedArtist.toLowerCase() === song.artist.toLowerCase() &&
-        Math.abs(heardAtMs - item.heardAtMs) <= 5 * 60_000,
+    const duplicateWindowMs = 5 * 60_000;
+    const duplicate = Option.getOrUndefined(
+      yield* store.findRecentListenMemory(
+        userId,
+        song.title,
+        song.artist,
+        heardAtMs - duplicateWindowMs,
+        heardAtMs + duplicateWindowMs,
+      ),
     );
-    if (duplicate) {
+    if (duplicate !== undefined) {
       memory = duplicate;
     } else {
       memory = MusicMemory.make({

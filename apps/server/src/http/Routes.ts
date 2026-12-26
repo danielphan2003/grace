@@ -455,21 +455,109 @@ const getBunGlobal = (): BunLikeGlobal | undefined => {
   return undefined;
 };
 
+interface ConditionalJsonPayload {
+  readonly bytes: Uint8Array;
+  readonly etag: string;
+  readonly vary: string | undefined;
+}
+
+const buildConditionalJsonPayload = (body: unknown, etagPrefix: string): ConditionalJsonPayload => {
+  const bytes = HttpConditional.textEncoder.encode(JSON.stringify(body));
+  const etag = `${etagPrefix}-${HttpConditional.sha256Prefix(bytes)}`;
+  const vary = bytes.byteLength >= HttpConditional.GZIP_MIN_BYTES ? "Accept-Encoding" : undefined;
+  return { bytes, etag, vary };
+};
+
+const respondWithConditionalJsonPayload = (
+  request: HttpServerRequest.HttpServerRequest,
+  payload: ConditionalJsonPayload,
+  cacheControl = HttpConditional.NO_CACHE_CONTROL,
+) =>
+  HttpConditional.respondWithConditionalBytes(request, {
+    data: payload.bytes,
+    contentType: "application/json; charset=utf-8",
+    etag: payload.etag,
+    cacheControl,
+  });
+
 const conditionalJson = (
   request: HttpServerRequest.HttpServerRequest,
   body: unknown,
   etagPrefix: string,
   cacheControl = HttpConditional.NO_CACHE_CONTROL,
-) => {
-  const bytes = HttpConditional.textEncoder.encode(JSON.stringify(body));
-  const etag = `${etagPrefix}-${HttpConditional.sha256Prefix(bytes)}`;
-  return HttpConditional.respondWithConditionalBytes(request, {
-    data: bytes,
-    contentType: "application/json; charset=utf-8",
-    etag,
+) =>
+  respondWithConditionalJsonPayload(
+    request,
+    buildConditionalJsonPayload(body, etagPrefix),
     cacheControl,
-  });
+  );
+
+const createBoundedPayloadCache = (maxEntries: number, maxBytes: number) => {
+  const entries = new Map<string, ConditionalJsonPayload>();
+  let totalBytes = 0;
+  return {
+    get: (key: string): ConditionalJsonPayload | undefined => {
+      const hit = entries.get(key);
+      if (hit === undefined) return undefined;
+      entries.delete(key);
+      entries.set(key, hit);
+      return hit;
+    },
+    set: (key: string, value: ConditionalJsonPayload): void => {
+      const existing = entries.get(key);
+      if (existing !== undefined) {
+        entries.delete(key);
+        totalBytes = Math.max(0, totalBytes - existing.bytes.byteLength);
+      }
+      const bytes = value.bytes.byteLength;
+      if (bytes > maxBytes) return;
+      while (entries.size > 0 && (entries.size >= maxEntries || totalBytes + bytes > maxBytes)) {
+        const oldest = entries.keys().next().value;
+        if (oldest === undefined) break;
+        const evicted = entries.get(oldest);
+        entries.delete(oldest);
+        if (evicted !== undefined) {
+          totalBytes = Math.max(0, totalBytes - evicted.bytes.byteLength);
+        }
+      }
+      entries.set(key, value);
+      totalBytes += bytes;
+    },
+  };
 };
+
+const createBoundedEntryCache = <T>(maxEntries: number) => {
+  const entries = new Map<string, T>();
+  return {
+    get: (key: string): T | undefined => {
+      const hit = entries.get(key);
+      if (hit === undefined) return undefined;
+      entries.delete(key);
+      entries.set(key, hit);
+      return hit;
+    },
+    set: (key: string, value: T): void => {
+      const existing = entries.get(key);
+      if (existing !== undefined) entries.delete(key);
+      while (entries.size >= maxEntries) {
+        const oldest = entries.keys().next().value;
+        if (oldest === undefined) break;
+        entries.delete(oldest);
+      }
+      entries.set(key, value);
+    },
+  };
+};
+
+interface CachedEtagEntry {
+  readonly etag: string;
+  readonly vary: string | undefined;
+}
+
+interface CachedSyncEtagEntry extends CachedEtagEntry {
+  readonly serverMaxCursor: number;
+  readonly globalMaxCursor: number;
+}
 
 const resolveRequestOrigin = (request: HttpServerRequest.HttpServerRequest): string => {
   const forwardedProto = HttpConditional.readHeaderValue(request.headers, "x-forwarded-proto")
@@ -528,6 +616,11 @@ const apiRoutes = Effect.gen(function* () {
     ProviderSettings.recognitionService(config, store, config.dbPath).pipe(
       Effect.orElseSucceed(() => undefined),
     );
+  const statsPayloadCache = createBoundedPayloadCache(128, 4 * 1024 * 1024);
+  const listeningStatsPayloadCache = createBoundedPayloadCache(256, 8 * 1024 * 1024);
+  const mlPriorsEtagCache = createBoundedEntryCache<CachedEtagEntry>(64);
+  const syncDeltaEtagCache = createBoundedEntryCache<CachedSyncEtagEntry>(256);
+  const syncEventsEtagCache = createBoundedEntryCache<CachedSyncEtagEntry>(256);
 
   const acquisitionJson = Effect.fn("Routes.acquisitionJson")(function* (
     request: HttpServerRequest.HttpServerRequest,
@@ -1067,6 +1160,12 @@ const apiRoutes = Effect.gen(function* () {
   const stats = Effect.gen(function* () {
     const request = yield* HttpServerRequest.HttpServerRequest;
     const user = yield* auth.authenticateRequest(request);
+    const generation = yield* store.getStatsGeneration();
+    const cacheKey = `${user.id}\0${generation}`;
+    const cached = statsPayloadCache.get(cacheKey);
+    if (cached !== undefined) {
+      return yield* respondWithConditionalJsonPayload(request, cached);
+    }
     const [libStats, userSyncCursor] = yield* Effect.all([
       store.stats(),
       store.getUserSyncCursor(user.id),
@@ -1075,7 +1174,9 @@ const apiRoutes = Effect.gen(function* () {
       ...libStats,
       syncCursor: userSyncCursor,
     });
-    return yield* conditionalJson(request, payload, `stats-${user.id}`);
+    const jsonPayload = buildConditionalJsonPayload(payload, `stats-${user.id}`);
+    statsPayloadCache.set(cacheKey, jsonPayload);
+    return yield* respondWithConditionalJsonPayload(request, jsonPayload);
   }).pipe(
     Effect.catchTags({
       UnauthorizedError: () => Effect.succeed(json({ error: "unauthorized" }, 401)),
@@ -1102,18 +1203,39 @@ const apiRoutes = Effect.gen(function* () {
     const request = yield* HttpServerRequest.HttpServerRequest;
     const user = yield* auth.authenticateRequest(request);
     const url = new URL(request.url, "http://grace.local");
-    const cursor = Number.parseInt(url.searchParams.get("cursor") ?? "0", 10);
-    const limit = Number.parseInt(url.searchParams.get("limit") ?? "100", 10);
-    const delta = yield* store.syncDelta(
-      Number.isFinite(cursor) ? cursor : 0,
-      Number.isFinite(limit) ? limit : 100,
-      user.id,
-    );
-    return yield* conditionalJson(
-      request,
+    const rawCursor = Number.parseInt(url.searchParams.get("cursor") ?? "0", 10);
+    const rawLimit = Number.parseInt(url.searchParams.get("limit") ?? "100", 10);
+    const cursor = Number.isFinite(rawCursor) ? rawCursor : 0;
+    const limit = Number.isFinite(rawLimit) ? rawLimit : 100;
+    const cacheKey = `${user.id}\0${cursor}\0${limit}`;
+    const globalMaxBefore = yield* store.getGlobalSyncCursor();
+    const cached = syncDeltaEtagCache.get(cacheKey);
+    if (
+      cached !== undefined &&
+      HttpConditional.matchesIfNoneMatch(
+        HttpConditional.readHeaderValue(request.headers, "if-none-match"),
+        cached.etag,
+      ) &&
+      globalMaxBefore === cached.globalMaxCursor
+    ) {
+      return HttpConditional.notModifiedResponse(
+        cached.etag,
+        HttpConditional.NO_CACHE_CONTROL,
+        cached.vary,
+      );
+    }
+    const delta = yield* store.syncDelta(cursor, limit, user.id);
+    const jsonPayload = buildConditionalJsonPayload(
       delta,
       `sync-${user.id}-${delta.fromCursor}-${delta.cursor}-${delta.serverMaxCursor ?? 0}`,
     );
+    syncDeltaEtagCache.set(cacheKey, {
+      etag: jsonPayload.etag,
+      vary: jsonPayload.vary,
+      serverMaxCursor: delta.serverMaxCursor ?? 0,
+      globalMaxCursor: globalMaxBefore,
+    });
+    return yield* respondWithConditionalJsonPayload(request, jsonPayload);
   }).pipe(
     Effect.catchTags({
       UnauthorizedError: () => Effect.succeed(json({ error: "unauthorized" }, 401)),
@@ -1125,18 +1247,39 @@ const apiRoutes = Effect.gen(function* () {
     const request = yield* HttpServerRequest.HttpServerRequest;
     const user = yield* auth.authenticateRequest(request);
     const url = new URL(request.url, "http://grace.local");
-    const cursor = Number.parseInt(url.searchParams.get("cursor") ?? "0", 10);
-    const limit = Number.parseInt(url.searchParams.get("limit") ?? "100", 10);
-    const feed = yield* store.listSyncEvents(
-      user.id,
-      Number.isFinite(cursor) ? cursor : 0,
-      Number.isFinite(limit) ? limit : 100,
-    );
-    return yield* conditionalJson(
-      request,
+    const rawCursor = Number.parseInt(url.searchParams.get("cursor") ?? "0", 10);
+    const rawLimit = Number.parseInt(url.searchParams.get("limit") ?? "100", 10);
+    const cursor = Number.isFinite(rawCursor) ? rawCursor : 0;
+    const limit = Number.isFinite(rawLimit) ? rawLimit : 100;
+    const cacheKey = `${user.id}\0${cursor}\0${limit}`;
+    const globalMaxBefore = yield* store.getGlobalSyncCursor();
+    const cached = syncEventsEtagCache.get(cacheKey);
+    if (
+      cached !== undefined &&
+      HttpConditional.matchesIfNoneMatch(
+        HttpConditional.readHeaderValue(request.headers, "if-none-match"),
+        cached.etag,
+      ) &&
+      globalMaxBefore === cached.globalMaxCursor
+    ) {
+      return HttpConditional.notModifiedResponse(
+        cached.etag,
+        HttpConditional.NO_CACHE_CONTROL,
+        cached.vary,
+      );
+    }
+    const feed = yield* store.listSyncEvents(user.id, cursor, limit);
+    const jsonPayload = buildConditionalJsonPayload(
       feed,
       `events-${user.id}-${feed.fromCursor}-${feed.cursor}-${feed.serverMaxCursor}`,
     );
+    syncEventsEtagCache.set(cacheKey, {
+      etag: jsonPayload.etag,
+      vary: jsonPayload.vary,
+      serverMaxCursor: feed.serverMaxCursor,
+      globalMaxCursor: globalMaxBefore,
+    });
+    return yield* respondWithConditionalJsonPayload(request, jsonPayload);
   }).pipe(
     Effect.catchTags({
       UnauthorizedError: () => Effect.succeed(json({ error: "unauthorized" }, 401)),
@@ -1214,12 +1357,22 @@ const apiRoutes = Effect.gen(function* () {
         : "30d";
     const rawTz = Number.parseInt(url.searchParams.get("tzOffsetMin") ?? "0", 10);
     const tzOffsetMin = Number.isFinite(rawTz) ? rawTz : 0;
+    const generation = yield* store.getStatsGeneration();
+    const nowMs = yield* Clock.currentTimeMillis;
+    const clampedTz = Math.max(-840, Math.min(840, Math.trunc(tzOffsetMin)));
+    const dayBucket = Math.floor((nowMs + clampedTz * 60_000) / 86_400_000);
+    const cacheKey = `${user.id}\0${range}\0${tzOffsetMin}\0${generation}\0${dayBucket}`;
+    const cached = listeningStatsPayloadCache.get(cacheKey);
+    if (cached !== undefined) {
+      return yield* respondWithConditionalJsonPayload(request, cached);
+    }
     const stats = yield* store.getListeningStats(user.id, range, tzOffsetMin);
-    return yield* conditionalJson(
-      request,
+    const jsonPayload = buildConditionalJsonPayload(
       stats,
       `history-stats-${user.id}-${range}-${tzOffsetMin}`,
     );
+    listeningStatsPayloadCache.set(cacheKey, jsonPayload);
+    return yield* respondWithConditionalJsonPayload(request, jsonPayload);
   }).pipe(
     Effect.catchTags({
       UnauthorizedError: () => Effect.succeed(json({ error: "unauthorized" }, 401)),
@@ -1268,8 +1421,30 @@ const apiRoutes = Effect.gen(function* () {
     const url = new URL(request.url, "http://grace.local");
     const rawTz = Number.parseInt(url.searchParams.get("tzOffsetMin") ?? "0", 10);
     const tzOffsetMin = Number.isFinite(rawTz) ? rawTz : 0;
+    const generation = yield* store.getStatsGeneration();
+    const maxPlayEventId = yield* store.getMaxPlayEventId();
+    const cacheKey = `${user.id}\0${tzOffsetMin}\0${generation}\0${maxPlayEventId}`;
+    const cached = mlPriorsEtagCache.get(cacheKey);
+    if (
+      cached !== undefined &&
+      HttpConditional.matchesIfNoneMatch(
+        HttpConditional.readHeaderValue(request.headers, "if-none-match"),
+        cached.etag,
+      )
+    ) {
+      return HttpConditional.notModifiedResponse(
+        cached.etag,
+        HttpConditional.NO_CACHE_CONTROL,
+        cached.vary,
+      );
+    }
     const priors = yield* store.getHistoryMlPriors(user.id, tzOffsetMin);
-    return yield* conditionalJson(request, priors, `history-ml-priors-${user.id}-${tzOffsetMin}`);
+    const jsonPayload = buildConditionalJsonPayload(
+      priors,
+      `history-ml-priors-${user.id}-${tzOffsetMin}`,
+    );
+    mlPriorsEtagCache.set(cacheKey, { etag: jsonPayload.etag, vary: jsonPayload.vary });
+    return yield* respondWithConditionalJsonPayload(request, jsonPayload);
   }).pipe(
     Effect.catchTags({
       UnauthorizedError: () => Effect.succeed(json({ error: "unauthorized" }, 401)),

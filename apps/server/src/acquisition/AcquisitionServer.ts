@@ -320,27 +320,103 @@ const optionalYtDlp = async () => {
   return (await NodeFSP.stat(executable).catch(() => null))?.isFile() ? executable : undefined;
 };
 
+const PEER_READABLE_CACHE_LIMIT = 20_000;
+const peerReadableDirMtimes = new Map<string, number>();
+const peerReadableProcessedPaths = new Set<string>();
+
+const setBoundedMapEntry = <K, V>(map: Map<K, V>, key: K, value: V): void => {
+  map.delete(key);
+  map.set(key, value);
+  while (map.size > PEER_READABLE_CACHE_LIMIT) {
+    const oldest = map.keys().next().value;
+    if (oldest === undefined) break;
+    map.delete(oldest);
+  }
+};
+
+const addBoundedSetEntry = <T>(set: Set<T>, value: T): void => {
+  set.delete(value);
+  set.add(value);
+  while (set.size > PEER_READABLE_CACHE_LIMIT) {
+    const oldest = set.values().next().value;
+    if (oldest === undefined) break;
+    set.delete(oldest);
+  }
+};
+
+const evictPeerReadableSubtree = (dir: string): void => {
+  peerReadableDirMtimes.delete(dir);
+  peerReadableProcessedPaths.delete(dir);
+  const prefix = dir.endsWith(NodePath.sep) ? dir : dir + NodePath.sep;
+  for (const key of peerReadableDirMtimes.keys()) {
+    if (key.startsWith(prefix)) peerReadableDirMtimes.delete(key);
+  }
+  for (const key of peerReadableProcessedPaths) {
+    if (key.startsWith(prefix)) peerReadableProcessedPaths.delete(key);
+  }
+};
+
 const makePeerDownloadsReadable = async (peerUsername: string): Promise<void> => {
   if (!isSafePeerUsername(peerUsername)) {
     return;
   }
   const root = NodePath.join(config.downloadsDir, peerUsername);
-  if (!(await NodeFSP.lstat(root).catch(() => null))?.isDirectory()) return;
-  const walk = async (dir: string, depth: number): Promise<void> => {
-    if (depth > 8) return;
+  const rootStat = await NodeFSP.lstat(root).catch(() => null);
+  if (rootStat === null || !rootStat.isDirectory()) {
+    evictPeerReadableSubtree(root);
+    return;
+  }
+  const walk = async (dir: string, depth: number, knownMtimeMs?: number): Promise<boolean> => {
+    if (depth > 8) return true;
+    let mtimeMs = knownMtimeMs;
+    if (mtimeMs === undefined) {
+      const stat = await NodeFSP.lstat(dir).catch(() => null);
+      if (stat === null || !stat.isDirectory()) {
+        evictPeerReadableSubtree(dir);
+        return true;
+      }
+      mtimeMs = stat.mtimeMs;
+    }
+    if (peerReadableDirMtimes.get(dir) === mtimeMs) return true;
+    const entries = await NodeFSP.readdir(dir, { withFileTypes: true }).catch(() => null);
+    if (entries === null) {
+      evictPeerReadableSubtree(dir);
+      return false;
+    }
     await NodeFSP.chmod(dir, 0o755).catch(() => {});
-    const entries = await NodeFSP.readdir(dir, { withFileTypes: true }).catch(() => []);
+    let ok = true;
     for (const entry of entries) {
       if (entry.isSymbolicLink()) continue;
       const full = NodePath.join(dir, entry.name);
       if (entry.isDirectory()) {
-        await walk(full, depth + 1);
+        if (!(await walk(full, depth + 1))) ok = false;
       } else if (entry.isFile()) {
-        await NodeFSP.chmod(full, 0o644).catch(() => {});
+        if (peerReadableProcessedPaths.has(full)) continue;
+        const chmodded = await NodeFSP.chmod(full, 0o644).then(
+          () => true,
+          () => false,
+        );
+        if (chmodded) addBoundedSetEntry(peerReadableProcessedPaths, full);
       }
     }
+    if (ok) setBoundedMapEntry(peerReadableDirMtimes, dir, mtimeMs);
+    else peerReadableDirMtimes.delete(dir);
+    return ok;
   };
-  await walk(root, 0);
+
+  const rootPrefix = root + NodePath.sep;
+  const cachedDirs: Array<{ readonly dir: string; readonly depth: number }> = [
+    { dir: root, depth: 0 },
+  ];
+  for (const dir of peerReadableDirMtimes.keys()) {
+    if (dir === root || !dir.startsWith(rootPrefix)) continue;
+    const rel = dir.slice(rootPrefix.length);
+    const depth = rel.length === 0 ? 0 : rel.split(NodePath.sep).length;
+    if (depth <= 8) cachedDirs.push({ dir, depth });
+  }
+  for (const { dir, depth } of cachedDirs) {
+    await walk(dir, depth, dir === root ? rootStat.mtimeMs : undefined);
+  }
 };
 
 const isCompletedTransferState = (value: unknown): boolean => {
@@ -1288,10 +1364,28 @@ const diskYoutubeCachePaths = (id: string) => ({
   meta: NodePath.join(config.youtubeCacheDir, `${id}.json`),
 });
 
+const DISK_AUDIO_CACHE_RECONCILE_INTERVAL_MS = 5 * 60_000;
+let diskYoutubeCacheEstimatedBytes = 0;
+let diskYoutubeCacheLastPruneAt = 0;
+let diskYoutubeCacheInitialized = false;
+let diskYoutubeCacheOps: Promise<void> = Promise.resolve();
+
+const enqueueDiskYoutubeCacheOp = (op: () => Promise<void>): Promise<void> => {
+  const next = diskYoutubeCacheOps.then(op);
+  diskYoutubeCacheOps = next.catch(() => {});
+  return next;
+};
+
 const pruneDiskYoutubeCache = async (now: number): Promise<void> => {
   const entries = await NodeFSP.readdir(config.youtubeCacheDir, { withFileTypes: true }).catch(
-    () => [],
+    () => null,
   );
+  if (entries === null) {
+    diskYoutubeCacheEstimatedBytes = 0;
+    diskYoutubeCacheLastPruneAt = now;
+    diskYoutubeCacheInitialized = true;
+    return;
+  }
   const files: Array<{ readonly path: string; readonly mtimeMs: number; readonly size: number }> =
     [];
   for (const entry of entries) {
@@ -1306,10 +1400,17 @@ const pruneDiskYoutubeCache = async (now: number): Promise<void> => {
   for (const file of files) {
     const expired = now - file.mtimeMs > DISK_AUDIO_CACHE_TTL_MS;
     if (!expired && total <= MAX_DISK_AUDIO_CACHE_BYTES) continue;
-    await NodeFSP.rm(file.path, { force: true }).catch(() => {});
+    const removed = await NodeFSP.rm(file.path, { force: true }).then(
+      () => true,
+      () => false,
+    );
+    if (!removed) continue;
     await NodeFSP.rm(file.path.replace(/\.audio$/u, ".json"), { force: true }).catch(() => {});
     total -= file.size;
   }
+  diskYoutubeCacheEstimatedBytes = Math.max(0, total);
+  diskYoutubeCacheLastPruneAt = now;
+  diskYoutubeCacheInitialized = true;
 };
 
 const readDiskYoutubeAudio = async (id: string): Promise<CachedAudio | null> => {
@@ -1325,8 +1426,14 @@ const readDiskYoutubeAudio = async (id: string): Promise<CachedAudio | null> => 
         ? meta.cachedAt
         : stat.mtimeMs;
     if (Date.now() - cachedAt > DISK_AUDIO_CACHE_TTL_MS) {
-      await NodeFSP.rm(paths.audio, { force: true }).catch(() => {});
+      const removed = await NodeFSP.rm(paths.audio, { force: true }).then(
+        () => true,
+        () => false,
+      );
       await NodeFSP.rm(paths.meta, { force: true }).catch(() => {});
+      if (removed && diskYoutubeCacheInitialized) {
+        diskYoutubeCacheEstimatedBytes = Math.max(0, diskYoutubeCacheEstimatedBytes - stat.size);
+      }
       return null;
     }
     const data = await NodeFSP.readFile(paths.audio);
@@ -1367,7 +1474,21 @@ const writeDiskYoutubeAudio = async (id: string, entry: CachedAudio): Promise<vo
     );
     await NodeFSP.rename(tmpAudio, paths.audio);
     await NodeFSP.rename(tmpMeta, paths.meta);
-    await pruneDiskYoutubeCache(Date.now());
+    const writtenBytes = entry.data.byteLength;
+    await enqueueDiskYoutubeCacheOp(async () => {
+      const now = Date.now();
+      if (!diskYoutubeCacheInitialized) {
+        await pruneDiskYoutubeCache(now);
+        return;
+      }
+      diskYoutubeCacheEstimatedBytes += writtenBytes;
+      if (
+        diskYoutubeCacheEstimatedBytes > MAX_DISK_AUDIO_CACHE_BYTES ||
+        now - diskYoutubeCacheLastPruneAt >= DISK_AUDIO_CACHE_RECONCILE_INTERVAL_MS
+      ) {
+        await pruneDiskYoutubeCache(now);
+      }
+    });
   } catch {
     // Disk cache is an optimization; streaming still works without it.
   }

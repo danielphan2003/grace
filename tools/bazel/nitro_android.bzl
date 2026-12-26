@@ -16,11 +16,19 @@ export CI=1
 tar -xf "$nm_tar" -C "$workdir"
 """
 
-_COPY_SRCS_SNIPPET = """for f in "$@"; do
+_COPY_SRCS_SNIPPET = """rels=()
+for f in "$@"; do
   rel="${f#"$prefix/"}"
-  mkdir -p "$workdir/$(dirname "$rel")"
-  cp "$f" "$workdir/$rel"
+  if [ -n "$prefix" ] && [ "$rel" = "$f" ]; then
+    mkdir -p "$workdir/$(dirname "$rel")"
+    cp "$f" "$workdir/$rel"
+  else
+    rels+=("$rel")
+  fi
 done
+if [ "${#rels[@]}" -gt 0 ]; then
+  ( cd "${prefix:-.}" && cp --parents -t "$workdir" -- "${rels[@]}" )
+fi
 """
 
 def _nitro_prepare_impl(ctx):

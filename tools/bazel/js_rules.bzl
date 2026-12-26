@@ -10,11 +10,19 @@ workdir="$(mktemp -d "${{TMPDIR:-/tmp}}/bazel-js.XXXXXX")"
 trap 'rm -rf "$workdir"' EXIT
 mkdir -p "$workdir/.home"
 prefix="{prefix}"
+rels=()
 for f in "$@"; do
   rel="${{f#"$prefix/"}}"
-  mkdir -p "$workdir/$(dirname "$rel")"
-  cp "$f" "$workdir/$rel"
+  if [ -n "$prefix" ] && [ "$rel" = "$f" ]; then
+    mkdir -p "$workdir/$(dirname "$rel")"
+    cp "$f" "$workdir/$rel"
+  else
+    rels+=("$rel")
+  fi
 done
+if [ "${{#rels[@]}}" -gt 0 ]; then
+  ( cd "${{prefix:-.}}" && cp --parents -t "$workdir" -- "${{rels[@]}}" )
+fi
 tar -xf "$nm_tar" -C "$workdir"
 export PATH="$tools_dir:$PATH"
 export HOME="$workdir/.home"
@@ -125,7 +133,7 @@ def _js_test_impl(ctx):
     srcs = ctx.files.srcs
     nm_tar = ctx.file.node_modules
 
-    src_lines = "\n".join(['  "%s"' % f.short_path for f in srcs])
+    src_lines = "\n".join(["  '%s'" % f.short_path.replace("'", "'\\''") for f in srcs])
     script = """#!/usr/bin/env bash
 set -euo pipefail
 root_dir="$PWD"
@@ -138,11 +146,19 @@ prefix="{prefix}"
 srcs=(
 {src_lines}
 )
+rels=()
 for f in "${{srcs[@]}}"; do
   rel="${{f#"$prefix/"}}"
-  mkdir -p "$workdir/$(dirname "$rel")"
-  cp "$root_dir/$f" "$workdir/$rel"
+  if [ -n "$prefix" ] && [ "$rel" = "$f" ]; then
+    mkdir -p "$workdir/$(dirname "$rel")"
+    cp "$root_dir/$f" "$workdir/$rel"
+  else
+    rels+=("$rel")
+  fi
 done
+if [ "${{#rels[@]}}" -gt 0 ]; then
+  ( cd "$root_dir/${{prefix:-.}}" && cp --parents -t "$workdir" -- "${{rels[@]}}" )
+fi
 tar -xf "$nm_tar" -C "$workdir"
 export PATH="$tools_dir:$PATH"
 export HOME="$workdir/.home"

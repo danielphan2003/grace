@@ -221,7 +221,7 @@ export const applyTrackMetadataToLibrary = Effect.fn(
         retaggedOnDisk = true;
         formatStatus = "retagged";
         // Re-index the updated file so mtime, sizeBytes, sourceFingerprint, and embedded cover stay in sync.
-        yield* scanner.scanNow();
+        yield* scanner.scanPaths([filePath]);
         const rescanned = yield* store.getTrack(params.trackId);
         if (Option.isSome(rescanned)) {
           scannedCoverHash = rescanned.value.coverHash;

@@ -115,11 +115,16 @@ export const layer = Layer.effect(
             async (relativePath, virtualTrackId, artworkUrl) =>
               Effect.runPromise(
                 Effect.gen(function* () {
-                  const summary = yield* scanner.scanNow();
-                  let latestCursor = summary.syncCursor;
-                  const index = yield* store.listTrackIndex();
-                  const imported = index.find((entry) => entry.filePath === relativePath);
-                  if (imported === undefined) {
+                  const scanResult = yield* scanner.scanPaths([relativePath]);
+                  let latestCursor = scanResult.summary.syncCursor;
+                  let importedId = scanResult.trackIdsByPath.get(relativePath);
+                  if (importedId === undefined) {
+                    const importedRow = yield* store.getTrackIndexByFilePath(relativePath);
+                    if (Option.isSome(importedRow)) {
+                      importedId = importedRow.value.id;
+                    }
+                  }
+                  if (importedId === undefined) {
                     yield* hub.publishLibrary(latestCursor);
                     return null;
                   }
@@ -127,7 +132,7 @@ export const layer = Layer.effect(
                   // Best-effort automatic compilation cleanup before preserving fallback covers.
                   const cleaned = yield* cleanupImportedTrackMetadata(
                     { store, scanner, acquisitionBaseUrl, importBaseUrl },
-                    imported.id,
+                    importedId,
                   );
                   if (cleaned.cleaned && cleaned.cursor !== undefined) {
                     latestCursor = cleaned.cursor;
@@ -136,7 +141,7 @@ export const layer = Layer.effect(
                   // Preserve on-demand artwork when an imported Soulseek FLAC lacks an embedded picture.
                   if (relativePath.toLowerCase().endsWith(".flac")) {
                     const importedTrackOpt = yield* store
-                      .getTrack(imported.id)
+                      .getTrack(importedId)
                       .pipe(Effect.orElseSucceed(Option.none));
                     if (
                       Option.isSome(importedTrackOpt) &&
@@ -194,8 +199,8 @@ export const layer = Layer.effect(
                           catch: () => false,
                         }).pipe(Effect.orElseSucceed(() => false));
                         if (embedded) {
-                          const rescan = yield* scanner.scanNow();
-                          latestCursor = rescan.syncCursor;
+                          const rescan = yield* scanner.scanPaths([relativePath]);
+                          latestCursor = rescan.summary.syncCursor;
                         }
                       }
                     }
@@ -210,7 +215,7 @@ export const layer = Layer.effect(
                     ) {
                       const swapped = yield* store.transferFavoritesAndRemoveTrack(
                         virtualId,
-                        imported.id,
+                        importedId,
                       );
                       latestCursor = swapped.cursor;
                       for (const updated of swapped.updatedFavorites) {
@@ -222,8 +227,8 @@ export const layer = Layer.effect(
                     }
                   }
                   yield* hub.publishLibrary(latestCursor);
-                  yield* lyricsEnricher.enqueueTrack(imported.id);
-                  const track = yield* store.getTrack(imported.id);
+                  yield* lyricsEnricher.enqueueTrack(importedId);
+                  const track = yield* store.getTrack(importedId);
                   return Option.isSome(track) ? track.value : null;
                 }).pipe(Effect.orElseSucceed(() => null)),
               ),

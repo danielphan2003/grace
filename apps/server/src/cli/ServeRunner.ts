@@ -100,40 +100,66 @@ const backgroundScanLayer = Layer.effectDiscard(
       );
     }
 
-    const runScanOnce = scanner.scanNow().pipe(
-      Effect.flatMap((summary) =>
-        Effect.gen(function* () {
-          yield* Effect.log("Library scan finished").pipe(
-            Effect.annotateLogs({
-              scannedFiles: summary.scannedFiles,
-              indexedTracks: summary.indexedTracks,
-              removedTracks: summary.removedTracks,
-              syncCursor: summary.syncCursor,
-            }),
-          );
-          if (summary.indexedTracks > 0 || summary.removedTracks > 0) {
-            yield* hub.publishLibrary(summary.syncCursor);
-          }
-          if (summary.indexedTracks > 0) {
-            Queue.offerUnsafe(enrichTriggers, undefined);
-          }
+    const pendingWatchPaths = new Set<string>();
+    let pendingWatchFullScan = false;
+    const mergeWatchPaths = (changedPaths: ReadonlyArray<string> | null) => {
+      if (changedPaths === null) {
+        pendingWatchFullScan = true;
+        pendingWatchPaths.clear();
+        return;
+      }
+      if (pendingWatchFullScan) return;
+      for (const changedPath of changedPaths) {
+        if (pendingWatchPaths.size >= 256) {
+          pendingWatchFullScan = true;
+          pendingWatchPaths.clear();
+          break;
+        }
+        pendingWatchPaths.add(changedPath);
+      }
+    };
+
+    const runScanOnce = (changedPaths: ReadonlyArray<string> | null) => {
+      const scanEffect =
+        changedPaths === null
+          ? scanner.scanNow()
+          : scanner.scanPaths(changedPaths).pipe(Effect.map((result) => result.summary));
+      return scanEffect.pipe(
+        Effect.flatMap((summary) =>
+          Effect.gen(function* () {
+            yield* Effect.log("Library scan finished").pipe(
+              Effect.annotateLogs({
+                scannedFiles: summary.scannedFiles,
+                indexedTracks: summary.indexedTracks,
+                removedTracks: summary.removedTracks,
+                syncCursor: summary.syncCursor,
+              }),
+            );
+            if (summary.indexedTracks > 0 || summary.removedTracks > 0) {
+              yield* hub.publishLibrary(summary.syncCursor);
+            }
+            if (summary.indexedTracks > 0) {
+              Queue.offerUnsafe(enrichTriggers, undefined);
+            }
+          }),
+        ),
+        Effect.catchTags({
+          LibraryScanError: (error) =>
+            Effect.logWarning("Background library scan failed").pipe(
+              Effect.annotateLogs({ error: error.message }),
+            ),
         }),
-      ),
-      Effect.catchTags({
-        LibraryScanError: (error) =>
-          Effect.logWarning("Background library scan failed").pipe(
-            Effect.annotateLogs({ error: error.message }),
-          ),
-      }),
-    );
+      );
+    };
 
     if (config.scanOnStart || config.scanIntervalSec > 0) {
+      const runFullScan = () => runScanOnce(null);
       const loop =
         config.scanIntervalSec > 0
-          ? runScanOnce.pipe(
+          ? runFullScan().pipe(
               Effect.repeat(Schedule.spaced(Duration.seconds(config.scanIntervalSec))),
             )
-          : runScanOnce;
+          : runFullScan();
       yield* Effect.forkScoped(loop);
     }
 
@@ -141,7 +167,22 @@ const backgroundScanLayer = Layer.effectDiscard(
       const watchTriggers = yield* Queue.sliding<void>(1);
       const watchErrors = yield* Queue.sliding<string>(4);
       yield* Effect.forkScoped(
-        Queue.take(watchTriggers).pipe(Effect.andThen(runScanOnce), Effect.forever),
+        Queue.take(watchTriggers).pipe(
+          Effect.andThen(
+            Effect.sync((): ReadonlyArray<string> | null => {
+              if (pendingWatchFullScan) {
+                pendingWatchFullScan = false;
+                pendingWatchPaths.clear();
+                return null;
+              }
+              const paths = [...pendingWatchPaths];
+              pendingWatchPaths.clear();
+              return paths.length > 0 ? paths : null;
+            }),
+          ),
+          Effect.flatMap(runScanOnce),
+          Effect.forever,
+        ),
       );
       yield* Effect.forkScoped(
         Queue.take(watchErrors).pipe(
@@ -158,7 +199,8 @@ const backgroundScanLayer = Layer.effectDiscard(
           LibraryWatcher.startMusicDirWatcher({
             dir: config.musicDir,
             debounceMs: config.watchDebounceMs ?? 2_500,
-            onTrigger: () => {
+            onTrigger: (changedPaths) => {
+              mergeWatchPaths(changedPaths);
               Queue.offerUnsafe(watchTriggers, undefined);
             },
             onError: (error) => {

@@ -7,6 +7,8 @@ export interface GraceConnectionConfig {
 
 export interface GraceAbortSignal {
   readonly aborted: boolean;
+  readonly addEventListener?: (type: "abort", listener: (event?: unknown) => void) => void;
+  readonly removeEventListener?: (type: "abort", listener: (event?: unknown) => void) => void;
 }
 
 export interface GraceHttpRequestInit {

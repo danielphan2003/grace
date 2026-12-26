@@ -1,4 +1,6 @@
+import * as Effect from "effect/Effect";
 import * as Schema from "effect/Schema";
+import * as SchemaGetter from "effect/SchemaGetter";
 
 export * from "./youtubeMusic.ts";
 export const TrackId = Schema.NonEmptyString.pipe(Schema.brand("TrackId"));
@@ -193,7 +195,26 @@ export const MetadataCandidateSource = Schema.Literals([
 ]);
 export type MetadataCandidateSource = typeof MetadataCandidateSource.Type;
 
-export const MetadataCandidate = Schema.Struct({
+const RawMetadataCandidate = Schema.Struct({
+  id: Schema.NonEmptyString,
+  source: MetadataCandidateSource,
+  title: Schema.NonEmptyString,
+  artist: Schema.NonEmptyString,
+  album: Schema.String,
+  albumArtist: Schema.String,
+  releaseYear: Schema.optionalKey(Schema.Int),
+  trackNumber: Schema.optionalKey(Schema.Int),
+  discNumber: Schema.optionalKey(Schema.Int),
+  durationMs: Schema.optionalKey(Schema.Int),
+  releaseType: MetadataReleaseType,
+  isCompilation: Schema.Boolean,
+  isDeluxe: Schema.Boolean,
+  artworkUrl: Schema.optionalKey(Schema.String),
+  artworkThumbUrl: Schema.optionalKey(Schema.String),
+  score: Schema.Finite,
+});
+
+const NormalizedMetadataCandidate = Schema.Struct({
   id: Schema.NonEmptyString,
   source: MetadataCandidateSource,
   title: Schema.NonEmptyString,
@@ -211,6 +232,23 @@ export const MetadataCandidate = Schema.Struct({
   artworkThumbUrl: Schema.optionalKey(Schema.NonEmptyString),
   score: Schema.Finite,
 });
+
+export const MetadataCandidate = RawMetadataCandidate.pipe(
+  Schema.decodeTo(NormalizedMetadataCandidate, {
+    decode: SchemaGetter.transform((raw) => {
+      const { durationMs, artworkUrl, artworkThumbUrl, ...rest } = raw;
+      return {
+        ...rest,
+        album: raw.album.trim().length > 0 ? raw.album : "Single",
+        albumArtist: raw.albumArtist.trim().length > 0 ? raw.albumArtist : raw.artist,
+        ...(durationMs !== undefined && durationMs > 0 ? { durationMs } : {}),
+        ...(artworkUrl !== undefined && artworkUrl.length > 0 ? { artworkUrl } : {}),
+        ...(artworkThumbUrl !== undefined && artworkThumbUrl.length > 0 ? { artworkThumbUrl } : {}),
+      };
+    }),
+    encode: SchemaGetter.passthrough(),
+  }),
+);
 export interface MetadataCandidate extends Schema.Schema.Type<typeof MetadataCandidate> {}
 
 export const TrackMetadataCurrent = Schema.Struct({
@@ -438,15 +476,17 @@ export const HealthResponse = Schema.Struct({
 });
 export interface HealthResponse extends Schema.Schema.Type<typeof HealthResponse> {}
 
+const FeatureFlag = Schema.Boolean.pipe(Schema.withDecodingDefaultKey(Effect.succeed(false)));
+
 export const EnvironmentFeatures = Schema.Struct({
-  streaming: Schema.Boolean,
-  transcode: Schema.Boolean,
-  liveSync: Schema.Boolean,
-  acquisition: Schema.Boolean,
+  streaming: FeatureFlag,
+  transcode: FeatureFlag,
+  liveSync: FeatureFlag,
+  acquisition: FeatureFlag,
   recognition: Schema.optionalKey(Schema.Boolean),
-  sonicRadio: Schema.Boolean,
-  scan: Schema.Boolean,
-  openSubsonic: Schema.Boolean,
+  sonicRadio: FeatureFlag,
+  scan: FeatureFlag,
+  openSubsonic: FeatureFlag,
 });
 export interface EnvironmentFeatures extends Schema.Schema.Type<typeof EnvironmentFeatures> {}
 

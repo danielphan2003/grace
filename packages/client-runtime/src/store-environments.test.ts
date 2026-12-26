@@ -178,15 +178,18 @@ describe("GraceClientStore environments", () => {
           const body = JSON.parse(String(init.body ?? "{}")) as {
             readonly recognizedTitle: string;
           };
-          return jsonResponse({
-            id: "mem_b_1",
-            userId: "usr_1",
-            trackId: "trk_1",
-            recognizedTitle: body.recognizedTitle,
-            recognizedArtist: "Studio Artist",
-            heardAtMs: 1_796_880_000_000,
-            source: "playback",
-          });
+          return jsonResponse(
+            {
+              id: "mem_b_1",
+              userId: "usr_1",
+              trackId: "trk_1",
+              recognizedTitle: body.recognizedTitle,
+              recognizedArtist: "Studio Artist",
+              heardAtMs: 1_796_880_000_000,
+              source: "playback",
+            },
+            201,
+          );
         }
         if (url.includes("/api/memories/mem_b_1") && init?.method === "DELETE") {
           return jsonResponse({ ok: true });
@@ -332,7 +335,8 @@ describe("GraceClientStore environments", () => {
         if (url.includes("/api/sync?")) {
           return makeSyncResponse([trackPinned, trackDup, trackUncached]);
         }
-        if (url.includes("/api/favorites")) return jsonResponse({ trackIds: [] });
+        if (url.includes("/api/favorites"))
+          return jsonResponse({ trackIds: [], favoritedAtMs: {} });
         if (url.includes("/api/history")) return jsonResponse({ entries: [] });
         if (url.includes("/api/stats")) {
           return makeStatsResponse({ trackCount: 3 });
@@ -455,7 +459,8 @@ describe("GraceClientStore environments", () => {
         if (url.includes("/api/sync?")) {
           return makeSyncResponse([trackPinned, trackUnpinned, trackDup]);
         }
-        if (url.includes("/api/favorites")) return jsonResponse({ trackIds: [] });
+        if (url.includes("/api/favorites"))
+          return jsonResponse({ trackIds: [], favoritedAtMs: {} });
         if (url.includes("/api/history")) return jsonResponse({ entries: [] });
         if (url.includes("/api/stats")) return makeStatsResponse({ trackCount: 3 });
         return jsonResponse({}, 404);
@@ -580,7 +585,8 @@ describe("GraceClientStore environments", () => {
         if (url.includes("/api/sync?")) {
           return makeSyncResponse([trackPinned, trackDup, trackUncached]);
         }
-        if (url.includes("/api/favorites")) return jsonResponse({ trackIds: [] });
+        if (url.includes("/api/favorites"))
+          return jsonResponse({ trackIds: [], favoritedAtMs: {} });
         if (url.includes("/api/history")) return jsonResponse({ entries: [] });
         if (url.includes("/api/stats")) return makeStatsResponse({ trackCount: 3 });
         return jsonResponse({}, 404);
@@ -649,12 +655,18 @@ describe("GraceClientStore environments", () => {
           });
         }
         if (url === "https://b.example.com/api/auth/mobile-exchange") {
-          return jsonResponse({ token: "tok_paired_b", user: { id: "danie" } });
+          return jsonResponse({
+            token: "tok_paired_b",
+            id: "tok_paired_b",
+            label: "Device",
+            user: { id: "danie", username: "danie", displayName: "Daniel", role: "member" },
+          });
         }
         if (url.includes("/api/sync?")) {
           return makeSyncResponse([sampleTrack]);
         }
-        if (url.includes("/api/favorites")) return jsonResponse({ trackIds: [] });
+        if (url.includes("/api/favorites"))
+          return jsonResponse({ trackIds: [], favoritedAtMs: {} });
         if (url.includes("/api/history/stats")) {
           return jsonResponse({
             range: "30d",

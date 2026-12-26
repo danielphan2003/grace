@@ -4,6 +4,7 @@ import { STORAGE_KEY_LINKED_ENVIRONMENTS } from "./environments.ts";
 import { GraceClientStore } from "./store.ts";
 import { makeStorage, makeTrack } from "./test-utils.ts";
 import {
+  flushMicrotasks,
   jsonResponse,
   makeAudioSnapshot,
   makeCapabilitiesResponse,
@@ -66,7 +67,8 @@ const setupLifecycleStore = async (options?: {
       if (url.includes("/api/capabilities")) {
         return makeCapabilitiesResponse("env_life", "Lifecycle");
       }
-      if (url.includes("/api/auth/ws-ticket")) return jsonResponse({ ticket: "tkt_life" });
+      if (url.includes("/api/auth/ws-ticket"))
+        return jsonResponse({ ticket: "tkt_life", expiresAtMs: 600_000 });
       if (url.includes("/api/sync?")) return makeSyncResponse(tracks, { cursor: 1 });
       if (url.includes("/api/favorites")) {
         return jsonResponse({ trackIds: [...favoriteIds], favoritedAtMs: {} });
@@ -85,6 +87,8 @@ const setupLifecycleStore = async (options?: {
   });
   await store.syncAll();
   await store.connectLive();
+  await vi.advanceTimersByTimeAsync(20);
+  await flushMicrotasks();
   const emitWs = (frame: Record<string, unknown>): void => {
     for (const handler of wsMessageHandlers) {
       handler({ data: JSON.stringify(frame) });

@@ -27,6 +27,7 @@ import type {
   TrackLyricsCandidatesResponse,
   TrackMetadataCandidatesRequest,
   TrackMetadataCandidatesResponse,
+  WsServerMessage,
 } from "@grace/contracts";
 import {
   applyTieredShuffle,
@@ -38,6 +39,7 @@ import {
   type TrackSuggestion,
 } from "@grace/domain";
 import { GraceApiClient, GraceHttpError, type SimilarTracksResponse } from "./api.ts";
+import { createGraceRpcClient, type GraceRpcClient } from "./rpcClient.ts";
 import { PlaybackClock, type PlaybackClockSnapshot } from "./clock.ts";
 import {
   defaultRemoteCapabilities,
@@ -801,7 +803,10 @@ export class GraceClientStore {
       memories: savedMemories,
       stats: null,
       ws: null,
+      rpc: null,
+      rpcSupported: null,
       wsConnectPromise: null,
+      liveGeneration: 0,
       wsReconnectTimer: undefined,
       wsAttempt: 0,
     };
@@ -985,7 +990,7 @@ export class GraceClientStore {
   private computeAggregateSyncStatus(): GraceClientSnapshot["syncStatus"] {
     if (this.syncingEnvIds.size > 0) return "syncing";
     for (const session of this.remoteSessions.values()) {
-      if (session.ws !== null) return "live";
+      if (this.hasLiveConnection(session)) return "live";
     }
     if (this.remoteSessions.size === 0) return "idle";
     let allUnavailable = true;
@@ -1689,7 +1694,7 @@ export class GraceClientStore {
           if (this.appVisible || this.disposed) return;
           let hadLive = false;
           for (const session of this.remoteSessions.values()) {
-            if (session.ws !== null || session.wsReconnectTimer !== undefined) {
+            if (this.hasLiveConnection(session) || session.wsReconnectTimer !== undefined) {
               hadLive = true;
             }
           }
@@ -1716,7 +1721,7 @@ export class GraceClientStore {
       const shouldCatchUpSync = this.disconnectedForBackground;
       this.disconnectedForBackground = false;
       for (const [envId, session] of this.remoteSessions) {
-        if (!session.ws && session.config.token && this.createWebSocket) {
+        if (!this.hasLiveConnection(session) && session.config.token && this.createWebSocket) {
           void this.connectLiveForEnvironment(envId);
         }
       }
@@ -3780,7 +3785,7 @@ export class GraceClientStore {
         await this.reconcilePinRevisions(activeEnvId, getRawById());
       }
 
-      if (!session.ws && this.createWebSocket && !this.disposed) {
+      if (!this.hasLiveConnection(session) && this.createWebSocket && !this.disposed) {
         void this.connectLiveForEnvironment(activeEnvId);
       }
     } catch (error) {
@@ -3789,7 +3794,12 @@ export class GraceClientStore {
       session.status = isAuthError(error) ? "auth-required" : "offline";
       session.error = msg;
       this.emitMergedState({ statusMessage: msg });
-      if (!session.ws && !session.wsReconnectTimer && this.createWebSocket && !this.disposed) {
+      if (
+        !this.hasLiveConnection(session) &&
+        !session.wsReconnectTimer &&
+        this.createWebSocket &&
+        !this.disposed
+      ) {
         this.scheduleLiveReconnect(activeEnvId);
       }
     }
@@ -3824,6 +3834,225 @@ export class GraceClientStore {
     }, delay);
   }
 
+  private hasLiveConnection(session: RemoteEnvSession): boolean {
+    return session.ws !== null || session.rpc !== null;
+  }
+
+  private handleLiveMessage(session: RemoteEnvSession, msg: WsServerMessage): void {
+    const activeId = session.config.id;
+    if (msg._tag === "Hello") {
+      session.playlists = msg.playlists ?? [];
+      if (msg.capabilities) {
+        session.capabilities = msg.capabilities;
+        session.capabilitiesProbed = true;
+        if (msg.capabilities.environmentId !== activeId && isProvisionalEnvId(activeId)) {
+          this.upgradeEnvironmentId(
+            activeId,
+            msg.capabilities.environmentId,
+            msg.capabilities.name,
+            msg.capabilities,
+          );
+        } else {
+          session.config = { ...session.config, lastCapabilities: msg.capabilities };
+          this.persistLinkedEnvironments();
+        }
+        this.emitMergedState();
+      } else if (
+        msg.environmentId &&
+        msg.environmentId !== activeId &&
+        isProvisionalEnvId(activeId)
+      ) {
+        this.upgradeEnvironmentId(
+          activeId,
+          msg.environmentId,
+          session.config.name,
+          session.capabilities,
+        );
+        this.emitMergedState();
+      }
+      if (session.config.id === this.primaryRemoteEnvId) {
+        this.applyRemoteQueue(msg.queue);
+      }
+    } else if (msg._tag === "LibraryUpdated") {
+      void this.syncEnvironment(session.config.id);
+    } else if (msg._tag === "PlaylistsUpdated") {
+      session.playlists = msg.playlists;
+      this.emitMergedState();
+    } else if (msg._tag === "FavoritesUpdated") {
+      if (msg.favoritedAtMs) {
+        for (const id of msg.trackIds) {
+          const ts = msg.favoritedAtMs[id];
+          if (ts !== undefined) session.favoriteAddedAtMs.set(id, ts);
+        }
+      }
+      session.favoriteIds =
+        Object.keys(this.pendingFavorites).length === 0
+          ? new Set(msg.trackIds)
+          : this.mergePendingFavoritesForEnv(session.config.id, msg.trackIds);
+      this.scheduleSessionFavoritesPersist(session.config.id);
+      this.telemetry.invalidateSuggestionCache();
+      this.markFavoritesChangedAndEmitAll();
+    } else if (msg._tag === "FavoriteToggled") {
+      if (Object.keys(this.pendingFavorites).length === 0) {
+        if (msg.favorite) {
+          session.favoriteIds.add(msg.trackId);
+          if (msg.updatedAtMs > 0) {
+            session.favoriteAddedAtMs.set(msg.trackId, msg.updatedAtMs);
+          }
+        } else {
+          session.favoriteIds.delete(msg.trackId);
+          session.favoriteAddedAtMs.delete(msg.trackId);
+        }
+      } else {
+        const nextIds = new Set(session.favoriteIds);
+        if (msg.favorite) {
+          nextIds.add(msg.trackId);
+          if (msg.updatedAtMs > 0) {
+            session.favoriteAddedAtMs.set(msg.trackId, msg.updatedAtMs);
+          }
+        } else {
+          nextIds.delete(msg.trackId);
+          session.favoriteAddedAtMs.delete(msg.trackId);
+        }
+        session.favoriteIds = this.mergePendingFavoritesForEnv(session.config.id, [...nextIds]);
+      }
+      this.scheduleSessionFavoritesPersist(session.config.id);
+      const scopedFavoriteId = scopedTrackIdForEnvironment(
+        session.config.id,
+        msg.trackId,
+        this.primaryRemoteEnvId,
+      );
+      this.telemetry.invalidateSuggestionCache();
+      if (
+        !this.applyFastFavoriteChange(
+          scopedFavoriteId,
+          msg.favorite,
+          msg.updatedAtMs > 0 ? msg.updatedAtMs : undefined,
+        )
+      ) {
+        this.markFavoritesChangedAndEmitAll();
+      }
+    } else if (msg._tag === "MemoryRecorded") {
+      session.memories = [
+        msg.memory,
+        ...session.memories.filter((m) => m.id !== msg.memory.id),
+      ].sort((a, b) => b.heardAtMs - a.heardAtMs);
+      this.persistSessionMemories(session.config.id, session);
+      this.emitMergedState();
+    } else if (msg._tag === "MemoryDeleted") {
+      const nextMemories = session.memories.filter((m) => m.id !== msg.memoryId);
+      if (nextMemories.length !== session.memories.length) {
+        session.memories = nextMemories;
+        this.persistSessionMemories(session.config.id, session);
+        this.emitMergedState();
+      }
+    } else if (msg._tag === "MemoriesUpdated") {
+      session.memories = [...msg.memories].sort((a, b) => b.heardAtMs - a.heardAtMs);
+      this.persistSessionMemories(session.config.id, session);
+      this.emitMergedState();
+    } else if (msg._tag === "QueueUpdated") {
+      if (session.config.id === this.primaryRemoteEnvId) {
+        this.applyRemoteQueue(msg.queue);
+      }
+    } else if (msg._tag === "QueueStateUpdated") {
+      if (session.config.id === this.primaryRemoteEnvId) {
+        this.applyRemoteQueueState(msg.state);
+      }
+    }
+  }
+
+  private async openLegacyLiveForSession(
+    session: RemoteEnvSession,
+    wasOffline: boolean,
+    generation?: number,
+  ): Promise<void> {
+    const createWebSocket = this.createWebSocket;
+    if (!createWebSocket) return;
+    const gen = generation ?? (session.liveGeneration += 1);
+    if (session.liveGeneration !== gen) return;
+    try {
+      const ticket = await session.api.requestWsTicket();
+      if (
+        this.disposed ||
+        !this.appVisible ||
+        !this.remoteSessions.has(session.config.id) ||
+        session.liveGeneration !== gen
+      ) {
+        return;
+      }
+      const ws = session.config.relay
+        ? createRelayWebSocket(session.config.relay, createWebSocket, { ticket })
+        : createWebSocket(session.api.wsUrl(ticket));
+      if (session.liveGeneration !== gen) {
+        try {
+          ws.close();
+        } catch {
+          // Ignore close errors.
+        }
+        return;
+      }
+      if (session.ws !== null) {
+        const previous = session.ws;
+        session.ws = null;
+        try {
+          previous.close();
+        } catch {
+          // Ignore close errors.
+        }
+      }
+      session.ws = ws;
+      session.wsAttempt = 0;
+      session.status = "connected";
+      session.error = null;
+      this.emitMergedState();
+      if (wasOffline) {
+        void this.syncEnvironment(session.config.id);
+      }
+      ws.addEventListener("message", (event) => {
+        if (session.ws !== ws || session.liveGeneration !== gen || this.disposed) return;
+        try {
+          this.handleLiveMessage(session, parseWsServerMessage(JSON.parse(String(event.data))));
+        } catch {
+          // Ignore malformed WS frame.
+        }
+      });
+      const onDisconnect = () => {
+        if (session.ws !== ws || this.disposed) return;
+        session.ws = null;
+        session.status = "offline";
+        this.emitMergedState();
+        this.scheduleLiveReconnect(session.config.id);
+      };
+      ws.addEventListener("close", onDisconnect);
+      ws.addEventListener("error", onDisconnect);
+    } catch (error) {
+      if (session.liveGeneration !== gen || this.disposed) return;
+      session.status = isAuthError(error) ? "auth-required" : "offline";
+      this.emitMergedState();
+      this.scheduleLiveReconnect(session.config.id);
+    }
+  }
+
+  private handleRpcDisconnect(
+    session: RemoteEnvSession,
+    rpc: GraceRpcClient,
+    wasOffline: boolean,
+  ): void {
+    if (session.rpc !== rpc) return;
+    const confirmed = session.rpcSupported === true;
+    session.rpc = null;
+    session.api.attachRpcClient(null);
+    rpc.close();
+    if (this.disposed) return;
+    if (!confirmed) {
+      void this.openLegacyLiveForSession(session, wasOffline);
+      return;
+    }
+    session.status = "offline";
+    this.emitMergedState();
+    this.scheduleLiveReconnect(session.config.id);
+  }
+
   private async connectLiveForEnvironment(envId: EnvironmentId): Promise<void> {
     const session = this.remoteSessions.get(envId);
     if (!session) return;
@@ -3842,166 +4071,86 @@ export class GraceClientStore {
 
     const wasOffline = session.status === "offline" || session.status === "error";
     this.disconnectLiveForEnvironment(envId);
+    const generation = session.liveGeneration;
 
     let run: Promise<void> | null = null;
     run = (async () => {
+      let attemptedRpc: GraceRpcClient | null = null;
       try {
-        const ticket = await session.api.requestWsTicket();
-        if (this.disposed || !this.appVisible || !this.remoteSessions.has(envId)) return;
-
-        const ws = session.config.relay
-          ? createRelayWebSocket(session.config.relay, createWebSocket, { ticket })
-          : createWebSocket(session.api.wsUrl(ticket));
-        session.ws = ws;
-        session.wsAttempt = 0;
-        session.status = "connected";
-        session.error = null;
-        this.emitMergedState();
-
-        if (wasOffline) {
-          void this.syncEnvironment(session.config.id);
-        }
-
-        ws.addEventListener("message", (event) => {
-          try {
-            const msg = parseWsServerMessage(JSON.parse(String(event.data)));
-            const activeId = session.config.id;
-            if (msg._tag === "Hello") {
-              session.playlists = msg.playlists ?? [];
-              if (msg.capabilities) {
-                session.capabilities = msg.capabilities;
-                session.capabilitiesProbed = true;
-                if (msg.capabilities.environmentId !== activeId && isProvisionalEnvId(activeId)) {
-                  this.upgradeEnvironmentId(
-                    activeId,
-                    msg.capabilities.environmentId,
-                    msg.capabilities.name,
-                    msg.capabilities,
-                  );
-                } else {
-                  session.config = { ...session.config, lastCapabilities: msg.capabilities };
-                  this.persistLinkedEnvironments();
-                }
-                this.emitMergedState();
-              } else if (
-                msg.environmentId &&
-                msg.environmentId !== activeId &&
-                isProvisionalEnvId(activeId)
-              ) {
-                this.upgradeEnvironmentId(
-                  activeId,
-                  msg.environmentId,
-                  session.config.name,
-                  session.capabilities,
-                );
-                this.emitMergedState();
-              }
-              if (session.config.id === this.primaryRemoteEnvId) {
-                this.applyRemoteQueue(msg.queue);
-              }
-            } else if (msg._tag === "LibraryUpdated") {
-              void this.syncEnvironment(session.config.id);
-            } else if (msg._tag === "PlaylistsUpdated") {
-              session.playlists = msg.playlists;
-              this.emitMergedState();
-            } else if (msg._tag === "FavoritesUpdated") {
-              if (msg.favoritedAtMs) {
-                for (const id of msg.trackIds) {
-                  const ts = msg.favoritedAtMs[id];
-                  if (ts !== undefined) session.favoriteAddedAtMs.set(id, ts);
-                }
-              }
-              session.favoriteIds =
-                Object.keys(this.pendingFavorites).length === 0
-                  ? new Set(msg.trackIds)
-                  : this.mergePendingFavoritesForEnv(session.config.id, msg.trackIds);
-              this.scheduleSessionFavoritesPersist(session.config.id);
-              this.telemetry.invalidateSuggestionCache();
-              this.markFavoritesChangedAndEmitAll();
-            } else if (msg._tag === "FavoriteToggled") {
-              if (Object.keys(this.pendingFavorites).length === 0) {
-                if (msg.favorite) {
-                  session.favoriteIds.add(msg.trackId);
-                  if (msg.updatedAtMs > 0) {
-                    session.favoriteAddedAtMs.set(msg.trackId, msg.updatedAtMs);
-                  }
-                } else {
-                  session.favoriteIds.delete(msg.trackId);
-                  session.favoriteAddedAtMs.delete(msg.trackId);
-                }
-              } else {
-                const nextIds = new Set(session.favoriteIds);
-                if (msg.favorite) {
-                  nextIds.add(msg.trackId);
-                  if (msg.updatedAtMs > 0) {
-                    session.favoriteAddedAtMs.set(msg.trackId, msg.updatedAtMs);
-                  }
-                } else {
-                  nextIds.delete(msg.trackId);
-                  session.favoriteAddedAtMs.delete(msg.trackId);
-                }
-                session.favoriteIds = this.mergePendingFavoritesForEnv(session.config.id, [
-                  ...nextIds,
-                ]);
-              }
-              this.scheduleSessionFavoritesPersist(session.config.id);
-              const scopedFavoriteId = scopedTrackIdForEnvironment(
-                session.config.id,
-                msg.trackId,
-                this.primaryRemoteEnvId,
-              );
-              this.telemetry.invalidateSuggestionCache();
-              if (
-                !this.applyFastFavoriteChange(
-                  scopedFavoriteId,
-                  msg.favorite,
-                  msg.updatedAtMs > 0 ? msg.updatedAtMs : undefined,
-                )
-              ) {
-                this.markFavoritesChangedAndEmitAll();
-              }
-            } else if (msg._tag === "MemoryRecorded") {
-              session.memories = [
-                msg.memory,
-                ...session.memories.filter((m) => m.id !== msg.memory.id),
-              ].sort((a, b) => b.heardAtMs - a.heardAtMs);
-              this.persistSessionMemories(session.config.id, session);
-              this.emitMergedState();
-            } else if (msg._tag === "MemoryDeleted") {
-              const nextMemories = session.memories.filter((m) => m.id !== msg.memoryId);
-              if (nextMemories.length !== session.memories.length) {
-                session.memories = nextMemories;
-                this.persistSessionMemories(session.config.id, session);
-                this.emitMergedState();
-              }
-            } else if (msg._tag === "MemoriesUpdated") {
-              session.memories = [...msg.memories].sort((a, b) => b.heardAtMs - a.heardAtMs);
-              this.persistSessionMemories(session.config.id, session);
-              this.emitMergedState();
-            } else if (msg._tag === "QueueUpdated") {
-              if (session.config.id === this.primaryRemoteEnvId) {
-                this.applyRemoteQueue(msg.queue);
-              }
-            } else if (msg._tag === "QueueStateUpdated") {
-              if (session.config.id === this.primaryRemoteEnvId) {
-                this.applyRemoteQueueState(msg.state);
-              }
-            }
-          } catch {
-            // Ignore malformed WS frame.
+        if (session.config.relay === undefined && session.rpcSupported !== false) {
+          const ticket = await session.api.requestWsTicket();
+          if (
+            this.disposed ||
+            !this.appVisible ||
+            !this.remoteSessions.has(session.config.id) ||
+            session.liveGeneration !== generation
+          ) {
+            return;
           }
-        });
-
-        const onDisconnect = () => {
-          if (session.ws !== ws || this.disposed) return;
-          session.ws = null;
-          session.status = "offline";
-          this.emitMergedState();
-          this.scheduleLiveReconnect(session.config.id);
-        };
-        ws.addEventListener("close", onDisconnect);
-        ws.addEventListener("error", onDisconnect);
+          const rpcUrl = session.api.rpcUrl(ticket);
+          const rpc = createGraceRpcClient({
+            url: rpcUrl,
+            createWebSocket: (url) => createWebSocket(url),
+            onOpen: () => {
+              if (session.rpc !== rpc || this.disposed || session.liveGeneration !== generation)
+                return;
+              session.wsAttempt = 0;
+              session.status = "connected";
+              session.error = null;
+              session.api.attachRpcClient(rpc);
+              this.emitMergedState();
+              if (wasOffline) {
+                void this.syncEnvironment(session.config.id);
+              }
+            },
+            onDisconnect: () => {
+              this.handleRpcDisconnect(session, rpc, wasOffline);
+            },
+          });
+          attemptedRpc = rpc;
+          session.rpc = rpc;
+          try {
+            await rpc.connect();
+          } catch {
+            if (session.rpc === rpc) {
+              session.rpc = null;
+              session.api.attachRpcClient(null);
+              rpc.close();
+            }
+            if (session.liveGeneration === generation && !this.disposed) {
+              await this.openLegacyLiveForSession(session, wasOffline, generation);
+            }
+            return;
+          }
+          if (session.rpc !== rpc || session.liveGeneration !== generation) {
+            rpc.close();
+            return;
+          }
+          rpc.subscribeSync(
+            (msg) => {
+              if (session.rpc !== rpc || session.liveGeneration !== generation || this.disposed)
+                return;
+              session.rpcSupported = true;
+              try {
+                this.handleLiveMessage(session, msg);
+              } catch {
+                // Ignore malformed RPC frame.
+              }
+            },
+            () => {
+              this.handleRpcDisconnect(session, rpc, wasOffline);
+            },
+          );
+          return;
+        }
+        await this.openLegacyLiveForSession(session, wasOffline, generation);
       } catch (error) {
+        if (attemptedRpc !== null && session.rpc === attemptedRpc) {
+          session.rpc = null;
+          session.api.attachRpcClient(null);
+          attemptedRpc.close();
+        }
+        if (session.liveGeneration !== generation || this.disposed) return;
         session.status = isAuthError(error) ? "auth-required" : "offline";
         this.emitMergedState();
         this.scheduleLiveReconnect(session.config.id);
@@ -4024,8 +4173,15 @@ export class GraceClientStore {
   private disconnectLiveForEnvironment(envId: EnvironmentId): void {
     const session = this.remoteSessions.get(envId);
     if (!session) return;
+    session.liveGeneration += 1;
     clearTimeout(session.wsReconnectTimer);
     session.wsReconnectTimer = undefined;
+    if (session.rpc) {
+      const rpc = session.rpc;
+      session.rpc = null;
+      session.api.attachRpcClient(null);
+      rpc.close();
+    }
     if (session.ws) {
       const active = session.ws;
       session.ws = null;

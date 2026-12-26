@@ -38,6 +38,13 @@ describe("GraceClientStore On Demand", () => {
                 progress: 0.5,
                 candidateIndex: 1,
                 candidateCount: 3,
+
+                trackId: "od_test",
+                artist: "Artist",
+                title: "Title",
+                album: "Album",
+                durationMs: 1000,
+                updatedAtMs: 1,
               });
             }
             if (pollCount === 2) {
@@ -51,6 +58,13 @@ describe("GraceClientStore On Demand", () => {
                 progress: 0.8,
                 candidateIndex: 1,
                 candidateCount: 3,
+
+                trackId: "od_test",
+                artist: "Artist",
+                title: "Title",
+                album: "Album",
+                durationMs: 1000,
+                updatedAtMs: 1,
               });
             }
             return jsonResponse({ error: "upgrade not found" }, 404);
@@ -105,6 +119,13 @@ describe("GraceClientStore On Demand", () => {
             bytesTransferred: 0,
             totalBytes: 20_000_000,
             progress: 0,
+
+            trackId: "od_test",
+            artist: "Artist",
+            title: "Title",
+            album: "Album",
+            durationMs: 1000,
+            updatedAtMs: 1,
           });
         }
         return jsonResponse({}, 404);
@@ -174,12 +195,18 @@ describe("GraceClientStore On Demand", () => {
             status: "ready",
             selectedCodec: "flac",
             upgradedTrack,
+            artist: "Artist",
+            title: "Title",
+            album: "Album",
+            durationMs: 1000,
+            updatedAtMs: 1,
           });
         }
         if (url.includes("/api/sync?")) {
           return makeSyncResponse([upgradedTrack], { cursor: 2, removedTrackIds: [odTrack.id] });
         }
-        if (url.includes("/api/favorites")) return jsonResponse({ trackIds: [upgradedTrack.id] });
+        if (url.includes("/api/favorites"))
+          return jsonResponse({ trackIds: [upgradedTrack.id], favoritedAtMs: {} });
         if (url.includes("/api/history")) return jsonResponse({ entries: [] });
         if (url.includes("/api/stats")) {
           return makeStatsResponse({
@@ -215,11 +242,29 @@ describe("GraceClientStore On Demand", () => {
         audio: audio.host,
         fetch: async (url, init) => {
           if (url.includes("/api/discovery/upgrade") && init?.method === "POST") {
-            return jsonResponse({ status: "downloading", progress: 0 });
+            return jsonResponse({
+              status: "downloading",
+              progress: 0,
+              trackId: "od_backoff",
+              artist: "Artist",
+              title: "Title",
+              album: "Album",
+              durationMs: 1000,
+              updatedAtMs: 1,
+            });
           }
           if (url.includes("/api/discovery/upgrade/od_backoff")) {
             pollCount += 1;
-            return jsonResponse({ status: "downloading", progress: pollCount / 20 });
+            return jsonResponse({
+              status: "downloading",
+              progress: pollCount / 20,
+              trackId: "od_backoff",
+              artist: "Artist",
+              title: "Title",
+              album: "Album",
+              durationMs: 1000,
+              updatedAtMs: 1,
+            });
           }
           return jsonResponse({}, 404);
         },
@@ -290,12 +335,30 @@ describe("GraceClientStore On Demand", () => {
         audio: audio.host,
         fetch: async (url, init) => {
           if (url.includes("/api/discovery/upgrade") && init?.method === "POST") {
-            return jsonResponse({ status: "downloading", progress: 0 });
+            return jsonResponse({
+              status: "downloading",
+              progress: 0,
+              trackId: "od_non_overlap",
+              artist: "Artist",
+              title: "Title",
+              album: "Album",
+              durationMs: 1000,
+              updatedAtMs: 1,
+            });
           }
           if (url.includes("/api/discovery/upgrade/od_non_overlap")) {
             pollCount += 1;
             if (pollCount === 1) return firstPoll;
-            return jsonResponse({ status: "downloading", progress: 0.6 });
+            return jsonResponse({
+              status: "downloading",
+              progress: 0.6,
+              trackId: "od_non_overlap",
+              artist: "Artist",
+              title: "Title",
+              album: "Album",
+              durationMs: 1000,
+              updatedAtMs: 1,
+            });
           }
           return jsonResponse({}, 404);
         },
@@ -315,7 +378,18 @@ describe("GraceClientStore On Demand", () => {
       await vi.advanceTimersByTimeAsync(10_000);
       expect(pollCount).toBe(1);
 
-      resolveFirst(jsonResponse({ status: "downloading", progress: 0.3 }));
+      resolveFirst(
+        jsonResponse({
+          status: "downloading",
+          progress: 0.3,
+          trackId: "od_non_overlap",
+          artist: "Artist",
+          title: "Title",
+          album: "Album",
+          durationMs: 1000,
+          updatedAtMs: 1,
+        }),
+      );
       await vi.advanceTimersByTimeAsync(0);
       expect(store.getSnapshot().onDemand["od_non_overlap"]?.upgradeProgress).toBe(0.3);
 
@@ -349,12 +423,30 @@ describe("GraceClientStore On Demand", () => {
         audio: audio.host,
         fetch: async (url, init) => {
           if (url.includes("/api/discovery/upgrade") && init?.method === "POST") {
-            return jsonResponse({ status: "downloading", progress: 0 });
+            return jsonResponse({
+              status: "downloading",
+              progress: 0,
+              trackId: "od_stale",
+              artist: "Artist",
+              title: "Title",
+              album: "Album",
+              durationMs: 1000,
+              updatedAtMs: 1,
+            });
           }
           if (url.includes("/api/discovery/upgrade/od_stale")) {
             pollCount += 1;
             if (pollCount === 1) return firstPoll;
-            return jsonResponse({ status: "downloading", progress: 0.5 });
+            return jsonResponse({
+              status: "downloading",
+              progress: 0.5,
+              trackId: "od_stale",
+              artist: "Artist",
+              title: "Title",
+              album: "Album",
+              durationMs: 1000,
+              updatedAtMs: 1,
+            });
           }
           return jsonResponse({}, 404);
         },
@@ -376,7 +468,18 @@ describe("GraceClientStore On Demand", () => {
       expect(pollCount).toBe(2);
       expect(store.getSnapshot().onDemand["od_stale"]?.upgradeProgress).toBe(0.5);
 
-      resolveFirst(jsonResponse({ status: "downloading", progress: 0.9 }));
+      resolveFirst(
+        jsonResponse({
+          status: "downloading",
+          progress: 0.9,
+          trackId: "od_stale",
+          artist: "Artist",
+          title: "Title",
+          album: "Album",
+          durationMs: 1000,
+          updatedAtMs: 1,
+        }),
+      );
       await vi.advanceTimersByTimeAsync(0);
       expect(store.getSnapshot().onDemand["od_stale"]?.upgradeProgress).toBe(0.5);
 
@@ -403,7 +506,16 @@ describe("GraceClientStore On Demand", () => {
         audio: audio.host,
         fetch: async (url, init) => {
           if (url.includes("/api/discovery/upgrade") && init?.method === "POST") {
-            return jsonResponse({ status: "downloading", progress: 0 });
+            return jsonResponse({
+              status: "downloading",
+              progress: 0,
+              trackId: "od_errors",
+              artist: "Artist",
+              title: "Title",
+              album: "Album",
+              durationMs: 1000,
+              updatedAtMs: 1,
+            });
           }
           if (url.includes("/api/discovery/upgrade/od_errors")) {
             pollCount += 1;

@@ -1,22 +1,14 @@
-// @effect-diagnostics globalFetch:off -- shared Grace HTTP API client delegating transport to GraceHttpHost.
 import type {
   ApplyTrackLyricsRequest,
   ApplyTrackLyricsResponse,
   ApplyTrackMetadataRequest,
   ApplyTrackMetadataResponse,
-  YoutubeMusicCommit,
-  YoutubeMusicInput,
-  YoutubeMusicReport,
   CreateMusicMemoryInput,
-  ShazamImportInput,
-  ShazamImportReport,
-  IdentifySongInput,
-  IdentifySongResponse,
   FederatedGlobalModelResponse,
   FederatedModelUpdateInput,
   HistoryMlPriorsResponse,
-  ProviderEnvironmentUpdate,
-  ProviderSettingsResponse,
+  IdentifySongInput,
+  IdentifySongResponse,
   LibraryStats,
   ListeningHistoryResponse,
   ListeningStatsRange,
@@ -24,73 +16,66 @@ import type {
   LyricsDocument,
   MemoryId,
   MusicMemory,
+  OnDemandMatchResponse as ContractOnDemandMatchResponse,
+  OnDemandUpgradeJobResponse as WireOnDemandUpgradeJobResponse,
   PlaybackQueueState,
   PlaybackQueueStatePatch,
+  ProviderEnvironmentUpdate,
+  ProviderSettingsResponse,
+  SaveOnDemandPayload as ContractSaveOnDemandPayload,
   ScanSummary,
+  ShazamImportInput,
+  ShazamImportReport,
   SimilarTracksSource,
+  StartOnDemandUpgradePayload as ContractStartOnDemandUpgradePayload,
   SyncDeltaResponse,
   SyncEventsResponse,
   Track,
-  TrackId,
   TrackLyricsCandidatesRequest,
   TrackLyricsCandidatesResponse,
   TrackMetadataCandidatesRequest,
   TrackMetadataCandidatesResponse,
   UpdatePlaybackQueueInput,
   UpdatePlaybackStateInput,
+  YoutubeMusicCommit,
+  YoutubeMusicInput,
+  YoutubeMusicReport,
 } from "@grace/contracts";
+import { TrackId } from "@grace/contracts";
+import type * as Effect from "effect/Effect";
+
 import type { EnvironmentCapabilities } from "./environments.ts";
-import type {
-  GraceAbortSignal,
-  GraceHttpHost,
-  GraceHttpRequestInit,
-  GraceHttpResponse,
-} from "./host.ts";
+import type { GraceAbortSignal, GraceHttpHost } from "./host.ts";
+import {
+  getGraceHttpApiClients,
+  getGraceHttpApiUrlBuilder,
+  getGraceHttpClient,
+  GraceHttpError,
+  runGraceEffect,
+  withGraceRequestOptions,
+  type GraceApiErrorContext,
+  type GraceHttpApiClients,
+} from "./httpClient.ts";
 import {
   type FavoritesResponse,
-  isNonEmptyString,
-  isRecord,
+  InvalidCapabilitiesError,
   type OnDemandCatalogSong,
   type OnDemandUpgradeStatus,
   type OnDemandYoutubeCandidate,
-  parseApplyTrackLyricsResponse,
-  parseApplyTrackMetadataResponse,
-  parseEnvironmentCapabilities,
-  parseFavoritesWithTimestamps,
-  parseLibraryStats,
-  parseListeningHistoryResponse,
-  parseListeningStatsResponse,
-  parseLyricsDocument,
-  parseHistoryMlPriorsResponse,
-  parseMusicMemory,
-  parsePlaybackQueueState,
-  parsePlaybackQueueStatePatch,
-  parseProviderSettingsResponse,
-  parseScanSummary,
-  parseShazamImportReport,
-  parseSyncDeltaResponse,
-  parseSyncEventsResponse,
-  parseTrack,
-  parseTrackLyricsCandidatesResponse,
-  parseTrackMetadataCandidatesResponse,
-  parseIdentifySongResponse,
-  parseYoutubeMusicReport,
 } from "./parsers.ts";
+import {
+  graceRpcErrorStatus,
+  isGraceRpcTypedError,
+  isRpcClientError,
+  type GraceRpcClient,
+  type GraceWsRpcProtocolClient,
+} from "./rpcClient.ts";
 
-export class GraceHttpError extends Error {
-  readonly status: number;
+export { GraceHttpError } from "./httpClient.ts";
 
-  constructor(message: string, status: number) {
-    super(message);
-    this.name = "GraceHttpError";
-    this.status = status;
-  }
-}
-
-export interface OnDemandMatchResponse {
-  readonly best: OnDemandYoutubeCandidate | null;
-  readonly candidates: ReadonlyArray<OnDemandYoutubeCandidate>;
-}
+export type OnDemandMatchResponse = ContractOnDemandMatchResponse;
+export type SaveOnDemandPayload = ContractSaveOnDemandPayload;
+export type StartOnDemandUpgradePayload = ContractStartOnDemandUpgradePayload;
 
 export interface OnDemandUpgradeJobResponse {
   readonly status: OnDemandUpgradeStatus;
@@ -106,103 +91,24 @@ export interface OnDemandUpgradeJobResponse {
   readonly error?: string;
 }
 
-export interface SaveOnDemandPayload {
-  readonly trackId: string;
-  readonly title: string;
-  readonly artist: string;
-  readonly album: string;
-  readonly durationMs: number;
-  readonly youtubeVideoId: string;
-  readonly artworkUrl?: string;
-  readonly favorite?: boolean;
-}
-
-export interface StartOnDemandUpgradePayload {
-  readonly trackId: string;
-  readonly artist: string;
-  readonly title: string;
-  readonly album: string;
-  readonly durationMs: number;
-  readonly artworkUrl?: string;
-  readonly searchQuery?: string;
-}
-
 export interface SimilarTracksResponse {
   readonly source: SimilarTracksSource;
   readonly tracks: ReadonlyArray<Track>;
 }
 
-const isTrimStartWhitespace = (code: number): boolean =>
-  code === 0x09 ||
-  code === 0x0a ||
-  code === 0x0b ||
-  code === 0x0c ||
-  code === 0x0d ||
-  code === 0x20 ||
-  code === 0xa0 ||
-  code === 0x1680 ||
-  (code >= 0x2000 && code <= 0x200a) ||
-  code === 0x2028 ||
-  code === 0x2029 ||
-  code === 0x202f ||
-  code === 0x205f ||
-  code === 0x3000 ||
-  code === 0xfeff;
+const capitalizeFirst = (value: string): string =>
+  value.length === 0 ? value : value.charAt(0).toUpperCase() + value.slice(1);
 
-const looksLikeHtml = (body: string): boolean => {
-  let index = 0;
-  while (index < body.length && isTrimStartWhitespace(body.charCodeAt(index))) {
-    index += 1;
-  }
-  return index < body.length && body.charCodeAt(index) === 0x3c;
-};
+const normalizeDurationMs = (durationMs: number): number =>
+  Number.isFinite(durationMs) ? Math.max(0, Math.round(durationMs)) : 0;
 
-const extractErrorMessage = (body: string, fallback: string): string => {
-  const trimmed = body.trim();
-  if (!trimmed) return fallback;
-  if (looksLikeHtml(trimmed)) {
-    return `Server returned a sign-in page instead of JSON (${fallback}). Check that the server URL is https://grace.c-137.me and sign in again.`;
-  }
-  try {
-    const parsed = JSON.parse(trimmed) as unknown;
-    if (isRecord(parsed)) {
-      const msg = isNonEmptyString(parsed.error)
-        ? parsed.error
-        : isNonEmptyString(parsed.message)
-          ? parsed.message
-          : null;
-      if (msg) {
-        return msg.charAt(0).toUpperCase() + msg.slice(1);
-      }
-    }
-  } catch {
-    // Non-JSON response body.
-  }
-  return trimmed;
-};
+const normalizeCoverWidth = (width: number): number =>
+  Number.isFinite(width) ? Math.max(1, Math.round(width)) : 512;
 
-const parseJsonBody = async (res: GraceHttpResponse, contextLabel: string): Promise<unknown> => {
-  const text = await res.text();
-  if (!res.ok) {
-    throw new GraceHttpError(
-      extractErrorMessage(text, `${contextLabel} (${res.status})`),
-      res.status,
-    );
-  }
-  if (!text.trim()) {
-    throw new Error(`${contextLabel}: empty response from server.`);
-  }
-  if (looksLikeHtml(text)) {
-    throw new Error(
-      "Server returned an HTML sign-in page instead of Grace API data. Check that the server URL is https://grace.c-137.me and sign in again.",
-    );
-  }
-  try {
-    return JSON.parse(text) as unknown;
-  } catch {
-    throw new Error(`${contextLabel}: server returned invalid JSON.`);
-  }
-};
+interface RpcFirstOptions {
+  readonly signal?: GraceAbortSignal | undefined;
+  readonly allowFallbackOnError?: boolean | undefined;
+}
 
 const trimTrailingSlashes = (url: string): string => {
   let end = url.length;
@@ -210,88 +116,47 @@ const trimTrailingSlashes = (url: string): string => {
   return url.slice(0, end);
 };
 
-const buildQuery = (
-  params: ReadonlyArray<readonly [string, string | number | undefined]>,
-): string => {
-  const parts: Array<string> = [];
-  for (const [key, value] of params) {
-    if (value === undefined || value === "") continue;
-    parts.push(`${encodeURIComponent(key)}=${encodeURIComponent(String(value))}`);
-  }
-  return parts.length > 0 ? `?${parts.join("&")}` : "";
+const toWebSocketUrl = (httpUrl: string): string => {
+  if (httpUrl.startsWith("https://")) return `wss://${httpUrl.slice(8)}`;
+  if (httpUrl.startsWith("http://")) return `ws://${httpUrl.slice(7)}`;
+  return httpUrl;
 };
 
-const parseDurationMs = (raw: unknown): number =>
-  typeof raw === "number" && Number.isFinite(raw) ? Math.max(0, Math.round(raw)) : 0;
-
-const opusQuery = (format: "opus" | undefined, bitrateKbps: number): string =>
-  format === "opus" ? `?format=opus&bitrate=${bitrateKbps}` : "";
-
-const parseYoutubeCandidate = (raw: unknown): OnDemandYoutubeCandidate | null => {
-  if (
-    !isRecord(raw) ||
-    !isNonEmptyString(raw.id) ||
-    !isNonEmptyString(raw.title) ||
-    typeof raw.channel !== "string"
-  ) {
-    return null;
-  }
-  const durationMs = parseDurationMs(raw.durationMs);
-  return {
-    id: raw.id,
-    title: raw.title,
-    channel: raw.channel,
-    durationMs,
-    ...(isNonEmptyString(raw.thumbnailUrl) ? { thumbnailUrl: raw.thumbnailUrl } : {}),
-  };
-};
-
-const parseCatalogSong = (raw: unknown): OnDemandCatalogSong | null => {
-  if (
-    !isRecord(raw) ||
-    !isNonEmptyString(raw.id) ||
-    !isNonEmptyString(raw.title) ||
-    !isNonEmptyString(raw.artist)
-  ) {
-    return null;
-  }
-  const durationMs = parseDurationMs(raw.durationMs);
-  const youtubeVideoId = isNonEmptyString(raw.youtubeVideoId)
-    ? raw.youtubeVideoId
-    : raw.id.startsWith("yt_")
-      ? raw.id.slice(3)
-      : undefined;
-  return {
-    id: raw.id,
-    title: raw.title,
-    artist: raw.artist,
-    album: typeof raw.album === "string" ? raw.album : "",
-    durationMs,
-    ...(isNonEmptyString(raw.artworkUrl) ? { artworkUrl: raw.artworkUrl } : {}),
-    ...(isNonEmptyString(raw.artworkThumbUrl) ? { artworkThumbUrl: raw.artworkThumbUrl } : {}),
-    ...(youtubeVideoId ? { youtubeVideoId } : {}),
-  };
-};
-
-const parseUpgradeStatus = (value: unknown): OnDemandUpgradeStatus => {
-  switch (value) {
-    case "searching":
-    case "downloading":
-    case "importing":
-    case "ready":
-    case "no_match":
-    case "failed":
-      return value;
-    default:
-      return "failed";
-  }
-};
+const mapUpgradeJob = (job: WireOnDemandUpgradeJobResponse): OnDemandUpgradeJobResponse => ({
+  status: job.status,
+  ...(job.selectedCodec !== undefined && job.selectedCodec.length > 0
+    ? { codec: job.selectedCodec }
+    : {}),
+  ...(job.selectedFilename !== undefined && job.selectedFilename.length > 0
+    ? { filename: job.selectedFilename }
+    : {}),
+  ...(job.transferStatus !== undefined && job.transferStatus.length > 0
+    ? { transferStatus: job.transferStatus }
+    : {}),
+  ...(job.bytesTransferred !== undefined ? { bytesTransferred: job.bytesTransferred } : {}),
+  ...(job.totalBytes !== undefined ? { totalBytes: job.totalBytes } : {}),
+  ...(job.progress !== undefined ? { progress: job.progress } : {}),
+  ...(job.candidateIndex !== undefined ? { candidateIndex: job.candidateIndex } : {}),
+  ...(job.candidateCount !== undefined ? { candidateCount: job.candidateCount } : {}),
+  ...(job.upgradedTrack !== undefined ? { track: job.upgradedTrack } : {}),
+  ...(job.error !== undefined && job.error.length > 0 ? { error: job.error } : {}),
+});
 
 export class GraceApiClient {
   private readonly host: GraceHttpHost;
+  private clientsCache: GraceHttpApiClients | null = null;
+  private rpcClient: GraceRpcClient | null = null;
 
   constructor(host: GraceHttpHost) {
     this.host = host;
+  }
+
+  attachRpcClient(client: GraceRpcClient | null): void {
+    this.rpcClient = client;
+  }
+
+  getRpcClient(): GraceRpcClient | null {
+    return this.rpcClient;
   }
 
   private baseUrl(): string {
@@ -303,71 +168,128 @@ export class GraceApiClient {
     return `${this.baseUrl()}${path}`;
   }
 
+  private clients(): GraceHttpApiClients {
+    if (this.clientsCache === null) {
+      this.clientsCache = getGraceHttpApiClients(getGraceHttpClient(this.host));
+    }
+    return this.clientsCache;
+  }
+
+  private urlBuilder() {
+    return getGraceHttpApiUrlBuilder(this.baseUrl());
+  }
+
   getAuthHeader(): string | null {
     const token = this.host.getConnection()?.token;
     return token && token.length > 0 ? `Bearer ${token}` : null;
   }
 
-  private headers(extra?: Record<string, string>): Record<string, string> {
-    const out: Record<string, string> = { ...extra };
-    const auth = this.getAuthHeader();
-    if (auth) out.Authorization = auth;
-    return out;
+  private run<T, E>(
+    effect: Effect.Effect<T, E, never>,
+    context?: GraceApiErrorContext,
+  ): Promise<T> {
+    return runGraceEffect(effect, context);
   }
 
-  private async request(path: string, init?: GraceHttpRequestInit): Promise<GraceHttpResponse> {
-    const mergedHeaders = this.headers(init?.headers);
-    const hasHeaders = Object.keys(mergedHeaders).length > 0;
-    const nextInit: GraceHttpRequestInit | undefined =
-      init !== undefined || hasHeaders
-        ? {
-            ...init,
-            ...(hasHeaders ? { headers: mergedHeaders } : {}),
-          }
-        : undefined;
-    return this.host.fetch(this.resolveUrl(path), nextInit);
+  private runWithSignal<T, E>(
+    effect: Effect.Effect<T, E, never>,
+    signal: GraceAbortSignal | undefined,
+    context?: GraceApiErrorContext,
+  ): Promise<T> {
+    return runGraceEffect(withGraceRequestOptions(effect, { signal }), context);
   }
 
-  private async requestJson(path: string, init?: GraceHttpRequestInit): Promise<unknown> {
-    const res = await this.request(path, init);
-    return parseJsonBody(res, "HTTP request failed");
+  private rpcAvailable(): GraceRpcClient | null {
+    const rpc = this.rpcClient;
+    return rpc !== null && rpc.isConnected() ? rpc : null;
+  }
+
+  private async rpcFirst<T, E>(
+    effect: (client: GraceWsRpcProtocolClient) => Effect.Effect<T, E, never>,
+    fallback: () => Promise<T>,
+    options?: RpcFirstOptions,
+  ): Promise<T> {
+    const rpc = this.rpcAvailable();
+    const client = rpc?.client ?? null;
+    if (rpc === null || client === null) return fallback();
+    try {
+      return await rpc.run(effect(client), options?.signal);
+    } catch (error) {
+      if (isGraceRpcTypedError(error)) {
+        throw new GraceHttpError(capitalizeFirst(error.error), graceRpcErrorStatus(error));
+      }
+      if (isRpcClientError(error)) {
+        if (options?.allowFallbackOnError === false) throw error;
+        return fallback();
+      }
+      throw error;
+    }
+  }
+
+  private async requireOkResponse(
+    responsePromise: Promise<{ readonly status: number }>,
+    prefix: string,
+  ): Promise<void> {
+    const response = await responsePromise;
+    if (response.status < 200 || response.status >= 300) {
+      throw new GraceHttpError(`${prefix} (${response.status})`, response.status);
+    }
+  }
+
+  private async runIgnoringNotFound<T>(request: () => Promise<T>): Promise<T | null> {
+    try {
+      return await request();
+    } catch (error) {
+      if (error instanceof GraceHttpError && error.status === 404) return null;
+      throw error;
+    }
   }
 
   coverUrl(coverId: string | undefined, width = 512): string | null {
     if (!coverId) return null;
-    return this.resolveUrl(`/api/covers/${encodeURIComponent(coverId)}?w=${width}`);
-  }
-
-  streamUrl(trackId: string, format?: "opus", bitrateKbps = 128): string {
-    const query = opusQuery(format, bitrateKbps);
-    return this.resolveUrl(`/api/tracks/${encodeURIComponent(trackId)}/stream${query}`);
-  }
-
-  async prewarmTrack(trackId: TrackId, format?: "opus", bitrateKbps = 128): Promise<void> {
-    const query = opusQuery(format, bitrateKbps);
-    await this.request(`/api/tracks/${encodeURIComponent(trackId)}/prewarm${query}`, {
-      method: "POST",
+    return this.urlBuilder().media.cover({
+      params: { hash: coverId },
+      query: { w: normalizeCoverWidth(width) },
     });
   }
 
+  streamUrl(trackId: string, format?: "opus", bitrateKbps = 128): string {
+    return this.urlBuilder().media.streamTrack({
+      params: { id: TrackId.make(trackId) },
+      query: format === "opus" ? { format, bitrate: bitrateKbps } : {},
+    });
+  }
+
+  async prewarmTrack(trackId: TrackId, format?: "opus", bitrateKbps = 128): Promise<void> {
+    const { library } = this.clients();
+    await this.run(
+      library.prewarmTrack({
+        params: { id: trackId },
+        query: format === "opus" ? { format, bitrate: bitrateKbps } : {},
+        responseMode: "response-only",
+      }),
+      { label: "Prewarm failed" },
+    ).catch(() => {});
+  }
+
   onDemandStreamUrl(videoId: string): string {
-    return this.resolveUrl(`/api/discovery/youtube/${encodeURIComponent(videoId)}/stream`);
+    return this.urlBuilder().media.youtubeStream({ params: { id: videoId } });
   }
 
   onDemandCoverUrl(url: string | undefined): string | null {
     if (!url) return null;
     if (url.startsWith("/api/")) return this.resolveUrl(url);
-    return this.resolveUrl(`/api/discovery/cover?url=${encodeURIComponent(url)}`);
+    return this.urlBuilder().media.discoveryCover({ query: { url } });
   }
 
   wsUrl(ticket: string): string {
+    const httpUrl = this.urlBuilder().sync.ws({ query: { ticket } });
+    return toWebSocketUrl(httpUrl);
+  }
+
+  rpcUrl(ticket: string): string {
     const base = this.baseUrl();
-    const wsBase = base.startsWith("https://")
-      ? `wss://${base.slice(8)}`
-      : base.startsWith("http://")
-        ? `ws://${base.slice(7)}`
-        : base;
-    return `${wsBase}/api/ws?ticket=${encodeURIComponent(ticket)}`;
+    return toWebSocketUrl(`${base}/api/rpc?ticket=${encodeURIComponent(ticket)}`);
   }
 
   async exchangePairingCode(
@@ -377,28 +299,24 @@ export class GraceApiClient {
     pkce?: { readonly codeVerifier?: string; readonly state?: string },
   ): Promise<{ readonly token: string; readonly userId?: string }> {
     const clean = trimTrailingSlashes(serverUrl);
-    const res = await this.host.fetch(`${clean}/api/auth/mobile-exchange`, {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({
-        code: pairingCode,
-        label: deviceName,
-        ...(pkce?.codeVerifier ? { codeVerifier: pkce.codeVerifier } : {}),
-        ...(pkce?.state ? { state: pkce.state } : {}),
-      }),
-    });
-    const raw = await parseJsonBody(res, "Pairing failed");
-    if (!isRecord(raw) || !isNonEmptyString(raw.token)) {
-      throw new Error("Server returned an invalid pairing token");
-    }
-    const userId = isNonEmptyString(raw.userId)
-      ? raw.userId
-      : isRecord(raw.user) && isNonEmptyString(raw.user.id)
-        ? raw.user.id
-        : undefined;
+    const { auth } = this.clients();
+    const result = await this.run(
+      withGraceRequestOptions(
+        auth.mobileExchange({
+          payload: {
+            code: pairingCode,
+            label: deviceName,
+            ...(pkce?.codeVerifier ? { codeVerifier: pkce.codeVerifier } : {}),
+            ...(pkce?.state ? { state: pkce.state } : {}),
+          },
+        }),
+        { baseUrl: clean, skipAuth: true },
+      ),
+      { label: "Pairing failed", invalidMessage: "Invalid pairing token" },
+    );
     return {
-      token: raw.token,
-      ...(userId !== undefined ? { userId } : {}),
+      token: result.token,
+      userId: result.user.id,
     };
   }
 
@@ -407,19 +325,15 @@ export class GraceApiClient {
     readonly expiresAtMs: number;
     readonly pairUri: string;
   }> {
-    const raw = await this.requestJson("/api/auth/pair", { method: "POST" });
-    if (
-      !isRecord(raw) ||
-      !isNonEmptyString(raw.code) ||
-      typeof raw.expiresAtMs !== "number" ||
-      !isNonEmptyString(raw.pairUri)
-    ) {
-      throw new Error("Server returned an invalid pairing code");
-    }
+    const { auth } = this.clients();
+    const result = await this.run(auth.pair(), {
+      label: "Pairing failed",
+      invalidMessage: "Invalid pairing code",
+    });
     return {
-      code: raw.code,
-      expiresAtMs: raw.expiresAtMs,
-      pairUri: raw.pairUri,
+      code: result.code,
+      expiresAtMs: result.expiresAtMs,
+      pairUri: result.pairUri,
     };
   }
 
@@ -432,24 +346,21 @@ export class GraceApiClient {
     readonly expiresAtMs: number;
   }> {
     const clean = trimTrailingSlashes(serverUrl);
-    const res = await this.host.fetch(`${clean}/api/auth/device-code`, {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ label: deviceName }),
-    });
-    const raw = await parseJsonBody(res, "Could not request pairing code");
-    if (
-      !isRecord(raw) ||
-      !isNonEmptyString(raw.code) ||
-      !isNonEmptyString(raw.secret) ||
-      typeof raw.expiresAtMs !== "number"
-    ) {
-      throw new Error("Server returned an invalid device code response");
-    }
+    const { auth } = this.clients();
+    const result = await this.run(
+      withGraceRequestOptions(auth.deviceCode({ payload: { label: deviceName } }), {
+        baseUrl: clean,
+        skipAuth: true,
+      }),
+      {
+        label: "Could not request pairing code",
+        invalidMessage: "Invalid device code response",
+      },
+    );
     return {
-      code: raw.code,
-      secret: raw.secret,
-      expiresAtMs: raw.expiresAtMs,
+      code: result.code,
+      secret: result.secret,
+      expiresAtMs: result.expiresAtMs,
     };
   }
 
@@ -462,69 +373,109 @@ export class GraceApiClient {
     | { readonly status: "approved"; readonly token: string; readonly userId?: string }
   > {
     const clean = trimTrailingSlashes(serverUrl);
-    const res = await this.host.fetch(`${clean}/api/auth/device-code/poll`, {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ secret }),
-    });
-    if (res.status === 410 || res.status === 404) {
-      return { status: "expired" };
+    const { auth } = this.clients();
+    let result;
+    try {
+      result = await this.run(
+        withGraceRequestOptions(auth.deviceCodePoll({ payload: { secret } }), {
+          baseUrl: clean,
+          skipAuth: true,
+        }),
+        { label: "Pairing poll failed" },
+      );
+    } catch (error) {
+      if (error instanceof GraceHttpError && (error.status === 410 || error.status === 404)) {
+        return { status: "expired" };
+      }
+      throw error;
     }
-    const raw = await parseJsonBody(res, "Pairing poll failed");
-    if (!isRecord(raw)) return { status: "expired" };
-    if (raw.status === "approved" && isNonEmptyString(raw.token)) {
-      const userId = isRecord(raw.user) && isNonEmptyString(raw.user.id) ? raw.user.id : undefined;
+    if (result.status === "approved" && result.token !== undefined && result.token.length > 0) {
+      const userId = result.user?.id;
       return {
         status: "approved",
-        token: raw.token,
+        token: result.token,
         ...(userId !== undefined ? { userId } : {}),
       };
     }
-    if (raw.status === "expired") {
+    if (result.status === "expired") {
       return { status: "expired" };
     }
     return {
       status: "pending",
-      ...(typeof raw.expiresAtMs === "number" ? { expiresAtMs: raw.expiresAtMs } : {}),
+      ...(result.expiresAtMs !== undefined ? { expiresAtMs: result.expiresAtMs } : {}),
     };
   }
 
   async approveDeviceCode(code: string): Promise<{ readonly label: string }> {
-    const raw = await this.requestJson("/api/auth/device-code/approve", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ code: code.trim() }),
+    const { auth } = this.clients();
+    const result = await this.run(auth.deviceCodeApprove({ payload: { code: code.trim() } }), {
+      label: "Could not approve pairing code",
+      invalidMessage: "Invalid device approval response",
     });
     return {
-      label: isRecord(raw) && isNonEmptyString(raw.label) ? raw.label : "Device",
+      label: result.label.length > 0 ? result.label : "Device",
     };
   }
 
   async logout(): Promise<void> {
-    await this.request("/api/auth/logout", { method: "POST" }).catch(() => {});
+    try {
+      const { auth } = this.clients();
+      await this.run(auth.logout({ responseMode: "response-only" }));
+    } catch {
+      // Logout failures are ignored.
+    }
   }
 
   async requestWsTicket(): Promise<string> {
-    const raw = await this.requestJson("/api/auth/ws-ticket", { method: "POST" });
-    if (!isRecord(raw) || !isNonEmptyString(raw.ticket)) {
-      throw new Error("Invalid WebSocket ticket response");
-    }
-    return raw.ticket;
+    const { auth } = this.clients();
+    const result = await this.run(auth.wsTicket(), {
+      label: "Could not request WebSocket ticket",
+      invalidMessage: "Invalid WebSocket ticket response",
+    });
+    return result.ticket;
   }
 
   async getCapabilities(signal?: GraceAbortSignal): Promise<EnvironmentCapabilities> {
-    return parseEnvironmentCapabilities(
-      await this.requestJson("/api/capabilities", signal ? { signal } : undefined),
-    );
+    const { system } = this.clients();
+    try {
+      return await this.runWithSignal(system.capabilities(), signal, {
+        label: "Could not load server capabilities",
+        invalidMessage: "Invalid capabilities payload",
+      });
+    } catch (error) {
+      if (error instanceof Error && error.message === "Invalid capabilities payload") {
+        throw new InvalidCapabilitiesError();
+      }
+      throw error;
+    }
   }
 
   async getStats(): Promise<LibraryStats> {
-    return parseLibraryStats(await this.requestJson("/api/stats"));
+    const rpc = this.rpcAvailable();
+    if (rpc !== null) {
+      return this.rpcFirst(
+        (client) => client["library.stats"](),
+        () => this.httpGetStats(),
+      );
+    }
+    return this.httpGetStats();
+  }
+
+  private async httpGetStats(): Promise<LibraryStats> {
+    const { system } = this.clients();
+    return this.run(system.stats(), { label: "Could not load library stats" });
   }
 
   async getProviderSettings(signal?: GraceAbortSignal): Promise<ProviderSettingsResponse> {
-    return parseProviderSettingsResponse(
-      await this.requestJson("/api/providers", signal ? { signal } : undefined),
+    return this.rpcFirst(
+      (client) => client["providers.list"](),
+      async () => {
+        const { providers } = this.clients();
+        return this.runWithSignal(providers.list(), signal, {
+          label: "Could not load provider settings",
+        });
+      },
+      { signal },
     );
   }
 
@@ -533,16 +484,18 @@ export class GraceApiClient {
     update: ProviderEnvironmentUpdate,
     signal?: GraceAbortSignal,
   ): Promise<ProviderSettingsResponse> {
-    const raw = await this.requestJson(
-      `/api/providers/${encodeURIComponent(providerId)}/environment`,
-      {
-        method: "PUT",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify(update),
-        ...(signal ? { signal } : {}),
+    return this.rpcFirst(
+      (client) => client["providers.updateEnvironment"]({ providerId, update }),
+      async () => {
+        const { providers } = this.clients();
+        return this.runWithSignal(
+          providers.updateEnvironment({ params: { id: providerId }, payload: update }),
+          signal,
+          { label: "Could not update provider environment" },
+        );
       },
+      { signal },
     );
-    return parseProviderSettingsResponse(raw);
   }
 
   async syncDelta(
@@ -550,12 +503,10 @@ export class GraceApiClient {
     limit = 200,
     signal?: GraceAbortSignal,
   ): Promise<SyncDeltaResponse> {
-    return parseSyncDeltaResponse(
-      await this.requestJson(
-        `/api/sync?cursor=${cursor}&limit=${limit}`,
-        signal ? { signal } : undefined,
-      ),
-    );
+    const { sync } = this.clients();
+    return this.runWithSignal(sync.delta({ query: { cursor, limit } }), signal, {
+      label: "Sync failed",
+    });
   }
 
   async syncEvents(
@@ -563,84 +514,99 @@ export class GraceApiClient {
     limit = 200,
     signal?: GraceAbortSignal,
   ): Promise<SyncEventsResponse> {
-    return parseSyncEventsResponse(
-      await this.requestJson(
-        `/api/sync/events?cursor=${cursor}&limit=${limit}`,
-        signal ? { signal } : undefined,
-      ),
-    );
+    const { sync } = this.clients();
+    return this.runWithSignal(sync.events({ query: { cursor, limit } }), signal, {
+      label: "Sync events failed",
+    });
   }
 
   async getQueue(signal?: GraceAbortSignal): Promise<PlaybackQueueState> {
-    return parsePlaybackQueueState(
-      await this.requestJson("/api/queue", signal ? { signal } : undefined),
+    return this.rpcFirst(
+      (client) => client["playback.getQueue"](),
+      async () => {
+        const { playback } = this.clients();
+        return this.runWithSignal(playback.queue(), signal, {
+          label: "Could not load playback queue",
+        });
+      },
+      { signal },
     );
   }
 
   async putQueue(input: UpdatePlaybackQueueInput): Promise<PlaybackQueueState> {
-    return parsePlaybackQueueState(
-      await this.requestJson("/api/queue", {
-        method: "PUT",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify(input),
-      }),
+    return this.rpcFirst(
+      (client) => client["playback.putQueue"](input),
+      async () => {
+        const { playback } = this.clients();
+        return this.run(playback.putQueue({ payload: input }), {
+          label: "Could not update playback queue",
+        });
+      },
     );
   }
 
   async patchQueueState(input: UpdatePlaybackStateInput): Promise<PlaybackQueueStatePatch> {
-    return parsePlaybackQueueStatePatch(
-      await this.requestJson("/api/queue/state", {
-        method: "PATCH",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify(input),
-      }),
+    return this.rpcFirst(
+      (client) => client["playback.updateState"](input),
+      async () => {
+        const { playback } = this.clients();
+        return this.run(playback.queueState({ payload: input }), {
+          label: "Could not update playback state",
+        });
+      },
     );
   }
 
-  private async youtubeMusicImport(
-    action: "preview" | "commit",
-    input: YoutubeMusicInput | YoutubeMusicCommit,
-  ): Promise<YoutubeMusicReport> {
-    const raw = await this.requestJson("/api/library/import/ytmusic/" + action, {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify(input),
+  async previewYoutubeMusicImport(payload: YoutubeMusicInput): Promise<YoutubeMusicReport> {
+    const { library } = this.clients();
+    return this.run(library.previewYoutubeMusicImport({ payload }), {
+      label: "YouTube Music import preview failed",
+      invalidMessage: "Invalid YouTube Music import report",
     });
-    if (!isRecord(raw)) {
-      throw new Error("Invalid YouTube Music import report");
-    }
-    return parseYoutubeMusicReport(raw);
   }
 
-  previewYoutubeMusicImport(payload: YoutubeMusicInput): Promise<YoutubeMusicReport> {
-    return this.youtubeMusicImport("preview", payload);
-  }
-
-  commitYoutubeMusicImport(input: YoutubeMusicCommit): Promise<YoutubeMusicReport> {
-    return this.youtubeMusicImport("commit", input);
+  async commitYoutubeMusicImport(input: YoutubeMusicCommit): Promise<YoutubeMusicReport> {
+    const { library } = this.clients();
+    return this.run(library.commitYoutubeMusicImport({ payload: input }), {
+      label: "YouTube Music import failed",
+      invalidMessage: "Invalid YouTube Music import report",
+    });
   }
 
   async getFavorites(): Promise<ReadonlyArray<TrackId>> {
-    return parseFavoritesWithTimestamps(await this.requestJson("/api/favorites")).trackIds;
+    return (await this.getFavoritesWithTimestamps()).trackIds;
   }
 
   async getFavoritesWithTimestamps(signal?: GraceAbortSignal): Promise<FavoritesResponse> {
-    return parseFavoritesWithTimestamps(
-      await this.requestJson("/api/favorites", signal ? { signal } : undefined),
-    );
+    const { library } = this.clients();
+    return this.runWithSignal(library.favorites(), signal, {
+      label: "Could not load favorites",
+      invalidMessage: "Invalid favorites response",
+    });
   }
 
   async setFavorite(trackId: TrackId, favorite: boolean): Promise<void> {
-    const res = await this.request(`/api/tracks/${encodeURIComponent(trackId)}/favorite`, {
-      method: favorite ? "PUT" : "DELETE",
-    });
-    if (!res.ok) throw new Error(`Favorite update failed (${res.status})`);
+    await this.rpcFirst(
+      (client) => client["library.setFavorite"]({ trackId, favorite }),
+      async () => {
+        const { library } = this.clients();
+        const effect = favorite
+          ? library.setFavorite({ params: { id: trackId }, responseMode: "response-only" })
+          : library.unsetFavorite({ params: { id: trackId }, responseMode: "response-only" });
+        await this.requireOkResponse(
+          this.run(effect, { label: "Favorite update failed" }),
+          "Favorite update failed",
+        );
+        return undefined;
+      },
+    );
   }
 
   async getHistory(limit = 24, signal?: GraceAbortSignal): Promise<ListeningHistoryResponse> {
-    return parseListeningHistoryResponse(
-      await this.requestJson(`/api/history?limit=${limit}`, signal ? { signal } : undefined),
-    );
+    const { playback } = this.clients();
+    return this.runWithSignal(playback.history({ query: { limit } }), signal, {
+      label: "Could not load listening history",
+    });
   }
 
   async getListeningStats(
@@ -648,12 +614,11 @@ export class GraceApiClient {
     tzOffsetMin: number,
     signal?: GraceAbortSignal,
   ): Promise<ListeningStatsResponse> {
-    const query = buildQuery([
-      ["range", range],
-      ["tzOffsetMin", Math.round(tzOffsetMin)],
-    ]);
-    return parseListeningStatsResponse(
-      await this.requestJson(`/api/history/stats${query}`, signal ? { signal } : undefined),
+    const { playback } = this.clients();
+    return this.runWithSignal(
+      playback.historyStats({ query: { range, tzOffsetMin: Math.round(tzOffsetMin) } }),
+      signal,
+      { label: "Could not load listening stats" },
     );
   }
 
@@ -661,25 +626,44 @@ export class GraceApiClient {
     tzOffsetMin: number,
     signal?: GraceAbortSignal,
   ): Promise<HistoryMlPriorsResponse> {
-    const query = buildQuery([["tzOffsetMin", Math.round(tzOffsetMin)]]);
-    return parseHistoryMlPriorsResponse(
-      await this.requestJson(`/api/history/ml-priors${query}`, signal ? { signal } : undefined),
+    const { playback } = this.clients();
+    return this.runWithSignal(
+      playback.historyMlPriors({ query: { tzOffsetMin: Math.round(tzOffsetMin) } }),
+      signal,
+      { label: "Could not load history ML priors" },
     );
   }
 
   async recordPlay(trackId: TrackId, positionMs: number): Promise<void> {
-    const res = await this.request("/api/history/play", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ trackId, positionMs: Math.max(0, Math.round(positionMs)) }),
-    });
-    if (!res.ok) throw new Error(`Play record failed (${res.status})`);
+    const payload = { trackId, positionMs: Math.max(0, Math.round(positionMs)) };
+    await this.rpcFirst(
+      (client) => client["playback.recordPlay"](payload),
+      async () => {
+        const { playback } = this.clients();
+        await this.requireOkResponse(
+          this.run(playback.recordPlay({ payload, responseMode: "response-only" }), {
+            label: "Play record failed",
+          }),
+          "Play record failed",
+        );
+      },
+      { allowFallbackOnError: false },
+    );
   }
 
   async getLyrics(trackId: TrackId): Promise<LyricsDocument | null> {
-    const res = await this.request(`/api/tracks/${encodeURIComponent(trackId)}/lyrics`);
-    if (res.status === 404) return null;
-    return parseLyricsDocument(await parseJsonBody(res, "Lyrics fetch failed"));
+    return this.runIgnoringNotFound(() =>
+      this.rpcFirst(
+        (client) => client["lyrics.get"]({ trackId }),
+        async () => {
+          const { library } = this.clients();
+          return this.run(library.lyrics({ params: { id: trackId } }), {
+            label: "Lyrics fetch failed",
+            invalidMessage: "Invalid lyrics document",
+          });
+        },
+      ),
+    );
   }
 
   async getOnDemandLyrics(params: {
@@ -689,16 +673,27 @@ export class GraceApiClient {
     readonly album: string;
     readonly durationMs: number;
   }): Promise<LyricsDocument | null> {
-    const query = buildQuery([
-      ["trackId", params.trackId],
-      ["artist", params.artist],
-      ["title", params.title],
-      ["album", params.album],
-      ["durationMs", params.durationMs],
-    ]);
-    const res = await this.request(`/api/discovery/lyrics${query}`);
-    if (res.status === 404) return null;
-    return parseLyricsDocument(await parseJsonBody(res, "On Demand lyrics fetch failed"));
+    const normalized = { ...params, durationMs: normalizeDurationMs(params.durationMs) };
+    return this.runIgnoringNotFound(() =>
+      this.rpcFirst(
+        (client) => client["discovery.lyrics"](normalized),
+        async () => {
+          const { discovery } = this.clients();
+          return this.run(
+            discovery.lyrics({
+              query: {
+                ...(normalized.trackId.length > 0 ? { trackId: normalized.trackId } : {}),
+                artist: normalized.artist,
+                title: normalized.title,
+                ...(normalized.album.length > 0 ? { album: normalized.album } : {}),
+                durationMs: normalized.durationMs,
+              },
+            }),
+            { label: "On Demand lyrics fetch failed", invalidMessage: "Invalid lyrics document" },
+          );
+        },
+      ),
+    );
   }
 
   async searchOnDemand(
@@ -707,17 +702,17 @@ export class GraceApiClient {
   ): Promise<ReadonlyArray<OnDemandCatalogSong>> {
     const trimmed = query.trim();
     if (!trimmed) return [];
-    const raw = await this.requestJson(
-      `/api/discovery/catalog/search?q=${encodeURIComponent(trimmed)}`,
-      signal ? { signal } : undefined,
+    const results = await this.rpcFirst(
+      (client) => client["discovery.catalogSearch"]({ query: trimmed }),
+      async () => {
+        const { discovery } = this.clients();
+        return this.runWithSignal(discovery.catalogSearch({ query: { q: trimmed } }), signal, {
+          label: "On Demand catalog search failed",
+        });
+      },
+      { signal },
     );
-    if (!isRecord(raw) || !Array.isArray(raw.results)) return [];
-    const songs: Array<OnDemandCatalogSong> = [];
-    for (const item of raw.results) {
-      const parsed = parseCatalogSong(item);
-      if (parsed) songs.push(parsed);
-    }
-    return songs;
+    return results.results;
   }
 
   async searchOnDemandYoutube(
@@ -726,36 +721,33 @@ export class GraceApiClient {
   ): Promise<ReadonlyArray<OnDemandYoutubeCandidate>> {
     const trimmed = query.trim();
     if (!trimmed) return [];
-    const raw = await this.requestJson(
-      `/api/discovery/youtube/search?q=${encodeURIComponent(trimmed)}`,
-      signal ? { signal } : undefined,
+    const results = await this.rpcFirst(
+      (client) => client["discovery.youtubeSearch"]({ query: trimmed }),
+      async () => {
+        const { discovery } = this.clients();
+        return this.runWithSignal(discovery.youtubeSearch({ query: { q: trimmed } }), signal, {
+          label: "On Demand YouTube search failed",
+        });
+      },
+      { signal },
     );
-    if (!isRecord(raw) || !Array.isArray(raw.results)) return [];
-    const results: Array<OnDemandYoutubeCandidate> = [];
-    for (const item of raw.results) {
-      const parsed = parseYoutubeCandidate(item);
-      if (parsed) results.push(parsed);
-    }
-    return results;
+    return results.results;
   }
 
   async searchTracks(query: string, signal?: GraceAbortSignal): Promise<ReadonlyArray<Track>> {
     const trimmed = query.trim();
     if (!trimmed) return [];
-    const raw = await this.requestJson(
-      `/api/tracks?q=${encodeURIComponent(trimmed)}&limit=50`,
-      signal ? { signal } : undefined,
+    const response = await this.rpcFirst(
+      (client) => client["library.search"]({ query: trimmed, limit: 50 }),
+      async () => {
+        const { library } = this.clients();
+        return this.runWithSignal(library.tracks({ query: { q: trimmed, limit: 50 } }), signal, {
+          label: "Track search failed",
+        });
+      },
+      { signal },
     );
-    if (!isRecord(raw) || !Array.isArray(raw.tracks)) return [];
-    const tracks: Array<Track> = [];
-    for (const item of raw.tracks) {
-      try {
-        tracks.push(parseTrack(item));
-      } catch {
-        // Ignore malformed search rows.
-      }
-    }
-    return tracks;
+    return response.tracks;
   }
 
   async matchOnDemandYoutube(
@@ -763,171 +755,151 @@ export class GraceApiClient {
     title: string,
     durationMs: number,
   ): Promise<OnDemandMatchResponse> {
-    const query = buildQuery([
-      ["artist", artist],
-      ["title", title],
-      ["durationMs", durationMs],
-    ]);
-    const raw = await this.requestJson(`/api/discovery/youtube/match${query}`);
-    if (!isRecord(raw)) return { best: null, candidates: [] };
-    const candidates: Array<OnDemandYoutubeCandidate> = [];
-    if (Array.isArray(raw.candidates)) {
-      for (const item of raw.candidates) {
-        const parsed = parseYoutubeCandidate(item);
-        if (parsed) candidates.push(parsed);
-      }
-    }
-    const best = parseYoutubeCandidate(raw.best) ?? candidates[0] ?? null;
-    return { best, candidates };
+    const normalizedDurationMs = normalizeDurationMs(durationMs);
+    const result = await this.rpcFirst(
+      (client) =>
+        client["discovery.youtubeMatch"]({ artist, title, durationMs: normalizedDurationMs }),
+      async () => {
+        const { discovery } = this.clients();
+        return this.run(
+          discovery.youtubeMatch({ query: { artist, title, durationMs: normalizedDurationMs } }),
+          {
+            label: "On Demand YouTube match failed",
+          },
+        );
+      },
+    );
+    return {
+      ...result,
+      best: result.best ?? result.candidates[0] ?? null,
+    };
   }
 
   async saveOnDemandTrack(payload: SaveOnDemandPayload): Promise<ReadonlyArray<TrackId> | null> {
-    const raw = await this.requestJson("/api/discovery/save", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify(payload),
-    });
-    if (isRecord(raw) && Array.isArray(raw.trackIds)) {
-      return parseFavoritesWithTimestamps(raw).trackIds;
+    try {
+      const result = await this.rpcFirst(
+        (client) => client["discovery.saveOnDemand"](payload),
+        async () => {
+          const { discovery } = this.clients();
+          return this.run(discovery.save({ payload }), {
+            label: "On Demand save failed",
+          });
+        },
+        { allowFallbackOnError: false },
+      );
+      return result.trackIds ?? null;
+    } catch (error) {
+      if (error instanceof GraceHttpError && error.status === 404) return null;
+      throw error;
     }
-    return null;
   }
 
   async startOnDemandUpgrade(
     payload: StartOnDemandUpgradePayload,
   ): Promise<OnDemandUpgradeJobResponse> {
-    const raw = await this.requestJson("/api/discovery/upgrade", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify(payload),
-    });
-    return this.parseUpgradeJob(raw);
+    const job = await this.rpcFirst(
+      (client) => client["discovery.startUpgrade"](payload),
+      async () => {
+        const { discovery } = this.clients();
+        return this.run(discovery.startUpgrade({ payload }), {
+          label: "On Demand upgrade failed",
+        });
+      },
+      { allowFallbackOnError: false },
+    );
+    return mapUpgradeJob(job);
   }
 
   async getOnDemandUpgradeStatus(trackId: string): Promise<OnDemandUpgradeJobResponse | null> {
-    const res = await this.request(`/api/discovery/upgrade/${encodeURIComponent(trackId)}`);
-    if (res.status === 404) return null;
-    const raw = await parseJsonBody(res, "Upgrade status fetch failed");
-    return this.parseUpgradeJob(raw);
-  }
-
-  private parseUpgradeJob(raw: unknown): OnDemandUpgradeJobResponse {
-    if (!isRecord(raw)) return { status: "failed", error: "Invalid upgrade response" };
-    let track: Track | undefined;
-    if (raw.upgradedTrack !== undefined) {
-      try {
-        track = parseTrack(raw.upgradedTrack);
-      } catch {
-        track = undefined;
-      }
-    }
-    const codec = isNonEmptyString(raw.selectedCodec) ? raw.selectedCodec : undefined;
-    const filename = isNonEmptyString(raw.selectedFilename) ? raw.selectedFilename : undefined;
-    const transferStatus = isNonEmptyString(raw.transferStatus) ? raw.transferStatus : undefined;
-    const bytesTransferred =
-      typeof raw.bytesTransferred === "number" &&
-      Number.isFinite(raw.bytesTransferred) &&
-      raw.bytesTransferred >= 0
-        ? Math.round(raw.bytesTransferred)
-        : undefined;
-    const totalBytes =
-      typeof raw.totalBytes === "number" && Number.isFinite(raw.totalBytes) && raw.totalBytes > 0
-        ? Math.round(raw.totalBytes)
-        : undefined;
-    const progress =
-      typeof raw.progress === "number" && Number.isFinite(raw.progress)
-        ? Math.max(0, Math.min(1, raw.progress))
-        : undefined;
-    const candidateIndex =
-      typeof raw.candidateIndex === "number" &&
-      Number.isInteger(raw.candidateIndex) &&
-      raw.candidateIndex > 0
-        ? raw.candidateIndex
-        : undefined;
-    const candidateCount =
-      typeof raw.candidateCount === "number" &&
-      Number.isInteger(raw.candidateCount) &&
-      raw.candidateCount > 0
-        ? raw.candidateCount
-        : undefined;
-    return {
-      status: parseUpgradeStatus(raw.status),
-      ...(codec !== undefined ? { codec } : {}),
-      ...(filename !== undefined ? { filename } : {}),
-      ...(transferStatus !== undefined ? { transferStatus } : {}),
-      ...(bytesTransferred !== undefined ? { bytesTransferred } : {}),
-      ...(totalBytes !== undefined ? { totalBytes } : {}),
-      ...(progress !== undefined ? { progress } : {}),
-      ...(candidateIndex !== undefined ? { candidateIndex } : {}),
-      ...(candidateCount !== undefined ? { candidateCount } : {}),
-      ...(track ? { track } : {}),
-      ...(isNonEmptyString(raw.error) ? { error: raw.error } : {}),
-    };
-  }
-
-  private async postMusicInput(path: string, input: ShazamImportInput | IdentifySongInput) {
-    return this.requestJson(path, {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify(input),
-    });
+    return this.runIgnoringNotFound(() =>
+      this.rpcFirst(
+        (client) => client["discovery.getUpgradeStatus"]({ trackId: TrackId.make(trackId) }),
+        async () => {
+          const { discovery } = this.clients();
+          return this.run(discovery.upgradeStatus({ params: { trackId: TrackId.make(trackId) } }), {
+            label: "Upgrade status fetch failed",
+          });
+        },
+      ),
+    ).then((job) => (job === null ? null : mapUpgradeJob(job)));
   }
 
   async previewShazamImport(input: ShazamImportInput): Promise<ShazamImportReport> {
-    return parseShazamImportReport(
-      await this.postMusicInput("/api/memories/import/shazam/preview", input),
-    );
+    const { memories } = this.clients();
+    return this.run(memories.previewShazamImport({ payload: input }), {
+      label: "Shazam import preview failed",
+      invalidMessage: "Invalid Shazam import report",
+    });
   }
 
   async commitShazamImport(input: ShazamImportInput): Promise<ShazamImportReport> {
-    return parseShazamImportReport(
-      await this.postMusicInput("/api/memories/import/shazam/commit", input),
-    );
+    const { memories } = this.clients();
+    return this.run(memories.commitShazamImport({ payload: input }), {
+      label: "Shazam import failed",
+      invalidMessage: "Invalid Shazam import report",
+    });
   }
 
   async identifySong(input: IdentifySongInput): Promise<IdentifySongResponse> {
-    return parseIdentifySongResponse(await this.postMusicInput("/api/recognition/identify", input));
+    const { memories } = this.clients();
+    return this.run(memories.identify({ payload: input }), {
+      label: "Song identification failed",
+      invalidMessage: "Invalid recognition response",
+    });
   }
 
   async getMemories(): Promise<ReadonlyArray<MusicMemory>> {
-    const raw = await this.requestJson("/api/memories");
-    if (!isRecord(raw) || !Array.isArray(raw.memories)) return [];
-    return raw.memories.map(parseMusicMemory);
+    const response = await this.rpcFirst(
+      (client) => client["memories.list"](),
+      async () => {
+        const { memories } = this.clients();
+        return this.run(memories.list(), { label: "Could not load memories" });
+      },
+    );
+    return response.memories;
   }
 
   async createMemory(input: CreateMusicMemoryInput): Promise<MusicMemory> {
-    const raw = await this.requestJson("/api/memories", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify(input),
-    });
-    return parseMusicMemory(raw);
+    return this.rpcFirst(
+      (client) => client["memories.create"](input),
+      async () => {
+        const { memories } = this.clients();
+        return this.run(memories.create({ payload: input }), {
+          label: "Could not save memory",
+          invalidMessage: "Invalid memory payload",
+        });
+      },
+      { allowFallbackOnError: false },
+    );
   }
 
   async deleteMemory(id: MemoryId): Promise<void> {
-    const res = await this.request(`/api/memories/${encodeURIComponent(id)}`, {
-      method: "DELETE",
-    });
-    if (!res.ok) throw new Error(`Memory delete failed (${res.status})`);
+    await this.rpcFirst(
+      (client) => client["memories.delete"]({ id }),
+      async () => {
+        const { memories } = this.clients();
+        await this.requireOkResponse(
+          this.run(memories.delete({ params: { id }, responseMode: "response-only" }), {
+            label: "Memory delete failed",
+          }),
+          "Memory delete failed",
+        );
+        return undefined;
+      },
+    );
   }
 
   async getSimilarTracks(trackId: TrackId, limit = 25): Promise<SimilarTracksResponse> {
-    const raw = await this.requestJson(
-      `/api/tracks/${encodeURIComponent(trackId)}/similar?limit=${limit}`,
+    const response = await this.rpcFirst(
+      (client) => client["library.similar"]({ trackId, limit }),
+      async () => {
+        const { library } = this.clients();
+        return this.run(library.similarTracks({ params: { id: trackId }, query: { limit } }), {
+          label: "Could not load similar tracks",
+        });
+      },
     );
-    if (!isRecord(raw) || !Array.isArray(raw.tracks)) {
-      return { source: "fallback", tracks: [] };
-    }
-    const tracks: Array<Track> = [];
-    for (const item of raw.tracks) {
-      try {
-        tracks.push(parseTrack(item));
-      } catch {
-        // Ignore malformed similar entries.
-      }
-    }
-    const source: SimilarTracksSource = raw.source === "audiomuse" ? "audiomuse" : "fallback";
-    return { source, tracks };
+    return { source: response.source, tracks: response.tracks };
   }
 
   async fetchTrackMetadataCandidates(
@@ -935,31 +907,43 @@ export class GraceApiClient {
     options?: TrackMetadataCandidatesRequest,
     signal?: GraceAbortSignal,
   ): Promise<TrackMetadataCandidatesResponse> {
-    const raw = await this.requestJson(
-      `/api/tracks/${encodeURIComponent(trackId)}/metadata/candidates`,
-      {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify(options ?? {}),
-        ...(signal ? { signal } : {}),
+    const branded = TrackId.make(trackId);
+    const payload: TrackMetadataCandidatesRequest = options ?? {};
+    return this.rpcFirst(
+      (client) => client["metadata.candidates"]({ trackId: branded, ...payload }),
+      async () => {
+        const { library } = this.clients();
+        return this.runWithSignal(
+          library.metadataCandidates({
+            params: { id: branded },
+            payload,
+          }),
+          signal,
+          {
+            label: "Could not fetch song info",
+            invalidMessage: "Invalid track metadata candidates response",
+          },
+        );
       },
+      { signal },
     );
-    return parseTrackMetadataCandidatesResponse(raw);
   }
 
   async applyTrackMetadata(
     trackId: string,
     input: ApplyTrackMetadataRequest,
   ): Promise<ApplyTrackMetadataResponse> {
-    const raw = await this.requestJson(
-      `/api/tracks/${encodeURIComponent(trackId)}/metadata/apply`,
-      {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify(input),
+    const branded = TrackId.make(trackId);
+    return this.rpcFirst(
+      (client) => client["metadata.apply"]({ trackId: branded, ...input }),
+      async () => {
+        const { library } = this.clients();
+        return this.run(library.applyMetadata({ params: { id: branded }, payload: input }), {
+          label: "Could not update song info",
+          invalidMessage: "Invalid apply track metadata response",
+        });
       },
     );
-    return parseApplyTrackMetadataResponse(raw);
   }
 
   async fetchTrackLyricsCandidates(
@@ -967,104 +951,75 @@ export class GraceApiClient {
     options?: TrackLyricsCandidatesRequest,
     signal?: GraceAbortSignal,
   ): Promise<TrackLyricsCandidatesResponse> {
-    const raw = await this.requestJson(
-      `/api/tracks/${encodeURIComponent(trackId)}/lyrics/candidates`,
-      {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify(options ?? {}),
-        ...(signal ? { signal } : {}),
+    const branded = TrackId.make(trackId);
+    const payload: TrackLyricsCandidatesRequest = options ?? {};
+    return this.rpcFirst(
+      (client) => client["lyrics.candidates"]({ trackId: branded, ...payload }),
+      async () => {
+        const { library } = this.clients();
+        return this.runWithSignal(
+          library.lyricsCandidates({
+            params: { id: branded },
+            payload,
+          }),
+          signal,
+          {
+            label: "Could not fetch lyrics candidates",
+            invalidMessage: "Invalid track lyrics candidates response",
+          },
+        );
       },
+      { signal },
     );
-    return parseTrackLyricsCandidatesResponse(raw);
   }
 
   async applyTrackLyrics(
     trackId: string,
     input: ApplyTrackLyricsRequest,
   ): Promise<ApplyTrackLyricsResponse> {
-    const raw = await this.requestJson(`/api/tracks/${encodeURIComponent(trackId)}/lyrics/apply`, {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify(input),
-    });
-    return parseApplyTrackLyricsResponse(raw);
+    const branded = TrackId.make(trackId);
+    return this.rpcFirst(
+      (client) => client["lyrics.apply"]({ trackId: branded, ...input }),
+      async () => {
+        const { library } = this.clients();
+        return this.run(library.applyLyrics({ params: { id: branded }, payload: input }), {
+          label: "Could not update lyrics",
+          invalidMessage: "Invalid apply track lyrics response",
+        });
+      },
+    );
   }
 
   async triggerScan(): Promise<ScanSummary> {
-    return parseScanSummary(await this.requestJson("/api/scan", { method: "POST" }));
+    return this.rpcFirst(
+      (client) => client["library.scan"](),
+      async () => {
+        const { system } = this.clients();
+        return this.run(system.scan(), { label: "Scan failed" });
+      },
+      { allowFallbackOnError: false },
+    );
   }
 
   async getFederatedModel(): Promise<FederatedGlobalModelResponse | null> {
-    const raw = await this.requestJson("/api/ml/federated/model");
-    return parseFederatedGlobalModel(raw);
+    const { playback } = this.clients();
+    try {
+      return await this.run(playback.federatedModel());
+    } catch (error) {
+      if (error instanceof GraceHttpError && error.status === 404) return null;
+      throw error;
+    }
   }
 
   async submitFederatedModelUpdate(
     update: FederatedModelUpdateInput,
   ): Promise<FederatedGlobalModelResponse | null> {
-    const raw = await this.requestJson("/api/ml/federated/update", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify(update),
-    });
-    return parseFederatedGlobalModel(raw);
+    const { playback } = this.clients();
+    try {
+      return await this.run(playback.submitFederatedModelUpdate({ payload: update }));
+    } catch (error) {
+      if (error instanceof GraceHttpError && error.status === 404) return null;
+      throw error;
+    }
   }
-}
-
-function parseNumberArray(raw: unknown): Array<number> | null {
-  if (!Array.isArray(raw)) return null;
-  const out: Array<number> = [];
-  for (const item of raw) {
-    if (typeof item !== "number" || !Number.isFinite(item)) return null;
-    out.push(item);
-  }
-  return out;
-}
-
-function parseFederatedGlobalModel(raw: unknown): FederatedGlobalModelResponse | null {
-  if (!isRecord(raw) || !isRecord(raw.weights)) return null;
-  const w = raw.weights;
-  const skipWeights = parseNumberArray(w.skipWeights);
-  const shuffleWeights = parseNumberArray(w.shuffleWeights);
-  const suggestionWeights = parseNumberArray(w.suggestionWeights);
-  const zoneSkipLogits = parseNumberArray(w.zoneSkipLogits);
-  const flowSkipLogits = parseNumberArray(w.flowSkipLogits);
-  if (
-    !skipWeights ||
-    !shuffleWeights ||
-    !suggestionWeights ||
-    !zoneSkipLogits ||
-    !flowSkipLogits ||
-    typeof raw.modelVersion !== "number" ||
-    typeof raw.round !== "number" ||
-    typeof raw.totalSamples !== "number" ||
-    typeof raw.contributorUpdates !== "number" ||
-    typeof raw.updatedAtMs !== "number" ||
-    typeof w.modelVersion !== "number" ||
-    typeof w.skipBias !== "number" ||
-    typeof w.shuffleBias !== "number" ||
-    typeof w.suggestionBias !== "number"
-  ) {
-    return null;
-  }
-  return {
-    modelVersion: Math.round(raw.modelVersion),
-    round: Math.max(0, Math.round(raw.round)),
-    totalSamples: Math.max(0, Math.round(raw.totalSamples)),
-    contributorUpdates: Math.max(0, Math.round(raw.contributorUpdates)),
-    updatedAtMs: Math.round(raw.updatedAtMs),
-    weights: {
-      modelVersion: Math.round(w.modelVersion),
-      skipWeights,
-      skipBias: w.skipBias,
-      shuffleWeights,
-      shuffleBias: w.shuffleBias,
-      suggestionWeights,
-      suggestionBias: w.suggestionBias,
-      zoneSkipLogits,
-      flowSkipLogits,
-    },
-    ...(typeof raw.accepted === "boolean" ? { accepted: raw.accepted } : {}),
-  };
 }

@@ -1,5 +1,7 @@
 // @effect-diagnostics globalDate:off -- shared Grace store helpers stamp timestamps for On Demand virtual tracks.
 import type { GraceApiClient } from "./api.ts";
+import { GraceHttpError } from "./httpClient.ts";
+import type { GraceRpcClient, GraceWebSocketLike } from "./rpcClient.ts";
 import type {
   EnvironmentCapabilities,
   EnvironmentFeatures,
@@ -157,8 +159,11 @@ export interface RemoteEnvSession {
   favoriteAddedAtMs: Map<TrackId, number>;
   memories: ReadonlyArray<MusicMemory>;
   stats: LibraryStats | null;
-  ws: ReturnType<NonNullable<GraceClientStoreOptions["createWebSocket"]>> | null;
+  ws: GraceWebSocketLike | null;
+  rpc: GraceRpcClient | null;
+  rpcSupported: boolean | null;
   wsConnectPromise: Promise<void> | null;
+  liveGeneration: number;
   wsReconnectTimer: unknown;
   wsAttempt: number;
 }
@@ -214,13 +219,7 @@ export interface GraceClientStoreOptions {
   readonly audio: GraceAudioHost;
   readonly offline?: GraceOfflineHost;
   readonly isNetworkMetered?: () => boolean;
-  readonly createWebSocket?: (url: string) => {
-    addEventListener: (
-      type: "message" | "close" | "error",
-      listener: (event: { readonly data?: unknown }) => void,
-    ) => void;
-    close: () => void;
-  };
+  readonly createWebSocket?: (url: string) => GraceWebSocketLike;
   readonly defaultServerUrl?: string;
   /** Grace period before closing LiveSync WebSockets after app backgrounding (default 15_000ms). */
   readonly liveHiddenGraceMs?: number;
@@ -317,6 +316,9 @@ export const isProvisionalEnvId = (envId: EnvironmentId): boolean =>
   envId === PROVISIONAL_PRIMARY_ENV_ID || envId.startsWith(PROVISIONAL_ENV_PREFIX);
 
 export const isAuthError = (error: unknown): boolean => {
+  if (error instanceof GraceHttpError && (error.status === 401 || error.status === 403)) {
+    return true;
+  }
   const msg = error instanceof Error ? error.message : String(error);
   return /\b(401|403|unauthorized|invalid token|expired token)\b/iu.test(msg);
 };

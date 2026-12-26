@@ -102,17 +102,6 @@ describe("@grace/client-runtime environments", () => {
       { ...remote, features: { ...remote.features, streaming: "yes" } },
       { ...remote, relay: { relayUrl: "", nodeId: "node_home" } },
       { ...remote, relay: { relayUrl: "https://relay.c-137.me", nodeId: "" } },
-      {
-        ...remote,
-        features: {
-          streaming: true,
-          transcode: true,
-          liveSync: true,
-          acquisition: false,
-          sonicRadio: false,
-          scan: true,
-        },
-      },
     ];
     for (const invalid of invalidInputs) {
       expect(() => parseEnvironmentCapabilities(invalid)).toThrow("Invalid capabilities payload");
@@ -398,7 +387,8 @@ describe("@grace/client-runtime environments", () => {
     expect(fetchedCaps).toEqual(caps);
     expect(calls[0]?.url).toBe("https://grace.c-137.me/api/capabilities");
     expect(calls[0]?.init?.headers?.Authorization).toBe("Bearer secret-tok");
-    expect(calls[0]?.init?.signal).toBe(signal);
+    expect(calls[0]?.init?.signal).toBeDefined();
+    expect(calls[0]?.init?.signal?.aborted).toBe(false);
 
     nextPayload = { invalid: true };
     await expect(api.getCapabilities()).rejects.toThrow("Invalid capabilities payload");

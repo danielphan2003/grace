@@ -65,13 +65,18 @@ describe("GraceClientStore", () => {
       fetch: async (url, init) => {
         if (url.includes("/api/auth/mobile-exchange")) {
           exchangeBody = JSON.parse(String(init?.body ?? "{}")) as Record<string, unknown>;
-          return jsonResponse({ token: "tok_test", user: { id: "danie" } });
+          return jsonResponse({
+            token: "tok_test",
+            id: "tok_test",
+            label: "Device",
+            user: { id: "danie", username: "danie", displayName: "Daniel", role: "member" },
+          });
         }
         if (url.includes("/api/sync?")) {
           return makeSyncResponse([sampleTrack]);
         }
         if (url.includes("/api/favorites")) {
-          return jsonResponse({ trackIds: ["trk_1"] });
+          return jsonResponse({ trackIds: ["trk_1"], favoritedAtMs: {} });
         }
         if (url.includes("/favorite")) {
           favoriteMethods.push(init?.method ?? "GET");
@@ -114,6 +119,13 @@ describe("GraceClientStore", () => {
             selectedCodec: "flac",
             selectedFilename: "01 - Training Season.flac",
             upgradedTrack: sampleTrack,
+
+            trackId: "od_test",
+            artist: "Artist",
+            title: "Title",
+            album: "Album",
+            durationMs: 1000,
+            updatedAtMs: 1,
           });
         }
         if (url.includes("/api/discovery/lyrics")) {
@@ -288,7 +300,9 @@ describe("GraceClientStore", () => {
             format: "lrc",
             source: "embedded",
             synced: true,
-            lines: [{ startMs: 1000, text: "Hello offline world" }],
+            lines: [
+              { startMs: 1000, endMs: 1000, text: "Hello offline world", voice: "lead", words: [] },
+            ],
           });
         }
         if (url.includes("/api/sync?")) {
@@ -304,7 +318,8 @@ describe("GraceClientStore", () => {
             removedTrackIds: [trackWithCover.id],
           });
         }
-        if (url.includes("/api/favorites")) return jsonResponse({ trackIds: [] });
+        if (url.includes("/api/favorites"))
+          return jsonResponse({ trackIds: [], favoritedAtMs: {} });
         if (url.includes("/api/history")) return jsonResponse({ entries: [] });
         if (url.includes("/api/stats")) {
           return makeStatsResponse({
@@ -377,7 +392,7 @@ describe("GraceClientStore", () => {
         }
         if (url.includes("/api/favorites")) {
           callOrder.push("GET /favorites");
-          return jsonResponse({ trackIds: [...serverFavs] });
+          return jsonResponse({ trackIds: [...serverFavs], favoritedAtMs: {} });
         }
         if (url.includes("/api/history")) return jsonResponse({ entries: [] });
         if (url.includes("/api/stats")) {
@@ -429,11 +444,12 @@ describe("GraceClientStore", () => {
       },
     ];
     const fetchOnline = async (url: string) => {
-      if (url.includes("/api/auth/ws-ticket")) return jsonResponse({ ticket: "tkt_m" });
+      if (url.includes("/api/auth/ws-ticket"))
+        return jsonResponse({ ticket: "tkt_m", expiresAtMs: 600_000 });
       if (url.includes("/api/sync?")) {
         return makeSyncResponse([sampleTrack]);
       }
-      if (url.includes("/api/favorites")) return jsonResponse({ trackIds: [] });
+      if (url.includes("/api/favorites")) return jsonResponse({ trackIds: [], favoritedAtMs: {} });
       if (url.includes("/api/history")) return jsonResponse({ entries: [] });
       if (url.includes("/api/stats")) {
         return makeStatsResponse({ memoryCount: serverMemories.length });
@@ -562,7 +578,8 @@ describe("GraceClientStore", () => {
           }
           return makeSyncResponse([], { fromCursor: 2, cursor: 2 });
         }
-        if (url.includes("/api/favorites")) return jsonResponse({ trackIds: [] });
+        if (url.includes("/api/favorites"))
+          return jsonResponse({ trackIds: [], favoritedAtMs: {} });
         if (url.includes("/api/playlists")) return jsonResponse({ playlists: [] });
         if (url.includes("/api/history")) return jsonResponse({ entries: [] });
         if (url.includes("/api/stats")) {
@@ -662,12 +679,18 @@ describe("GraceClientStore", () => {
             status: "ready",
             selectedCodec: "flac",
             upgradedTrack,
+            artist: "Artist",
+            title: "Title",
+            album: "Album",
+            durationMs: 1000,
+            updatedAtMs: 1,
           });
         }
         if (url.includes("/api/sync?")) {
           return makeSyncResponse([upgradedTrack, otherTrack], { cursor: 2 });
         }
-        if (url.includes("/api/favorites")) return jsonResponse({ trackIds: [] });
+        if (url.includes("/api/favorites"))
+          return jsonResponse({ trackIds: [], favoritedAtMs: {} });
         if (url.includes("/api/history")) return jsonResponse({ entries: [] });
         if (url.includes("/api/stats")) {
           return makeStatsResponse({

@@ -3,6 +3,29 @@ import "nitro-ui-runtime";
 import { registerNativeAesGcmBackend } from "@grace/client-runtime";
 import { gracePlatform } from "./native.ts";
 
+class GraceFormDataShim {
+  private readonly entries: Array<[string, unknown]> = [];
+
+  append(name: string, value: unknown): void {
+    this.entries.push([name, value]);
+  }
+
+  get(name: string): unknown {
+    for (const [entryName, value] of this.entries) {
+      if (entryName === name) return value;
+    }
+    return undefined;
+  }
+
+  has(name: string): boolean {
+    return this.entries.some(([entryName]) => entryName === name);
+  }
+}
+
+if (typeof globalThis.FormData === "undefined") {
+  (globalThis as { FormData?: unknown }).FormData = GraceFormDataShim;
+}
+
 export const platformFetch: typeof globalThis.fetch = globalThis.fetch;
 
 function toOwnedArrayBuffer(bytes: Uint8Array): ArrayBuffer {

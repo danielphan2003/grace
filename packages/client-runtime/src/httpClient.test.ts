@@ -1,0 +1,350 @@
+import { describe, expect, it } from "@effect/vitest";
+import * as Effect from "effect/Effect";
+import * as HttpClientRequest from "effect/http/HttpClientRequest";
+import { TrackId } from "@grace/contracts";
+import { vi } from "vite-plus/test";
+import { GraceApiClient } from "./api.ts";
+import {
+  getGraceHttpApiClients,
+  getGraceHttpClient,
+  GraceHttpError,
+  GraceRequestSignal,
+  GraceRequestTimeout,
+} from "./httpClient.ts";
+import type { GraceAbortSignal, GraceHttpHost, GraceHttpResponse } from "./host.ts";
+import { utf8Encode } from "./relayCrypto.ts";
+
+const makeResponse = (
+  body: unknown,
+  status = 200,
+  headers: Readonly<Record<string, string>> = {},
+): GraceHttpResponse => {
+  const text = body === undefined ? "" : typeof body === "string" ? body : JSON.stringify(body);
+  const bytes = utf8Encode(text);
+  return {
+    ok: status >= 200 && status < 300,
+    status,
+    headers,
+    json: async () => JSON.parse(text) as unknown,
+    text: async () => text,
+    arrayBuffer: async () => {
+      const buffer = new ArrayBuffer(bytes.length);
+      new Uint8Array(buffer).set(bytes);
+      return buffer;
+    },
+  };
+};
+
+describe("Grace Effect HttpClient adapter", () => {
+  it.effect(
+    "preserves ETag and 304 responses and forwards conditional headers, auth, and signals",
+    () =>
+      Effect.gen(function* () {
+        const requests: Array<{
+          readonly url: string;
+          readonly headers: Record<string, string>;
+          readonly signal: GraceAbortSignal | undefined;
+        }> = [];
+        const host: GraceHttpHost = {
+          getConnection: () => ({ serverUrl: "https://grace.c-137.me/", token: "tok_etag" }),
+          fetch: async (url, init) => {
+            requests.push({
+              url,
+              headers: { ...init?.headers },
+              signal: init?.signal,
+            });
+            return makeResponse(undefined, 304, {
+              ETag: '"sync-v42"',
+              "Cache-Control": "private, max-age=60",
+            });
+          },
+        };
+        const signal: GraceAbortSignal = { aborted: false };
+        const request = HttpClientRequest.get(
+          "https://grace.invalid/api/sync?cursor=4&limit=25",
+        ).pipe(HttpClientRequest.setHeader("If-None-Match", '"sync-v42"'));
+        const response = yield* getGraceHttpClient(host)
+          .execute(request)
+          .pipe(
+            Effect.provideService(GraceRequestSignal, signal),
+            Effect.provideService(GraceRequestTimeout, 2_500),
+          );
+
+        expect(response.status).toBe(304);
+        expect(response.headers.etag).toBe('"sync-v42"');
+        expect(response.headers["cache-control"]).toBe("private, max-age=60");
+        expect(requests).toHaveLength(1);
+        expect(requests[0]?.url).toBe("https://grace.c-137.me/api/sync?cursor=4&limit=25");
+        expect(requests[0]?.headers["If-None-Match"]).toBe('"sync-v42"');
+        expect(requests[0]?.headers.Authorization).toBe("Bearer tok_etag");
+        expect(requests[0]?.signal).toBeDefined();
+        expect(requests[0]?.signal?.aborted).toBe(false);
+      }),
+  );
+
+  it.effect("decodes typed HttpApiClient responses and rejects invalid payloads", () =>
+    Effect.gen(function* () {
+      const captureError = (fn: () => Promise<unknown>) =>
+        Effect.promise(() =>
+          fn().then(
+            () => null,
+            (error: unknown) => error,
+          ),
+        );
+      const host: GraceHttpHost = {
+        getConnection: () => ({ serverUrl: "https://grace.c-137.me", token: "tok_api" }),
+        fetch: async (url) => {
+          if (url.includes("/api/favorites")) {
+            return makeResponse({
+              trackIds: ["trk_1", "trk_2"],
+              favoritedAtMs: { trk_1: 1_700_000_000_000, trk_2: 1_700_000_001_000 },
+            });
+          }
+          if (url.includes("/api/tracks/trk_bad/lyrics")) {
+            return makeResponse({ trackId: "trk_bad", format: "missing-fields" });
+          }
+          return makeResponse({ error: "not found" }, 404);
+        },
+      };
+      const api = new GraceApiClient(host);
+      const favorites = yield* Effect.promise(() => api.getFavoritesWithTimestamps());
+      expect(favorites.trackIds).toEqual(["trk_1", "trk_2"]);
+      expect(favorites.favoritedAtMs.trk_1).toBe(1_700_000_000_000);
+
+      const error = yield* captureError(() => api.getLyrics(TrackId.make("trk_bad")));
+      expect(error).toBeInstanceOf(Error);
+      if (error instanceof Error) {
+        expect(error.message).toContain("Invalid lyrics document");
+      }
+    }),
+  );
+
+  it.effect("maps HTTP error responses to GraceHttpError with server messages", () =>
+    Effect.gen(function* () {
+      const host: GraceHttpHost = {
+        getConnection: () => ({ serverUrl: "https://grace.c-137.me", token: "tok_err" }),
+        fetch: async () => makeResponse({ error: "track unavailable" }, 409),
+      };
+      const api = new GraceApiClient(host);
+      const error = yield* Effect.promise(() =>
+        api.fetchTrackMetadataCandidates(TrackId.make("trk_conflict")).then(
+          () => null,
+          (cause: unknown) => cause,
+        ),
+      );
+      expect(error).toBeInstanceOf(GraceHttpError);
+      if (error instanceof GraceHttpError) {
+        expect(error.status).toBe(409);
+        expect(error.message).toBe("Track unavailable");
+      }
+    }),
+  );
+
+  it.effect("installs a minimal FormData shim when globalThis.FormData is missing", () =>
+    Effect.promise(async () => {
+      const scope = globalThis as unknown as { FormData?: unknown };
+      try {
+        vi.stubGlobal("FormData", undefined);
+        vi.resetModules();
+        await import("./httpClient.ts");
+        expect(typeof scope.FormData).toBe("function");
+        const FormDataCtor = scope.FormData as new () => {
+          append(name: string, value: unknown): void;
+          get(name: string): unknown;
+          has(name: string): boolean;
+        };
+        const form = new FormDataCtor();
+        form.append("name", "value");
+        expect(form.get("name")).toBe("value");
+        expect(form.has("name")).toBe(true);
+        expect(form instanceof FormDataCtor).toBe(true);
+      } finally {
+        vi.unstubAllGlobals();
+        vi.resetModules();
+      }
+    }),
+  );
+
+  it.effect("detects HTML sign-in pages on arrayBuffer and text-only hosts", () =>
+    Effect.gen(function* () {
+      const captureError = (fn: () => Promise<unknown>) =>
+        Effect.promise(() =>
+          fn().then(
+            () => null,
+            (error: unknown) => error,
+          ),
+        );
+      const html = "<!doctype html><html><body>Sign in</body></html>";
+      const hosts: Array<{ readonly name: string; readonly host: GraceHttpHost }> = [
+        {
+          name: "arrayBuffer",
+          host: {
+            getConnection: () => ({ serverUrl: "https://grace.c-137.me", token: "tok_html" }),
+            fetch: async () => makeResponse(html, 200, { "content-type": "text/html" }),
+          },
+        },
+        {
+          name: "text",
+          host: {
+            getConnection: () => ({ serverUrl: "https://grace.c-137.me", token: "tok_html" }),
+            fetch: async () => ({
+              ok: true,
+              status: 200,
+              headers: { "content-type": "text/html" },
+              json: async () => {
+                throw new SyntaxError("Unexpected token <");
+              },
+              text: async () => html,
+            }),
+          },
+        },
+      ];
+      for (const { host } of hosts) {
+        const api = new GraceApiClient(host);
+        const error = yield* captureError(() => api.getStats());
+        expect(error).toBeInstanceOf(Error);
+        if (error instanceof Error) {
+          expect(error.message).toContain("Server returned an HTML sign-in page");
+        }
+      }
+
+      const errorHost: GraceHttpHost = {
+        getConnection: () => ({ serverUrl: "https://grace.c-137.me", token: "tok_html" }),
+        fetch: async () => makeResponse(html, 502, { "content-type": "text/html" }),
+      };
+      const error = yield* captureError(() => new GraceApiClient(errorHost).getStats());
+      expect(error).toBeInstanceOf(GraceHttpError);
+      if (error instanceof GraceHttpError) {
+        expect(error.status).toBe(502);
+        expect(error.message).toContain("Server returned an HTML sign-in page");
+      }
+    }),
+  );
+
+  it.effect("keeps legitimate HTML text responses from auth.mobileLogin", () =>
+    Effect.gen(function* () {
+      const html = "<!doctype html><html><body>Sign in to Grace</body></html>";
+      const host: GraceHttpHost = {
+        getConnection: () => ({ serverUrl: "https://grace.c-137.me", token: "tok_login" }),
+        fetch: async () => makeResponse(html, 200, { "content-type": "text/html; charset=utf-8" }),
+      };
+      const clients = getGraceHttpApiClients(getGraceHttpClient(host));
+      const value = yield* clients.auth.mobileLogin({ query: { state: "state_123" } });
+      expect(value).toBe(html);
+    }),
+  );
+
+  it.effect("supports older server payloads and normalizes metadata candidates", () =>
+    Effect.gen(function* () {
+      const host: GraceHttpHost = {
+        getConnection: () => ({ serverUrl: "https://grace.c-137.me", token: "tok_legacy" }),
+        fetch: async (url) => {
+          if (url.includes("/api/favorites")) {
+            return makeResponse({ trackIds: ["trk_legacy"] });
+          }
+          if (url.includes("/api/capabilities")) {
+            return makeResponse({
+              environmentId: "env_legacy",
+              name: "Legacy",
+              kind: "remote",
+              version: "1",
+              features: { streaming: true },
+            });
+          }
+          if (url.includes("/metadata/candidates")) {
+            return makeResponse({
+              trackId: "trk_meta",
+              query: "Legacy query",
+              current: {
+                title: "Song",
+                artist: "Artist",
+                album: "Album",
+                isCompilation: false,
+              },
+              candidates: [
+                {
+                  id: "itunes:1",
+                  source: "itunes",
+                  title: "Song",
+                  artist: "Artist",
+                  album: "",
+                  albumArtist: "",
+                  durationMs: 0,
+                  releaseType: "single",
+                  isCompilation: false,
+                  isDeluxe: false,
+                  artworkUrl: "",
+                  artworkThumbUrl: "",
+                  score: 1,
+                },
+              ],
+            });
+          }
+          return makeResponse({ error: "not found" }, 404);
+        },
+      };
+      const api = new GraceApiClient(host);
+      const favorites = yield* Effect.promise(() => api.getFavoritesWithTimestamps());
+      expect(favorites.trackIds).toEqual(["trk_legacy"]);
+      expect(favorites.favoritedAtMs).toEqual({});
+
+      const capabilities = yield* Effect.promise(() => api.getCapabilities());
+      expect(capabilities.features.streaming).toBe(true);
+      expect(capabilities.features.transcode).toBe(false);
+      expect(capabilities.features.sonicRadio).toBe(false);
+      expect(capabilities.features.openSubsonic).toBe(false);
+
+      const metadata = yield* Effect.promise(() => api.fetchTrackMetadataCandidates("trk_meta"));
+      expect(metadata.candidates[0]?.album).toBe("Single");
+      expect(metadata.candidates[0]?.albumArtist).toBe("Artist");
+      expect(metadata.candidates[0]?.durationMs).toBeUndefined();
+      expect(metadata.candidates[0]?.artworkUrl).toBeUndefined();
+      expect(metadata.candidates[0]?.artworkThumbUrl).toBeUndefined();
+    }),
+  );
+
+  it.effect("normalizes fractional and non-finite width and durationMs values", () =>
+    Effect.gen(function* () {
+      const calls: Array<string> = [];
+      const host: GraceHttpHost = {
+        getConnection: () => ({ serverUrl: "https://grace.c-137.me", token: "tok_num" }),
+        fetch: async (url) => {
+          calls.push(url);
+          if (url.includes("/api/discovery/lyrics")) {
+            return makeResponse({ error: "not found" }, 404);
+          }
+          if (url.includes("/api/discovery/youtube/match")) {
+            return makeResponse({ best: null, candidates: [] });
+          }
+          return makeResponse({ error: "not found" }, 404);
+        },
+      };
+      const api = new GraceApiClient(host);
+      expect(api.coverUrl("cov_1", 127.6)).toContain("w=128");
+      expect(api.coverUrl("cov_1", 0)).toContain("w=1");
+      expect(api.coverUrl("cov_1", Number.NaN)).toContain("w=512");
+
+      const lyrics = yield* Effect.promise(() =>
+        api.getOnDemandLyrics({
+          trackId: "od_numeric",
+          artist: "Artist",
+          title: "Title",
+          album: "Album",
+          durationMs: 1234.6,
+        }),
+      );
+      expect(lyrics).toBeNull();
+      expect(calls[0]).toContain("durationMs=1235");
+
+      const match = yield* Effect.promise(() =>
+        api.matchOnDemandYoutube("Artist", "Title", 1234.6),
+      );
+      expect(match.best).toBeNull();
+      expect(calls[1]).toContain("durationMs=1235");
+      expect(calls[1]).not.toContain("1234.6");
+
+      yield* Effect.promise(() => api.matchOnDemandYoutube("Artist", "Title", Number.NaN));
+      expect(calls[2]).toContain("durationMs=0");
+    }),
+  );
+});

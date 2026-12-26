@@ -40,6 +40,7 @@ import {
   summarizeOffset,
   timingKey,
 } from "./index.ts";
+import { assembleAlignedPcmSamples } from "./audioDecode.ts";
 import { createAlignmentWorkerEngine } from "./worker.ts";
 
 describe("@grace/lyrics-alignment", () => {
@@ -533,5 +534,133 @@ describe("@grace/lyrics-alignment", () => {
     } finally {
       NodeFS.rmSync(tmpDir, { recursive: true, force: true });
     }
+  });
+
+  it("matches exact Unicode whitespace collapsing for TTML cue offsets", () => {
+    const ttml = `<?xml version="1.0" encoding="utf-8"?>
+      <tt xmlns="http://www.w3.org/ns/ttml" xmlns:ttm="http://www.w3.org/ns/ttml#metadata">
+        <body><div>
+          <p begin="00:01.000" end="00:10.000">  \t\u00A0\u3000<span begin="00:01.100">One\t\n\r  </span><span begin="00:01.500">\u00A0\u3000Two\u2003\u202F</span><span begin="00:02.000">Three\uFEFFFour</span><span begin="00:02.500">  </span><span begin="00:03.000">\u000B\u000CFive</span></p>
+        </div></body>
+      </tt>`;
+    const parsed = parseLyrics(ttml, "ttml");
+    expect(parsed).toHaveLength(1);
+    const expectedText = "One Two Three Four Five";
+    expect(parsed[0]!.text).toBe(expectedText);
+    expect(parsed[0]!.cues.map((c) => [c.text, c.offset, c.startMs])).toEqual([
+      ["One", 0, 1_100],
+      ["Two", 4, 1_500],
+      ["Three Four", 8, 2_000],
+      ["Five", 19, 3_000],
+    ]);
+    for (const cue of parsed[0]!.cues) {
+      expect(parsed[0]!.text.slice(cue.offset).startsWith(cue.text.split(" ")[0]!)).toBe(true);
+    }
+  });
+
+  it("matches exact Unicode reference behavior for romanizeLatinToken across ASCII and non-ASCII", () => {
+    const refRomanizeLatinToken = (token: string): string => {
+      const map: Record<string, string> = {
+        đ: "d",
+        Đ: "d",
+        ð: "d",
+        Ð: "d",
+        þ: "th",
+        Þ: "th",
+        ß: "ss",
+        ø: "o",
+        Ø: "o",
+        ł: "l",
+        Ł: "l",
+        æ: "ae",
+        Æ: "ae",
+        œ: "oe",
+        Œ: "oe",
+      };
+      let replaced = "";
+      for (const ch of token) {
+        replaced += map[ch] ?? ch;
+      }
+      return replaced
+        .normalize("NFKD")
+        .replace(/\p{M}/gu, "")
+        .toLowerCase()
+        .replace(/['’`]/gu, "'")
+        .replace(/[^a-z0-9'\s]+/gu, " ")
+        .replace(/\s+/gu, " ")
+        .trim();
+    };
+
+    // Every single ASCII code point 0..127 standalone and embedded in context.
+    for (let code = 0; code < 128; code += 1) {
+      const ch = String.fromCharCode(code);
+      expect(romanizeLatinToken(ch)).toBe(refRomanizeLatinToken(ch));
+      expect(romanizeLatinToken(`A${ch}z`)).toBe(refRomanizeLatinToken(`A${ch}z`));
+      expect(romanizeLatinToken(`${ch}foo${ch}bar${ch}`)).toBe(
+        refRomanizeLatinToken(`${ch}foo${ch}bar${ch}`),
+      );
+    }
+
+    const samples = [
+      "",
+      "   ",
+      "hello",
+      "don't",
+      "we`ll",
+      "we’ll",
+      "Hello, World! (123)",
+      "  --`foo``bar`--  ",
+      "đĐðÐþÞßøØłŁæÆœŒ",
+      "Cafe\u0301 na\u00EFve Hơn Cả Nắm Tay",
+      "A\u00A0B\u3000C\t\n\rD",
+      "rock’n`roll'n'soul",
+      "🔥hello🔥",
+      "e\u0301clair",
+    ];
+    for (const s of samples) {
+      expect(romanizeLatinToken(s)).toBe(refRomanizeLatinToken(s));
+    }
+  });
+
+  it("matches onsetSplits across ASCII uppercase, punctuation, combining marks, and surrogate pairs", () => {
+    // Original asciiWordLetters processes per code point via for..of:
+    // "café" (precomposed) folds é -> e ("cafe"), while "e\u0301motion" (decomposed) maps \u0301 -> " ".
+    expect(onsetSplits("SOMETHING")).toEqual(onsetSplits("something"));
+    expect(onsetSplits("Lovely")).toEqual(onsetSplits("lovely"));
+    expect(onsetSplits("BETTER")).toEqual(onsetSplits("better"));
+    expect(onsetSplits("lit-tle")).toEqual(onsetSplits("lit tle"));
+    expect(onsetSplits("WANTED")).toEqual(onsetSplits("wanted"));
+    expect(onsetSplits("café")).toEqual(onsetSplits("cafe"));
+    expect(onsetSplits("e\u0301motion")).toEqual(onsetSplits("e motion"));
+    expect(onsetSplits("naïve")).toEqual(onsetSplits("naive"));
+    expect(onsetSplits("walked")).toEqual([]);
+    expect(onsetSplits("🎤singer")).toEqual(onsetSplits(" singer"));
+    expect(onsetSplits("")).toEqual([]);
+    expect(onsetSplits("a")).toEqual([]);
+  });
+
+  it("assembles aligned Float32 PCM samples in one allocation across chunk boundaries", () => {
+    const floats = new Float32Array([0.25, -0.5, 0.75, -1.0, 0.125]);
+    const fullBytes = new Uint8Array(floats.buffer.slice(0));
+    const trailing = new Uint8Array([0xde, 0xad, 0xbe]);
+    const combined = new Uint8Array(fullBytes.byteLength + trailing.byteLength);
+    combined.set(fullBytes, 0);
+    combined.set(trailing, fullBytes.byteLength);
+
+    // Split into awkward unaligned slices (including non-zero byteOffset subarrays).
+    const chunks = [
+      combined.subarray(0, 3),
+      combined.subarray(3, 10),
+      combined.subarray(10, 17),
+      combined.subarray(17, combined.byteLength),
+    ];
+    const assembled = assembleAlignedPcmSamples(chunks);
+    expect(assembled.byteOffset).toBe(0);
+    expect(assembled.byteLength).toBe(floats.byteLength);
+    expect(Array.from(assembled)).toEqual(Array.from(floats));
+
+    expect(assembleAlignedPcmSamples([]).length).toBe(0);
+    expect(assembleAlignedPcmSamples([new Uint8Array([1, 2, 3])]).length).toBe(0);
+    expect(assembleAlignedPcmSamples([new Uint8Array([1, 2]), new Uint8Array([3])]).length).toBe(0);
   });
 });

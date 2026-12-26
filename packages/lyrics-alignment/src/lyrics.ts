@@ -272,11 +272,14 @@ export const parseLyrics = (
       const text = rawText.replace(/\s+/gu, " ").trim();
       if (text.length === 0) continue;
 
-      const cues: Array<{ startMs: number; offset: number; text: string }> = marks.map((mark) => ({
-        startMs: mark.startMs,
-        offset: rawText.slice(0, mark.rawOffset).replace(/\s+/gu, " ").trimStart().length,
-        text: "",
-      }));
+      const cueOffsets = collapsedCueOffsets(rawText, marks);
+      const cues: Array<{ startMs: number; offset: number; text: string }> = marks.map(
+        (mark, i) => ({
+          startMs: mark.startMs,
+          offset: cueOffsets[i]!,
+          text: "",
+        }),
+      );
       for (let i = 0; i < cues.length; i += 1) {
         const stop = i + 1 < cues.length ? cues[i + 1]!.offset : text.length;
         cues[i]!.text = text.slice(cues[i]!.offset, stop).trim();
@@ -475,9 +478,88 @@ const SILENT_E_SUFFIXES: ReadonlyArray<string> = [
   "selves",
 ];
 
+const isUnicodeWhitespaceCode = (code: number): boolean => {
+  if (code <= 0x20) {
+    return (
+      code === 0x20 ||
+      code === 0x09 ||
+      code === 0x0a ||
+      code === 0x0d ||
+      code === 0x0c ||
+      code === 0x0b
+    );
+  }
+  if (code < 0xa0) return false;
+  if (code === 0xa0 || code === 0x1680 || code === 0x2028 || code === 0x2029) return true;
+  if (code >= 0x2000 && code <= 0x200a) return true;
+  return code === 0x202f || code === 0x205f || code === 0x3000 || code === 0xfeff;
+};
+
+const collapsedCueOffsets = (
+  rawText: string,
+  marks: ReadonlyArray<{ readonly startMs: number; readonly rawOffset: number }>,
+): number[] => {
+  const offsets = new Array<number>(marks.length);
+  if (marks.length === 0) return offsets;
+
+  let sorted = true;
+  for (let i = 1; i < marks.length; i += 1) {
+    if (marks[i]!.rawOffset < marks[i - 1]!.rawOffset) {
+      sorted = false;
+      break;
+    }
+  }
+  const order = sorted
+    ? null
+    : Array.from({ length: marks.length }, (_, i) => i).sort(
+        (a, b) => marks[a]!.rawOffset - marks[b]!.rawOffset,
+      );
+
+  let rawIdx = 0;
+  let collapsedLen = 0;
+  let seenNonWs = false;
+  let inWs = false;
+  const textLen = rawText.length;
+
+  for (let k = 0; k < marks.length; k += 1) {
+    const markIdx = order ? order[k]! : k;
+    const target = Math.max(0, Math.min(marks[markIdx]!.rawOffset, textLen));
+    while (rawIdx < target) {
+      if (isUnicodeWhitespaceCode(rawText.charCodeAt(rawIdx))) {
+        if (seenNonWs && !inWs) {
+          collapsedLen += 1;
+          inWs = true;
+        }
+      } else {
+        seenNonWs = true;
+        inWs = false;
+        collapsedLen += 1;
+      }
+      rawIdx += 1;
+    }
+    offsets[markIdx] = collapsedLen;
+  }
+
+  return offsets;
+};
+
 const asciiWordLetters = (word: string): string => {
   let out = "";
-  for (const ch of word) {
+  for (let i = 0; i < word.length; i += 1) {
+    const code = word.charCodeAt(i);
+    if (code < 0x80) {
+      if (code >= 0x61 && code <= 0x7a) {
+        out += word[i]!;
+      } else if (code >= 0x41 && code <= 0x5a) {
+        out += String.fromCharCode(code + 32);
+      } else {
+        out += " ";
+      }
+      continue;
+    }
+    const cp = word.codePointAt(i)!;
+    const ch = String.fromCodePoint(cp);
+    if (cp > 0xffff) i += 1;
     const folded = ch.normalize("NFKD").replace(/\p{M}/gu, "").toLowerCase();
     const first = folded[0] ?? "";
     out += first >= "a" && first <= "z" ? first : " ";

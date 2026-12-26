@@ -21,7 +21,7 @@ export default defineConfig({
         inline: ["nitro-ui-renderer"],
       },
     },
-    exclude: ["packages/providers/src/**/*.test.ts"],
+    exclude: ["packages/providers/src/**/*.test.ts", "packages/lyrics-alignment/src/**/*.test.ts"],
     include: [
       "packages/*/src/**/*.test.ts",
       "apps/mobile/src/**/*.test.ts",

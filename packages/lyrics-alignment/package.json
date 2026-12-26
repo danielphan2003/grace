@@ -1,0 +1,22 @@
+{
+  "name": "@grace/lyrics-alignment",
+  "version": "0.3.0",
+  "private": true,
+  "type": "module",
+  "exports": {
+    ".": "./src/index.ts",
+    "./runtime": "./src/runtime.ts",
+    "./worker": "./src/worker.ts"
+  },
+  "scripts": {
+    "test": "bun test --timeout 15000 src",
+    "typecheck": "tsc --noEmit"
+  },
+  "dependencies": {
+    "effect": "catalog:"
+  },
+  "devDependencies": {
+    "@types/bun": "catalog:",
+    "@types/node": "catalog:"
+  }
+}

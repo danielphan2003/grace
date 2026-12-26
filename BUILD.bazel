@@ -24,6 +24,7 @@ exports_files([
     "packages/client-runtime/package.json",
     "packages/contracts/package.json",
     "packages/domain/package.json",
+    "packages/lyrics-alignment/package.json",
     "packages/providers/package.json",
     "patches/nitro-ui-bundler@0.6.1.patch",
     "patches/nitro-ui-cli@0.6.1.patch",
@@ -139,6 +140,14 @@ js_test(
     srcs = [":workspace_srcs"],
     node_modules = "@grace_deps//:node_modules.tar",
     test_cmd = "./node_modules/.bin/vp test run",
+)
+
+js_test(
+    name = "lyrics_alignment_tests",
+    size = "small",
+    srcs = [":workspace_srcs"],
+    node_modules = "@grace_deps//:node_modules.tar",
+    test_cmd = "(cd packages/lyrics-alignment && bun test src)",
 )
 
 js_test(

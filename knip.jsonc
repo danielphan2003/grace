@@ -8,6 +8,7 @@
   // OS-supplied binaries invoked by fixture scripts.
   "ignoreBinaries": ["ffmpeg"],
   "workspaces": {
+    "packages/lyrics-alignment": { "entry": ["src/**/*.test.ts"] },
     "packages/providers": { "entry": ["src/**/*.test.ts"] },
     "apps/server": {
       // Server tests run under bun test and acquisition daemons are standalone entrypoints.

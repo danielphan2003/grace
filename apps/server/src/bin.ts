@@ -11,6 +11,10 @@ if (internalSubcommand === "_acquisition") {
   void import("./acquisition/LibraryImporter.ts").then((mod) => {
     mod.startLibraryImporter();
   });
+} else if (internalSubcommand === "_align-worker") {
+  void import("@grace/lyrics-alignment/worker").then((mod) => {
+    mod.startAlignmentWorker();
+  });
 } else if (
   internalSubcommand === "--version" ||
   internalSubcommand === "-v" ||

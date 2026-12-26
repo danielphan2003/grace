@@ -26,6 +26,7 @@ const PACKAGE_PREFIXES: ReadonlyArray<{ readonly prefix: string; readonly name: 
   { prefix: "packages/contracts/", name: "@grace/contracts" },
   { prefix: "packages/domain/", name: "@grace/domain" },
   { prefix: "packages/client-runtime/", name: "@grace/client-runtime" },
+  { prefix: "packages/lyrics-alignment/", name: "@grace/lyrics-alignment" },
   { prefix: "packages/providers/", name: "@grace/providers" },
   { prefix: "apps/server/", name: "@grace/server" },
   { prefix: "apps/web/", name: "@grace/web" },
@@ -33,6 +34,7 @@ const PACKAGE_PREFIXES: ReadonlyArray<{ readonly prefix: string; readonly name: 
 ];
 
 const REVERSE_DEPENDENTS: Readonly<Record<string, ReadonlyArray<string>>> = {
+  "@grace/lyrics-alignment": ["@grace/server"],
   "@grace/providers": ["@grace/server"],
   "@grace/contracts": [
     "@grace/client-runtime",
@@ -50,6 +52,7 @@ const PACKAGE_TEST_ROOTS: Readonly<Record<string, string>> = {
   "@grace/domain": "packages/domain/src",
   "@grace/client-runtime": "packages/client-runtime/src",
   "@grace/mobile": "apps/mobile/src",
+  "@grace/lyrics-alignment": "packages/lyrics-alignment/src",
   "@grace/providers": "packages/providers/src",
   "@grace/server": "apps/server/src",
   "@grace/web": "apps/web/src",

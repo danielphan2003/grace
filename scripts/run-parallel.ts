@@ -18,7 +18,11 @@ interface TaskResult {
   readonly durationMs: number;
 }
 
-export const BUN_TEST_PACKAGES: ReadonlyArray<string> = ["@grace/server", "@grace/providers"];
+export const BUN_TEST_PACKAGES: ReadonlyArray<string> = [
+  "@grace/server",
+  "@grace/providers",
+  "@grace/lyrics-alignment",
+];
 
 const parsePositiveInt = (raw: string | undefined): number | undefined => {
   if (raw === undefined) return undefined;

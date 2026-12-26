@@ -517,6 +517,17 @@ export class LibraryStore extends Context.Service<
       { readonly entry: ListeningHistoryEntry; readonly cursor: SyncCursor },
       LibraryStoreError
     >;
+    readonly recordPlayBatch: (
+      userId: UserId,
+      inputs: ReadonlyArray<RecordPlayInput>,
+      options?: RecordPlayOptions,
+    ) => Effect.Effect<
+      {
+        readonly entries: ReadonlyArray<ListeningHistoryEntry>;
+        readonly cursor: SyncCursor;
+      },
+      LibraryStoreError
+    >;
     readonly listHistory: (
       userId: UserId,
       limit?: number,
@@ -810,6 +821,40 @@ const TrackGroupRow = Schema.Struct({
   album: Schema.String,
 });
 const decodeTrackGroupRows = Schema.decodeUnknownEffect(Schema.Array(TrackGroupRow));
+
+const TrackGroupWithIdRow = Schema.Struct({
+  id: Schema.String,
+  artist: Schema.String,
+  album: Schema.String,
+});
+const decodeTrackGroupWithIdRows = Schema.decodeUnknownEffect(Schema.Array(TrackGroupWithIdRow));
+
+const TrackArtistWithIdRow = Schema.Struct({
+  track_id: Schema.String,
+  artist: Schema.String,
+});
+const decodeTrackArtistWithIdRows = Schema.decodeUnknownEffect(Schema.Array(TrackArtistWithIdRow));
+
+const AlbumSummaryGroupedRow = Schema.Struct({
+  artist: Schema.String,
+  album: Schema.String,
+  track_count: Schema.Int,
+  duration_ms: Schema.Int,
+  cover_hash: Schema.NullOr(Schema.String),
+});
+const decodeAlbumSummaryGroupedRows = Schema.decodeUnknownEffect(
+  Schema.Array(AlbumSummaryGroupedRow),
+);
+
+const ArtistSummaryGroupedRow = Schema.Struct({
+  artist: Schema.String,
+  album_count: Schema.Int,
+  track_count: Schema.Int,
+  cover_hash: Schema.NullOr(Schema.String),
+});
+const decodeArtistSummaryGroupedRows = Schema.decodeUnknownEffect(
+  Schema.Array(ArtistSummaryGroupedRow),
+);
 
 const AlbumSummaryAggRow = Schema.Struct({
   track_count: Schema.Int,
@@ -1105,6 +1150,26 @@ const clampLimit = (limit: number, max: number): number => Math.max(1, Math.min(
 
 const clampOffset = (offset: number): number => Math.max(0, Math.floor(offset));
 
+const chunked = <T>(items: ReadonlyArray<T>, size: number): Array<Array<T>> => {
+  const chunks: Array<Array<T>> = [];
+  for (let i = 0; i < items.length; i += size) {
+    chunks.push(items.slice(i, i + size));
+  }
+  return chunks;
+};
+
+// Keep every multi-row statement well below SQLite's bind parameter limit.
+const ID_QUERY_CHUNK = 500;
+const TRACK_UPSERT_CHUNK = 32; // 27 columns
+const TRACK_ARTIST_INSERT_CHUNK = 250; // 3 columns
+const LYRICS_UPSERT_CHUNK = 100; // 7 columns
+const SYNC_EVENT_CHUNK = 100; // 5 columns
+const PLAY_EVENT_CHUNK = 100; // 9 columns
+const HISTORY_UPSERT_CHUNK = 150; // 5 columns
+const ALBUM_SUMMARY_CHUNK = 100; // 2 predicate / 5 upsert columns
+const ARTIST_SUMMARY_CHUNK = 150; // 4 columns
+const COVER_UPDATE_CHUNK = 150; // 5 predicate / CASE params per row
+
 const makeUserIdentity = (
   userId: string,
   username: string | null,
@@ -1218,6 +1283,172 @@ const make = Effect.gen(function* () {
           cover_hash = excluded.cover_hash
       `;
     }
+  });
+
+  // Batched summary maintenance helpers; callers upsertTrackBatch, removeTrackBatch, and
+  // propagateAlbumCovers run inside Effect.fn spans.
+  const refreshAlbumSummaries = Effect.fnUntraced(function* (
+    pairs: ReadonlyArray<readonly [artist: string, album: string]>,
+  ) {
+    if (pairs.length === 0) return;
+    const found = new Map<string, typeof AlbumSummaryGroupedRow.Type>();
+    for (const chunk of chunked(pairs, ALBUM_SUMMARY_CHUNK)) {
+      const clauses = chunk.map(() => "(artist = ? AND album = ?)").join(" OR ");
+      const params: Array<unknown> = [];
+      for (const [artist, album] of chunk) params.push(artist, album);
+      const rows = yield* writer
+        .unsafe(
+          `SELECT
+             artist,
+             album,
+             COUNT(*) AS track_count,
+             COALESCE(SUM(duration_ms), 0) AS duration_ms,
+             MIN(CASE WHEN cover_inherited = 0 THEN cover_hash END) AS cover_hash
+           FROM tracks
+           WHERE ${clauses}
+           GROUP BY artist, album`,
+          params,
+        )
+        .pipe(Effect.flatMap(decodeAlbumSummaryGroupedRows));
+      for (const row of rows) found.set(`${row.artist}\0${row.album}`, row);
+    }
+    const toUpsert: Array<{
+      readonly artist: string;
+      readonly album: string;
+      readonly track_count: number;
+      readonly duration_ms: number;
+      readonly cover_hash: string | null;
+    }> = [];
+    const toDelete: Array<{ readonly artist: string; readonly album: string }> = [];
+    for (const [artist, album] of pairs) {
+      const agg = found.get(`${artist}\0${album}`);
+      if (agg === undefined || agg.track_count === 0) {
+        toDelete.push({ artist, album });
+      } else {
+        toUpsert.push({
+          artist,
+          album,
+          track_count: agg.track_count,
+          duration_ms: agg.duration_ms,
+          cover_hash: agg.cover_hash,
+        });
+      }
+    }
+    for (const chunk of chunked(toUpsert, ALBUM_SUMMARY_CHUNK)) {
+      if (!Arr.isArrayNonEmpty(chunk)) continue;
+      yield* writer`
+        INSERT INTO album_summary ${writer.insert(chunk)}
+        ON CONFLICT(artist, album) DO UPDATE SET
+          track_count = excluded.track_count,
+          duration_ms = excluded.duration_ms,
+          cover_hash = excluded.cover_hash
+      `;
+    }
+    for (const chunk of chunked(toDelete, ALBUM_SUMMARY_CHUNK)) {
+      if (chunk.length === 0) continue;
+      const clauses = chunk.map(() => "(artist = ? AND album = ?)").join(" OR ");
+      const params: Array<unknown> = [];
+      for (const item of chunk) params.push(item.artist, item.album);
+      yield* writer.unsafe(`DELETE FROM album_summary WHERE ${clauses}`, params);
+    }
+  });
+
+  // Batched summary maintenance helper; callers upsertTrackBatch, removeTrackBatch, and
+  // propagateAlbumCovers run inside Effect.fn spans.
+  const refreshArtistSummaries = Effect.fnUntraced(function* (artists: ReadonlyArray<string>) {
+    if (artists.length === 0) return;
+    const found = new Map<string, typeof ArtistSummaryGroupedRow.Type>();
+    for (const chunk of chunked(artists, ID_QUERY_CHUNK)) {
+      if (chunk.length === 0) continue;
+      const placeholders = chunk.map(() => "?").join(", ");
+      const rows = yield* writer
+        .unsafe(
+          `SELECT
+             ta.artist AS artist,
+             COUNT(DISTINCT t.album) AS album_count,
+             COUNT(*) AS track_count,
+             MIN(t.cover_hash) AS cover_hash
+           FROM track_artists ta
+           INNER JOIN tracks t ON t.id = ta.track_id
+           WHERE ta.artist IN (${placeholders})
+           GROUP BY ta.artist`,
+          chunk,
+        )
+        .pipe(Effect.flatMap(decodeArtistSummaryGroupedRows));
+      for (const row of rows) found.set(row.artist, row);
+    }
+    const toUpsert: Array<{
+      readonly artist: string;
+      readonly album_count: number;
+      readonly track_count: number;
+      readonly cover_hash: string | null;
+    }> = [];
+    const toDelete: Array<string> = [];
+    for (const artist of artists) {
+      const agg = found.get(artist);
+      if (agg === undefined || agg.track_count === 0) {
+        toDelete.push(artist);
+      } else {
+        toUpsert.push({
+          artist,
+          album_count: agg.album_count,
+          track_count: agg.track_count,
+          cover_hash: agg.cover_hash,
+        });
+      }
+    }
+    for (const chunk of chunked(toUpsert, ARTIST_SUMMARY_CHUNK)) {
+      if (!Arr.isArrayNonEmpty(chunk)) continue;
+      yield* writer`
+        INSERT INTO artist_summary ${writer.insert(chunk)}
+        ON CONFLICT(artist) DO UPDATE SET
+          album_count = excluded.album_count,
+          track_count = excluded.track_count,
+          cover_hash = excluded.cover_hash
+      `;
+    }
+    for (const chunk of chunked(toDelete, ID_QUERY_CHUNK)) {
+      if (chunk.length === 0) continue;
+      const placeholders = chunk.map(() => "?").join(", ");
+      yield* writer.unsafe(`DELETE FROM artist_summary WHERE artist IN (${placeholders})`, chunk);
+    }
+  });
+
+  // Batched track sync event writer; callers upsertTrackBatch, removeTrackBatch, and
+  // propagateAlbumCovers run inside Effect.fn spans.
+  const writeTrackSyncEventsTx = Effect.fnUntraced(function* (
+    tag: "TrackUpserted" | "TrackRemoved",
+    entityIds: ReadonlyArray<string>,
+    now: number,
+  ) {
+    if (entityIds.length === 0) return 0;
+    for (const chunk of chunked(entityIds, ID_QUERY_CHUNK)) {
+      if (chunk.length === 0) continue;
+      const placeholders = chunk.map(() => "?").join(", ");
+      yield* writer.unsafe(
+        `DELETE FROM sync_events
+         WHERE entity_id IN (${placeholders})
+           AND event_tag IN ('TrackUpserted', 'TrackRemoved')`,
+        chunk,
+      );
+    }
+    let latest = 0;
+    for (const chunk of chunked(entityIds, SYNC_EVENT_CHUNK)) {
+      const syncRows = chunk.map((entityId) => ({
+        event_tag: tag,
+        entity_id: entityId,
+        created_at_ms: now,
+      }));
+      if (!Arr.isArrayNonEmpty(syncRows)) continue;
+      const rows = yield* writer`
+        INSERT INTO sync_events ${writer.insert(syncRows)}
+        RETURNING cursor
+      `.pipe(Effect.flatMap(decodeCursorRows));
+      for (const row of rows) {
+        if (row.cursor > latest) latest = row.cursor;
+      }
+    }
+    return latest;
   });
 
   const resolveTrackArtists = (artist: string, artists: ReadonlyArray<string> | undefined) => {
@@ -1399,7 +1630,14 @@ const make = Effect.gen(function* () {
       return (yield* stats()).syncCursor;
     }
     const now = yield* Clock.currentTimeMillis;
-    const prepared = yield* Effect.forEach(items, (item) =>
+    // Keep the last write for repeated track IDs in one batch.
+    const dedupedItems = new Map<string, BatchTrackUpsertItem>();
+    for (const item of items) {
+      const id = item.input.track.id;
+      dedupedItems.delete(id);
+      dedupedItems.set(id, item);
+    }
+    const prepared = yield* Effect.forEach([...dedupedItems.values()], (item) =>
       Effect.gen(function* () {
         const lyrics = item.lyrics;
         const lyricsBlob =
@@ -1411,116 +1649,215 @@ const make = Effect.gen(function* () {
             ? SearchText.foldSearchText(LyricsCodec.searchableLyricsText(lyrics.doc))
             : undefined;
         const { track } = item.input;
+        const { trackArtistList, artistsJson } = resolveTrackArtists(track.artist, track.artists);
         return {
           input: item.input,
           lyrics,
           lyricsBlob,
           lyricsText,
           searchText: SearchText.foldSearchText(`${track.title} ${track.artist} ${track.album}`),
+          trackArtistList,
+          artistsJson,
         };
       }),
     );
+    const ids = prepared.map((entry) => entry.input.track.id as string);
 
     const cursor = yield* writer.withTransaction(
       Effect.gen(function* () {
-        const dirtyAlbums = new Map<string, readonly [artist: string, album: string]>();
-        const dirtyArtists = new Set<string>();
-        let latest = 0;
+        const prevTracks = new Map<string, { readonly artist: string; readonly album: string }>();
+        for (const chunk of chunked(ids, ID_QUERY_CHUNK)) {
+          if (chunk.length === 0) continue;
+          const placeholders = chunk.map(() => "?").join(", ");
+          const rows = yield* writer
+            .unsafe(`SELECT id, artist, album FROM tracks WHERE id IN (${placeholders})`, chunk)
+            .pipe(Effect.flatMap(decodeTrackGroupWithIdRows));
+          for (const row of rows) {
+            prevTracks.set(row.id, { artist: row.artist, album: row.album });
+          }
+        }
+        const prevArtistsByTrack = new Map<string, string[]>();
+        for (const chunk of chunked(ids, ID_QUERY_CHUNK)) {
+          if (chunk.length === 0) continue;
+          const placeholders = chunk.map(() => "?").join(", ");
+          const rows = yield* writer
+            .unsafe(
+              `SELECT track_id, artist FROM track_artists WHERE track_id IN (${placeholders})`,
+              chunk,
+            )
+            .pipe(Effect.flatMap(decodeTrackArtistWithIdRows));
+          for (const row of rows) {
+            const list = prevArtistsByTrack.get(row.track_id);
+            if (list === undefined) prevArtistsByTrack.set(row.track_id, [row.artist]);
+            else list.push(row.artist);
+          }
+        }
 
-        for (const entry of prepared) {
+        const trackRows = prepared.map((entry) => {
           const { track, filePath, mtimeMs = 0, sourceFingerprint = undefined } = entry.input;
-          const prevRows = yield* writer`
-            SELECT artist, album FROM tracks WHERE id = ${track.id} LIMIT 1
-          `.pipe(Effect.flatMap(decodeTrackGroupRows));
-          const prev = prevRows[0];
-          const prevArtistRows = yield* writer`
-            SELECT artist FROM track_artists WHERE track_id = ${track.id}
-          `.pipe(Effect.flatMap(decodeTrackArtistNameRows));
-
-          const { trackArtistList, artistsJson } = resolveTrackArtists(track.artist, track.artists);
-
+          return {
+            id: track.id,
+            title: track.title,
+            artist: track.artist,
+            artists_json: entry.artistsJson,
+            album: track.album,
+            track_number: track.trackNumber ?? null,
+            disc_number: track.discNumber ?? null,
+            duration_ms: track.durationMs,
+            size_bytes: track.sizeBytes,
+            sample_rate_hz: track.sampleRateHz ?? null,
+            bit_depth: track.bitDepth ?? null,
+            bitrate_kbps: track.bitrateKbps ?? null,
+            codec: track.codec,
+            replay_gain_track_db: track.replayGainTrackDb ?? null,
+            replay_gain_album_db: track.replayGainAlbumDb ?? null,
+            replay_gain_track_peak: track.replayGainTrackPeak ?? null,
+            replay_gain_album_peak: track.replayGainAlbumPeak ?? null,
+            has_lyrics: track.hasLyrics ? 1 : 0,
+            lyrics_format: track.lyricsFormat ?? null,
+            cover_hash: track.coverHash ?? null,
+            cover_inherited: 0,
+            file_path: filePath,
+            mtime_ms: mtimeMs,
+            source_fingerprint: sourceFingerprint ?? null,
+            updated_at_ms: track.updatedAtMs,
+            audio_updated_at_ms: track.audioUpdatedAtMs ?? null,
+            search_text: entry.searchText,
+          };
+        });
+        for (const chunk of chunked(trackRows, TRACK_UPSERT_CHUNK)) {
+          if (!Arr.isArrayNonEmpty(chunk)) continue;
           yield* writer`
-              INSERT INTO tracks (
-                id, title, artist, artists_json, album, track_number, disc_number, duration_ms, size_bytes,
-                sample_rate_hz, bit_depth, bitrate_kbps, codec, replay_gain_track_db,
-                replay_gain_album_db, replay_gain_track_peak, replay_gain_album_peak,
-                has_lyrics, lyrics_format, cover_hash, cover_inherited, file_path, mtime_ms, source_fingerprint, updated_at_ms, audio_updated_at_ms, search_text
-              ) VALUES (
-                ${track.id}, ${track.title}, ${track.artist}, ${artistsJson}, ${track.album},
-                ${track.trackNumber ?? null}, ${track.discNumber ?? null},
-                ${track.durationMs}, ${track.sizeBytes},
-                ${track.sampleRateHz ?? null}, ${track.bitDepth ?? null},
-                ${track.bitrateKbps ?? null}, ${track.codec},
-                ${track.replayGainTrackDb ?? null}, ${track.replayGainAlbumDb ?? null},
-                ${track.replayGainTrackPeak ?? null}, ${track.replayGainAlbumPeak ?? null},
-                ${track.hasLyrics ? 1 : 0}, ${track.lyricsFormat ?? null},
-                ${track.coverHash ?? null}, 0, ${filePath}, ${mtimeMs}, ${sourceFingerprint ?? null}, ${track.updatedAtMs}, ${track.audioUpdatedAtMs ?? null}, ${entry.searchText}
-              )
-              ON CONFLICT(id) DO UPDATE SET
-                title = excluded.title,
-                artist = excluded.artist,
-                artists_json = excluded.artists_json,
-                album = excluded.album,
-                track_number = excluded.track_number,
-                disc_number = excluded.disc_number,
-                duration_ms = excluded.duration_ms,
-                size_bytes = excluded.size_bytes,
-                sample_rate_hz = excluded.sample_rate_hz,
-                bit_depth = excluded.bit_depth,
-                bitrate_kbps = excluded.bitrate_kbps,
-                codec = excluded.codec,
-                replay_gain_track_db = excluded.replay_gain_track_db,
-                replay_gain_album_db = excluded.replay_gain_album_db,
-                replay_gain_track_peak = excluded.replay_gain_track_peak,
-                replay_gain_album_peak = excluded.replay_gain_album_peak,
-                has_lyrics = excluded.has_lyrics,
-                lyrics_format = excluded.lyrics_format,
-                cover_hash = excluded.cover_hash,
-                cover_inherited = 0,
-                file_path = excluded.file_path,
-                mtime_ms = excluded.mtime_ms,
-                source_fingerprint = excluded.source_fingerprint,
-                updated_at_ms = excluded.updated_at_ms,
-                audio_updated_at_ms = excluded.audio_updated_at_ms,
-                search_text = excluded.search_text
-            `;
-          yield* replaceTrackArtists(track.id, trackArtistList);
+            INSERT INTO tracks ${writer.insert(chunk)}
+            ON CONFLICT(id) DO UPDATE SET
+              title = excluded.title,
+              artist = excluded.artist,
+              artists_json = excluded.artists_json,
+              album = excluded.album,
+              track_number = excluded.track_number,
+              disc_number = excluded.disc_number,
+              duration_ms = excluded.duration_ms,
+              size_bytes = excluded.size_bytes,
+              sample_rate_hz = excluded.sample_rate_hz,
+              bit_depth = excluded.bit_depth,
+              bitrate_kbps = excluded.bitrate_kbps,
+              codec = excluded.codec,
+              replay_gain_track_db = excluded.replay_gain_track_db,
+              replay_gain_album_db = excluded.replay_gain_album_db,
+              replay_gain_track_peak = excluded.replay_gain_track_peak,
+              replay_gain_album_peak = excluded.replay_gain_album_peak,
+              has_lyrics = excluded.has_lyrics,
+              lyrics_format = excluded.lyrics_format,
+              cover_hash = excluded.cover_hash,
+              cover_inherited = 0,
+              file_path = excluded.file_path,
+              mtime_ms = excluded.mtime_ms,
+              source_fingerprint = excluded.source_fingerprint,
+              updated_at_ms = excluded.updated_at_ms,
+              audio_updated_at_ms = excluded.audio_updated_at_ms,
+              search_text = excluded.search_text
+          `;
+        }
+
+        for (const chunk of chunked(ids, ID_QUERY_CHUNK)) {
+          if (chunk.length === 0) continue;
+          const placeholders = chunk.map(() => "?").join(", ");
+          yield* writer.unsafe(
+            `DELETE FROM track_artists WHERE track_id IN (${placeholders})`,
+            chunk,
+          );
+        }
+        const trackArtistRows: Array<{
+          readonly track_id: string;
+          readonly artist: string;
+          readonly position: number;
+        }> = [];
+        for (const entry of prepared) {
+          for (const [position, artist] of entry.trackArtistList.entries()) {
+            trackArtistRows.push({
+              track_id: entry.input.track.id,
+              artist,
+              position,
+            });
+          }
+        }
+        for (const chunk of chunked(trackArtistRows, TRACK_ARTIST_INSERT_CHUNK)) {
+          if (!Arr.isArrayNonEmpty(chunk)) continue;
+          yield* writer`INSERT OR IGNORE INTO track_artists ${writer.insert(chunk)}`;
+        }
+
+        const lyricsDeleteIds: Array<string> = [];
+        const lyricsRows: Array<{
+          readonly track_id: string;
+          readonly format: string;
+          readonly language: string | null;
+          readonly document_json: string;
+          readonly document_zblob: Uint8Array;
+          readonly lyrics_text: string;
+          readonly source_mtime_ms: number;
+        }> = [];
+        for (const entry of prepared) {
+          const { track } = entry.input;
           if (!track.hasLyrics) {
-            yield* writer`DELETE FROM lyrics_cache WHERE track_id = ${track.id}`;
+            lyricsDeleteIds.push(track.id);
           } else if (
             entry.lyrics !== undefined &&
             entry.lyricsBlob !== undefined &&
             entry.lyricsText !== undefined
           ) {
-            yield* upsertLyricsCacheTx(
-              entry.lyrics.doc,
-              entry.lyricsBlob,
-              entry.lyricsText,
-              entry.lyrics.sourceMtimeMs,
-            );
+            lyricsRows.push({
+              track_id: entry.lyrics.doc.trackId,
+              format: entry.lyrics.doc.format,
+              language: entry.lyrics.doc.language ?? null,
+              document_json: "",
+              document_zblob: entry.lyricsBlob,
+              lyrics_text: entry.lyricsText,
+              source_mtime_ms: entry.lyrics.sourceMtimeMs,
+            });
           }
+        }
+        for (const chunk of chunked(lyricsDeleteIds, ID_QUERY_CHUNK)) {
+          if (chunk.length === 0) continue;
+          const placeholders = chunk.map(() => "?").join(", ");
+          yield* writer.unsafe(
+            `DELETE FROM lyrics_cache WHERE track_id IN (${placeholders})`,
+            chunk,
+          );
+        }
+        for (const chunk of chunked(lyricsRows, LYRICS_UPSERT_CHUNK)) {
+          if (!Arr.isArrayNonEmpty(chunk)) continue;
+          yield* writer`
+            INSERT INTO lyrics_cache ${writer.insert(chunk)}
+            ON CONFLICT(track_id) DO UPDATE SET
+              format = excluded.format,
+              language = excluded.language,
+              document_json = excluded.document_json,
+              document_zblob = excluded.document_zblob,
+              lyrics_text = excluded.lyrics_text,
+              source_mtime_ms = excluded.source_mtime_ms
+          `;
+        }
 
+        const dirtyAlbums = new Map<string, readonly [artist: string, album: string]>();
+        const dirtyArtists = new Set<string>();
+        for (const entry of prepared) {
+          const { track } = entry.input;
+          const prev = prevTracks.get(track.id);
+          const prevArtistRows = prevArtistsByTrack.get(track.id) ?? [];
           dirtyAlbums.set(`${track.artist}\0${track.album}`, [track.artist, track.album]);
-          for (const a of trackArtistList) dirtyArtists.add(a);
+          for (const artist of entry.trackArtistList) dirtyArtists.add(artist);
           if (prev !== undefined && (prev.artist !== track.artist || prev.album !== track.album)) {
             dirtyAlbums.set(`${prev.artist}\0${prev.album}`, [prev.artist, prev.album]);
           }
-          for (const prevArtist of prevArtistRows) {
-            dirtyArtists.add(prevArtist.artist);
-          }
+          for (const prevArtist of prevArtistRows) dirtyArtists.add(prevArtist);
           if (prev !== undefined && prev.artist !== track.artist) {
             dirtyArtists.add(prev.artist);
           }
-
-          latest = (yield* writeTrackSyncEvent("TrackUpserted", track.id, now)) ?? latest;
         }
 
-        for (const [artist, album] of dirtyAlbums.values()) {
-          yield* refreshAlbumSummary(artist, album);
-        }
-        for (const artist of dirtyArtists) {
-          yield* refreshArtistSummary(artist);
-        }
+        const latest = yield* writeTrackSyncEventsTx("TrackUpserted", ids, now);
+        yield* refreshAlbumSummaries([...dirtyAlbums.values()]);
+        yield* refreshArtistSummaries([...dirtyArtists]);
 
         return SyncCursor.make(latest);
       }),
@@ -1777,37 +2114,65 @@ const make = Effect.gen(function* () {
       return (yield* stats()).syncCursor;
     }
     const now = yield* Clock.currentTimeMillis;
+    const dedupedIds = new Map<string, TrackId>();
+    for (const id of ids) {
+      dedupedIds.delete(id);
+      dedupedIds.set(id, id);
+    }
+    const uniqueIds = [...dedupedIds.values()];
     const cursor = yield* writer.withTransaction(
       Effect.gen(function* () {
+        const prevTracks = new Map<string, { readonly artist: string; readonly album: string }>();
+        for (const chunk of chunked(uniqueIds, ID_QUERY_CHUNK)) {
+          if (chunk.length === 0) continue;
+          const placeholders = chunk.map(() => "?").join(", ");
+          const rows = yield* writer
+            .unsafe(`SELECT id, artist, album FROM tracks WHERE id IN (${placeholders})`, chunk)
+            .pipe(Effect.flatMap(decodeTrackGroupWithIdRows));
+          for (const row of rows) {
+            prevTracks.set(row.id, { artist: row.artist, album: row.album });
+          }
+        }
+        const prevArtistsByTrack = new Map<string, string[]>();
+        for (const chunk of chunked(uniqueIds, ID_QUERY_CHUNK)) {
+          if (chunk.length === 0) continue;
+          const placeholders = chunk.map(() => "?").join(", ");
+          const rows = yield* writer
+            .unsafe(
+              `SELECT track_id, artist FROM track_artists WHERE track_id IN (${placeholders})`,
+              chunk,
+            )
+            .pipe(Effect.flatMap(decodeTrackArtistWithIdRows));
+          for (const row of rows) {
+            const list = prevArtistsByTrack.get(row.track_id);
+            if (list === undefined) prevArtistsByTrack.set(row.track_id, [row.artist]);
+            else list.push(row.artist);
+          }
+        }
+
+        for (const chunk of chunked(uniqueIds, ID_QUERY_CHUNK)) {
+          if (chunk.length === 0) continue;
+          const placeholders = chunk.map(() => "?").join(", ");
+          yield* writer.unsafe(`DELETE FROM tracks WHERE id IN (${placeholders})`, chunk);
+        }
+
         const dirtyAlbums = new Map<string, readonly [artist: string, album: string]>();
         const dirtyArtists = new Set<string>();
-        let latest = 0;
-
-        for (const id of ids) {
-          const prevRows = yield* writer`
-            SELECT artist, album FROM tracks WHERE id = ${id} LIMIT 1
-          `.pipe(Effect.flatMap(decodeTrackGroupRows));
-          const prev = prevRows[0];
-          const prevArtistRows = yield* writer`
-            SELECT artist FROM track_artists WHERE track_id = ${id}
-          `.pipe(Effect.flatMap(decodeTrackArtistNameRows));
-          yield* writer`DELETE FROM tracks WHERE id = ${id}`;
+        for (const id of uniqueIds) {
+          const prev = prevTracks.get(id);
           if (prev !== undefined) {
             dirtyAlbums.set(`${prev.artist}\0${prev.album}`, [prev.artist, prev.album]);
             dirtyArtists.add(prev.artist);
           }
-          for (const prevArtist of prevArtistRows) {
-            dirtyArtists.add(prevArtist.artist);
+          for (const prevArtist of prevArtistsByTrack.get(id) ?? []) {
+            dirtyArtists.add(prevArtist);
           }
-          latest = (yield* writeTrackSyncEvent("TrackRemoved", id, now)) ?? latest;
         }
 
-        for (const [artist, album] of dirtyAlbums.values()) {
-          yield* refreshAlbumSummary(artist, album);
-        }
-        for (const artist of dirtyArtists) {
-          yield* refreshArtistSummary(artist);
-        }
+        const latest = yield* writeTrackSyncEventsTx("TrackRemoved", uniqueIds, now);
+        yield* refreshAlbumSummaries([...dirtyAlbums.values()]);
+        yield* refreshArtistSummaries([...dirtyArtists]);
+
         return SyncCursor.make(latest);
       }),
     );
@@ -2033,20 +2398,34 @@ const make = Effect.gen(function* () {
         if (candidates.length === 0) {
           return { updatedTracks: 0, cursor: SyncCursor.make(0) };
         }
-        let latestCursor = SyncCursor.make(0);
-        for (const row of candidates) {
-          const inherited = row.target_cover_hash !== null ? 1 : 0;
-          yield* writer`
-            UPDATE tracks
-            SET cover_hash = ${row.target_cover_hash},
-                cover_inherited = ${inherited},
-                updated_at_ms = ${now}
-            WHERE id = ${row.id}
-          `;
-          latestCursor = SyncCursor.make(
-            (yield* writeTrackSyncEvent("TrackUpserted", row.id, now)) ?? 0,
+        for (const chunk of chunked(candidates, COVER_UPDATE_CHUNK)) {
+          if (chunk.length === 0) continue;
+          const idPlaceholders = chunk.map(() => "?").join(", ");
+          const hashCases = chunk.map(() => "WHEN ? THEN ?").join(" ");
+          const inheritedCases = chunk.map(() => "WHEN ? THEN ?").join(" ");
+          const params: Array<unknown> = [];
+          for (const row of chunk) params.push(row.id, row.target_cover_hash);
+          for (const row of chunk) {
+            params.push(row.id, row.target_cover_hash !== null ? 1 : 0);
+          }
+          params.push(now);
+          for (const row of chunk) params.push(row.id);
+          yield* writer.unsafe(
+            `UPDATE tracks
+             SET cover_hash = CASE id ${hashCases} ELSE cover_hash END,
+                 cover_inherited = CASE id ${inheritedCases} ELSE cover_inherited END,
+                 updated_at_ms = ?
+             WHERE id IN (${idPlaceholders})`,
+            params,
           );
         }
+        const latestCursor = SyncCursor.make(
+          (yield* writeTrackSyncEventsTx(
+            "TrackUpserted",
+            candidates.map((row) => row.id),
+            now,
+          )) ?? 0,
+        );
         return { updatedTracks: candidates.length, cursor: latestCursor };
       }),
     );
@@ -2793,17 +3172,23 @@ const make = Effect.gen(function* () {
     const createdTracks: Track[] = [];
     const sql = options ? writer : reader;
     const run = Effect.gen(function* () {
-      if (options?.queueMissingForAcquisition && acquisitionAvailable) {
-        const preCatalog = yield* writer<YoutubeMusicImport.CatalogRow>`
+      const catalog: Array<YoutubeMusicImport.CatalogRow> = [
+        ...(yield* sql<YoutubeMusicImport.CatalogRow>`
           SELECT id, title, artist, album, duration_ms, file_path FROM tracks ORDER BY id
-        `;
+        `),
+      ];
+      let matcher: YoutubeMusicImport.YoutubeMusicMatcher | undefined;
+      if (options?.queueMissingForAcquisition && acquisitionAvailable) {
+        matcher = YoutubeMusicImport.createMatcher(catalog);
         const missingSpecs = YoutubeMusicImport.collectMissingTracksToCreate(
           data,
-          preCatalog,
+          catalog,
           options,
+          matcher,
         );
         if (missingSpecs.length > 0) {
           const batchItems: BatchTrackUpsertItem[] = [];
+          const createdCatalogRows: YoutubeMusicImport.CatalogRow[] = [];
           for (const spec of missingSpecs) {
             const track = Track.make({
               id: spec.trackId,
@@ -2826,14 +3211,21 @@ const make = Effect.gen(function* () {
                 mtimeMs: now,
               },
             });
+            createdCatalogRows.push({
+              id: spec.trackId,
+              title: spec.title,
+              artist: spec.artist,
+              album: spec.album,
+              duration_ms: spec.durationMs,
+              file_path: `youtube://${spec.videoId}`,
+            });
           }
           libraryCursor = yield* upsertTrackBatch(batchItems);
+          matcher.add(createdCatalogRows);
+          catalog.push(...createdCatalogRows);
         }
       }
       const existing = yield* readPlaylists(sql, userId);
-      const catalog = yield* sql<YoutubeMusicImport.CatalogRow>`
-        SELECT id, title, artist, album, duration_ms, file_path FROM tracks ORDER BY id
-      `;
       const { report, favorites, playlists, plays } = YoutubeMusicImport.planImport(
         data,
         catalog,
@@ -2843,6 +3235,7 @@ const make = Effect.gen(function* () {
           acquisitionAvailable,
           ...(createdTracks.length > 0 ? { createdTracks: createdTracks.length } : {}),
         },
+        matcher,
       );
       if (!options) return { report };
       let snapshot;
@@ -3597,6 +3990,208 @@ const make = Effect.gen(function* () {
     invalidateStats();
     return result;
   }, storeError("LibraryStore.recordPlay"));
+
+  const recordPlayBatch = Effect.fn("LibraryStore.recordPlayBatch")(function* (
+    userId: UserId,
+    inputs: ReadonlyArray<RecordPlayInput>,
+    options?: RecordPlayOptions,
+  ) {
+    if (inputs.length === 0) {
+      return { entries: [], cursor: SyncCursor.make(0) };
+    }
+    const now = yield* Clock.currentTimeMillis;
+    const source = options?.source ?? "grace";
+    const preservePosition = options?.preservePosition === true;
+    const uniqueTrackIds = [...new Set(inputs.map((input) => input.trackId))];
+    const tracks = yield* getTracksByIds(uniqueTrackIds);
+    const trackById = new Map(tracks.map((track) => [track.id, track]));
+    const prepared = inputs.map((input) => ({
+      trackId: input.trackId,
+      playedAtMs: input.playedAtMs ?? now,
+      positionMs: Math.max(0, Math.floor(input.positionMs)),
+    }));
+
+    const result = yield* writer.withTransaction(
+      Effect.gen(function* () {
+        const existing = new Map<
+          string,
+          {
+            readonly lastPlayedAtMs: number;
+            readonly lastPositionMs: number;
+            readonly playCount: number;
+          }
+        >();
+        for (const chunk of chunked(uniqueTrackIds, ID_QUERY_CHUNK)) {
+          if (chunk.length === 0) continue;
+          const placeholders = chunk.map(() => "?").join(", ");
+          const rows = yield* writer
+            .unsafe(
+              `SELECT track_id, last_played_at_ms, last_position_ms, play_count
+               FROM listening_history
+               WHERE user_id = ? AND track_id IN (${placeholders})`,
+              [userId, ...chunk],
+            )
+            .pipe(Effect.flatMap(decodeHistoryRows));
+          for (const row of rows) {
+            existing.set(row.track_id, {
+              lastPlayedAtMs: row.last_played_at_ms,
+              lastPositionMs: row.last_position_ms,
+              playCount: row.play_count,
+            });
+          }
+        }
+
+        const state = new Map(existing);
+        const entries: Array<ListeningHistoryEntry> = [];
+        const playEventRows: Array<{
+          readonly user_id: UserId;
+          readonly track_id: TrackId;
+          readonly title: string;
+          readonly artist: string;
+          readonly album: string;
+          readonly duration_ms: number;
+          readonly played_at_ms: number;
+          readonly position_ms: number;
+          readonly source: PlayEventSource;
+        }> = [];
+        for (const item of prepared) {
+          const prev = state.get(item.trackId);
+          const next =
+            prev === undefined
+              ? {
+                  lastPlayedAtMs: item.playedAtMs,
+                  lastPositionMs: item.positionMs,
+                  playCount: 1,
+                }
+              : {
+                  lastPlayedAtMs:
+                    item.playedAtMs >= prev.lastPlayedAtMs ? item.playedAtMs : prev.lastPlayedAtMs,
+                  lastPositionMs: preservePosition ? prev.lastPositionMs : item.positionMs,
+                  playCount: prev.playCount + 1,
+                };
+          state.set(item.trackId, next);
+          entries.push(
+            ListeningHistoryEntry.make({
+              trackId: item.trackId,
+              lastPlayedAtMs: next.lastPlayedAtMs,
+              lastPositionMs: next.lastPositionMs,
+              playCount: next.playCount,
+            }),
+          );
+          const track = trackById.get(item.trackId);
+          playEventRows.push({
+            user_id: userId,
+            track_id: item.trackId,
+            title: track?.title ?? "",
+            artist: track?.artist ?? "",
+            album: track?.album ?? "",
+            duration_ms: track?.durationMs ?? 0,
+            played_at_ms: item.playedAtMs,
+            position_ms: item.positionMs,
+            source,
+          });
+        }
+
+        const deltaCounts = new Map<string, number>();
+        for (const item of prepared) {
+          deltaCounts.set(item.trackId, (deltaCounts.get(item.trackId) ?? 0) + 1);
+        }
+        const lastOccurrenceOrder: Array<string> = [];
+        const seen = new Set<string>();
+        for (let index = prepared.length - 1; index >= 0; index -= 1) {
+          const trackId = prepared[index]!.trackId;
+          if (seen.has(trackId)) continue;
+          seen.add(trackId);
+          lastOccurrenceOrder.push(trackId);
+        }
+        lastOccurrenceOrder.reverse();
+
+        for (const chunk of chunked(playEventRows, PLAY_EVENT_CHUNK)) {
+          if (!Arr.isArrayNonEmpty(chunk)) continue;
+          yield* writer`INSERT INTO play_events ${writer.insert(chunk)}`;
+        }
+
+        const historyRows = lastOccurrenceOrder.map((trackId) => {
+          const final = state.get(trackId)!;
+          return {
+            user_id: userId,
+            track_id: trackId,
+            last_played_at_ms: final.lastPlayedAtMs,
+            last_position_ms: final.lastPositionMs,
+            play_count: deltaCounts.get(trackId) ?? 0,
+          };
+        });
+        for (const chunk of chunked(historyRows, HISTORY_UPSERT_CHUNK)) {
+          if (!Arr.isArrayNonEmpty(chunk)) continue;
+          yield* writer`
+            INSERT INTO listening_history ${writer.insert(chunk)}
+            ON CONFLICT(user_id, track_id) DO UPDATE SET
+              last_played_at_ms = CASE
+                WHEN excluded.last_played_at_ms >= listening_history.last_played_at_ms
+                  THEN excluded.last_played_at_ms
+                ELSE listening_history.last_played_at_ms
+              END,
+              last_position_ms = CASE
+                WHEN ${preservePosition ? 1 : 0} = 1
+                  THEN listening_history.last_position_ms
+                ELSE excluded.last_position_ms
+              END,
+              play_count = listening_history.play_count + excluded.play_count
+          `;
+        }
+
+        for (const chunk of chunked(lastOccurrenceOrder, ID_QUERY_CHUNK)) {
+          if (chunk.length === 0) continue;
+          const placeholders = chunk.map(() => "?").join(", ");
+          yield* writer.unsafe(
+            `DELETE FROM sync_events
+             WHERE user_id = ?
+               AND event_tag = 'HistoryChanged'
+               AND entity_id IN (${placeholders})`,
+            [userId, ...chunk],
+          );
+        }
+        const syncRows: Array<{
+          readonly event_tag: "HistoryChanged";
+          readonly entity_id: string;
+          readonly user_id: UserId;
+          readonly payload_json: string;
+          readonly created_at_ms: number;
+        }> = [];
+        for (const trackId of lastOccurrenceOrder) {
+          const final = state.get(trackId)!;
+          const entry = ListeningHistoryEntry.make({
+            trackId: TrackId.make(trackId),
+            lastPlayedAtMs: final.lastPlayedAtMs,
+            lastPositionMs: final.lastPositionMs,
+            playCount: final.playCount,
+          });
+          const payload = yield* encodeHistoryEntryJson(entry);
+          syncRows.push({
+            event_tag: "HistoryChanged",
+            entity_id: trackId,
+            user_id: userId,
+            payload_json: payload,
+            created_at_ms: now,
+          });
+        }
+        let latest = 0;
+        for (const chunk of chunked(syncRows, SYNC_EVENT_CHUNK)) {
+          if (!Arr.isArrayNonEmpty(chunk)) continue;
+          const rows = yield* writer`
+            INSERT INTO sync_events ${writer.insert(chunk)}
+            RETURNING cursor
+          `.pipe(Effect.flatMap(decodeCursorRows));
+          for (const row of rows) {
+            if (row.cursor > latest) latest = row.cursor;
+          }
+        }
+        return { entries, cursor: SyncCursor.make(latest) };
+      }),
+    );
+    invalidateStats();
+    return result;
+  }, storeError("LibraryStore.recordPlayBatch"));
 
   const listHistory = Effect.fn("LibraryStore.listHistory")(function* (userId: UserId, limit = 24) {
     const clampedLimit = clampLimit(limit, 100);
@@ -4671,6 +5266,7 @@ const make = Effect.gen(function* () {
     listMemories,
     deleteMemory,
     recordPlay,
+    recordPlayBatch,
     listHistory,
     getListeningStats,
     exportPlayEvents,

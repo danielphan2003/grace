@@ -632,9 +632,10 @@ const subsonicRoutes = Effect.gen(function* () {
         return yield* subsonicError(request, 10, "Missing required parameter: id", format);
       }
       const trackIds = ids.map((rawId) => TrackId.make(rawId));
+      const foundTracks = yield* store.getTracksByIds(trackIds);
+      const foundIds = new Set(foundTracks.map((track) => track.id));
       for (const trackId of trackIds) {
-        const found = yield* store.getTrack(trackId);
-        if (Option.isNone(found)) {
+        if (!foundIds.has(trackId)) {
           return yield* subsonicError(request, 70, "Song not found", format);
         }
       }
@@ -642,23 +643,24 @@ const subsonicRoutes = Effect.gen(function* () {
       const isSubmission = submissionParam !== "false";
       if (isSubmission) {
         const times = params.getAll("time");
-        for (const [index, trackId] of trackIds.entries()) {
+        const inputs = trackIds.map((trackId, index) => {
           const rawTime = times[index] ?? times[0];
           const parsedTime =
             rawTime !== undefined && rawTime.trim().length > 0
               ? Number.parseInt(rawTime.trim(), 10)
               : Number.NaN;
           const playedAtMs = Number.isFinite(parsedTime) && parsedTime > 0 ? parsedTime : undefined;
-          const recorded = yield* store.recordPlay(
-            user.id,
-            {
-              trackId,
-              positionMs: 0,
-              ...(playedAtMs !== undefined ? { playedAtMs } : {}),
-            },
-            { preservePosition: true, source: "subsonic" },
-          );
-          yield* hub.publishHistory(user.id, recorded.entry);
+          if (playedAtMs !== undefined) {
+            return { trackId, positionMs: 0, playedAtMs };
+          }
+          return { trackId, positionMs: 0 };
+        });
+        const recorded = yield* store.recordPlayBatch(user.id, inputs, {
+          preservePosition: true,
+          source: "subsonic",
+        });
+        for (const entry of recorded.entries) {
+          yield* hub.publishHistory(user.id, entry);
         }
       }
       return yield* subsonicOk(request, {}, format);

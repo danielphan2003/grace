@@ -703,8 +703,7 @@ const FEAT_TAIL_RE = /\s+(?:feat\.?|ft\.?|featuring|cung voi)\s+.*$/iu;
 const ARTIST_SPLIT_RE = /\s*(?:,|&|\/|;|\bfeat\.?\b|\bft\.?\b|\bx\b|\bwith\b|·|、)\s*/iu;
 const PAREN_ALIAS_RE = /\(([^)]+)\)/gu;
 
-function cleanTitle(text: string): string {
-  const folded = SearchText.foldSearchText(text);
+function cleanTitle(folded: string): string {
   return SearchText.stripSongPunctuation(
     folded.replace(PAREN_NOISE_RE, " ").replace(FEAT_TAIL_RE, " "),
   );
@@ -739,90 +738,168 @@ function artistAliases(raw: string | readonly string[]): string[] {
 
 const key = (artist: string, title: string) => artist + "\n" + title;
 
-function matcher(catalog: ReadonlyArray<CatalogRow>) {
+export interface YoutubeMusicMatcher {
+  (track: YoutubeMusicTrack): TrackId | undefined;
+  readonly add: (rows: ReadonlyArray<CatalogRow>) => void;
+}
+
+const MAX_MATCH_CACHE = 65_536;
+
+const trackMatchKey = (track: YoutubeMusicTrack): string =>
+  JSON.stringify([track.title, track.artists, track.album ?? null, track.durationMs ?? null]);
+
+export function createMatcher(catalog: ReadonlyArray<CatalogRow>): YoutubeMusicMatcher {
   const videos = new Map<string, string>();
   const exactIndex = new Map<string, CatalogRow[]>();
   const cleanIndex = new Map<string, CatalogRow[]>();
-  for (const row of catalog) {
+  const stringAliasCache = new Map<string, string[]>();
+  const listAliasCache = new Map<string, string[]>();
+  const matchCache = new Map<string, TrackId | undefined>();
+
+  const cachedArtistAliases = (raw: string | readonly string[]): string[] => {
+    if (typeof raw === "string") {
+      const cached = stringAliasCache.get(raw);
+      if (cached !== undefined) return cached;
+      const aliases = artistAliases(raw);
+      stringAliasCache.set(raw, aliases);
+      return aliases;
+    }
+    const cacheKey = JSON.stringify(raw);
+    const cached = listAliasCache.get(cacheKey);
+    if (cached !== undefined) return cached;
+    const aliases = artistAliases(raw);
+    listAliasCache.set(cacheKey, aliases);
+    return aliases;
+  };
+
+  const addToIndex = (
+    index: Map<string, CatalogRow[]>,
+    indexKey: string,
+    row: CatalogRow,
+    ordered: boolean,
+  ) => {
+    const group = index.get(indexKey);
+    if (group === undefined) {
+      index.set(indexKey, [row]);
+      return;
+    }
+    if (!ordered) {
+      group.push(row);
+      return;
+    }
+    let position = group.length;
+    while (position > 0 && group[position - 1]!.id > row.id) position -= 1;
+    group.splice(position, 0, row);
+  };
+
+  const indexRow = (row: CatalogRow, ordered: boolean) => {
     if (row.file_path.startsWith("youtube://")) videos.set(row.file_path.slice(10), row.id);
-    const exactTitle = normalize(row.title);
-    const cleanedTitle = cleanTitle(row.title);
-    const aliases = artistAliases(row.artist);
+    const foldedTitle = SearchText.foldSearchText(row.title);
+    const exactTitle = SearchText.stripSongPunctuation(foldedTitle);
+    const cleanedTitle = cleanTitle(foldedTitle);
+    const aliases = cachedArtistAliases(row.artist);
     for (const alias of aliases) {
       if (exactTitle) {
-        const k = key(alias, exactTitle);
-        const group = exactIndex.get(k);
-        if (group) group.push(row);
-        else exactIndex.set(k, [row]);
+        addToIndex(exactIndex, key(alias, exactTitle), row, ordered);
       }
       if (cleanedTitle) {
-        const k = key(alias, cleanedTitle);
-        const group = cleanIndex.get(k);
-        if (group) group.push(row);
-        else cleanIndex.set(k, [row]);
+        addToIndex(cleanIndex, key(alias, cleanedTitle), row, ordered);
       }
     }
-  }
+  };
 
-  return (track: YoutubeMusicTrack) => {
-    const video = track.videoId && videos.get(track.videoId);
-    if (video) return TrackId.make(video);
-    const exactTitle = normalize(track.title);
-    if (!exactTitle) return;
-    const aliases = artistAliases(track.artists);
-    if (aliases.length === 0) return;
+  for (const row of catalog) indexRow(row, false);
 
-    const albumNorm = track.album ? normalize(track.album) : "";
-    const bestMatch = (
-      index: ReadonlyMap<string, ReadonlyArray<CatalogRow>>,
-      title: string,
-      tolerance: { readonly cap: number; readonly floor: number; readonly ratio: number },
-      penalty: number,
-    ): CatalogRow | undefined => {
-      let best: CatalogRow | undefined;
-      let score = Infinity;
-      for (const alias of aliases) {
-        for (const row of index.get(key(alias, title)) ?? []) {
-          const diff =
-            track.durationMs && row.duration_ms ? Math.abs(track.durationMs - row.duration_ms) : 0;
-          const maxDiff = row.duration_ms
-            ? Math.min(
-                tolerance.cap,
-                Math.max(tolerance.floor, Math.round(row.duration_ms * tolerance.ratio)),
-              )
-            : tolerance.floor;
-          if (diff > maxDiff) continue;
-          const rank =
-            diff + (albumNorm && albumNorm !== normalize(row.album) ? 4_000 : 0) + penalty;
-          if (rank < score) {
-            best = row;
-            score = rank;
-          }
+  const add = (rows: ReadonlyArray<CatalogRow>) => {
+    const sorted = [...rows].sort((a, b) => (a.id < b.id ? -1 : a.id > b.id ? 1 : 0));
+    for (const row of sorted) indexRow(row, true);
+    matchCache.clear();
+  };
+
+  const bestMatch = (
+    index: ReadonlyMap<string, ReadonlyArray<CatalogRow>>,
+    aliases: readonly string[],
+    title: string,
+    trackDurationMs: number | undefined,
+    albumNorm: string,
+    tolerance: { readonly cap: number; readonly floor: number; readonly ratio: number },
+    penalty: number,
+  ): CatalogRow | undefined => {
+    let best: CatalogRow | undefined;
+    let score = Infinity;
+    for (const alias of aliases) {
+      for (const row of index.get(key(alias, title)) ?? []) {
+        const diff =
+          trackDurationMs && row.duration_ms ? Math.abs(trackDurationMs - row.duration_ms) : 0;
+        const maxDiff = row.duration_ms
+          ? Math.min(
+              tolerance.cap,
+              Math.max(tolerance.floor, Math.round(row.duration_ms * tolerance.ratio)),
+            )
+          : tolerance.floor;
+        if (diff > maxDiff) continue;
+        const rank = diff + (albumNorm && albumNorm !== normalize(row.album) ? 4_000 : 0) + penalty;
+        if (rank < score) {
+          best = row;
+          score = rank;
         }
       }
-      return best;
-    };
+    }
+    return best;
+  };
+
+  const matchMetadata = (track: YoutubeMusicTrack): TrackId | undefined => {
+    const foldedTitle = SearchText.foldSearchText(track.title);
+    const exactTitle = SearchText.stripSongPunctuation(foldedTitle);
+    if (!exactTitle) return;
+    const aliases = cachedArtistAliases(track.artists);
+    if (aliases.length === 0) return;
+    const albumNorm = track.album ? normalize(track.album) : "";
 
     // Pass 1: exact normalized title + any artist alias (proportional 4% tolerance, 5s..10s).
     const exactMatch = bestMatch(
       exactIndex,
+      aliases,
       exactTitle,
+      track.durationMs,
+      albumNorm,
       { cap: 10_000, floor: 5_000, ratio: 0.04 },
       0,
     );
     if (exactMatch) return TrackId.make(exactMatch.id);
 
     // Pass 2: cleaned title (stripping official/remaster/feat suffixes) + tighter 3% tolerance (4s..6s).
-    const cleanedTitle = cleanTitle(track.title);
+    const cleanedTitle = cleanTitle(foldedTitle);
     if (!cleanedTitle) return;
     const cleanedMatch = bestMatch(
       cleanIndex,
+      aliases,
       cleanedTitle,
+      track.durationMs,
+      albumNorm,
       { cap: 6_000, floor: 4_000, ratio: 0.03 },
       1_000,
     );
     return cleanedMatch && TrackId.make(cleanedMatch.id);
   };
+
+  const match = Object.assign(
+    (track: YoutubeMusicTrack): TrackId | undefined => {
+      const video = track.videoId && videos.get(track.videoId);
+      if (video) return TrackId.make(video);
+      const cacheKey = trackMatchKey(track);
+      if (matchCache.has(cacheKey)) return matchCache.get(cacheKey);
+      const result = matchMetadata(track);
+      if (matchCache.size >= MAX_MATCH_CACHE) {
+        const oldest = matchCache.keys().next().value;
+        if (oldest !== undefined) matchCache.delete(oldest);
+      }
+      matchCache.set(cacheKey, result);
+      return result;
+    },
+    { add },
+  );
+  return match;
 }
 
 const ordered = <T extends { orderIndex: number }>(items: readonly T[]) =>
@@ -843,8 +920,9 @@ export function collectMissingTracksToCreate(
   data: YoutubeMusicExport,
   catalog: readonly CatalogRow[],
   options: YoutubeMusicCommit,
+  existingMatcher?: YoutubeMusicMatcher,
 ): MissingOnDemandTrackSpec[] {
-  const match = matcher(catalog);
+  const match = existingMatcher ?? createMatcher(catalog);
   const existingIds = new Set(catalog.map((row) => row.id));
   const selected = new Set(options.selectedPlaylists);
   const specs: MissingOnDemandTrackSpec[] = [];
@@ -889,8 +967,9 @@ export function planImport(
   existing: readonly LibraryPlaylist[],
   options?: YoutubeMusicCommit,
   meta?: { readonly acquisitionAvailable?: boolean; readonly createdTracks?: number },
+  existingMatcher?: YoutubeMusicMatcher,
 ) {
-  const match = matcher(catalog);
+  const match = existingMatcher ?? createMatcher(catalog);
   const catalogById = new Map(catalog.map((row) => [row.id, row]));
   const unmatchedTracks: YoutubeMusicTrack[] = [];
   const unmatchedKeys = new Set<string>();

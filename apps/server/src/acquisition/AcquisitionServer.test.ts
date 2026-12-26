@@ -760,3 +760,186 @@ describe("@grace/server/acquisition/AcquisitionServer proxyDirectYoutubeStream",
     expect(body).toEqual(payload);
   });
 });
+
+describe("@grace/server/acquisition/AcquisitionServer single-flight deduplication", () => {
+  it.effect(
+    "deduplicates 8 concurrent cold artist, album, and cover lookups and retries immediately after failure",
+    () =>
+      Effect.gen(function* () {
+        const cacheDir = yield* makeTempCache();
+        const { server, url: baseUrl } = yield* startCacheServer(cacheDir);
+        const origFetch = globalThis.fetch;
+
+        const makeBarrier = (expected: number) => {
+          let remaining = expected;
+          let open!: () => void;
+          const wait = new Promise<void>((resolve) => {
+            open = resolve;
+          });
+          return {
+            wait,
+            arrive: () => {
+              remaining -= 1;
+              if (remaining <= 0) open();
+            },
+          };
+        };
+
+        let activeBarrier: ReturnType<typeof makeBarrier> | undefined;
+        server.on("request", () => {
+          const barrier = activeBarrier;
+          if (barrier !== undefined) {
+            queueMicrotask(() => barrier.arrive());
+          }
+        });
+
+        const pngBytes = new Uint8Array(2048);
+        pngBytes.set([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a], 0);
+        let coverAttempts = 0;
+        let failNextCover = false;
+        let albumDeezerCalls = 0;
+        let artistDeezerCalls = 0;
+        const distinctAlbumCalls = new Set<string>();
+
+        globalThis.fetch = (async (input: string | URL | Request, init?: RequestInit) => {
+          const url =
+            typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
+          if (url.startsWith(baseUrl)) {
+            return origFetch(input, init);
+          }
+          if (activeBarrier !== undefined) {
+            await activeBarrier.wait;
+          }
+          if (url.includes("is1-ssl.mzstatic.com")) {
+            coverAttempts += 1;
+            if (failNextCover) {
+              return new Response("upstream failure", { status: 500 });
+            }
+            return new Response(pngBytes, {
+              status: 200,
+              headers: { "content-type": "image/png" },
+            });
+          }
+          if (url.includes("api.deezer.com/search/album")) {
+            albumDeezerCalls += 1;
+            distinctAlbumCalls.add(url);
+            return new Response(
+              JSON.stringify({
+                data: [
+                  {
+                    id: 99,
+                    title: "Single Flight LP",
+                    cover_xl: "https://e-cdns-images.dzcdn.net/images/cover/sf.jpg",
+                  },
+                ],
+              }),
+              { status: 200 },
+            );
+          }
+          if (url.includes("api.deezer.com/search/artist")) {
+            artistDeezerCalls += 1;
+            return new Response(
+              JSON.stringify({
+                data: [
+                  {
+                    id: 77,
+                    name: "Single Flight Artist",
+                    picture_xl: "https://e-cdns-images.dzcdn.net/images/artist/sf.jpg",
+                  },
+                ],
+              }),
+              { status: 200 },
+            );
+          }
+          return new Response(JSON.stringify({}), { status: 404 });
+        }) as typeof fetch;
+
+        yield* Effect.ensuring(
+          Effect.promise(async () => {
+            // 8x concurrent cold artist metadata lookup
+            activeBarrier = makeBarrier(8);
+            const artistResponses = await Promise.all(
+              Array.from({ length: 8 }, () =>
+                origFetch(`${baseUrl}/artist/metadata?name=SingleFlightArtist`),
+              ),
+            );
+            const artistPayloads = await Promise.all(artistResponses.map((r) => r.text()));
+            expect(artistResponses.map((r) => r.status)).toEqual(Array(8).fill(200));
+            expect(new Set(artistPayloads).size).toBe(1);
+            expect(artistDeezerCalls).toBe(1);
+
+            // 8x concurrent cold album metadata lookup
+            activeBarrier = makeBarrier(8);
+            const albumResponses = await Promise.all(
+              Array.from({ length: 8 }, () =>
+                origFetch(
+                  `${baseUrl}/album/metadata?artist=SingleFlightArtist&album=SingleFlightLP`,
+                ),
+              ),
+            );
+            const albumPayloads = await Promise.all(albumResponses.map((r) => r.text()));
+            expect(albumResponses.map((r) => r.status)).toEqual(Array(8).fill(200));
+            expect(new Set(albumPayloads).size).toBe(1);
+            expect(albumDeezerCalls).toBe(1);
+
+            // Distinct serialized artist/album pairs containing delimiters do not collide.
+            activeBarrier = makeBarrier(2);
+            const [delimA, delimB] = await Promise.all([
+              origFetch(
+                `${baseUrl}/album/metadata?artist=${encodeURIComponent("A\0B")}&album=${encodeURIComponent("C")}`,
+              ),
+              origFetch(
+                `${baseUrl}/album/metadata?artist=${encodeURIComponent("A")}&album=${encodeURIComponent("B\0C")}`,
+              ),
+            ]);
+            expect(delimA.status).toBe(200);
+            expect(delimB.status).toBe(200);
+            await delimA.text();
+            await delimB.text();
+            expect(distinctAlbumCalls.size).toBe(3);
+
+            // 8x concurrent cold cover fetch
+            const okCoverUrl = encodeURIComponent(
+              "https://is1-ssl.mzstatic.com/image/thumb/sf-ok.png",
+            );
+            activeBarrier = makeBarrier(8);
+            const coverResponses = await Promise.all(
+              Array.from({ length: 8 }, () => origFetch(`${baseUrl}/cover?url=${okCoverUrl}`)),
+            );
+            const coverBodies = await Promise.all(
+              coverResponses.map(async (r) => new Uint8Array(await r.arrayBuffer())),
+            );
+            expect(coverResponses.map((r) => r.status)).toEqual(Array(8).fill(200));
+            expect(coverAttempts).toBe(1);
+            for (const body of coverBodies) {
+              expect(body).toEqual(pngBytes);
+            }
+
+            // Failed shared cover fetch clears in-flight entry and allows immediate retry.
+            const retryCoverUrl = encodeURIComponent(
+              "https://is1-ssl.mzstatic.com/image/thumb/sf-retry.png",
+            );
+            failNextCover = true;
+            activeBarrier = makeBarrier(4);
+            const failedBatch = await Promise.all(
+              Array.from({ length: 4 }, () => origFetch(`${baseUrl}/cover?url=${retryCoverUrl}`)),
+            );
+            expect(failedBatch.every((r) => !r.ok)).toBe(true);
+            for (const r of failedBatch) await r.arrayBuffer();
+            expect(coverAttempts).toBe(2);
+
+            failNextCover = false;
+            activeBarrier = undefined;
+            const retryRes = await origFetch(`${baseUrl}/cover?url=${retryCoverUrl}`);
+            expect(retryRes.status).toBe(200);
+            expect(new Uint8Array(await retryRes.arrayBuffer())).toEqual(pngBytes);
+            expect(coverAttempts).toBe(3);
+          }),
+          Effect.sync(() => {
+            activeBarrier = undefined;
+            globalThis.fetch = origFetch;
+          }),
+        );
+      }),
+  );
+});

@@ -21,13 +21,17 @@ const SERVER_NAME = "grace";
 const SERVER_VERSION = "0.3.0";
 const SUBSONIC_RESPONSE_CACHE_CONTROL = HttpConditional.NO_CACHE_CONTROL;
 
-const escapeXml = (raw: string): string =>
-  raw
+const XML_ESCAPE_RE = /[&<>"']/u;
+
+export const escapeXml = (raw: string): string => {
+  if (!XML_ESCAPE_RE.test(raw)) return raw;
+  return raw
     .replaceAll("&", "&amp;")
     .replaceAll("<", "&lt;")
     .replaceAll(">", "&gt;")
     .replaceAll('"', "&quot;")
     .replaceAll("'", "&apos;");
+};
 
 const isPlainObject = (value: unknown): value is Record<string, unknown> =>
   typeof value === "object" && value !== null && !Array.isArray(value);
@@ -66,7 +70,7 @@ const serializeXmlEntry = (tagName: string, value: unknown): string => {
   return `<${tagName}${attrPart}>${childPart}</${tagName}>`;
 };
 
-const serializeXmlPayload = (payload: Record<string, unknown>): string => {
+export const serializeXmlPayload = (payload: Record<string, unknown>): string => {
   const parts: Array<string> = [];
   for (const [key, value] of Object.entries(payload)) {
     parts.push(serializeXmlEntry(key, value));

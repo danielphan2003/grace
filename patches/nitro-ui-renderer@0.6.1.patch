@@ -1,8 +1,8 @@
 diff --git a/Sources/NitroUIRenderer/Components/HybridLabel.swift b/Sources/NitroUIRenderer/Components/HybridLabel.swift
-index a1e022a6178ed7a443aef77c4b223dcad689a020..3031697beaf5bf47e16472785a7ed09c90a8ee4b 100644
+index a1e022a..8145b20 100644
 --- a/Sources/NitroUIRenderer/Components/HybridLabel.swift
 +++ b/Sources/NitroUIRenderer/Components/HybridLabel.swift
-@@ -2,6 +2,116 @@ internal import NitroModules
+@@ -2,6 +2,122 @@ internal import NitroModules
  internal import UIKit
  internal import NitroLayout
  
@@ -24,6 +24,8 @@ index a1e022a6178ed7a443aef77c4b223dcad689a020..3031697beaf5bf47e16472785a7ed09c
 +
 +private final class LabelMeasureCache {
 +  nonisolated(unsafe) private static var sharedCache: [GlobalMeasureKey: CGSize] = [:]
++  nonisolated(unsafe) private static var cachedChars = 0
++  private static let MAX_CACHED_CHARS = 256 * 1024
 +
 +  var content: String = ""
 +  var styleKey = LabelStyleKey()
@@ -87,10 +89,14 @@ index a1e022a6178ed7a443aef77c4b223dcad689a020..3031697beaf5bf47e16472785a7ed09c
 +      measured = label.sizeThatFits(availableSize)
 +    }
 +
-+    if Self.sharedCache.count >= 2048 {
-+      Self.sharedCache.removeAll(keepingCapacity: true)
++    if content.count <= Self.MAX_CACHED_CHARS {
++      if Self.sharedCache.count >= 2048 || Self.cachedChars + content.count > Self.MAX_CACHED_CHARS {
++        Self.sharedCache.removeAll(keepingCapacity: true)
++        Self.cachedChars = 0
++      }
++      Self.sharedCache[globalKey] = measured
++      Self.cachedChars += content.count
 +    }
-+    Self.sharedCache[globalKey] = measured
 +    setLocal(availableSize, measured)
 +    return measured
 +  }
@@ -119,7 +125,7 @@ index a1e022a6178ed7a443aef77c4b223dcad689a020..3031697beaf5bf47e16472785a7ed09c
  final class HybridLabel: HybridLabelSpec {
    typealias AllowedChildrenType = Never
  
-@@ -9,24 +119,38 @@ final class HybridLabel: HybridLabelSpec {
+@@ -9,24 +125,38 @@ final class HybridLabel: HybridLabelSpec {
    let layoutNode: LayoutNode
    var parentReference: (any HybridViewSpec)?
    var gestureRecognizers: [any HybridGestureRecognizerSpec] = []
@@ -167,7 +173,7 @@ index a1e022a6178ed7a443aef77c4b223dcad689a020..3031697beaf5bf47e16472785a7ed09c
        var measuredWidth = Float(measuredSize.width)
        var measuredHeight = Float(measuredSize.height)
  
-@@ -50,58 +174,105 @@ final class HybridLabel: HybridLabelSpec {
+@@ -50,58 +180,105 @@ final class HybridLabel: HybridLabelSpec {
    func setFrame(frame: Frame) throws {
      // setFrame gets called when we are done calculating the layout
      // For the text content we have to consider any insets, which we are applying here
@@ -274,9 +280,11 @@ index a1e022a6178ed7a443aef77c4b223dcad689a020..3031697beaf5bf47e16472785a7ed09c
 +      guard view.paragraphAlignment != newValue else { return }
        view.paragraphAlignment = newValue
 +      needsStyleUpdate = true
-+      needsTextUpdate = true
-+    }
-+  }
+       needsTextUpdate = true
+     }
+   }
+-  var numberOfLines: Double = 0 { didSet { needsTextUpdate = true } }
+-  var ellipsizeMode: EllipsizeMode = .tail { didSet { needsTextUpdate = true } }
 +  var numberOfLines: Double = 0 {
 +    didSet {
 +      guard numberOfLines != oldValue else { return }
@@ -288,11 +296,9 @@ index a1e022a6178ed7a443aef77c4b223dcad689a020..3031697beaf5bf47e16472785a7ed09c
 +    didSet {
 +      guard ellipsizeMode != oldValue else { return }
 +      needsStyleUpdate = true
-       needsTextUpdate = true
-     }
-   }
--  var numberOfLines: Double = 0 { didSet { needsTextUpdate = true } }
--  var ellipsizeMode: EllipsizeMode = .tail { didSet { needsTextUpdate = true } }
++      needsTextUpdate = true
++    }
++  }
 +
    var lineCount: Double { Double(view.countLines()) }
  
@@ -302,7 +308,7 @@ index a1e022a6178ed7a443aef77c4b223dcad689a020..3031697beaf5bf47e16472785a7ed09c
      guard fontSize.isFinite && fontSize > 0 else {
        throw RuntimeError("fontSize must be a positive, finite number.")
      }
-@@ -116,12 +287,6 @@ final class HybridLabel: HybridLabelSpec {
+@@ -116,12 +293,6 @@ final class HybridLabel: HybridLabelSpec {
          throw RuntimeError("lineHeight must be a positive, finite number.")
        }
      }
@@ -315,7 +321,7 @@ index a1e022a6178ed7a443aef77c4b223dcad689a020..3031697beaf5bf47e16472785a7ed09c
      let resolvedFont: UIFont
      if let font {
        resolvedFont = try AssetFonts.load(name: font, size: fontSize)
-@@ -129,30 +294,16 @@ final class HybridLabel: HybridLabelSpec {
+@@ -129,30 +300,16 @@ final class HybridLabel: HybridLabelSpec {
        let weight = fontWeight.toUIFontWeight()
        resolvedFont = UIFont.systemFont(ofSize: fontSize, weight: weight)
      }
@@ -354,7 +360,7 @@ index a1e022a6178ed7a443aef77c4b223dcad689a020..3031697beaf5bf47e16472785a7ed09c
        let style = TextLine.Style(font: resolvedFont,
                                   color: textColor.cgColor,
                                   alignment: view.paragraphAlignment,
-@@ -160,13 +311,70 @@ final class HybridLabel: HybridLabelSpec {
+@@ -160,13 +317,70 @@ final class HybridLabel: HybridLabelSpec {
                                   lineHeight: lineHeight.map { CGFloat($0) })
        lineStyle = style
        showLine(style: style)
@@ -428,7 +434,7 @@ index a1e022a6178ed7a443aef77c4b223dcad689a020..3031697beaf5bf47e16472785a7ed09c
      let size = line?.size(displayScale: view.displayScale) ?? .zero
      guard size != lineSize else { return }
 diff --git a/Sources/NitroUIRenderer/Components/Image/CustomImageView.swift b/Sources/NitroUIRenderer/Components/Image/CustomImageView.swift
-index e0ae5c9a6fc45bbb39a8084dda811c5a6ffe2f79..d2171c2df55e66b34cbd9a73492a4f98b4525ea2 100644
+index e0ae5c9..d2171c2 100644
 --- a/Sources/NitroUIRenderer/Components/Image/CustomImageView.swift
 +++ b/Sources/NitroUIRenderer/Components/Image/CustomImageView.swift
 @@ -7,7 +7,16 @@ final class CustomImageView: UIImageView, ShadowContentHost {
@@ -480,7 +486,7 @@ index e0ae5c9a6fc45bbb39a8084dda811c5a6ffe2f79..d2171c2df55e66b34cbd9a73492a4f98
      do {
        try delegate?.displayTraitsDidChange()
 diff --git a/Sources/NitroUIRenderer/Components/Image/HybridImageLoader.swift b/Sources/NitroUIRenderer/Components/Image/HybridImageLoader.swift
-index 1ef0a928323ac9c0cad8da51930db72fe44c2108..5dd082c8eae01bf740cd78f050a2fb0d9d4fffc9 100644
+index 1ef0a92..5dd082c 100644
 --- a/Sources/NitroUIRenderer/Components/Image/HybridImageLoader.swift
 +++ b/Sources/NitroUIRenderer/Components/Image/HybridImageLoader.swift
 @@ -6,9 +6,23 @@
@@ -645,7 +651,7 @@ index 1ef0a928323ac9c0cad8da51930db72fe44c2108..5dd082c8eae01bf740cd78f050a2fb0d
          guard isCurrent() else { return }
          // A view that keeps its bitmap on a hidden screen asks again when it returns.
 diff --git a/Sources/NitroUIRenderer/Components/Image/HybridImageView.swift b/Sources/NitroUIRenderer/Components/Image/HybridImageView.swift
-index 82c6588e8540209e2217529a5a28801d503b2efd..4fd05b8c051c1928ed4778dcf35b39ced1631714 100644
+index 82c6588..4fd05b8 100644
 --- a/Sources/NitroUIRenderer/Components/Image/HybridImageView.swift
 +++ b/Sources/NitroUIRenderer/Components/Image/HybridImageView.swift
 @@ -30,14 +30,20 @@ final class HybridImageView: HybridImageViewSpec, ViewLifecycleDelegate {
@@ -686,7 +692,7 @@ index 82c6588e8540209e2217529a5a28801d503b2efd..4fd05b8c051c1928ed4778dcf35b39ce
        } else {
          imageView.invalidateKeptContent()
 diff --git a/Sources/NitroUIRenderer/Components/Image/ImageDecodeTarget.swift b/Sources/NitroUIRenderer/Components/Image/ImageDecodeTarget.swift
-index ac64704d592b58ccd93892d6ad761c7319eec60f..55d4c5fdfd33196cd4882199507c7b10e16ec12c 100644
+index ac64704..55d4c5f 100644
 --- a/Sources/NitroUIRenderer/Components/Image/ImageDecodeTarget.swift
 +++ b/Sources/NitroUIRenderer/Components/Image/ImageDecodeTarget.swift
 @@ -2,7 +2,7 @@ internal import ImageIO
@@ -699,7 +705,7 @@ index ac64704d592b58ccd93892d6ad761c7319eec60f..55d4c5fdfd33196cd4882199507c7b10
    let height: CGFloat
    let contain: Bool
 diff --git a/Sources/NitroUIRenderer/Components/List/NativeListCell.swift b/Sources/NitroUIRenderer/Components/List/NativeListCell.swift
-index 7a200d3d72630a7b0c61063fe0391c5630e8ee88..6d091eecbb207aa358b17ccd8c5845a1deee4415 100644
+index 7a200d3..6d091ee 100644
 --- a/Sources/NitroUIRenderer/Components/List/NativeListCell.swift
 +++ b/Sources/NitroUIRenderer/Components/List/NativeListCell.swift
 @@ -6,6 +6,9 @@ final class NativeListCell: UICollectionViewCell {
@@ -747,7 +753,7 @@ index 7a200d3d72630a7b0c61063fe0391c5630e8ee88..6d091eecbb207aa358b17ccd8c5845a1
    }
  
 diff --git a/Sources/NitroUIRenderer/Components/List/NativeListCollectionView.swift b/Sources/NitroUIRenderer/Components/List/NativeListCollectionView.swift
-index 2cff4bcb5a48e0c54830fad217fa65b1406efdaa..03153c7cfd86e72970248619f8dafed11db347e1 100644
+index 2cff4bc..03153c7 100644
 --- a/Sources/NitroUIRenderer/Components/List/NativeListCollectionView.swift
 +++ b/Sources/NitroUIRenderer/Components/List/NativeListCollectionView.swift
 @@ -1,9 +1,88 @@
@@ -1372,7 +1378,7 @@ index 2cff4bcb5a48e0c54830fad217fa65b1406efdaa..03153c7cfd86e72970248619f8dafed1
    }
  }
 diff --git a/Sources/NitroUIRenderer/Components/TextInput/HybridTextInput.swift b/Sources/NitroUIRenderer/Components/TextInput/HybridTextInput.swift
-index 2c888df47875060857e816a82afd7b2c9efb8ae3..b60518f0c4ad82bb32889690e1bee2ca94f5eb6e 100644
+index 2c888df..b60518f 100644
 --- a/Sources/NitroUIRenderer/Components/TextInput/HybridTextInput.swift
 +++ b/Sources/NitroUIRenderer/Components/TextInput/HybridTextInput.swift
 @@ -32,6 +32,7 @@ final class HybridTextInput<InputView: UIView & NativeTextInput>: HybridTextInpu
@@ -1384,7 +1390,7 @@ index 2c888df47875060857e816a82afd7b2c9efb8ae3..b60518f0c4ad82bb32889690e1bee2ca
  
    var text: String {
 diff --git a/Sources/NitroUIRenderer/Components/TextInput/MultilineTextInputView.swift b/Sources/NitroUIRenderer/Components/TextInput/MultilineTextInputView.swift
-index b71f9da1fab742becc9363b053d78a4cc332ef4b..0666947f74dc10c1d57b8d49042d5171137077f9 100644
+index b71f9da..0666947 100644
 --- a/Sources/NitroUIRenderer/Components/TextInput/MultilineTextInputView.swift
 +++ b/Sources/NitroUIRenderer/Components/TextInput/MultilineTextInputView.swift
 @@ -39,6 +39,12 @@ final class MultilineTextInputView: UITextView, NativeTextInput, UITextViewDeleg
@@ -1401,7 +1407,7 @@ index b71f9da1fab742becc9363b053d78a4cc332ef4b..0666947f74dc10c1d57b8d49042d5171
      let textSize = super.sizeThatFits(size)
      guard hasText == false else { return textSize }
 diff --git a/Sources/NitroUIRenderer/Components/TextInput/NativeTextInput.swift b/Sources/NitroUIRenderer/Components/TextInput/NativeTextInput.swift
-index 0dc19b43a40da09dffd7dc6904efa67c3af4f75e..279f0704a349760374521dceeb47923c4c51897f 100644
+index 0dc19b4..279f070 100644
 --- a/Sources/NitroUIRenderer/Components/TextInput/NativeTextInput.swift
 +++ b/Sources/NitroUIRenderer/Components/TextInput/NativeTextInput.swift
 @@ -1,4 +1,4 @@
@@ -1447,7 +1453,7 @@ index 0dc19b43a40da09dffd7dc6904efa67c3af4f75e..279f0704a349760374521dceeb47923c
 +  }
  }
 diff --git a/Sources/NitroUIRenderer/Components/TextInput/SingleLineTextInputView.swift b/Sources/NitroUIRenderer/Components/TextInput/SingleLineTextInputView.swift
-index fd36617c9fa4bdc6e3f8da75e3ac8ac0936f8957..37292081b99b5c96a51d90856ec324e17c223ac8 100644
+index fd36617..3729208 100644
 --- a/Sources/NitroUIRenderer/Components/TextInput/SingleLineTextInputView.swift
 +++ b/Sources/NitroUIRenderer/Components/TextInput/SingleLineTextInputView.swift
 @@ -19,6 +19,25 @@ final class SingleLineTextInputView: UITextField, NativeTextInput, UITextFieldDe
@@ -1477,7 +1483,7 @@ index fd36617c9fa4bdc6e3f8da75e3ac8ac0936f8957..37292081b99b5c96a51d90856ec324e1
      return onBeforeTextChange?(range, string) ?? true
    }
 diff --git a/Sources/NitroUIRenderer/Components/View.swift b/Sources/NitroUIRenderer/Components/View.swift
-index 5ec28f7ce6ce1ab21e2208aa744e2957ee88e4ae..e730602e99fe13628eba0b320cb144658d82b075 100644
+index 5ec28f7..e730602 100644
 --- a/Sources/NitroUIRenderer/Components/View.swift
 +++ b/Sources/NitroUIRenderer/Components/View.swift
 @@ -51,7 +51,9 @@ public extension View {
@@ -1527,7 +1533,7 @@ index 5ec28f7ce6ce1ab21e2208aa744e2957ee88e4ae..e730602e99fe13628eba0b320cb14465
      return child.view
    }
 diff --git a/Sources/NitroUIRenderer/LayoutNode.swift b/Sources/NitroUIRenderer/LayoutNode.swift
-index 7db0ff6458308c0c47891152916294ab091bafc5..ad75e8da092b310332622576b77ca0121e3b3457 100644
+index 7db0ff6..ad75e8d 100644
 --- a/Sources/NitroUIRenderer/LayoutNode.swift
 +++ b/Sources/NitroUIRenderer/LayoutNode.swift
 @@ -14,6 +14,7 @@ public struct LayoutNode: ~Copyable {
@@ -1575,7 +1581,7 @@ index 7db0ff6458308c0c47891152916294ab091bafc5..ad75e8da092b310332622576b77ca012
    }
 diff --git a/android/src/main/cpp/AndroidViewFastPath.cpp b/android/src/main/cpp/AndroidViewFastPath.cpp
 new file mode 100644
-index 0000000000000000000000000000000000000000..5c3cdaff14cd8704c26b633c20931e19ab34c8c1
+index 0000000..5c3cdaf
 --- /dev/null
 +++ b/android/src/main/cpp/AndroidViewFastPath.cpp
 @@ -0,0 +1,175 @@
@@ -1756,7 +1762,7 @@ index 0000000000000000000000000000000000000000..5c3cdaff14cd8704c26b633c20931e19
 +} // namespace margelo::nitro::renderer
 diff --git a/android/src/main/cpp/AndroidViewFastPath.hpp b/android/src/main/cpp/AndroidViewFastPath.hpp
 new file mode 100644
-index 0000000000000000000000000000000000000000..dc622e5ab10095f3de02903556f806a9876312e6
+index 0000000..dc622e5
 --- /dev/null
 +++ b/android/src/main/cpp/AndroidViewFastPath.hpp
 @@ -0,0 +1,14 @@
@@ -1775,7 +1781,7 @@ index 0000000000000000000000000000000000000000..dc622e5ab10095f3de02903556f806a9
 +
 +} // namespace margelo::nitro::renderer
 diff --git a/android/src/main/java/com/margelo/nitro/renderer/AndroidHost.kt b/android/src/main/java/com/margelo/nitro/renderer/AndroidHost.kt
-index 16395f284b42a83ece56e7ef0fa5cf12cf1f485e..d0bf111eaad55eb9b89b58adb7199044405584eb 100644
+index 16395f2..d0bf111 100644
 --- a/android/src/main/java/com/margelo/nitro/renderer/AndroidHost.kt
 +++ b/android/src/main/java/com/margelo/nitro/renderer/AndroidHost.kt
 @@ -4,7 +4,7 @@ import android.content.Context
@@ -1873,7 +1879,7 @@ index 16395f284b42a83ece56e7ef0fa5cf12cf1f485e..d0bf111eaad55eb9b89b58adb7199044
    }
 diff --git a/android/src/main/java/com/margelo/nitro/renderer/AndroidIdleBridge.kt b/android/src/main/java/com/margelo/nitro/renderer/AndroidIdleBridge.kt
 new file mode 100644
-index 0000000000000000000000000000000000000000..e46dd285c2f033bbd59fe3962c0f43cca40a45f2
+index 0000000..e46dd28
 --- /dev/null
 +++ b/android/src/main/java/com/margelo/nitro/renderer/AndroidIdleBridge.kt
 @@ -0,0 +1,24 @@
@@ -1902,7 +1908,7 @@ index 0000000000000000000000000000000000000000..e46dd285c2f033bbd59fe3962c0f43cc
 +  private external fun onIdleNative()
 +}
 diff --git a/android/src/main/java/com/margelo/nitro/renderer/AssetFonts.kt b/android/src/main/java/com/margelo/nitro/renderer/AssetFonts.kt
-index 00167f19bb9f2d09a8accdfd18e71645c56de1c7..e848ec454ab3debe0e6f9ea9293a8bb27f7e919f 100644
+index 00167f1..e848ec4 100644
 --- a/android/src/main/java/com/margelo/nitro/renderer/AssetFonts.kt
 +++ b/android/src/main/java/com/margelo/nitro/renderer/AssetFonts.kt
 @@ -23,6 +23,8 @@ internal object AssetFonts {
@@ -1916,7 +1922,7 @@ index 00167f19bb9f2d09a8accdfd18e71645c56de1c7..e848ec454ab3debe0e6f9ea9293a8bb2
    }
  }
 diff --git a/android/src/main/java/com/margelo/nitro/renderer/GestureDispatcher.kt b/android/src/main/java/com/margelo/nitro/renderer/GestureDispatcher.kt
-index b730f04ff673166ad9ac45ff5ffb85522b23788b..40d2d46eab3fa27721c8c7bc1fb98e3aef27042f 100644
+index b730f04..40d2d46 100644
 --- a/android/src/main/java/com/margelo/nitro/renderer/GestureDispatcher.kt
 +++ b/android/src/main/java/com/margelo/nitro/renderer/GestureDispatcher.kt
 @@ -38,6 +38,7 @@ class GestureDispatcher(private val host: ViewState, recognizers: Array<HybridGe
@@ -1967,7 +1973,7 @@ index b730f04ff673166ad9ac45ff5ffb85522b23788b..40d2d46eab3fa27721c8c7bc1fb98e3a
      if (view is GestureHost) view.observeTouch = null else view.setOnTouchListener(null)
      view.setOnClickListener(null)
 diff --git a/android/src/main/java/com/margelo/nitro/renderer/HybridImageLoader.kt b/android/src/main/java/com/margelo/nitro/renderer/HybridImageLoader.kt
-index 67be641dc73cf6a3f6942ca5813f5de2caefb05b..cad71d7fbc2f93d2ec9cfcff679b44f363def769 100644
+index 67be641..cad71d7 100644
 --- a/android/src/main/java/com/margelo/nitro/renderer/HybridImageLoader.kt
 +++ b/android/src/main/java/com/margelo/nitro/renderer/HybridImageLoader.kt
 @@ -22,9 +22,8 @@ private constructor(
@@ -2051,7 +2057,7 @@ index 67be641dc73cf6a3f6942ca5813f5de2caefb05b..cad71d7fbc2f93d2ec9cfcff679b44f3
      load = null
    }
 diff --git a/android/src/main/java/com/margelo/nitro/renderer/HybridImageView.kt b/android/src/main/java/com/margelo/nitro/renderer/HybridImageView.kt
-index 510d7fce58ac3bd841ef4d2746cc6c5223886d44..172d911dbe5dcb6e3250e325cad320dceb30df5b 100644
+index 510d7fc..172d911 100644
 --- a/android/src/main/java/com/margelo/nitro/renderer/HybridImageView.kt
 +++ b/android/src/main/java/com/margelo/nitro/renderer/HybridImageView.kt
 @@ -12,12 +12,15 @@ private constructor(private val imageView: VisibleImageView, override val native
@@ -2080,7 +2086,7 @@ index 510d7fce58ac3bd841ef4d2746cc6c5223886d44..172d911dbe5dcb6e3250e325cad320dc
      else imageView.setColorFilter(ViewState.colorToArgb(color), PorterDuff.Mode.SRC_IN)
    }
 diff --git a/android/src/main/java/com/margelo/nitro/renderer/HybridLabel.kt b/android/src/main/java/com/margelo/nitro/renderer/HybridLabel.kt
-index 00e7b1a433b80bb968d4a06f94c48466a3f9d0bc..87274cd5febad2e55415d29ad109416a0aa6666c 100644
+index 00e7b1a..87274cd 100644
 --- a/android/src/main/java/com/margelo/nitro/renderer/HybridLabel.kt
 +++ b/android/src/main/java/com/margelo/nitro/renderer/HybridLabel.kt
 @@ -3,6 +3,7 @@ package com.margelo.nitro.renderer
@@ -2469,7 +2475,7 @@ index 00e7b1a433b80bb968d4a06f94c48466a3f9d0bc..87274cd5febad2e55415d29ad109416a
    }
  }
 diff --git a/android/src/main/java/com/margelo/nitro/renderer/HybridListView.kt b/android/src/main/java/com/margelo/nitro/renderer/HybridListView.kt
-index 945081000bda76cb86de3c93b04c544d1a8550e6..993c57b4329789afba18533f054d3772f365fc44 100644
+index 9450810..993c57b 100644
 --- a/android/src/main/java/com/margelo/nitro/renderer/HybridListView.kt
 +++ b/android/src/main/java/com/margelo/nitro/renderer/HybridListView.kt
 @@ -1,24 +1,59 @@
@@ -3025,7 +3031,7 @@ index 945081000bda76cb86de3c93b04c544d1a8550e6..993c57b4329789afba18533f054d3772
    }
  
 diff --git a/android/src/main/java/com/margelo/nitro/renderer/HybridTextInput.kt b/android/src/main/java/com/margelo/nitro/renderer/HybridTextInput.kt
-index c9b2da4d758a340dc79f65dce072599e1d92e8fa..29d782f4e39ec69bec63ae5160f7d7df2e39a173 100644
+index c9b2da4..29d782f 100644
 --- a/android/src/main/java/com/margelo/nitro/renderer/HybridTextInput.kt
 +++ b/android/src/main/java/com/margelo/nitro/renderer/HybridTextInput.kt
 @@ -1,8 +1,8 @@
@@ -3058,7 +3064,7 @@ index c9b2da4d758a340dc79f65dce072599e1d92e8fa..29d782f4e39ec69bec63ae5160f7d7df
          if (multiline) Gravity.TOP or Gravity.START else Gravity.CENTER_VERTICAL or Gravity.START
        val measure = textMeasure(editor)
 diff --git a/android/src/main/java/com/margelo/nitro/renderer/NativeTextInputView.kt b/android/src/main/java/com/margelo/nitro/renderer/NativeTextInputView.kt
-index dddd9caf2c9c9981fb8ea73f9e1edef44eea9aa6..5efe096c8ad30982a7455ceb7290615433d4ffef 100644
+index dddd9ca..bd738b7 100644
 --- a/android/src/main/java/com/margelo/nitro/renderer/NativeTextInputView.kt
 +++ b/android/src/main/java/com/margelo/nitro/renderer/NativeTextInputView.kt
 @@ -1,15 +1,43 @@
@@ -3295,7 +3301,7 @@ index dddd9caf2c9c9981fb8ea73f9e1edef44eea9aa6..5efe096c8ad30982a7455ceb72906154
  
    val markedRange: TextRange?
 diff --git a/android/src/main/java/com/margelo/nitro/renderer/NitroScrollView.kt b/android/src/main/java/com/margelo/nitro/renderer/NitroScrollView.kt
-index 214e7bce6bed721b4a8ea92f85d500ff7b752325..1347e07387e25db05da2c370004862662fb362b0 100644
+index 214e7bc..1347e07 100644
 --- a/android/src/main/java/com/margelo/nitro/renderer/NitroScrollView.kt
 +++ b/android/src/main/java/com/margelo/nitro/renderer/NitroScrollView.kt
 @@ -6,14 +6,14 @@ import android.view.MotionEvent
@@ -3337,7 +3343,7 @@ index 214e7bce6bed721b4a8ea92f85d500ff7b752325..1347e07387e25db05da2c37000486266
      return super.onInterceptTouchEvent(event)
    }
 diff --git a/android/src/main/java/com/margelo/nitro/renderer/NitroViewGroup.kt b/android/src/main/java/com/margelo/nitro/renderer/NitroViewGroup.kt
-index 1fdd6db1f29c8de284a8b6a234690ba7922e2989..63141b2e9c039e45c2d4406aa65458eb96c9c33d 100644
+index 1fdd6db..63141b2 100644
 --- a/android/src/main/java/com/margelo/nitro/renderer/NitroViewGroup.kt
 +++ b/android/src/main/java/com/margelo/nitro/renderer/NitroViewGroup.kt
 @@ -172,7 +172,13 @@ open class NitroViewGroup(context: Context) : ViewGroup(context), GestureHost {
@@ -3356,7 +3362,7 @@ index 1fdd6db1f29c8de284a8b6a234690ba7922e2989..63141b2e9c039e45c2d4406aa65458eb
  
 diff --git a/android/src/main/java/com/margelo/nitro/renderer/PressRipple.kt b/android/src/main/java/com/margelo/nitro/renderer/PressRipple.kt
 new file mode 100644
-index 0000000000000000000000000000000000000000..ad61b5c9cfe21a3d169d6e45f5a5df5cd3631dbf
+index 0000000..ad61b5c
 --- /dev/null
 +++ b/android/src/main/java/com/margelo/nitro/renderer/PressRipple.kt
 @@ -0,0 +1,129 @@
@@ -3490,10 +3496,10 @@ index 0000000000000000000000000000000000000000..ad61b5c9cfe21a3d169d6e45f5a5df5c
 +  }
 +}
 diff --git a/android/src/main/java/com/margelo/nitro/renderer/TextMeasurement.kt b/android/src/main/java/com/margelo/nitro/renderer/TextMeasurement.kt
-index 9c19fa457adbb6ff2e27626e3dcfc452bde84bb6..fe4bd713c5f9770dd380bee65fb5d8c9de2b6252 100644
+index 9c19fa4..1f60ae2 100644
 --- a/android/src/main/java/com/margelo/nitro/renderer/TextMeasurement.kt
 +++ b/android/src/main/java/com/margelo/nitro/renderer/TextMeasurement.kt
-@@ -2,32 +2,196 @@ package com.margelo.nitro.renderer
+@@ -2,32 +2,202 @@ package com.margelo.nitro.renderer
  
  import android.view.View
  import android.widget.TextView
@@ -3583,10 +3589,14 @@ index 9c19fa457adbb6ff2e27626e3dcfc452bde84bb6..fe4bd713c5f9770dd380bee65fb5d8c9
 +    }
 +
 +    val packed = measureUncached(label, density, width, widthMode, height, heightMode)
-+    if (sharedCache.size >= 2048) {
-+      sharedCache.clear()
++    if (content.length <= MAX_CACHED_CHARS) {
++      if (sharedCache.size >= 2048 || cachedChars + content.length > MAX_CACHED_CHARS) {
++        sharedCache.clear()
++        cachedChars = 0
++      }
++      sharedCache[globalKey] = packed
++      cachedChars += content.length
 +    }
-+    sharedCache[globalKey] = packed
 +    setLocal(wKey, widthMode, hKey, heightMode, packed)
 +    return packed
 +  }
@@ -3660,7 +3670,9 @@ index 9c19fa457adbb6ff2e27626e3dcfc452bde84bb6..fe4bd713c5f9770dd380bee65fb5d8c9
 +  }
 +
 +  companion object {
++    private const val MAX_CACHED_CHARS = 256 * 1024
 +    private val sharedCache = HashMap<GlobalLabelMeasureKey, Long>(512)
++    private var cachedChars = 0
 +  }
 +}
 +
@@ -3706,7 +3718,7 @@ index 9c19fa457adbb6ff2e27626e3dcfc452bde84bb6..fe4bd713c5f9770dd380bee65fb5d8c9
    val androidMode =
      when (mode) {
 diff --git a/android/src/main/java/com/margelo/nitro/renderer/ViewState.kt b/android/src/main/java/com/margelo/nitro/renderer/ViewState.kt
-index dc7cb0589e6839b4f343074cdb282bd672c90cf4..f180968ff92c85075bcfdb0646ae9e71f7ad52ad 100644
+index dc7cb05..f180968 100644
 --- a/android/src/main/java/com/margelo/nitro/renderer/ViewState.kt
 +++ b/android/src/main/java/com/margelo/nitro/renderer/ViewState.kt
 @@ -26,7 +26,7 @@ class ViewState(
@@ -4103,7 +4115,7 @@ index dc7cb0589e6839b4f343074cdb282bd672c90cf4..f180968ff92c85075bcfdb0646ae9e71
        val finite = color.isFinite()
        require(finite && color >= 0 && color <= 0xffffffffL && color % 1 == 0.0) {
 diff --git a/android/src/main/java/com/margelo/nitro/renderer/VisibleImageView.kt b/android/src/main/java/com/margelo/nitro/renderer/VisibleImageView.kt
-index 4f2fbccc95e69a4c6bd74996388b1dfc46f5dc87..a56379d2120097e447a7135d3c8d3f14cb57a106 100644
+index 4f2fbcc..a56379d 100644
 --- a/android/src/main/java/com/margelo/nitro/renderer/VisibleImageView.kt
 +++ b/android/src/main/java/com/margelo/nitro/renderer/VisibleImageView.kt
 @@ -8,6 +8,7 @@ import android.view.View
@@ -4222,7 +4234,7 @@ index 4f2fbccc95e69a4c6bd74996388b1dfc46f5dc87..a56379d2120097e447a7135d3c8d3f14
  
 diff --git a/src/AndroidFastPath.ts b/src/AndroidFastPath.ts
 new file mode 100644
-index 0000000000000000000000000000000000000000..dc1f05d1c6723e520e208e448665e18881793456
+index 0000000..dc1f05d
 --- /dev/null
 +++ b/src/AndroidFastPath.ts
 @@ -0,0 +1,40 @@
@@ -4268,7 +4280,7 @@ index 0000000000000000000000000000000000000000..dc1f05d1c6723e520e208e448665e188
 +}
 diff --git a/src/AndroidViewPool.ts b/src/AndroidViewPool.ts
 new file mode 100644
-index 0000000000000000000000000000000000000000..24e48a337fb9e4131de7c787b817f7383fc310d8
+index 0000000..82fbe5d
 --- /dev/null
 +++ b/src/AndroidViewPool.ts
 @@ -0,0 +1,116 @@
@@ -4361,7 +4373,7 @@ index 0000000000000000000000000000000000000000..24e48a337fb9e4131de7c787b817f738
 +    androidFast.setMemoryPressureCallback(clearPools);
 +  }
 +  if (idlePending || paused() || !needsRefill()) return;
-+  if (refillTimer !== null) clearTimeout(refillTimer);
++  if (refillTimer !== null) return;
 +  refillTimer = setTimeout(() => {
 +    refillTimer = null;
 +    if (!idlePending && !paused() && needsRefill()) {
@@ -4389,7 +4401,7 @@ index 0000000000000000000000000000000000000000..24e48a337fb9e4131de7c787b817f738
 +  return new ImageView();
 +}
 diff --git a/src/LayoutPropSetters.ts b/src/LayoutPropSetters.ts
-index 967d224fb75a7afd9cd3cea3478953b818a43e7e..8f21251c990418e636d4e0f4b97d15bbdae3df87 100644
+index 967d224..8f21251 100644
 --- a/src/LayoutPropSetters.ts
 +++ b/src/LayoutPropSetters.ts
 @@ -3,33 +3,33 @@ import type { View } from './specs/View.nitro'
@@ -4737,7 +4749,7 @@ index 967d224fb75a7afd9cd3cea3478953b818a43e7e..8f21251c990418e636d4e0f4b97d15bb
    }
  }
 diff --git a/src/NitroRendererHostConfig.ts b/src/NitroRendererHostConfig.ts
-index 436e9d6818209de2bce9491a0f0261a7ef9e9630..aa3cd6607d0003cdd7c95e9d1d7b6ca81993863d 100644
+index 436e9d6..aa3cd66 100644
 --- a/src/NitroRendererHostConfig.ts
 +++ b/src/NitroRendererHostConfig.ts
 @@ -12,8 +12,20 @@ import type {
@@ -5352,7 +5364,7 @@ index 436e9d6818209de2bce9491a0f0261a7ef9e9630..aa3cd6607d0003cdd7c95e9d1d7b6ca8
 +  return mutated;
  });
 diff --git a/src/StylePropSetters.ts b/src/StylePropSetters.ts
-index 57e8d4829b084c1e419dd06292d5ec45b8fef13e..51c9c550d5eb0ef3e9bd6b3811def29e46f90461 100644
+index 57e8d48..51c9c55 100644
 --- a/src/StylePropSetters.ts
 +++ b/src/StylePropSetters.ts
 @@ -43,20 +43,25 @@ export const DEFAULTS = {
@@ -5450,7 +5462,7 @@ index 57e8d4829b084c1e419dd06292d5ec45b8fef13e..51c9c550d5eb0ef3e9bd6b3811def29e
 +  return mutated;
  }
 diff --git a/src/ViewPropSetters.ts b/src/ViewPropSetters.ts
-index 1559456fe3b692b628f844a0e2f2064ff443f685..def3ca7fdb28fec92701642413c2f531d8b172d9 100644
+index 1559456..def3ca7 100644
 --- a/src/ViewPropSetters.ts
 +++ b/src/ViewPropSetters.ts
 @@ -19,21 +19,28 @@ export type ViewProps<Background = ColorValue> = ViewPropsExtension & {
@@ -5488,7 +5500,7 @@ index 1559456fe3b692b628f844a0e2f2064ff443f685..def3ca7fdb28fec92701642413c2f531
    },
  };
 diff --git a/src/components/Image/Image.tsx b/src/components/Image/Image.tsx
-index de99141abd689a65371537dc988909a8810b18a1..b447d8749e89c513ea1f9198494718ac63e4fa8c 100644
+index de99141..b447d87 100644
 --- a/src/components/Image/Image.tsx
 +++ b/src/components/Image/Image.tsx
 @@ -1,4 +1,6 @@
@@ -5515,7 +5527,7 @@ index de99141abd689a65371537dc988909a8810b18a1..b447d8749e89c513ea1f9198494718ac
    image(view, propValue) {
      view.image = propValue;
 diff --git a/src/components/List/List.tsx b/src/components/List/List.tsx
-index 3956d4e77d583c65864e99f4451dbbb7b3c1e4cf..9d845d15b559d74d927cf016b3810d9ec333e30e 100644
+index 3956d4e..9d845d1 100644
 --- a/src/components/List/List.tsx
 +++ b/src/components/List/List.tsx
 @@ -1,4 +1,4 @@
@@ -5643,7 +5655,7 @@ index 3956d4e77d583c65864e99f4451dbbb7b3c1e4cf..9d845d15b559d74d927cf016b3810d9e
  
    return (
 diff --git a/src/components/List/ListDataSource.ts b/src/components/List/ListDataSource.ts
-index c0210c41232c4b871de2790962d33c992b029f58..9d0e15048c312cc9bf13becbd697ca3dc67ac986 100644
+index c0210c4..9d0e150 100644
 --- a/src/components/List/ListDataSource.ts
 +++ b/src/components/List/ListDataSource.ts
 @@ -17,7 +17,12 @@ export type ListItem<
@@ -5660,7 +5672,7 @@ index c0210c41232c4b871de2790962d33c992b029f58..9d0e15048c312cc9bf13becbd697ca3d
    return JSON.stringify(identity)
  }
 diff --git a/src/components/Text.tsx b/src/components/Text.tsx
-index eac6310ec57b774519cf38bb7acdbaae6f9bd342..3503613cbd48d10dd5c0cada90c5b248440e089a 100644
+index eac6310..3503613 100644
 --- a/src/components/Text.tsx
 +++ b/src/components/Text.tsx
 @@ -1,4 +1,6 @@
@@ -5834,7 +5846,7 @@ index eac6310ec57b774519cf38bb7acdbaae6f9bd342..3503613cbd48d10dd5c0cada90c5b248
    },
  );
 diff --git a/src/components/View.ts b/src/components/View.ts
-index 3a1dff45ef8eff8859fcd5bfb534b8e36ba716d5..054fffaa62cf86a14689391125443373bad7c1c7 100644
+index 3a1dff4..054fffa 100644
 --- a/src/components/View.ts
 +++ b/src/components/View.ts
 @@ -1,4 +1,6 @@
@@ -5859,7 +5871,7 @@ index 3a1dff45ef8eff8859fcd5bfb534b8e36ba716d5..054fffaa62cf86a14689391125443373
    },
  );
 diff --git a/src/contexts/RendererContext.ts b/src/contexts/RendererContext.ts
-index ca1222c6d99e4ead41ca1990f6e47107249e5244..a356dc4a7480ff2b9a32eeade8f55d712a4df0a9 100644
+index ca1222c..a356dc4 100644
 --- a/src/contexts/RendererContext.ts
 +++ b/src/contexts/RendererContext.ts
 @@ -4,7 +4,8 @@ import type { ReactRoot } from '../types/ReactRoot'
@@ -5873,7 +5885,7 @@ index ca1222c6d99e4ead41ca1990f6e47107249e5244..a356dc4a7480ff2b9a32eeade8f55d71
  
  /**
 diff --git a/src/createTextRendererHint.ts b/src/createTextRendererHint.ts
-index 947a9e2851ee8ccd744b029c1c0cbab0fc5965a5..17386eaed18f5e35a5b87c50124ee0c6f5394ef2 100644
+index 947a9e2..17386ea 100644
 --- a/src/createTextRendererHint.ts
 +++ b/src/createTextRendererHint.ts
 @@ -71,7 +71,9 @@ function getHintKind(props: ReconcilerProps): HintKind | undefined {
@@ -5888,7 +5900,7 @@ index 947a9e2851ee8ccd744b029c1c0cbab0fc5965a5..17386eaed18f5e35a5b87c50124ee0c6
    // The app set a higher line limit, so it expects this text to wrap.
    return undefined;
 diff --git a/src/getViewLayoutNode.ts b/src/getViewLayoutNode.ts
-index 1202f93186b05b34743ed595975aec61a8b30392..bda6c507c2510139a5446001357f71bb2fba3303 100644
+index 1202f93..bda6c50 100644
 --- a/src/getViewLayoutNode.ts
 +++ b/src/getViewLayoutNode.ts
 @@ -1,6 +1,17 @@

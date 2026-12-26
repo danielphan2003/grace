@@ -83,7 +83,10 @@ const STREAM_CACHE_CONTROL = "private, max-age=3600, must-revalidate";
 const STREAM_FALLBACK_CACHE_CONTROL = "private, max-age=60";
 const TRANSCODE_CACHE_MAX_BYTES = 512 * 1024 * 1024;
 const OPUS_FFMPEG_TIMEOUT_MS = 60_000;
-const inFlightTranscodes = new Map<string, Promise<boolean>>();
+const DEFAULT_FFMPEG_BIN = "ffmpeg";
+const inFlightTranscodes = new Map<string, LiveTranscodeJob>();
+
+const ffmpegBinary = (): string => process.env.GRACE_FFMPEG_BIN ?? DEFAULT_FFMPEG_BIN;
 
 export const parseOpusTranscodeOptions = (
   rawFormat: string | null | undefined,
@@ -226,130 +229,311 @@ const checkCachedTranscode = async (cacheFilePath: string, nowMs: number): Promi
   }
 };
 
-const runFfmpegTranscode = async (
-  sourcePath: string,
-  cacheFilePath: string,
-  options: OpusTranscodeOptions,
-  nowMs: number,
-): Promise<boolean> => {
-  const dir = NodePath.dirname(cacheFilePath);
-  await NodeFSP.mkdir(dir, { recursive: true });
-  const tmpPath = `${cacheFilePath}.tmp-${NodeCrypto.randomBytes(6).toString("hex")}`;
+const readFd = (fd: number, buffer: Buffer, length: number, position: number): Promise<number> =>
+  new Promise((resolve, reject) => {
+    NodeFS.read(fd, buffer, 0, length, position, (error, bytesRead) => {
+      if (error !== null) reject(error);
+      else resolve(bytesRead);
+    });
+  });
 
-  const ffmpegArgs = ffmpegTranscodeArgs(
-    sourcePath,
-    options,
-    options.format === "aac"
-      ? ["-movflags", "+faststart", "-f", "mp4", tmpPath]
-      : ["-f", "ogg", tmpPath],
-  );
-
+const closeSubscriberFd = (subscriber: TranscodeSubscriber): void => {
+  if (subscriber.fd < 0) return;
+  const fd = subscriber.fd;
+  subscriber.fd = -1;
   try {
-    const ok = await CoverVariants.withFfmpegPermit(
-      () =>
-        new Promise<boolean>((resolve) => {
-          const child = NodeChildProcess.spawn("ffmpeg", ffmpegArgs, {
-            stdio: ["ignore", "ignore", "ignore"],
-            timeout: OPUS_FFMPEG_TIMEOUT_MS,
-            killSignal: "SIGKILL",
-          });
-          child.on("error", () => resolve(false));
-          child.on("close", (code, signal) => resolve(code === 0 && signal === null));
-        }),
-    );
-
-    if (!ok) {
-      await NodeFSP.unlink(tmpPath).catch(() => undefined);
-      return false;
-    }
-
-    const info = await NodeFSP.stat(tmpPath);
-    if (!info.isFile() || info.size <= 0) {
-      await NodeFSP.unlink(tmpPath).catch(() => undefined);
-      return false;
-    }
-
-    await NodeFSP.rename(tmpPath, cacheFilePath);
-    void CoverVariants.recordCacheWrite(
-      dir,
-      cacheFilePath,
-      info.size,
-      nowMs,
-      TRANSCODE_CACHE_MAX_BYTES,
-      nowMs,
-    );
-    return true;
+    NodeFS.closeSync(fd);
   } catch {
-    await NodeFSP.unlink(tmpPath).catch(() => undefined);
-    return false;
+    // Descriptor already closed.
   }
 };
 
-const isOpenFromStartRange = (header: string | undefined): boolean => {
-  if (header === undefined) return true;
-  const trimmed = header.trim().toLowerCase();
-  return trimmed.length === 0 || trimmed === "bytes=0-";
+interface TranscodeSubscriber {
+  readonly end: number | undefined;
+  offset: number;
+  fd: number;
+  controller: ReadableStreamDefaultController<Uint8Array> | undefined;
+  cancelled: boolean;
+  done: boolean;
+  pumping: boolean;
+}
+
+type TranscodeJobState = "pending" | "running" | "committed" | "failed" | "aborted";
+
+type AttachedSubscriber = {
+  readonly subscriber: TranscodeSubscriber;
+  readonly readable: ReadableStream<Uint8Array>;
 };
 
-const closeWriteStream = (stream: NodeFS.WriteStream): Promise<void> =>
-  new Promise((resolve) => {
-    if (stream.closed || stream.destroyed) {
-      resolve();
+class LiveTranscodeJob {
+  readonly sourcePath: string;
+  readonly cacheFilePath: string;
+  readonly options: OpusTranscodeOptions;
+  readonly nowMs: number;
+  readonly dir: string;
+  readonly tmpPath: string;
+  state: TranscodeJobState = "pending";
+  bytesWritten = 0;
+  background: boolean;
+  abortRequested = false;
+  completion: Promise<boolean> = Promise.resolve(false);
+  private writeFailed = false;
+  private writeFd: number | undefined;
+  private child: NodeChildProcess.ChildProcess | undefined;
+  private readonly subscribers = new Set<TranscodeSubscriber>();
+  private readonly waiters = new Set<() => void>();
+  private liveWaiters = 0;
+
+  constructor(
+    sourcePath: string,
+    cacheFilePath: string,
+    options: OpusTranscodeOptions,
+    nowMs: number,
+    background: boolean,
+  ) {
+    this.sourcePath = sourcePath;
+    this.cacheFilePath = cacheFilePath;
+    this.options = options;
+    this.nowMs = nowMs;
+    this.background = background;
+    this.dir = NodePath.dirname(cacheFilePath);
+    this.tmpPath = `${cacheFilePath}.tmp-${NodeCrypto.randomBytes(6).toString("hex")}`;
+  }
+
+  begin(): void {
+    this.completion = CoverVariants.withFfmpegPermit(() => this.run()).finally(() => {
+      if (inFlightTranscodes.get(this.cacheFilePath) === this) {
+        inFlightTranscodes.delete(this.cacheFilePath);
+      }
+    });
+  }
+
+  isTerminal(): boolean {
+    return this.state === "committed" || this.state === "failed" || this.state === "aborted";
+  }
+
+  isCommitted(): boolean {
+    return this.state === "committed";
+  }
+
+  markBackground(): void {
+    this.background = true;
+  }
+
+  retainLiveWaiter(): void {
+    this.liveWaiters += 1;
+  }
+
+  releaseLiveWaiter(): void {
+    this.liveWaiters = Math.max(0, this.liveWaiters - 1);
+    this.maybeAbort();
+  }
+
+  waitForChange(): Promise<void> {
+    return new Promise((resolve) => {
+      this.waiters.add(resolve);
+    });
+  }
+
+  async waitUntil(predicate: () => boolean): Promise<void> {
+    while (!predicate()) {
+      await this.waitForChange();
+    }
+  }
+
+  private notifyAll(): void {
+    if (this.waiters.size === 0) return;
+    const pending = [...this.waiters];
+    this.waiters.clear();
+    for (const resolve of pending) resolve();
+  }
+
+  private maybeAbort(): void {
+    if (this.abortRequested || this.background || this.isTerminal()) return;
+    if (this.subscribers.size > 0 || this.liveWaiters > 0) return;
+    this.abort();
+  }
+
+  abort(): void {
+    if (this.abortRequested || this.isTerminal()) return;
+    this.abortRequested = true;
+    if (inFlightTranscodes.get(this.cacheFilePath) === this) {
+      inFlightTranscodes.delete(this.cacheFilePath);
+    }
+    if (this.state === "pending") {
+      this.state = "aborted";
+      this.notifyAll();
       return;
     }
-    const done = () => resolve();
-    stream.once("close", done);
-    stream.once("error", done);
-    stream.end();
-  });
-
-const startLiveTranscode = (
-  sourcePath: string,
-  cacheFilePath: string,
-  options: OpusTranscodeOptions,
-  nowMs: number,
-): Promise<ReadableStream<Uint8Array> | undefined> => {
-  let resolveReady!: (stream: ReadableStream<Uint8Array> | undefined) => void;
-  const readyPromise = new Promise<ReadableStream<Uint8Array> | undefined>((resolve) => {
-    resolveReady = resolve;
-  });
-
-  const completionJob = CoverVariants.withFfmpegPermit(async (): Promise<boolean> => {
-    const dir = NodePath.dirname(cacheFilePath);
-    const tmpPath = `${cacheFilePath}.tmp-${NodeCrypto.randomBytes(6).toString("hex")}`;
-    let resolvedReady = false;
-    let clientCancelled = false;
-    let writeFailed = false;
-    let totalBytes = 0;
-
-    const finishReady = (value: ReadableStream<Uint8Array> | undefined) => {
-      if (!resolvedReady) {
-        resolvedReady = true;
-        resolveReady(value);
+    if (this.state === "running" && this.child !== undefined) {
+      try {
+        this.child.kill("SIGKILL");
+      } catch {
+        // Process already exited.
       }
-    };
+    }
+    this.notifyAll();
+  }
 
+  attachSubscriber(end: number | undefined): AttachedSubscriber | undefined {
+    if (this.state !== "running") return undefined;
+    let fd: number;
     try {
-      await NodeFSP.mkdir(dir, { recursive: true });
-      const fileWriter = NodeFS.createWriteStream(tmpPath);
-      fileWriter.on("error", () => {
-        writeFailed = true;
-      });
+      fd = NodeFS.openSync(this.tmpPath, "r");
+    } catch {
+      return undefined;
+    }
+    const subscriber: TranscodeSubscriber = {
+      end,
+      offset: 0,
+      fd,
+      controller: undefined,
+      cancelled: false,
+      done: false,
+      pumping: false,
+    };
+    const readable = new ReadableStream<Uint8Array>({
+      start: (controller) => {
+        subscriber.controller = controller;
+      },
+      cancel: () => {
+        this.cancelSubscriber(subscriber);
+      },
+    });
+    this.subscribers.add(subscriber);
+    void this.pumpSubscriber(subscriber);
+    return { subscriber, readable };
+  }
 
-      let streamController: ReadableStreamDefaultController<Uint8Array> | undefined;
-      const readable = new ReadableStream<Uint8Array>({
-        start(controller) {
-          streamController = controller;
-        },
-        cancel() {
-          clientCancelled = true;
-        },
-      });
+  cancelSubscriber(subscriber: TranscodeSubscriber): void {
+    if (subscriber.cancelled || subscriber.done) return;
+    subscriber.cancelled = true;
+    subscriber.done = true;
+    this.subscribers.delete(subscriber);
+    closeSubscriberFd(subscriber);
+    this.maybeAbort();
+  }
+
+  private completeSubscriber(subscriber: TranscodeSubscriber): void {
+    if (subscriber.done || subscriber.cancelled) return;
+    subscriber.done = true;
+    this.subscribers.delete(subscriber);
+    closeSubscriberFd(subscriber);
+    try {
+      subscriber.controller?.close();
+    } catch {
+      // Stream already closed or cancelled.
+    }
+  }
+
+  private failSubscriber(subscriber: TranscodeSubscriber): void {
+    if (subscriber.done || subscriber.cancelled) return;
+    subscriber.done = true;
+    this.subscribers.delete(subscriber);
+    closeSubscriberFd(subscriber);
+    try {
+      subscriber.controller?.error(new Error("Live transcode stream failed."));
+    } catch {
+      // Stream already closed or cancelled.
+    }
+  }
+
+  private finishSubscriber(subscriber: TranscodeSubscriber): void {
+    if (subscriber.done || subscriber.cancelled) return;
+    if (this.state === "committed") {
+      this.completeSubscriber(subscriber);
+      return;
+    }
+    subscriber.done = true;
+    this.subscribers.delete(subscriber);
+    closeSubscriberFd(subscriber);
+    try {
+      subscriber.controller?.error(new Error("Live transcode ended prematurely."));
+    } catch {
+      // Stream already closed or cancelled.
+    }
+  }
+
+  private async drainSubscriber(subscriber: TranscodeSubscriber, upper: number): Promise<void> {
+    while (
+      !subscriber.cancelled &&
+      !subscriber.done &&
+      subscriber.fd >= 0 &&
+      subscriber.offset <= upper
+    ) {
+      const length = Math.min(64 * 1024, upper - subscriber.offset + 1);
+      const buffer = Buffer.allocUnsafe(length);
+      const bytesRead = await readFd(subscriber.fd, buffer, length, subscriber.offset);
+      if (subscriber.cancelled || subscriber.done) return;
+      if (bytesRead <= 0) return;
+      subscriber.offset += bytesRead;
+      const chunk = new Uint8Array(bytesRead);
+      chunk.set(buffer.subarray(0, bytesRead));
+      try {
+        subscriber.controller?.enqueue(chunk);
+      } catch {
+        this.cancelSubscriber(subscriber);
+        return;
+      }
+      if (subscriber.end !== undefined && subscriber.offset > subscriber.end) return;
+    }
+  }
+
+  private async pumpSubscriber(subscriber: TranscodeSubscriber): Promise<void> {
+    if (subscriber.pumping || subscriber.done || subscriber.cancelled) return;
+    subscriber.pumping = true;
+    try {
+      while (!subscriber.cancelled && !subscriber.done) {
+        const availableEnd = this.bytesWritten - 1;
+        const upper =
+          subscriber.end === undefined ? availableEnd : Math.min(subscriber.end, availableEnd);
+        if (subscriber.offset <= upper) {
+          await this.drainSubscriber(subscriber, upper);
+          if (subscriber.cancelled || subscriber.done) break;
+          continue;
+        }
+        if (subscriber.end !== undefined && subscriber.offset > subscriber.end) {
+          this.completeSubscriber(subscriber);
+          break;
+        }
+        if (this.isTerminal()) {
+          this.finishSubscriber(subscriber);
+          break;
+        }
+        await this.waitForChange();
+      }
+    } catch {
+      this.failSubscriber(subscriber);
+    } finally {
+      subscriber.pumping = false;
+    }
+  }
+
+  private async cleanupTmp(): Promise<void> {
+    await NodeFSP.unlink(this.tmpPath).catch(() => undefined);
+  }
+
+  private async run(): Promise<boolean> {
+    if (this.abortRequested) {
+      this.state = "aborted";
+      this.notifyAll();
+      return false;
+    }
+    try {
+      await NodeFSP.mkdir(this.dir, { recursive: true });
+      if (this.abortRequested) {
+        this.state = "aborted";
+        this.notifyAll();
+        return false;
+      }
+      this.writeFd = NodeFS.openSync(this.tmpPath, "w");
+      this.state = "running";
+      this.notifyAll();
 
       const ffmpegArgs = ffmpegTranscodeArgs(
-        sourcePath,
-        options,
-        options.format === "aac"
+        this.sourcePath,
+        this.options,
+        this.options.format === "aac"
           ? [
               "-movflags",
               "frag_keyframe+empty_moov+default_base_moof",
@@ -365,85 +549,233 @@ const startLiveTranscode = (
       );
 
       const exitOk = await new Promise<boolean>((resolveExit) => {
-        const child = NodeChildProcess.spawn("ffmpeg", ffmpegArgs, {
+        let settled = false;
+        const settle = (ok: boolean) => {
+          if (settled) return;
+          settled = true;
+          resolveExit(ok);
+        };
+        const child = NodeChildProcess.spawn(ffmpegBinary(), ffmpegArgs, {
           stdio: ["ignore", "pipe", "ignore"],
           timeout: OPUS_FFMPEG_TIMEOUT_MS,
           killSignal: "SIGKILL",
         });
+        this.child = child;
 
         child.stdout.on("data", (chunk: Buffer) => {
-          if (chunk.byteLength === 0) return;
-          totalBytes += chunk.byteLength;
-          if (!writeFailed) {
-            fileWriter.write(chunk);
-          }
-          const copy = new Uint8Array(chunk.byteLength);
-          copy.set(chunk);
-          if (!clientCancelled && streamController !== undefined) {
+          if (chunk.byteLength === 0 || this.abortRequested) return;
+          if (this.writeFd === undefined) return;
+          try {
+            NodeFS.writeSync(this.writeFd, chunk);
+          } catch {
+            this.writeFailed = true;
             try {
-              streamController.enqueue(copy);
+              child.kill("SIGKILL");
             } catch {
-              clientCancelled = true;
+              // Process already exited.
             }
+            return;
           }
-          if (!resolvedReady) {
-            finishReady(readable);
-          }
+          this.bytesWritten += chunk.byteLength;
+          this.notifyAll();
         });
 
-        child.on("error", () => resolveExit(false));
-        child.on("close", (code, signal) => resolveExit(code === 0 && signal === null));
+        child.on("error", () => settle(false));
+        child.on("close", (code, signal) => {
+          settle(code === 0 && signal === null && !this.abortRequested && !this.writeFailed);
+        });
       });
 
-      await closeWriteStream(fileWriter);
+      this.child = undefined;
+      if (this.writeFd !== undefined) {
+        try {
+          NodeFS.closeSync(this.writeFd);
+        } catch {
+          this.writeFailed = true;
+        }
+        this.writeFd = undefined;
+      }
 
-      let committed = exitOk && !writeFailed && totalBytes > 0;
+      if (this.abortRequested) {
+        this.state = "aborted";
+        await this.cleanupTmp();
+        this.notifyAll();
+        return false;
+      }
+
+      let committed = exitOk && !this.writeFailed && this.bytesWritten > 0;
       if (committed) {
         try {
-          await NodeFSP.rename(tmpPath, cacheFilePath);
+          await NodeFSP.rename(this.tmpPath, this.cacheFilePath);
           void CoverVariants.recordCacheWrite(
-            dir,
-            cacheFilePath,
-            totalBytes,
-            nowMs,
+            this.dir,
+            this.cacheFilePath,
+            this.bytesWritten,
+            this.nowMs,
             TRANSCODE_CACHE_MAX_BYTES,
-            nowMs,
+            this.nowMs,
           );
         } catch {
           committed = false;
         }
       }
 
-      if (!committed) {
-        await NodeFSP.unlink(tmpPath).catch(() => undefined);
+      if (committed) {
+        this.state = "committed";
+      } else {
+        this.state = "failed";
+        await this.cleanupTmp();
       }
-
-      if (!resolvedReady) {
-        finishReady(undefined);
-      } else if (!clientCancelled && streamController !== undefined) {
-        try {
-          if (committed) {
-            streamController.close();
-          } else {
-            streamController.error(new Error("Live transcode ended prematurely."));
-          }
-        } catch {
-          // Client already closed or errored the stream.
-        }
-      }
-
+      this.notifyAll();
       return committed;
     } catch {
-      await NodeFSP.unlink(tmpPath).catch(() => undefined);
-      finishReady(undefined);
+      if (this.writeFd !== undefined) {
+        try {
+          NodeFS.closeSync(this.writeFd);
+        } catch {
+          // Descriptor already closed.
+        }
+        this.writeFd = undefined;
+      }
+      this.state = this.abortRequested ? "aborted" : "failed";
+      await this.cleanupTmp();
+      this.notifyAll();
       return false;
     }
-  }).finally(() => {
-    inFlightTranscodes.delete(cacheFilePath);
-  });
+  }
+}
 
-  inFlightTranscodes.set(cacheFilePath, completionJob);
-  return readyPromise;
+const hasCachedTranscodeSync = (cacheFilePath: string): boolean => {
+  try {
+    const info = NodeFS.statSync(cacheFilePath);
+    return info.isFile() && info.size > 0;
+  } catch {
+    return false;
+  }
+};
+
+const startTranscodeJob = (
+  sourcePath: string,
+  cacheFilePath: string,
+  options: OpusTranscodeOptions,
+  nowMs: number,
+  background: boolean,
+): LiveTranscodeJob => {
+  const job = new LiveTranscodeJob(sourcePath, cacheFilePath, options, nowMs, background);
+  inFlightTranscodes.set(cacheFilePath, job);
+  job.begin();
+  return job;
+};
+
+type LiveOpenResult =
+  | { readonly kind: "cached" }
+  | { readonly kind: "failed" }
+  | {
+      readonly kind: "stream";
+      readonly readable: ReadableStream<Uint8Array>;
+      readonly status: 200 | 206;
+      readonly contentRange?: string;
+      readonly contentLength?: string;
+    };
+
+const openLiveTranscode = async (input: {
+  readonly sourcePath: string;
+  readonly cacheFilePath: string;
+  readonly options: OpusTranscodeOptions;
+  readonly nowMs: number;
+  readonly end: number | undefined;
+}): Promise<LiveOpenResult> => {
+  let job: LiveTranscodeJob;
+  const existing = inFlightTranscodes.get(input.cacheFilePath);
+  if (existing !== undefined && !existing.abortRequested && !existing.isTerminal()) {
+    job = existing;
+  } else if (hasCachedTranscodeSync(input.cacheFilePath)) {
+    await checkCachedTranscode(input.cacheFilePath, input.nowMs);
+    return { kind: "cached" };
+  } else {
+    job = startTranscodeJob(
+      input.sourcePath,
+      input.cacheFilePath,
+      input.options,
+      input.nowMs,
+      false,
+    );
+  }
+
+  job.retainLiveWaiter();
+  let waiterReleased = false;
+  const releaseWaiter = () => {
+    if (waiterReleased) return;
+    waiterReleased = true;
+    job.releaseLiveWaiter();
+  };
+
+  let attached: AttachedSubscriber | undefined;
+  try {
+    await job.waitUntil(() => job.state === "running" || job.isTerminal());
+    if (job.isCommitted()) {
+      releaseWaiter();
+      await checkCachedTranscode(input.cacheFilePath, input.nowMs);
+      return { kind: "cached" };
+    }
+    if (job.state !== "running") {
+      releaseWaiter();
+      return { kind: "failed" };
+    }
+
+    attached = job.attachSubscriber(input.end);
+    if (attached === undefined) {
+      releaseWaiter();
+      return { kind: "failed" };
+    }
+    releaseWaiter();
+
+    const needed = input.end === undefined ? 1 : input.end + 1;
+    await job.waitUntil(() => job.bytesWritten >= needed || job.isTerminal());
+    if (job.isTerminal() && job.bytesWritten === 0) {
+      job.cancelSubscriber(attached.subscriber);
+      return { kind: "failed" };
+    }
+
+    if (input.end === undefined) {
+      return { kind: "stream", readable: attached.readable, status: 200 };
+    }
+
+    if (job.isTerminal() && job.isCommitted()) {
+      const total = job.bytesWritten;
+      const actualEnd = Math.min(input.end, total - 1);
+      return {
+        kind: "stream",
+        readable: attached.readable,
+        status: 206,
+        contentRange: `bytes 0-${actualEnd}/${total}`,
+        contentLength: String(actualEnd + 1),
+      };
+    }
+
+    if (job.isTerminal()) {
+      const availableEnd = Math.min(input.end, job.bytesWritten - 1);
+      return {
+        kind: "stream",
+        readable: attached.readable,
+        status: 206,
+        contentRange: `bytes 0-${availableEnd}/*`,
+        contentLength: String(availableEnd + 1),
+      };
+    }
+
+    return {
+      kind: "stream",
+      readable: attached.readable,
+      status: 206,
+      contentRange: `bytes 0-${input.end}/*`,
+      contentLength: String(input.end + 1),
+    };
+  } catch {
+    releaseWaiter();
+    if (attached !== undefined) job.cancelSubscriber(attached.subscriber);
+    return { kind: "failed" };
+  }
 };
 
 const ensureTranscode = async (
@@ -456,14 +788,30 @@ const ensureTranscode = async (
     return true;
   }
   const existing = inFlightTranscodes.get(cacheFilePath);
-  if (existing !== undefined) {
-    return existing;
+  if (existing !== undefined && !existing.abortRequested && !existing.isTerminal()) {
+    existing.markBackground();
+    return existing.completion;
   }
-  const job = runFfmpegTranscode(sourcePath, cacheFilePath, options, nowMs).finally(() => {
-    inFlightTranscodes.delete(cacheFilePath);
-  });
-  inFlightTranscodes.set(cacheFilePath, job);
-  return job;
+  if (hasCachedTranscodeSync(cacheFilePath)) {
+    return checkCachedTranscode(cacheFilePath, nowMs);
+  }
+  const job = startTranscodeJob(sourcePath, cacheFilePath, options, nowMs, true);
+  return job.completion;
+};
+
+type LiveRange = { readonly kind: "full" } | { readonly kind: "bounded"; readonly end: number };
+
+const parseLiveRange = (header: string | undefined): LiveRange | undefined => {
+  if (header === undefined) return { kind: "full" };
+  const trimmed = header.trim();
+  if (trimmed.length === 0) return { kind: "full" };
+  const match = /^bytes=0-(\d*)$/iu.exec(trimmed);
+  if (match === null) return undefined;
+  const rawEnd = match[1] ?? "";
+  if (rawEnd.length === 0) return { kind: "full" };
+  const end = Number.parseInt(rawEnd, 10);
+  if (!Number.isSafeInteger(end) || end < 0) return undefined;
+  return { kind: "bounded", end };
 };
 
 export class MediaFiles extends Context.Service<
@@ -743,24 +1091,41 @@ const make = Effect.gen(function* () {
         return yield* serveCached();
       }
 
-      if (isOpenFromStartRange(input.rangeHeader) && !inFlightTranscodes.has(cacheFilePath)) {
-        const liveStream = yield* Effect.promise(() =>
-          startLiveTranscode(resolved, cacheFilePath, input.transcode!, nowMs),
+      const liveRange = parseLiveRange(input.rangeHeader);
+      if (liveRange !== undefined) {
+        const live = yield* Effect.promise(() =>
+          openLiveTranscode({
+            sourcePath: resolved,
+            cacheFilePath,
+            options: input.transcode!,
+            nowMs,
+            end: liveRange.kind === "bounded" ? liveRange.end : undefined,
+          }),
         );
-        if (liveStream !== undefined) {
+        if (live.kind === "cached") {
+          return yield* serveCached();
+        }
+        if (live.kind === "stream") {
+          const headers: Record<string, string> = {
+            "content-type": transcodeContentType,
+            "accept-ranges": "bytes",
+            etag: HttpConditional.formatEtag(transcodeEtag),
+            "cache-control": STREAM_CACHE_CONTROL,
+          };
+          if (live.contentRange !== undefined) {
+            headers["content-range"] = live.contentRange;
+          }
+          if (live.contentLength !== undefined) {
+            headers["content-length"] = live.contentLength;
+          }
           return HttpServerResponse.stream(
             Stream.fromReadableStream({
-              evaluate: () => liveStream,
+              evaluate: () => live.readable,
               onError: (cause) => new MediaFileReadError({ cause }),
             }),
             {
-              status: 200,
-              headers: {
-                "content-type": transcodeContentType,
-                "accept-ranges": "bytes",
-                etag: HttpConditional.formatEtag(transcodeEtag),
-                "cache-control": STREAM_CACHE_CONTROL,
-              },
+              status: live.status,
+              headers,
             },
           );
         }

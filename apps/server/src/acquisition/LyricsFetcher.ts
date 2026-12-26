@@ -1618,22 +1618,23 @@ const lookupBestLyricsOnce = async (
   const songId = await safeRun("netease-search", () => findNeteaseSongId(artist, title, seconds));
   let netease: NeteasePayload = {};
   if (songId !== null) {
-    netease =
-      (await safeRun("netease-lyrics", () =>
-        fetchJson<NeteasePayload>(
-          `https://music.163.com/api/song/lyric/v1?id=${songId}&lv=1&yv=1&tv=-1&rv=-1`,
-          { headers: { referer: "https://music.163.com/" } },
-        ),
-      )) ?? {};
-    const amll = await safeRun("amll", async () => {
+    const neteasePromise = safeRun("netease-lyrics", () =>
+      fetchJson<NeteasePayload>(
+        `https://music.163.com/api/song/lyric/v1?id=${songId}&lv=1&yv=1&tv=-1&rv=-1`,
+        { headers: { referer: "https://music.163.com/" } },
+      ),
+    );
+    const amllPromise = safeRun("amll", async () => {
       const res = await fetchBuffer(`${AMLL_URL}${songId}.ttml`);
       if (res.status !== 200) return null;
       const xml = res.data.toString("utf8");
       return ttmlHasWordTiming(xml) ? normalizeTtmlClockTimes(xml) : null;
     });
+    const amll = await amllPromise;
     if (amll) {
       return { level: "word", extension: ".ttml", content: unwatermark(amll), source: "amll" };
     }
+    netease = (await neteasePromise) ?? {};
   }
 
   const lrcRes = (await safeRun("lrclib", () => fetchLrclib(artist, title, album, seconds))) ?? {

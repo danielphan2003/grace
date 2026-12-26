@@ -584,25 +584,184 @@ out_aar="$3"
 shift 3
 export PATH="$tools_dir:$PATH"
 python3 - "$in_aar" "$out_aar" "$@" <<'PY'
+import os
+import struct
 import sys
 import zipfile
 from pathlib import Path
+
+ZIP32_LIMIT = 0xFFFFFFFF
+ZIP32_ENTRY_LIMIT = 0xFFFF
+DOS_TIME_1980 = 0
+DOS_DATE_1980 = 0x0021  # 1980-01-01 00:00:00
+CHUNK_SIZE = 1024 * 1024
+
+LFH_READ = struct.Struct("<4sHHHHHIIIHH")
+LFH_WRITE = struct.Struct("<4sBBHHHHIIIHH")
+CD_WRITE = struct.Struct("<4sBBBBHHHHIIIHHHHHII")
+EOCD_WRITE = struct.Struct("<4sHHHHIIH")
 
 in_aar = Path(sys.argv[1])
 out_aar = Path(sys.argv[2])
 excluded = set(sys.argv[3:])
 
-with zipfile.ZipFile(in_aar, "r") as zin, zipfile.ZipFile(
-    out_aar, "w", compression=zipfile.ZIP_DEFLATED
-) as zout:
+
+def can_raw_copy(entries):
+    if len(entries) >= ZIP32_ENTRY_LIMIT:
+        return False
+    for info in entries:
+        if info.flag_bits & 0x1:
+            return False
+        if (
+            info.compress_size >= ZIP32_LIMIT
+            or info.file_size >= ZIP32_LIMIT
+            or info.header_offset >= ZIP32_LIMIT
+        ):
+            return False
+        if (
+            info.create_version > 0xFF
+            or info.create_system > 0xFF
+            or info.extract_version > 0xFF
+            or info.compress_type > 0xFFFF
+            or info.internal_attr > 0xFFFF
+            or info.external_attr > ZIP32_LIMIT
+            or info.CRC > ZIP32_LIMIT
+        ):
+            return False
+    return True
+
+
+def copy_raw_zip32(in_path, out_path, entries):
+    # Pre-buffer central directory records and copy compressed payloads verbatim.
+    cd_records = []
+    out_offset = 0
+    buf = bytearray(CHUNK_SIZE)
+    mv = memoryview(buf)
+
+    with open(in_path, "rb") as fin, open(out_path, "wb") as fout:
+        for info in entries:
+            fin.seek(info.header_offset)
+            lfh = fin.read(LFH_READ.size)
+            if len(lfh) != LFH_READ.size:
+                raise zipfile.BadZipFile(f"Truncated local file header for {info.filename!r}")
+            sig, _ver, _flags, _method, _mtime, _mdate, _crc, _csize, _fsize, lfh_name_len, lfh_extra_len = LFH_READ.unpack(lfh)
+            if sig != b"PK\x03\x04":
+                raise zipfile.BadZipFile(f"Bad local file header signature for {info.filename!r}")
+            if lfh_name_len > 0xFFFF:
+                return False
+
+            name_bytes = fin.read(lfh_name_len)
+            if len(name_bytes) != lfh_name_len:
+                raise zipfile.BadZipFile(f"Truncated filename in local file header for {info.filename!r}")
+            if lfh_extra_len:
+                fin.seek(lfh_extra_len, os.SEEK_CUR)
+
+            entry_bytes = LFH_WRITE.size + lfh_name_len + info.compress_size
+            if out_offset >= ZIP32_LIMIT or out_offset + entry_bytes >= ZIP32_LIMIT:
+                return False
+
+            local_header_offset = out_offset
+            # Clear data-descriptor bit (0x8) while preserving UTF-8 bit (0x800) and other flags.
+            flag_bits = info.flag_bits & ~0x8
+            create_version = 20 if info.create_version == 45 else info.create_version
+            extract_version = 20 if info.extract_version == 45 else info.extract_version
+
+            fout.write(
+                LFH_WRITE.pack(
+                    b"PK\x03\x04",
+                    extract_version,
+                    0,
+                    flag_bits,
+                    info.compress_type,
+                    DOS_TIME_1980,
+                    DOS_DATE_1980,
+                    info.CRC,
+                    info.compress_size,
+                    info.file_size,
+                    lfh_name_len,
+                    0,
+                )
+            )
+            fout.write(name_bytes)
+
+            remaining = info.compress_size
+            while remaining:
+                want = CHUNK_SIZE if remaining > CHUNK_SIZE else remaining
+                n = fin.readinto(mv[:want])
+                if not n:
+                    raise zipfile.BadZipFile(f"Truncated compressed data for {info.filename!r}")
+                fout.write(mv[:n])
+                remaining -= n
+
+            out_offset += entry_bytes
+            cd_records.append(
+                CD_WRITE.pack(
+                    b"PK\x01\x02",
+                    create_version,
+                    info.create_system,
+                    extract_version,
+                    0,
+                    flag_bits,
+                    info.compress_type,
+                    DOS_TIME_1980,
+                    DOS_DATE_1980,
+                    info.CRC,
+                    info.compress_size,
+                    info.file_size,
+                    lfh_name_len,
+                    0,
+                    0,
+                    0,
+                    info.internal_attr,
+                    info.external_attr,
+                    local_header_offset,
+                )
+                + name_bytes
+            )
+
+        cd_offset = out_offset
+        cd_size = sum(len(rec) for rec in cd_records)
+        if cd_offset >= ZIP32_LIMIT or cd_size >= ZIP32_LIMIT or cd_offset + cd_size >= ZIP32_LIMIT:
+            return False
+
+        for rec in cd_records:
+            fout.write(rec)
+        fout.write(
+            EOCD_WRITE.pack(
+                b"PK\x05\x06",
+                0,
+                0,
+                len(cd_records),
+                len(cd_records),
+                cd_size,
+                cd_offset,
+                0,
+            )
+        )
+    return True
+
+
+def copy_with_zipfile(in_path, out_path, entries):
+    with zipfile.ZipFile(in_path, "r") as zin, zipfile.ZipFile(
+        out_path, "w", compression=zipfile.ZIP_DEFLATED
+    ) as zout:
+        for info in entries:
+            zi = zipfile.ZipInfo(filename=info.filename, date_time=(1980, 1, 1, 0, 0, 0))
+            zi.compress_type = info.compress_type
+            zi.external_attr = info.external_attr
+            zout.writestr(zi, zin.read(info.filename))
+
+
+with zipfile.ZipFile(in_aar, "r") as zin:
+    kept = []
     for info in zin.infolist():
         parts = info.filename.split("/")
         if len(parts) == 3 and parts[0] == "jni" and parts[2] in excluded:
             continue
-        zi = zipfile.ZipInfo(filename=info.filename, date_time=(1980, 1, 1, 0, 0, 0))
-        zi.compress_type = info.compress_type
-        zi.external_attr = info.external_attr
-        zout.writestr(zi, zin.read(info.filename))
+        kept.append(info)
+
+if not (can_raw_copy(kept) and copy_raw_zip32(in_aar, out_aar, kept)):
+    copy_with_zipfile(in_aar, out_aar, kept)
 PY
 """
 

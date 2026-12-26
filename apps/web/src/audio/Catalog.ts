@@ -19,6 +19,11 @@ import {
 
 const storage = "grace-catalog-v1";
 const key = "/.grace/catalog";
+const deltaLogKey = "/.grace/catalog.delta";
+const DELTA_LOG_VERSION = 1;
+const MAX_DELTA_COUNT = 64;
+const MAX_DELTA_ITEMS = 256;
+const MAX_DELTA_BYTES = 256_000;
 const CURSOR_STORAGE_KEY = "grace.catalogCursor.v1";
 const CURSOR_META_STORAGE_KEY = "grace.catalogCursorMeta.v1";
 const IDB_NAME = "grace-catalog-meta-v1";
@@ -27,6 +32,7 @@ const IDB_CURSOR_KEY = "cursor";
 
 interface CatalogStorageKeys {
   readonly cacheKey: string;
+  readonly deltaLogKey: string;
   readonly cursorStorageKey: string;
   readonly cursorMetaStorageKey: string;
   readonly idbCursorKey: string;
@@ -37,6 +43,7 @@ const storageKeysFor = (envId?: EnvironmentId, isPrimary = true): CatalogStorage
     const encoded = encodeURIComponent(envId);
     return {
       cacheKey: `/.grace/catalog/${encoded}`,
+      deltaLogKey: `/.grace/catalog/${encoded}.delta`,
       cursorStorageKey: scopedStorageKey(envId, "catalogCursor.v1"),
       cursorMetaStorageKey: scopedStorageKey(envId, "catalogCursorMeta.v1"),
       idbCursorKey: `cursor:${encoded}`,
@@ -44,6 +51,7 @@ const storageKeysFor = (envId?: EnvironmentId, isPrimary = true): CatalogStorage
   }
   return {
     cacheKey: key,
+    deltaLogKey,
     cursorStorageKey: CURSOR_STORAGE_KEY,
     cursorMetaStorageKey: CURSOR_META_STORAGE_KEY,
     idbCursorKey: IDB_CURSOR_KEY,
@@ -67,6 +75,24 @@ interface PersistedCatalogSnapshot extends SyncDeltaResponse {
   readonly snapshotGeneration?: string;
 }
 
+interface PersistedDelta {
+  readonly cursor: number;
+  readonly upsertedTracks: ReadonlyArray<Track>;
+  readonly removedTrackIds: ReadonlyArray<TrackId>;
+}
+
+interface PersistedDeltaLog {
+  readonly version: typeof DELTA_LOG_VERSION;
+  readonly generation: string;
+  readonly deltas: ReadonlyArray<PersistedDelta>;
+}
+
+interface ParsedDeltaLog {
+  readonly deltas: PersistedDelta[];
+  readonly itemCount: number;
+  readonly byteCount: number;
+}
+
 let generationCounter = 0;
 const createSnapshotGeneration = (): string => {
   generationCounter += 1;
@@ -74,6 +100,68 @@ const createSnapshotGeneration = (): string => {
     return crypto.randomUUID();
   }
   return `${Date.now()}-${generationCounter}-${Math.random().toString(36).slice(2)}`;
+};
+
+const utf8ByteLength = (value: string): number => {
+  if (typeof TextEncoder !== "undefined") {
+    return new TextEncoder().encode(value).byteLength;
+  }
+  return value.length;
+};
+
+const jsonByteLength = (value: unknown): number => utf8ByteLength(JSON.stringify(value));
+
+const cursorGenerationFor = (baseGeneration: string | null, deltaCount: number): string | null => {
+  if (baseGeneration === null) return null;
+  return deltaCount === 0 ? baseGeneration : `${baseGeneration}:${deltaCount}`;
+};
+
+const parsePersistedDeltaLog = (
+  raw: unknown,
+  baseGeneration: string,
+  baseCursor: number,
+): ParsedDeltaLog | null => {
+  if (
+    !isRecord(raw) ||
+    raw.version !== DELTA_LOG_VERSION ||
+    raw.generation !== baseGeneration ||
+    !Array.isArray(raw.deltas) ||
+    raw.deltas.length > MAX_DELTA_COUNT
+  ) {
+    return null;
+  }
+  const deltas: PersistedDelta[] = [];
+  let previousCursor = baseCursor;
+  let itemCount = 0;
+  let byteCount = 0;
+  for (const entry of raw.deltas) {
+    if (!isRecord(entry)) return null;
+    let parsed: SyncDeltaResponse;
+    try {
+      parsed = parseSyncDeltaResponse({
+        fromCursor: previousCursor,
+        cursor: entry.cursor,
+        hasMore: false,
+        upsertedTracks: entry.upsertedTracks,
+        removedTrackIds: entry.removedTrackIds,
+      });
+    } catch {
+      return null;
+    }
+    if (parsed.cursor <= previousCursor) return null;
+    const delta: PersistedDelta = {
+      cursor: parsed.cursor,
+      upsertedTracks: parsed.upsertedTracks,
+      removedTrackIds: parsed.removedTrackIds,
+    };
+    itemCount += delta.upsertedTracks.length + delta.removedTrackIds.length;
+    if (itemCount > MAX_DELTA_ITEMS) return null;
+    byteCount += jsonByteLength(delta);
+    if (byteCount > MAX_DELTA_BYTES) return null;
+    deltas.push(delta);
+    previousCursor = parsed.cursor;
+  }
+  return { deltas, itemCount, byteCount };
 };
 
 const parsePersistedCursorRecord = (raw: unknown): PersistedCursorRecord | null => {
@@ -283,6 +371,12 @@ export class Catalog {
   private static readonly PERSIST_DEBOUNCE_MS = 250;
   private cursor = 0;
   private snapshotGeneration: string | null = null;
+  private persistedBaseGeneration: string | null = null;
+  private persistedBaseCursor = 0;
+  private deltaLog: PersistedDelta[] = [];
+  private deltaItems = 0;
+  private deltaBytes = 0;
+  private needsCompaction = false;
   private snapshotDirty = false;
   private tracks = new Map<TrackId, Track>();
   private readonly trackSequences = new Map<TrackId, number>();
@@ -315,9 +409,20 @@ export class Catalog {
     this.envId = nextEnvId;
     this.isPrimary = isPrimary;
     this.storageKeys = storageKeysFor(nextEnvId, isPrimary);
+    this.persistedBaseGeneration = null;
+    this.persistedBaseCursor = 0;
+    this.deltaLog = [];
+    this.deltaItems = 0;
+    this.deltaBytes = 0;
+    this.needsCompaction = true;
     if (this.sortedTracks.length > 0) {
+      this.snapshotGeneration = createSnapshotGeneration();
       this.snapshotDirty = true;
       this.schedulePersist();
+    } else {
+      this.clearPersistTimer();
+      this.snapshotGeneration = null;
+      this.snapshotDirty = false;
     }
   }
 
@@ -373,8 +478,10 @@ export class Catalog {
     this.pending = this.pending.then(async () => {
       try {
         const keys = this.storageKeys;
-        const [saved, lsRecord, idbRecord] = await Promise.all([
-          caches.open(storage).then((cache) => cache.match(keys.cacheKey)),
+        const cache = await caches.open(storage);
+        const [saved, deltaSaved, lsRecord, idbRecord] = await Promise.all([
+          cache.match(keys.cacheKey),
+          cache.match(keys.deltaLogKey),
           Promise.resolve(readLocalStorageCursorRecord(keys)),
           readIdbCursorRecord(keys.idbCursorKey),
         ]);
@@ -383,19 +490,51 @@ export class Catalog {
         const snapshotGen = isNonEmptyString(snapshot.snapshotGeneration)
           ? snapshot.snapshotGeneration
           : undefined;
+        let parsedDeltaLog: ParsedDeltaLog | null = null;
+        if (snapshotGen !== undefined && deltaSaved) {
+          try {
+            parsedDeltaLog = parsePersistedDeltaLog(
+              (await deltaSaved.json()) as unknown,
+              snapshotGen,
+              snapshot.cursor,
+            );
+          } catch {
+            parsedDeltaLog = null;
+          }
+        }
+        const deltas = parsedDeltaLog?.deltas ?? [];
+        const tracks = new Map<TrackId, Track>(
+          snapshot.upsertedTracks.map((track) => [track.id, track]),
+        );
+        let restoredCursor = snapshot.cursor;
+        for (const delta of deltas) {
+          for (const id of delta.removedTrackIds) tracks.delete(id);
+          for (const track of delta.upsertedTracks) tracks.set(track.id, track);
+          restoredCursor = Math.max(restoredCursor, delta.cursor);
+        }
+        const expectedCursorGeneration =
+          snapshotGen === undefined ? undefined : cursorGenerationFor(snapshotGen, deltas.length);
         const lsCursor =
-          lsRecord !== null && lsRecord.snapshotGeneration === snapshotGen ? lsRecord.cursor : null;
+          lsRecord !== null && lsRecord.snapshotGeneration === expectedCursorGeneration
+            ? lsRecord.cursor
+            : null;
         const idbCursor =
-          idbRecord !== null && idbRecord.snapshotGeneration === snapshotGen
+          idbRecord !== null && idbRecord.snapshotGeneration === expectedCursorGeneration
             ? idbRecord.cursor
             : null;
         this.clearPersistTimer();
-        this.tracks = new Map(snapshot.upsertedTracks.map((track) => [track.id, track]));
+        this.tracks = tracks;
         this.rebuildTrackSequences();
-        this.sortedTracks = [...this.tracks.values()].sort(order);
+        this.sortedTracks = [...tracks.values()].sort(order);
         this.snapshotGeneration = snapshotGen ?? null;
+        this.persistedBaseGeneration = snapshotGen ?? null;
+        this.persistedBaseCursor = snapshot.cursor;
+        this.deltaLog = deltas;
+        this.deltaItems = parsedDeltaLog?.itemCount ?? 0;
+        this.deltaBytes = parsedDeltaLog?.byteCount ?? 0;
+        this.needsCompaction = false;
         this.snapshotDirty = false;
-        this.cursor = Math.max(snapshot.cursor, lsCursor ?? 0, idbCursor ?? 0);
+        this.cursor = Math.max(restoredCursor, lsCursor ?? 0, idbCursor ?? 0);
         this.publish(this.sortedTracks, null);
       } catch {
         // Private browsing may disable Cache Storage.
@@ -422,7 +561,7 @@ export class Catalog {
       if (cursor <= this.cursor) return;
       this.cursor = cursor;
       if (this.snapshotDirty) return;
-      await this.persistCursor(this.cursor, this.snapshotGeneration);
+      await this.persistCursor(this.cursor, this.cursorGeneration());
     });
     this.pending = job.catch(() => undefined);
     return job;
@@ -433,22 +572,28 @@ export class Catalog {
       this.clearPersistTimer();
       this.cursor = 0;
       this.snapshotGeneration = null;
+      this.persistedBaseGeneration = null;
+      this.persistedBaseCursor = 0;
+      this.deltaLog = [];
+      this.deltaItems = 0;
+      this.deltaBytes = 0;
+      this.needsCompaction = false;
       this.snapshotDirty = false;
       this.tracks.clear();
       this.trackSequences.clear();
       this.nextTrackSequence = 0;
       this.sortedTracks = [];
       this.publish([], null);
-      const persisted = await this.persistSnapshot([], 0, createSnapshotGeneration());
-      if (!persisted) {
-        try {
-          const cache = await caches.open(storage);
-          await cache.delete(this.storageKeys.cacheKey);
-        } catch {
-          // Cache Storage is unavailable; there is no persisted snapshot to clear.
-        }
-        await this.persistCursor(0, null);
+      try {
+        const cache = await caches.open(storage);
+        await Promise.allSettled([
+          cache.delete(this.storageKeys.cacheKey),
+          cache.delete(this.storageKeys.deltaLogKey),
+        ]);
+      } catch {
+        // Cache Storage is unavailable; there is no persisted snapshot to clear.
       }
+      await this.persistCursor(0, null);
     });
     this.pending = job.catch(() => undefined);
     return job;
@@ -466,7 +611,7 @@ export class Catalog {
       this.cursor = Math.max(this.cursor, cursor);
       if (!tracksChanged) {
         if (!this.snapshotDirty) {
-          await this.persistCursor(this.cursor, this.snapshotGeneration);
+          await this.persistCursor(this.cursor, this.cursorGeneration());
         }
         return;
       }
@@ -503,8 +648,7 @@ export class Catalog {
           sorted.splice(upperBound(sorted, track, compare), 0, track);
         }
         this.sortedTracks = sorted;
-        this.snapshotDirty = true;
-        this.snapshotGeneration = createSnapshotGeneration();
+        this.appendDeltaOrCompact(upserted, removedIds);
         this.publish(sorted, null);
       } else {
         const removedSet = new Set(removedIds);
@@ -550,8 +694,7 @@ export class Catalog {
           outputIndex += 1;
         }
         this.sortedTracks = merged;
-        this.snapshotDirty = true;
-        this.snapshotGeneration = createSnapshotGeneration();
+        this.appendDeltaOrCompact(upserted, removedIds);
         this.publish(merged, null);
       }
       if (!options?.deferPersist) this.schedulePersist();
@@ -608,8 +751,7 @@ export class Catalog {
       this.rebuildTrackSequences();
       const sorted = [...tracks.values()].sort(order);
       this.sortedTracks = sorted;
-      this.snapshotDirty = true;
-      this.snapshotGeneration = createSnapshotGeneration();
+      this.planFullSnapshot();
       this.publish(sorted, stats);
       await this.flushPersistBody();
     } else {
@@ -617,9 +759,55 @@ export class Catalog {
       if (this.snapshotDirty) {
         await this.flushPersistBody();
       } else if (cursorChanged) {
-        await this.persistCursor(cursor, this.snapshotGeneration);
+        await this.persistCursor(cursor, this.cursorGeneration());
       }
     }
+  }
+  private cursorGeneration(): string | null {
+    return cursorGenerationFor(this.persistedBaseGeneration, this.deltaLog.length);
+  }
+  private planFullSnapshot(): void {
+    this.snapshotGeneration = createSnapshotGeneration();
+    this.deltaLog = [];
+    this.deltaItems = 0;
+    this.deltaBytes = 0;
+    this.needsCompaction = true;
+    this.snapshotDirty = true;
+  }
+  private appendDeltaOrCompact(
+    upserted: ReadonlyArray<Track>,
+    removedIds: ReadonlyArray<TrackId>,
+  ): void {
+    const baseGeneration = this.persistedBaseGeneration;
+    if (baseGeneration === null || this.needsCompaction) {
+      this.planFullSnapshot();
+      return;
+    }
+    const delta: PersistedDelta = {
+      cursor: this.cursor,
+      upsertedTracks: [...upserted],
+      removedTrackIds: [...removedIds],
+    };
+    const lastCursor =
+      this.deltaLog.length > 0
+        ? this.deltaLog[this.deltaLog.length - 1]!.cursor
+        : this.persistedBaseCursor;
+    const nextCount = this.deltaLog.length + 1;
+    const nextItems = this.deltaItems + upserted.length + removedIds.length;
+    if (delta.cursor <= lastCursor || nextCount > MAX_DELTA_COUNT || nextItems > MAX_DELTA_ITEMS) {
+      this.planFullSnapshot();
+      return;
+    }
+    const nextBytes = this.deltaBytes + jsonByteLength(delta);
+    if (nextBytes > MAX_DELTA_BYTES) {
+      this.planFullSnapshot();
+      return;
+    }
+    this.deltaLog.push(delta);
+    this.deltaItems = nextItems;
+    this.deltaBytes = nextBytes;
+    this.snapshotGeneration = baseGeneration;
+    this.snapshotDirty = true;
   }
   private async persistCursor(cursor: number, snapshotGeneration: string | null) {
     writeLocalStorageCursorRecord(this.storageKeys, cursor, snapshotGeneration);
@@ -630,9 +818,49 @@ export class Catalog {
     if (!this.snapshotDirty) {
       return true;
     }
+    if (
+      !this.needsCompaction &&
+      this.persistedBaseGeneration !== null &&
+      this.deltaLog.length > 0 &&
+      this.deltaLog.length <= MAX_DELTA_COUNT &&
+      this.deltaItems <= MAX_DELTA_ITEMS &&
+      this.deltaBytes <= MAX_DELTA_BYTES
+    ) {
+      const baseGeneration = this.persistedBaseGeneration;
+      const serialized = JSON.stringify({
+        version: DELTA_LOG_VERSION,
+        generation: baseGeneration,
+        deltas: this.deltaLog,
+      } satisfies PersistedDeltaLog);
+      if (utf8ByteLength(serialized) <= MAX_DELTA_BYTES) {
+        return this.persistDeltaLog(baseGeneration, serialized);
+      }
+      this.planFullSnapshot();
+    }
     const targetGeneration = this.snapshotGeneration ?? createSnapshotGeneration();
     this.snapshotGeneration = targetGeneration;
     return this.persistSnapshot(this.sortedTracks, this.cursor, targetGeneration);
+  }
+  private async persistDeltaLog(baseGeneration: string, serialized: string): Promise<boolean> {
+    try {
+      const cache = await caches.open(storage);
+      await cache.put(
+        this.storageKeys.deltaLogKey,
+        new Response(serialized, { headers: { "content-type": "application/json" } }),
+      );
+      this.snapshotGeneration = baseGeneration;
+      this.snapshotDirty = false;
+      await this.persistCursor(
+        this.cursor,
+        cursorGenerationFor(baseGeneration, this.deltaLog.length),
+      );
+      return true;
+    } catch {
+      this.snapshotDirty = true;
+      // Keep the pending delta log for the next flush, and never advance the durable cursor
+      // past changes that were not written to Cache Storage.
+      return false;
+    }
   }
   private async persistSnapshot(
     sorted: ReadonlyArray<Track>,
@@ -652,12 +880,24 @@ export class Catalog {
           snapshotGeneration: generation,
         }),
       );
+      try {
+        await cache.delete(this.storageKeys.deltaLogKey);
+      } catch {
+        // A stale delta log with an older generation is ignored on restore.
+      }
       this.snapshotGeneration = generation;
+      this.persistedBaseGeneration = generation;
+      this.persistedBaseCursor = cursor;
       this.snapshotDirty = false;
+      this.needsCompaction = false;
+      this.deltaLog = [];
+      this.deltaItems = 0;
+      this.deltaBytes = 0;
       await this.persistCursor(cursor, generation);
       return true;
     } catch {
       this.snapshotDirty = true;
+      this.needsCompaction = true;
       // Keep the live catalog when the browser denies persistence,
       // but never advance the durable cursor past an unpersisted snapshot.
       return false;

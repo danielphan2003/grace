@@ -1,5 +1,7 @@
 // @effect-diagnostics nodeBuiltinImport:off -- tests cover cache invalidation and bounded memory caps with real byte buffers.
 import { MemoryId, MusicMemory, Track, TrackId, UserId } from "@grace/contracts";
+import { spyOn } from "bun:test";
+import * as NodeFSP from "node:fs/promises";
 import * as Effect from "effect/Effect";
 import * as Option from "effect/Option";
 import * as SqlClient from "effect/sql/SqlClient";
@@ -358,4 +360,201 @@ describe("LibraryStore and cover caches", () => {
         expect(stats.metaEntries).toBeGreaterThan(0);
       }).pipe(Effect.provide(makeTestServicesLayer())),
   );
+
+  it.effect(
+    "optimizes canonical covers once when unshrinkable, skips attempted covers, and retries transient encoder failures",
+    () =>
+      Effect.gen(function* () {
+        const store = yield* LibraryStore.LibraryStore;
+        const sql = yield* SqlClient.SqlClient;
+        const bunGlobal = (globalThis as { Bun?: { Image?: unknown } }).Bun;
+        const originalImage = bunGlobal?.Image;
+        const origWriteFile = NodeFSP.writeFile;
+        const source = new Uint8Array(CoverVariants.CANONICAL_COVER_OPTIMIZE_MIN_BYTES + 1024).fill(
+          0xaa,
+        );
+        const largerWebp = makeWebp(source.byteLength + 4096, 0xbb);
+        const smallerWebp = makeWebp(source.byteLength - 4096, 0xcc);
+        const qualities: Array<number | undefined> = [];
+        let mode: "larger" | "smaller" | "fail" = "larger";
+        let canonicalTmpWrites = 0;
+
+        class FakeBunImage {
+          resize() {
+            return this;
+          }
+          webp(opts?: { readonly quality?: number }) {
+            qualities.push(opts?.quality);
+            return this;
+          }
+          jpeg() {
+            return this;
+          }
+          async bytes() {
+            if (mode === "fail") throw new Error("transient encoder failure");
+            return mode === "larger" ? largerWebp : smallerWebp;
+          }
+        }
+
+        const writeSpy = spyOn(NodeFSP, "writeFile").mockImplementation(async (path, ...rest) => {
+          if (typeof path === "string" && path.includes("grace-canonical-")) {
+            canonicalTmpWrites += 1;
+          }
+          return origWriteFile(path, ...rest);
+        });
+
+        try {
+          if (bunGlobal !== undefined) {
+            bunGlobal.Image = FakeBunImage;
+          }
+
+          // (a) Non-shrinkable cover encodes once at q=82 with zero /tmp writes.
+          mode = "larger";
+          qualities.length = 0;
+          canonicalTmpWrites = 0;
+          const unshrinkable = yield* Effect.promise(() =>
+            CoverVariants.optimizeCanonicalCover(source, "image/jpeg"),
+          );
+          expect(unshrinkable.optimized).toBe(false);
+          expect(unshrinkable.attempted).toBe(true);
+          expect(unshrinkable.mimeType).toBe("image/jpeg");
+          expect(unshrinkable.data).toBe(source);
+          if (bunGlobal !== undefined) {
+            expect(qualities).toEqual([82]);
+            expect(canonicalTmpWrites).toBe(0);
+          }
+
+          // (b) Subsequent listOptimizableCoverHashes skips already-attempted covers.
+          const legacyHash = "optlegacy0000000000000001";
+          const preAttemptedHash = "optpreattempted000000001";
+          const transientHash = "opttransient000000000001";
+          yield* store.upsertCover({
+            hash: legacyHash,
+            mimeType: "image/jpeg",
+            data: source,
+            sizeBytes: source.byteLength,
+          });
+          yield* store.upsertCover({
+            hash: preAttemptedHash,
+            mimeType: "image/jpeg",
+            data: source,
+            sizeBytes: source.byteLength,
+            optimizeAttempted: true,
+          });
+          yield* store.upsertCover({
+            hash: transientHash,
+            mimeType: "image/jpeg",
+            data: source,
+            sizeBytes: source.byteLength,
+          });
+          const pendingBefore = yield* store.listOptimizableCoverHashes(
+            CoverVariants.CANONICAL_COVER_OPTIMIZE_MIN_BYTES,
+            100,
+          );
+          expect(pendingBefore).toContain(legacyHash);
+          expect(pendingBefore).toContain(transientHash);
+          expect(pendingBefore).not.toContain(preAttemptedHash);
+
+          qualities.length = 0;
+          const legacyCover = Option.getOrThrow(yield* store.getCover(legacyHash));
+          const legacyResult = yield* Effect.promise(() =>
+            CoverVariants.optimizeCanonicalCover(legacyCover.data, legacyCover.mimeType),
+          );
+          expect(legacyResult.optimized).toBe(false);
+          expect(legacyResult.attempted).toBe(true);
+          yield* store.markCoverOptimizeAttempted(legacyHash);
+          const flagged = yield* sql<{ readonly optimize_attempted: number }>`
+            SELECT optimize_attempted FROM covers WHERE hash = ${legacyHash}
+          `;
+          expect(flagged[0]?.optimize_attempted).toBe(1);
+
+          const pendingAfter = yield* store.listOptimizableCoverHashes(
+            CoverVariants.CANONICAL_COVER_OPTIMIZE_MIN_BYTES,
+            100,
+          );
+          expect(pendingAfter).not.toContain(legacyHash);
+          expect(pendingAfter).not.toContain(preAttemptedHash);
+          expect(pendingAfter).toContain(transientHash);
+
+          // (c) Shrinkable cover still optimizes identically to WebP.
+          mode = "smaller";
+          qualities.length = 0;
+          const shrinkable = yield* Effect.promise(() =>
+            CoverVariants.optimizeCanonicalCover(source, "image/jpeg"),
+          );
+          if (bunGlobal !== undefined) {
+            expect(shrinkable.optimized).toBe(true);
+            expect(shrinkable.attempted).toBe(true);
+            expect(shrinkable.mimeType).toBe("image/webp");
+            expect(shrinkable.data).toEqual(smallerWebp);
+            expect(qualities).toEqual([82]);
+          }
+
+          // (d) Transient encoder failure does not permanently suppress future attempts.
+          mode = "fail";
+          qualities.length = 0;
+          const failed = yield* Effect.promise(() =>
+            CoverVariants.optimizeCanonicalCover(new Uint8Array(source), "image/jpeg"),
+          );
+          expect(failed.optimized).toBe(false);
+          expect(failed.attempted).toBe(false);
+          if (bunGlobal !== undefined) {
+            expect(qualities).toEqual([82]);
+          }
+          if (failed.attempted) {
+            yield* store.markCoverOptimizeAttempted(transientHash);
+          }
+          const pendingAfterFailure = yield* store.listOptimizableCoverHashes(
+            CoverVariants.CANONICAL_COVER_OPTIMIZE_MIN_BYTES,
+            100,
+          );
+          expect(pendingAfterFailure).toContain(transientHash);
+        } finally {
+          writeSpy.mockRestore();
+          if (bunGlobal !== undefined) {
+            bunGlobal.Image = originalImage;
+          }
+        }
+      }).pipe(Effect.provide(makeTestServicesLayer())),
+  );
+
+  it("createPermitPool preserves FIFO ordering, concurrency bounds, and release on rejection", async () => {
+    const withPermit = CoverVariants.createPermitPool(2);
+    let active = 0;
+    let maxActive = 0;
+    const started: Array<number> = [];
+    let releaseFirst!: () => void;
+    const gate = new Promise<void>((resolve) => {
+      releaseFirst = resolve;
+    });
+
+    const tasks: Array<Promise<number>> = [];
+    for (let i = 0; i < 160; i += 1) {
+      const id = i;
+      tasks.push(
+        withPermit(async () => {
+          active += 1;
+          maxActive = Math.max(maxActive, active);
+          started.push(id);
+          try {
+            if (id === 0 || id === 1) await gate;
+            if (id === 2) throw new Error("boom");
+            return id;
+          } finally {
+            active -= 1;
+          }
+        }).catch((err: unknown) => {
+          if (id === 2 && err instanceof Error && err.message === "boom") return -2;
+          throw err;
+        }),
+      );
+    }
+    releaseFirst();
+    const results = await Promise.all(tasks);
+    expect(maxActive).toBe(2);
+    expect(active).toBe(0);
+    expect(started).toEqual(Array.from({ length: 160 }, (_, i) => i));
+    expect(results[2]).toBe(-2);
+    expect(results[159]).toBe(159);
+  });
 });

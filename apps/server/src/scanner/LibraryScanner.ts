@@ -844,6 +844,7 @@ const make = Effect.gen(function* () {
             mimeType: optimized.mimeType,
             data: optimized.data,
             sizeBytes: optimized.data.byteLength,
+            optimizeAttempted: optimized.attempted,
           });
         }
         knownCoverHashes.add(hash);
@@ -1192,8 +1193,11 @@ const make = Effect.gen(function* () {
                 mimeType: optimized.mimeType,
                 data: optimized.data,
                 sizeBytes: optimized.data.byteLength,
+                optimizeAttempted: true,
               });
               compactedCovers += 1;
+            } else if (optimized.attempted) {
+              yield* store.markCoverOptimizeAttempted(hash);
             }
           }),
         { concurrency: 4, discard: true },
@@ -1554,8 +1558,11 @@ const make = Effect.gen(function* () {
                   mimeType: optimized.mimeType,
                   data: optimized.data,
                   sizeBytes: optimized.data.byteLength,
+                  optimizeAttempted: true,
                 });
                 compactedCovers += 1;
+              } else if (optimized.attempted) {
+                yield* store.markCoverOptimizeAttempted(hash);
               }
             }),
           { concurrency: 4, discard: true },

@@ -71,9 +71,24 @@ export const clearCoverVariantMemoryCache = (): void => {
   variantMemoryCacheBytes = 0;
 };
 
-const createPermitPool = (limit: number) => {
+export const createPermitPool = (limit: number) => {
   let active = 0;
-  const waiters: Array<() => void> = [];
+  const waiters: Array<(() => void) | undefined> = [];
+  let head = 0;
+  const dequeue = (): (() => void) | undefined => {
+    if (head >= waiters.length) return undefined;
+    const next = waiters[head];
+    waiters[head] = undefined;
+    head += 1;
+    if (head === waiters.length) {
+      waiters.length = 0;
+      head = 0;
+    } else if (head >= 64 && head * 2 >= waiters.length) {
+      waiters.splice(0, head);
+      head = 0;
+    }
+    return next;
+  };
   return async <A>(fn: () => Promise<A>): Promise<A> => {
     if (active >= limit) {
       await new Promise<void>((resolve) => {
@@ -85,7 +100,7 @@ const createPermitPool = (limit: number) => {
     try {
       return await fn();
     } finally {
-      const next = waiters.shift();
+      const next = dequeue();
       if (next !== undefined) {
         next();
       } else {
@@ -650,14 +665,17 @@ const encodeCoverToTmp = async (
   tmpPath: string,
   crf = 26,
   sourceMimeType?: string,
+  skipBunImage = false,
 ): Promise<Uint8Array | null> => {
-  const quality = crf <= 24 ? 84 : 82;
-  const bunEncoded = await withCoverPermit(() =>
-    encodeCoverWithBunImage(sourceBytes, sourceMimeType, maxWidth, format, quality),
-  );
-  if (bunEncoded !== null) {
-    await NodeFSP.writeFile(tmpPath, bunEncoded);
-    return bunEncoded;
+  if (!skipBunImage) {
+    const quality = crf <= 24 ? 84 : 82;
+    const bunEncoded = await withCoverPermit(() =>
+      encodeCoverWithBunImage(sourceBytes, sourceMimeType, maxWidth, format, quality),
+    );
+    if (bunEncoded !== null) {
+      await NodeFSP.writeFile(tmpPath, bunEncoded);
+      return bunEncoded;
+    }
   }
 
   // ISOBMFF/AVIF inputs require a seekable file because ffmpeg's mov/mp4 demuxer
@@ -713,6 +731,7 @@ export const optimizeCanonicalCover = async (
   readonly data: Uint8Array;
   readonly mimeType: string;
   readonly optimized: boolean;
+  readonly attempted: boolean;
 }> => {
   const normalizedMime = sourceMimeType.trim().toLowerCase();
   if (
@@ -720,17 +739,16 @@ export const optimizeCanonicalCover = async (
     normalizedMime === "image/avif" ||
     sourceBytes.byteLength <= CANONICAL_COVER_OPTIMIZE_MIN_BYTES
   ) {
-    return { data: sourceBytes, mimeType: sourceMimeType, optimized: false };
+    return { data: sourceBytes, mimeType: sourceMimeType, optimized: false, attempted: true };
   }
   const bunEncoded = await withCoverPermit(() =>
     encodeCoverWithBunImage(sourceBytes, normalizedMime, CANONICAL_COVER_MAX_WIDTH, "webp", 82),
   );
-  if (
-    bunEncoded !== null &&
-    bunEncoded.byteLength > 0 &&
-    bunEncoded.byteLength < sourceBytes.byteLength
-  ) {
-    return { data: bunEncoded, mimeType: "image/webp", optimized: true };
+  if (bunEncoded !== null) {
+    if (bunEncoded.byteLength < sourceBytes.byteLength) {
+      return { data: bunEncoded, mimeType: "image/webp", optimized: true, attempted: true };
+    }
+    return { data: sourceBytes, mimeType: sourceMimeType, optimized: false, attempted: true };
   }
   const tmpPath = NodePath.join(
     NodeOS.tmpdir(),
@@ -744,15 +762,19 @@ export const optimizeCanonicalCover = async (
       tmpPath,
       24,
       normalizedMime,
+      true,
     );
     await NodeFSP.unlink(tmpPath).catch(() => undefined);
-    if (encoded !== null && encoded.byteLength > 0 && encoded.byteLength < sourceBytes.byteLength) {
-      return { data: encoded, mimeType: "image/webp", optimized: true };
+    if (encoded === null) {
+      return { data: sourceBytes, mimeType: sourceMimeType, optimized: false, attempted: false };
     }
-    return { data: sourceBytes, mimeType: sourceMimeType, optimized: false };
+    if (encoded.byteLength < sourceBytes.byteLength) {
+      return { data: encoded, mimeType: "image/webp", optimized: true, attempted: true };
+    }
+    return { data: sourceBytes, mimeType: sourceMimeType, optimized: false, attempted: true };
   } catch {
     await NodeFSP.unlink(tmpPath).catch(() => undefined);
-    return { data: sourceBytes, mimeType: sourceMimeType, optimized: false };
+    return { data: sourceBytes, mimeType: sourceMimeType, optimized: false, attempted: false };
   }
 };
 

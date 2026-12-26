@@ -12,6 +12,7 @@ import {
   chunkPairs,
   collectChangedTrackRowIds,
   createLibraryListRowState,
+  createMemoryTrackResolver,
   filterAlbumTracks,
   filterAndSortTracks,
   filterMemories,
@@ -747,5 +748,93 @@ describe("libraryList.logic", () => {
       "incremental",
       { rebuildBase: false },
     );
+  });
+
+  it("createMemoryTrackResolver reuses tracksByIdFor and lazily builds signature index", () => {
+    let titleReads = 0;
+    const trackWithReadCounter = (id: string, title: string, artist: string): Track => ({
+      ...makeTrack({ id, artist }),
+      get title() {
+        titleReads += 1;
+        return title;
+      },
+    });
+    const t1 = trackWithReadCounter("t1", "Café Résumé", "Érid");
+    const t2 = trackWithReadCounter("t2", "Same Title", "Same Artist");
+    const t3 = trackWithReadCounter("t3", "Same Title", "Same Artist");
+    const library = [t1, t2, t3];
+
+    const mem = (
+      overrides: Omit<Partial<MusicMemory>, "id"> & { readonly id: string },
+    ): MusicMemory => ({
+      userId: "u1" as UserId,
+      recognizedTitle: "Unknown",
+      recognizedArtist: "Nobody",
+      heardAtMs: 1_000,
+      source: "listen",
+      ...overrides,
+      id: overrides.id as MemoryId,
+    });
+
+    // All resolved by trackId: never touches title/artist getters to build signature map.
+    const directResolver = createMemoryTrackResolver(library);
+    expect(directResolver(mem({ id: "m1", trackId: "t1" as TrackId }))).toBe(t1);
+    expect(directResolver(mem({ id: "m2", trackId: "t3" as TrackId }))).toBe(t3);
+    expect(titleReads).toBe(0);
+
+    // Fallback by folded signature builds index once and preserves first-wins semantics.
+    const fallbackResolver = createMemoryTrackResolver(library);
+    expect(
+      fallbackResolver(
+        mem({
+          id: "m3",
+          recognizedTitle: "cafe resume",
+          recognizedArtist: "erid",
+        }),
+      ),
+    ).toBe(t1);
+    expect(titleReads).toBe(3);
+    expect(
+      fallbackResolver(
+        mem({
+          id: "m4",
+          trackId: "missing" as TrackId,
+          recognizedTitle: "same title",
+          recognizedArtist: "same artist",
+        }),
+      ),
+    ).toBe(t2);
+    // Index is reused, not rebuilt.
+    expect(titleReads).toBe(3);
+    expect(
+      fallbackResolver(
+        mem({
+          id: "m5",
+          recognizedTitle: "No Match",
+          recognizedArtist: "No Match",
+        }),
+      ),
+    ).toBeNull();
+    expect(titleReads).toBe(3);
+
+    // Mixed: direct hits plus fallback still resolve identically.
+    const mixedResolver = createMemoryTrackResolver(library);
+    expect(mixedResolver(mem({ id: "m6", trackId: "t2" as TrackId }))).toBe(t2);
+    expect(titleReads).toBe(3);
+    expect(
+      mixedResolver(
+        mem({
+          id: "m7",
+          recognizedTitle: "Café Résumé",
+          recognizedArtist: "Érid",
+        }),
+      ),
+    ).toBe(t1);
+    expect(titleReads).toBe(6);
+
+    // Confirm tracksByIdFor cache is populated and reused for the same array reference.
+    const cachedMap = tracksByIdFor(library);
+    expect(tracksByIdFor(library)).toBe(cachedMap);
+    expect(cachedMap.get("t1" as TrackId)).toBe(t1);
   });
 });

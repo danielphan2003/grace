@@ -1290,10 +1290,50 @@ const parseTimestampMs = (raw: string): number | undefined => {
   return Number.isFinite(plainSeconds) ? Math.round(plainSeconds * 1_000) : undefined;
 };
 
-const readXmlAttr = (attrs: string, name: string): string | undefined => {
-  const escaped = name.replace(/[.*+?^${}()|[\]\\]/gu, "\\$&");
-  const match = new RegExp(`(?:^|\\s)${escaped}\\s*=\\s*"([^"]*)"`, "u").exec(attrs);
-  return match?.[1] !== undefined ? decodeXmlEntities(match[1]) : undefined;
+const isJsWhitespace = (code: number): boolean => {
+  if (code === 0x20 || (code >= 0x09 && code <= 0x0d)) return true;
+  if (code < 0xa0) return false;
+  return (
+    code === 0xa0 ||
+    code === 0x1680 ||
+    (code >= 0x2000 && code <= 0x200a) ||
+    code === 0x2028 ||
+    code === 0x2029 ||
+    code === 0x202f ||
+    code === 0x205f ||
+    code === 0x3000 ||
+    code === 0xfeff
+  );
+};
+
+export const readXmlAttr = (attrs: string, name: string): string | undefined => {
+  const nameLen = name.length;
+  let searchFrom = 0;
+  while (searchFrom <= attrs.length - nameLen) {
+    const idx = attrs.indexOf(name, searchFrom);
+    if (idx === -1) return undefined;
+    if (idx === 0 || isJsWhitespace(attrs.charCodeAt(idx - 1))) {
+      let cursor = idx + nameLen;
+      while (cursor < attrs.length && isJsWhitespace(attrs.charCodeAt(cursor))) {
+        cursor += 1;
+      }
+      if (cursor < attrs.length && attrs.charCodeAt(cursor) === 0x3d /* = */) {
+        cursor += 1;
+        while (cursor < attrs.length && isJsWhitespace(attrs.charCodeAt(cursor))) {
+          cursor += 1;
+        }
+        if (cursor < attrs.length && attrs.charCodeAt(cursor) === 0x22 /* " */) {
+          const valueStart = cursor + 1;
+          const valueEnd = attrs.indexOf('"', valueStart);
+          if (valueEnd === -1) return undefined;
+          const raw = attrs.slice(valueStart, valueEnd);
+          return raw.includes("&") ? decodeXmlEntities(raw) : raw;
+        }
+      }
+    }
+    searchFrom = idx + 1;
+  }
+  return undefined;
 };
 
 const parseLrcTimestampMs = (minutes: string, seconds: string, frac: string): number => {
@@ -1515,25 +1555,35 @@ export const supportsDirectoryPicker = (): boolean =>
   typeof window !== "undefined" &&
   typeof (window as unknown as DirectoryPickerWindow).showDirectoryPicker === "function";
 
-const createBoundedRunner = (limit: number): (<T>(task: () => Promise<T>) => Promise<T>) => {
+export const createBoundedRunner = (limit: number): (<T>(task: () => Promise<T>) => Promise<T>) => {
   let active = 0;
-  const waiting: Array<() => void> = [];
+  const waiting: Array<(() => void) | undefined> = [];
+  let head = 0;
   const acquire = (): Promise<void> => {
     if (active < limit) {
       active += 1;
       return Promise.resolve();
     }
     return new Promise<void>((resolve) => {
-      waiting.push(() => {
-        active += 1;
-        resolve();
-      });
+      waiting.push(resolve);
     });
   };
   const release = (): void => {
-    const next = waiting.shift();
-    if (next !== undefined) next();
-    else active -= 1;
+    if (head < waiting.length) {
+      const next = waiting[head];
+      waiting[head] = undefined;
+      head += 1;
+      if (head === waiting.length) {
+        waiting.length = 0;
+        head = 0;
+      } else if (head >= 64 && head * 2 >= waiting.length) {
+        waiting.splice(0, head);
+        head = 0;
+      }
+      next?.();
+    } else {
+      active -= 1;
+    }
   };
   return async <T>(task: () => Promise<T>): Promise<T> => {
     await acquire();

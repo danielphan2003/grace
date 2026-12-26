@@ -1,6 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vite-plus/test";
 import { TrackId } from "@grace/contracts";
 import {
+  createBoundedRunner,
   extractAudioMetadata,
   isLocalCoverHash,
   isLocalTrackId,
@@ -12,6 +13,7 @@ import {
   parseLocalLyricsDocument,
   parseMp4Tags,
   pickLocalDirectoryFiles,
+  readXmlAttr,
   supportsDirectoryPicker,
 } from "./LocalLibrary.ts";
 
@@ -1189,5 +1191,87 @@ describe("LocalLibrary storage and import", () => {
       "Music/Album/nested.flac",
     ]);
     expect(maxActive).toBeLessThanOrEqual(16);
+  });
+
+  it("createBoundedRunner enforces FIFO order, concurrency cap without permit leaks, and rejection release", async () => {
+    const run = createBoundedRunner(2);
+    let active = 0;
+    let maxActive = 0;
+    const order: Array<number> = [];
+    let releaseGate!: () => void;
+    const gate = new Promise<void>((resolve) => {
+      releaseGate = resolve;
+    });
+
+    const firstWave = Array.from({ length: 160 }, (_, index) =>
+      run(async () => {
+        active += 1;
+        maxActive = Math.max(maxActive, active);
+        order.push(index);
+        try {
+          if (index < 2) await gate;
+          if (index === 3) throw new Error("boom");
+          return index;
+        } finally {
+          active -= 1;
+        }
+      }).catch(() => -3),
+    );
+    releaseGate();
+    const results = await Promise.all(firstWave);
+    expect(maxActive).toBe(2);
+    expect(active).toBe(0);
+    expect(order).toEqual(Array.from({ length: 160 }, (_, i) => i));
+    expect(results[3]).toBe(-3);
+
+    // Ensure no permit leak occurred after draining the first wave.
+    const followUp = await Promise.all([run(async () => "a"), run(async () => "b")]);
+    expect(followUp).toEqual(["a", "b"]);
+  });
+
+  it("readXmlAttr matches regex semantics across edge cases", () => {
+    const decodeXmlEntities = (raw: string): string =>
+      raw
+        .replaceAll("&lt;", "<")
+        .replaceAll("&gt;", ">")
+        .replaceAll("&quot;", '"')
+        .replaceAll("&apos;", "'")
+        .replaceAll("&amp;", "&");
+    const refReadXmlAttr = (attrs: string, name: string): string | undefined => {
+      const escaped = name.replace(/[.*+?^${}()|[\]\\]/gu, "\\$&");
+      const match = new RegExp(`(?:^|\\s)${escaped}\\s*=\\s*"([^"]*)"`, "u").exec(attrs);
+      return match?.[1] !== undefined ? decodeXmlEntities(match[1]) : undefined;
+    };
+
+    const cases: ReadonlyArray<readonly [string, string]> = [
+      ['begin="00:01.00"', "begin"],
+      ['  begin = "00:02.00"  ', "begin"],
+      ['\tbegin\t=\n"00:03.00"', "begin"],
+      ['\u00a0begin="nbsp"\u3000end="ideographic"', "begin"],
+      ['\u00a0begin="nbsp"\u3000end="ideographic"', "end"],
+      ['data-begin="1s" begin="2s"', "begin"],
+      ['data-begin="1s"', "begin"],
+      ['beginx="1s" begin="2s"', "begin"],
+      ['title=\'begin="fake"\' begin="2s"', "begin"],
+      ['title=\'foo begin="fake"\' begin="2s"', "begin"],
+      ['a="begin=\\"x\\"" begin="2s"', "begin"],
+      ['a="foo begin=\\"x\\"" begin="2s"', "begin"],
+      ['begin=""', "begin"],
+      ['begin=unquoted begin="2s"', "begin"],
+      ['begin="unclosed', "begin"],
+      ['begin="first" begin="second"', "begin"],
+      ['begin="1"end="2"', "end"],
+      ['text="a&amp;b &lt;c&gt; &quot;d&quot; &apos;e&apos;"', "text"],
+      ['foo.bar="literal"', "foo.bar"],
+      ['fooxbar="wrong"', "foo.bar"],
+      ['begin  begin="ok"', "begin"],
+      ['="emptyName"', ""],
+      ['ttm:role="x-bg" ttm:agent="v2" itunes:key="L1"', "ttm:role"],
+      ['ttm:role="x-bg" ttm:agent="v2" itunes:key="L1"', "missing"],
+    ];
+
+    for (const [attrs, name] of cases) {
+      expect(readXmlAttr(attrs, name)).toBe(refReadXmlAttr(attrs, name));
+    }
   });
 });

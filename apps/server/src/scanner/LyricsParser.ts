@@ -69,10 +69,50 @@ const parseTimestampMs = (raw: string): number | undefined => {
   return Number.isFinite(plainSeconds) ? Math.round(plainSeconds * 1_000) : undefined;
 };
 
-const readXmlAttr = (attrs: string, name: string): string | undefined => {
-  const escaped = name.replace(/[.*+?^${}()|[\]\\]/gu, "\\$&");
-  const match = new RegExp(`(?:^|\\s)${escaped}\\s*=\\s*"([^"]*)"`, "u").exec(attrs);
-  return match?.[1] !== undefined ? decodeXmlEntities(match[1]) : undefined;
+const isJsWhitespace = (code: number): boolean => {
+  if (code === 0x20 || (code >= 0x09 && code <= 0x0d)) return true;
+  if (code < 0xa0) return false;
+  return (
+    code === 0xa0 ||
+    code === 0x1680 ||
+    (code >= 0x2000 && code <= 0x200a) ||
+    code === 0x2028 ||
+    code === 0x2029 ||
+    code === 0x202f ||
+    code === 0x205f ||
+    code === 0x3000 ||
+    code === 0xfeff
+  );
+};
+
+export const readXmlAttr = (attrs: string, name: string): string | undefined => {
+  const nameLen = name.length;
+  let searchFrom = 0;
+  while (searchFrom <= attrs.length - nameLen) {
+    const idx = attrs.indexOf(name, searchFrom);
+    if (idx === -1) return undefined;
+    if (idx === 0 || isJsWhitespace(attrs.charCodeAt(idx - 1))) {
+      let cursor = idx + nameLen;
+      while (cursor < attrs.length && isJsWhitespace(attrs.charCodeAt(cursor))) {
+        cursor += 1;
+      }
+      if (cursor < attrs.length && attrs.charCodeAt(cursor) === 0x3d /* = */) {
+        cursor += 1;
+        while (cursor < attrs.length && isJsWhitespace(attrs.charCodeAt(cursor))) {
+          cursor += 1;
+        }
+        if (cursor < attrs.length && attrs.charCodeAt(cursor) === 0x22 /* " */) {
+          const valueStart = cursor + 1;
+          const valueEnd = attrs.indexOf('"', valueStart);
+          if (valueEnd === -1) return undefined;
+          const raw = attrs.slice(valueStart, valueEnd);
+          return raw.includes("&") ? decodeXmlEntities(raw) : raw;
+        }
+      }
+    }
+    searchFrom = idx + 1;
+  }
+  return undefined;
 };
 
 const stripTags = (xml: string): string => decodeXmlEntities(xml.replace(/<[^>]+>/gu, ""));

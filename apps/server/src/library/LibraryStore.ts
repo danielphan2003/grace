@@ -126,6 +126,7 @@ export interface CoverAsset {
   readonly mimeType: string;
   readonly data: Uint8Array;
   readonly sizeBytes: number;
+  readonly optimizeAttempted?: boolean;
 }
 
 export interface CoverMeta {
@@ -409,6 +410,7 @@ export class LibraryStore extends Context.Service<
     >;
     readonly upsertCover: (cover: CoverAsset) => Effect.Effect<void, LibraryStoreError>;
     readonly replaceCover: (cover: CoverAsset) => Effect.Effect<void, LibraryStoreError>;
+    readonly markCoverOptimizeAttempted: (hash: string) => Effect.Effect<void, LibraryStoreError>;
     readonly listOptimizableCoverHashes: (
       minBytes: number,
       limit?: number,
@@ -2572,34 +2574,36 @@ const make = Effect.gen(function* () {
   }, storeError("LibraryStore.getLyricsEntry"));
 
   const upsertCover = Effect.fn("LibraryStore.upsertCover")(function* (cover: CoverAsset) {
+    const optimizeAttempted = cover.optimizeAttempted ? 1 : 0;
     if (coversDir !== undefined) {
       yield* Effect.try(() =>
         writeCoverFile(coversDir, cover.hash, cover.mimeType, cover.data, false),
       );
       yield* writer`
-        INSERT INTO covers (hash, mime_type, data, size_bytes)
-        VALUES (${cover.hash}, ${cover.mimeType}, ${EMPTY_BLOB}, ${cover.sizeBytes})
+        INSERT INTO covers (hash, mime_type, data, size_bytes, optimize_attempted)
+        VALUES (${cover.hash}, ${cover.mimeType}, ${EMPTY_BLOB}, ${cover.sizeBytes}, ${optimizeAttempted})
         ON CONFLICT(hash) DO NOTHING
       `;
       yield* invalidateCoverCaches(cover.hash);
       return;
     }
     yield* writer`
-        INSERT INTO covers (hash, mime_type, data, size_bytes)
-        VALUES (${cover.hash}, ${cover.mimeType}, ${cover.data}, ${cover.sizeBytes})
+        INSERT INTO covers (hash, mime_type, data, size_bytes, optimize_attempted)
+        VALUES (${cover.hash}, ${cover.mimeType}, ${cover.data}, ${cover.sizeBytes}, ${optimizeAttempted})
         ON CONFLICT(hash) DO NOTHING
       `;
     yield* invalidateCoverCaches(cover.hash);
   }, storeError("LibraryStore.upsertCover"));
 
   const replaceCover = Effect.fn("LibraryStore.replaceCover")(function* (cover: CoverAsset) {
+    const optimizeAttempted = cover.optimizeAttempted ? 1 : 0;
     if (coversDir !== undefined) {
       yield* Effect.try(() =>
         writeCoverFile(coversDir, cover.hash, cover.mimeType, cover.data, true),
       );
       yield* writer`
         UPDATE covers
-        SET mime_type = ${cover.mimeType}, data = ${EMPTY_BLOB}, size_bytes = ${cover.sizeBytes}
+        SET mime_type = ${cover.mimeType}, data = ${EMPTY_BLOB}, size_bytes = ${cover.sizeBytes}, optimize_attempted = ${optimizeAttempted}
         WHERE hash = ${cover.hash}
       `;
       yield* invalidateCoverCaches(cover.hash);
@@ -2607,19 +2611,32 @@ const make = Effect.gen(function* () {
     }
     yield* writer`
         UPDATE covers
-        SET mime_type = ${cover.mimeType}, data = ${cover.data}, size_bytes = ${cover.sizeBytes}
+        SET mime_type = ${cover.mimeType}, data = ${cover.data}, size_bytes = ${cover.sizeBytes}, optimize_attempted = ${optimizeAttempted}
         WHERE hash = ${cover.hash}
       `;
     yield* invalidateCoverCaches(cover.hash);
   }, storeError("LibraryStore.replaceCover"));
+
+  const markCoverOptimizeAttempted = Effect.fn("LibraryStore.markCoverOptimizeAttempted")(
+    function* (hash: string) {
+      yield* writer`
+        UPDATE covers
+        SET optimize_attempted = 1
+        WHERE hash = ${hash}
+      `;
+    },
+    storeError("LibraryStore.markCoverOptimizeAttempted"),
+  );
 
   const listOptimizableCoverHashes = Effect.fn("LibraryStore.listOptimizableCoverHashes")(
     function* (minBytes: number, limit = 250) {
       const safeLimit = clampLimit(limit, 2000);
       const rows = yield* reader<{ readonly hash: string }>`
           SELECT hash FROM covers
-          WHERE mime_type NOT IN ('image/webp', 'image/avif') AND size_bytes > ${minBytes}
-          ORDER BY size_bytes DESC
+          WHERE mime_type NOT IN ('image/webp', 'image/avif')
+            AND size_bytes > ${minBytes}
+            AND optimize_attempted = 0
+          ORDER BY size_bytes DESC, hash ASC
           LIMIT ${safeLimit}
         `;
       return rows.map((row) => row.hash);
@@ -6127,6 +6144,7 @@ const make = Effect.gen(function* () {
     getLyricsEntry,
     upsertCover,
     replaceCover,
+    markCoverOptimizeAttempted,
     listOptimizableCoverHashes,
     deleteOrphanedCovers,
     propagateAlbumCovers,

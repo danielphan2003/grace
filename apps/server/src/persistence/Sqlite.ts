@@ -93,11 +93,16 @@ const damagedDatabaseError = (dbPath: string, cause: SqlError.SqlError) =>
     }),
   });
 
-const mapDamagedDatabaseError = (dbPath: string) =>
-  Effect.catchTags({
-    SqlError: (error: SqlError.SqlError) =>
-      Effect.fail(isDamagedDatabase(error) ? damagedDatabaseError(dbPath, error) : error),
-  });
+const mapDamagedDatabaseError =
+  (dbPath: string) =>
+  <A, E, R>(effect: Effect.Effect<A, E, R>): Effect.Effect<A, E | SqlError.SqlError, R> =>
+    effect.pipe(
+      Effect.mapError((error) =>
+        SqlError.isSqlError(error) && isDamagedDatabase(error)
+          ? damagedDatabaseError(dbPath, error)
+          : error,
+      ),
+    );
 
 const applyConnectionPragmas = Effect.fn("Sqlite.applyConnectionPragmas")(function* (
   sql: SqlClient.SqlClient,

@@ -1777,10 +1777,11 @@ const make = Effect.gen(function* () {
     `;
     for (const row of rows) {
       const blob = row.document_zblob;
-      const decoded: Effect.Effect<LyricsDocument, unknown> = blob
-        ? Effect.try(() => LyricsCodec.decodeCompactLyricsBlob(TrackId.make(row.track_id), blob))
-        : decodeLyricsJson(row.document_json);
-      const result = yield* Effect.result(decoded);
+      const result = blob
+        ? yield* Effect.result(
+            Effect.try(() => LyricsCodec.decodeCompactLyricsBlob(TrackId.make(row.track_id), blob)),
+          )
+        : yield* Effect.result(decodeLyricsJson(row.document_json));
       let lyricsText = "";
       if (result._tag === "Failure") {
         yield* Effect.logWarning("Skipping undecodable lyrics row during search backfill").pipe(

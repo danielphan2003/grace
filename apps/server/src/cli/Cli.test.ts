@@ -115,7 +115,7 @@ describe("grace CLI, NodeConfig, and ServiceManager", () => {
     expect(() => Cli.parseCliArgs(["approve"])).toThrow(/Usage: grace approve <CODE>/u);
   });
 
-  test("parses version, help, token, pair, and relay variants and rejects invalid input", () => {
+  it("parses version, help, token, pair, and relay variants and rejects invalid input", () => {
     expect(Cli.parseCliArgs(["version"])).toEqual({ _tag: "Version" });
     expect(Cli.parseCliArgs(["-v"])).toEqual({ _tag: "Version" });
     expect(Cli.parseCliArgs(["help"])).toEqual({ _tag: "Help" });

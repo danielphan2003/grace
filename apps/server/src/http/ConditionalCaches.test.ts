@@ -257,8 +257,8 @@ describe("Conditional JSON response caches", () => {
             const syncBeforeUpsertEtag = syncBeforeUpsert.headers.get("etag") ?? "";
             yield* Effect.promise(() => syncBeforeUpsert.arrayBuffer());
             const flacPath = NodePath.join(dir, "01-grace-note.flac");
-            const touched = new Date(2_000_000_000_000);
-            NodeFS.utimesSync(flacPath, touched, touched);
+            const touchedSec = 2_000_000_000;
+            NodeFS.utimesSync(flacPath, touchedSec, touchedSec);
             const rescanRes = yield* webRequest(webHandler, "/api/scan", { method: "POST" });
             expect(rescanRes.status).toBe(200);
             const rescan = yield* decodeScanSummary(yield* responseJson(rescanRes));

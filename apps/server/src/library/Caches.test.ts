@@ -78,7 +78,7 @@ describe("LibraryStore and cover caches", () => {
           t0 - 500,
           t0 + 2_000,
         );
-        expect(Option.getOrThrow(mostRecent).id).toBe("mem_b");
+        expect(Option.getOrThrow(mostRecent).id).toBe(MemoryId.make("mem_b"));
 
         const exactLower = yield* store.findRecentListenMemory(
           userId,
@@ -87,7 +87,7 @@ describe("LibraryStore and cover caches", () => {
           t0 + 1_000,
           t0 + 1_000,
         );
-        expect(Option.getOrThrow(exactLower).id).toBe("mem_b");
+        expect(Option.getOrThrow(exactLower).id).toBe(MemoryId.make("mem_b"));
         expect(
           Option.isNone(
             yield* store.findRecentListenMemory(
@@ -106,7 +106,7 @@ describe("LibraryStore and cover caches", () => {
           t0 - 10_000,
           t0 - 1,
         );
-        expect(Option.getOrThrow(earlier).id).toBe("mem_c");
+        expect(Option.getOrThrow(earlier).id).toBe(MemoryId.make("mem_c"));
 
         const unicodeLower = yield* store.findRecentListenMemory(
           userId,
@@ -115,7 +115,7 @@ describe("LibraryStore and cover caches", () => {
           t0 - 1,
           t0 + 1,
         );
-        expect(Option.getOrThrow(unicodeLower).id).toBe("mem_unicode");
+        expect(Option.getOrThrow(unicodeLower).id).toBe(MemoryId.make("mem_unicode"));
         const unicodeUpper = yield* store.findRecentListenMemory(
           userId,
           "CAFÉ ÉCLAIR",
@@ -123,7 +123,7 @@ describe("LibraryStore and cover caches", () => {
           t0 - 1,
           t0 + 1,
         );
-        expect(Option.getOrThrow(unicodeUpper).id).toBe("mem_unicode");
+        expect(Option.getOrThrow(unicodeUpper).id).toBe(MemoryId.make("mem_unicode"));
 
         expect(
           Option.isNone(
@@ -148,14 +148,14 @@ describe("LibraryStore and cover caches", () => {
           t0 + 1_500,
           t0 + 1_500,
         );
-        expect(Option.getOrThrow(other).id).toBe("mem_other");
+        expect(Option.getOrThrow(other).id).toBe(MemoryId.make("mem_other"));
         const defaultUntil = yield* store.findRecentListenMemory(
           userId,
           "grace note",
           "erid ensemble",
           t0 + 1_000,
         );
-        expect(Option.getOrThrow(defaultUntil).id).toBe("mem_b");
+        expect(Option.getOrThrow(defaultUntil).id).toBe(MemoryId.make("mem_b"));
       }).pipe(Effect.provide(makeTestServicesLayer())),
   );
 
@@ -294,7 +294,7 @@ describe("LibraryStore and cover caches", () => {
             hash,
             width: 1024,
             format: "webp",
-            loadOriginal: Effect.succeed(Option.some({ data: bytes, mimeType: "image/webp" })),
+            loadOriginal: Effect.succeedSome({ data: bytes, mimeType: "image/webp" }),
           });
           expect(Option.isSome(result)).toBe(true);
         }
@@ -339,7 +339,10 @@ describe("LibraryStore and cover caches", () => {
           });
         }
         for (let i = 0; i < rows.length; i += 250) {
-          yield* sql`INSERT INTO covers ${sql.insert(rows.slice(i, i + 250))}`;
+          const [first, ...rest] = rows.slice(i, i + 250);
+          if (first !== undefined) {
+            yield* sql`INSERT INTO covers ${sql.insert([first, ...rest])}`;
+          }
         }
         for (const row of rows) {
           const meta = yield* store.getCoverMeta(row.hash);

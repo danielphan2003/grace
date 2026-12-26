@@ -13,7 +13,7 @@ nitro_prepare(
     name = "nitro_prepare",
     srcs = ["//:mobile_native_srcs"],
     app_dir = "apps/mobile",
-    node_modules = "@grace_deps//:node_modules.tar",
+    node_modules = "//:node_modules",
     src_prefix = "",
 )
 
@@ -51,7 +51,7 @@ nitro_bundle(
     name = "nitro_bundle",
     srcs = ["//:mobile_srcs"],
     app_dir = "apps/mobile",
-    node_modules = "@grace_deps//:node_modules.tar",
+    node_modules = "//:node_modules",
     prepared = ":nitro_prepare",
     src_prefix = "",
 )
@@ -93,7 +93,7 @@ nitro_cmake_native(
     app_dir = "apps/mobile",
     fbjni_aar = "@fbjni_aar//file",
     framework_c = ":nitro_framework_c",
-    node_modules = "@grace_deps//:node_modules.tar",
+    node_modules = "//:node_modules",
     prepared = ":nitro_prepare",
     src_prefix = "",
 )

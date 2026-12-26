@@ -973,7 +973,44 @@ const searchYoutube = async (
 const hasNormalizedPhrase = (haystack: string, phrase: string): boolean =>
   haystack.length > 0 && phrase.length > 0 && ` ${haystack} `.includes(` ${phrase} `);
 
-const scoreYoutubeCandidate = (
+export const primaryArtistCredit = (artist: string): string => {
+  const trimmed = artist.trim();
+  if (trimmed.length === 0) return "";
+  const primary = trimmed
+    .split(/\s*(?:,|;|\b(?:feat\.?|ft\.?|featuring|cùng với)\b)\s*/iu)[0]
+    ?.trim();
+  return primary && primary.length > 0 ? primary : trimmed;
+};
+
+export const buildYoutubeMatchQueries = (artist: string, title: string): ReadonlyArray<string> => {
+  const trimmedArtist = artist.trim();
+  const trimmedTitle = title.trim();
+  if (trimmedTitle.length === 0) return [];
+  const primaryArtist = primaryArtistCredit(trimmedArtist);
+  const queries: string[] = [];
+  const pushUnique = (query: string) => {
+    const normalized = query.replace(/\s+/gu, " ").trim();
+    if (normalized.length > 0 && !queries.includes(normalized)) {
+      queries.push(normalized);
+    }
+  };
+
+  if (trimmedArtist.length > 0) {
+    pushUnique(`${trimmedArtist} ${trimmedTitle} audio`);
+    if (primaryArtist.toLowerCase() !== trimmedArtist.toLowerCase()) {
+      pushUnique(`${primaryArtist} ${trimmedTitle}`);
+      pushUnique(`${primaryArtist} ${trimmedTitle} audio`);
+    } else {
+      pushUnique(`${trimmedArtist} ${trimmedTitle}`);
+    }
+  } else {
+    pushUnique(`${trimmedTitle} audio`);
+    pushUnique(trimmedTitle);
+  }
+  return queries;
+};
+
+export const scoreYoutubeCandidate = (
   candidate: YoutubeSearchResult,
   artist: string,
   title: string,
@@ -983,15 +1020,33 @@ const scoreYoutubeCandidate = (
   const hayTitle = candidate.title.toLowerCase();
   const hayChannel = candidate.channel.toLowerCase();
   const normArtist = normalizeMatchText(artist);
+  const normPrimaryArtist = normalizeMatchText(primaryArtistCredit(artist));
   const normTitle = normalizeMatchText(title);
   const normCandTitle = normalizeMatchText(candidate.title);
   const normCandChannel = normalizeMatchText(candidate.channel);
   const normWanted = [normTitle, normArtist].filter(Boolean).join(" ");
 
-  if (normTitle.length > 0 && normCandTitle.includes(normTitle)) score += 35;
+  if (normTitle.length > 0) {
+    if (normCandTitle.includes(normTitle)) {
+      score += 60;
+    } else {
+      const titleTokens = normTitle.split(" ").filter((token) => token.length >= 2);
+      if (titleTokens.length > 0) {
+        const matchedTokens = titleTokens.filter((token) =>
+          hasNormalizedPhrase(normCandTitle, token),
+        ).length;
+        const overlap = matchedTokens / titleTokens.length;
+        if (overlap >= 0.75) score += 40;
+        else if (overlap >= 0.5) score += 15;
+        else score -= 50;
+      }
+    }
+  }
   if (
-    normArtist.length > 0 &&
-    (normCandTitle.includes(normArtist) || normCandChannel.includes(normArtist))
+    (normArtist.length > 0 &&
+      (normCandTitle.includes(normArtist) || normCandChannel.includes(normArtist))) ||
+    (normPrimaryArtist.length > 0 &&
+      (normCandTitle.includes(normPrimaryArtist) || normCandChannel.includes(normPrimaryArtist)))
   ) {
     score += 25;
   }
@@ -1029,6 +1084,42 @@ const scoreYoutubeCandidate = (
   return score;
 };
 
+export const matchYoutubeForSongWithSearch = async (
+  artist: string,
+  title: string,
+  durationMs: number,
+  searchFn: (query: string, limit: number) => Promise<ReadonlyArray<YoutubeSearchResult>>,
+): Promise<{
+  readonly best: YoutubeSearchResult | null;
+  readonly candidates: ReadonlyArray<YoutubeSearchResult>;
+}> => {
+  const queries = buildYoutubeMatchQueries(artist, title);
+  const byId = new Map<string, YoutubeSearchResult>();
+  let bestScore = Number.NEGATIVE_INFINITY;
+
+  for (const query of queries) {
+    const results = await searchFn(query, 8);
+    for (const candidate of results) {
+      if (!byId.has(candidate.id)) {
+        byId.set(candidate.id, candidate);
+      }
+      const candidateScore = scoreYoutubeCandidate(candidate, artist, title, durationMs);
+      if (candidateScore > bestScore) {
+        bestScore = candidateScore;
+      }
+    }
+    // Stop early once we have a strong title + artist match (or Topic match).
+    if (bestScore >= 85) break;
+  }
+
+  const ranked = [...byId.values()].sort(
+    (a, b) =>
+      scoreYoutubeCandidate(b, artist, title, durationMs) -
+      scoreYoutubeCandidate(a, artist, title, durationMs),
+  );
+  return { best: ranked[0] ?? null, candidates: ranked };
+};
+
 const matchYoutubeForSong = async (
   artist: string,
   title: string,
@@ -1037,13 +1128,12 @@ const matchYoutubeForSong = async (
   readonly best: YoutubeSearchResult | null;
   readonly candidates: ReadonlyArray<YoutubeSearchResult>;
 }> => {
-  const candidates = await searchYoutube(`${artist} ${title} audio`, 8);
-  const ranked = [...candidates].sort(
-    (a, b) =>
-      scoreYoutubeCandidate(b, artist, title, durationMs) -
-      scoreYoutubeCandidate(a, artist, title, durationMs),
+  const { best, candidates: ranked } = await matchYoutubeForSongWithSearch(
+    artist,
+    title,
+    durationMs,
+    searchYoutube,
   );
-  const best = ranked[0] ?? null;
   if (best !== null) {
     void getYoutube()
       .then((youtube) => {

@@ -2848,14 +2848,25 @@ export class GraceClientStore {
     };
 
     const nextQueue = replaceTrack(this.state.queue);
+    const queueChanged = nextQueue !== this.state.queue;
     this.unshuffledQueue = replaceTrack(this.unshuffledQueue);
     const nextCurrentTrack =
       this.state.currentTrack?.id === scopedTrack.id ? scopedTrack : this.state.currentTrack;
 
     this.emitMergedState({
-      ...(nextQueue !== this.state.queue ? { queue: nextQueue } : {}),
+      ...(queueChanged ? { queue: nextQueue } : {}),
       ...(nextCurrentTrack !== this.state.currentTrack ? { currentTrack: nextCurrentTrack } : {}),
     });
+
+    if (
+      queueChanged &&
+      this.nativeQueueLoaded &&
+      this.state.queueIndex >= 0 &&
+      this.state.queueIndex < nextQueue.length &&
+      this.audio.updateUpcomingQueue
+    ) {
+      this.syncUpcomingAudioQueue(nextQueue, this.state.queueIndex);
+    }
 
     void this.syncEnvironment(origin.environmentId);
     return { ...response, track: scopedTrack };
@@ -3828,6 +3839,53 @@ export class GraceClientStore {
       );
 
       const getRawById = (): ReadonlyMap<TrackId, Track> => this.getSessionTrackState(session).byId;
+
+      if (catalogChanged && this.state.queue.length > 0) {
+        const rawById = getRawById();
+        const refreshList = (list: ReadonlyArray<Track>): ReadonlyArray<Track> => {
+          let changed = false;
+          const next = list.map((item) => {
+            const itemOrigin = this.getTrackOrigin(item.id);
+            if (itemOrigin.environmentId !== activeEnvId) return item;
+            const latestRaw = rawById.get(itemOrigin.rawTrackId);
+            if (!latestRaw) return item;
+            if (
+              item.title === latestRaw.title &&
+              item.artist === latestRaw.artist &&
+              item.album === latestRaw.album &&
+              item.coverHash === latestRaw.coverHash &&
+              item.durationMs === latestRaw.durationMs
+            ) {
+              return item;
+            }
+            changed = true;
+            return item.id === latestRaw.id ? latestRaw : { ...latestRaw, id: item.id };
+          });
+          return changed ? next : list;
+        };
+        const refreshedQueue = refreshList(this.state.queue);
+        if (refreshedQueue !== this.state.queue) {
+          this.unshuffledQueue = refreshList(this.unshuffledQueue);
+          const refreshedCurrent =
+            this.state.queueIndex >= 0 && this.state.queueIndex < refreshedQueue.length
+              ? (refreshedQueue[this.state.queueIndex] ?? this.state.currentTrack)
+              : this.state.currentTrack;
+          this.emit({
+            queue: refreshedQueue,
+            ...(refreshedCurrent !== this.state.currentTrack
+              ? { currentTrack: refreshedCurrent }
+              : {}),
+          });
+          if (
+            this.nativeQueueLoaded &&
+            this.state.queueIndex >= 0 &&
+            this.state.queueIndex < refreshedQueue.length &&
+            this.audio.updateUpcomingQueue
+          ) {
+            this.syncUpcomingAudioQueue(refreshedQueue, this.state.queueIndex);
+          }
+        }
+      }
 
       if (remoteQueue) {
         this.applyRemoteQueue(remoteQueue, getRawById());

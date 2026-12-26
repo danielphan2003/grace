@@ -3,6 +3,7 @@ package com.margelo.nitro.app.graceaudio
 import android.app.PendingIntent
 import android.content.Context
 import android.content.Intent
+import android.graphics.Bitmap
 import android.net.ConnectivityManager
 import android.net.Network
 import android.net.NetworkCapabilities
@@ -23,6 +24,7 @@ import androidx.media3.common.PlaybackException
 import androidx.media3.common.Player
 import androidx.media3.common.TrackSelectionParameters
 import androidx.media3.common.Tracks
+import androidx.media3.common.util.BitmapLoader
 import androidx.media3.common.util.UnstableApi
 import androidx.media3.database.StandaloneDatabaseProvider
 import androidx.media3.datasource.DataSourceBitmapLoader
@@ -86,11 +88,22 @@ class GracePlaybackService : MediaSessionService() {
       setMediaNotificationProvider(provider)
     }
 
-    val bitmapLoader = DataSourceBitmapLoader.Builder(this)
+    val baseBitmapLoader = DataSourceBitmapLoader.Builder(this)
       .setDataSourceFactory(
         DefaultDataSource.Factory(this, OkHttpDataSource.Factory(GraceAudioController.httpClient)),
       )
       .build()
+    // Prefer Grace's authoritative coverUrl (artworkUri) over embedded stream artworkData so
+    // refetched cover art immediately replaces stale embedded FLAC/MP3 tags in Android controls.
+    val bitmapLoader = object : BitmapLoader by baseBitmapLoader {
+      override fun loadBitmapFromMetadata(metadata: MediaMetadata): ListenableFuture<Bitmap>? {
+        val artworkUri = metadata.artworkUri
+        if (artworkUri != null) {
+          return baseBitmapLoader.loadBitmap(artworkUri)
+        }
+        return baseBitmapLoader.loadBitmapFromMetadata(metadata)
+      }
+    }
 
     val favoriteCommand = SessionCommand(ACTION_TOGGLE_FAVORITE, Bundle.EMPTY)
     val builder = MediaSession.Builder(this, sessionPlayer)
@@ -1256,7 +1269,7 @@ object GraceAudioController {
       authHeader = t.authHeader,
     )
 
-  private fun buildMediaItem(t: GraceAudioTrack): MediaItem {
+  private fun buildMediaMetadata(t: GraceAudioTrack): MediaMetadata {
     val metaBuilder = MediaMetadata.Builder()
       .setTitle(t.title)
       .setArtist(t.artist)
@@ -1264,12 +1277,15 @@ object GraceAudioController {
     if (t.coverUrl.isNotBlank()) {
       metaBuilder.setArtworkUri(Uri.parse(t.coverUrl))
     }
-    return MediaItem.Builder()
+    return metaBuilder.build()
+  }
+
+  private fun buildMediaItem(t: GraceAudioTrack): MediaItem =
+    MediaItem.Builder()
       .setMediaId(t.id)
       .setUri(Uri.parse(t.streamUrl))
-      .setMediaMetadata(metaBuilder.build())
+      .setMediaMetadata(buildMediaMetadata(t))
       .build()
-  }
 
   private fun applyReplayGain() {
     val p = player ?: return
@@ -1438,6 +1454,22 @@ object GraceAudioController {
         }
         if (beforeChanged.isNotEmpty()) {
           p.addMediaItems(plan.beforeActive.oldStart, beforeChanged.map(::buildMediaItem))
+        }
+        if (plan.activeMetadataChanged) {
+          registerTrackAuthHeaders(listOf(target))
+          val updatedActiveIdx = p.currentMediaItemIndex
+          if (
+            updatedActiveIdx in 0 until p.mediaItemCount &&
+            p.getMediaItemAt(updatedActiveIdx).mediaId == target.id
+          ) {
+            // Preserve the live MediaItem URI/localConfiguration so Media3 updates MediaMetadata
+            // (including refetched cover art) in-place without restarting playback.
+            val liveItem = p.getMediaItemAt(updatedActiveIdx)
+            val updatedItem = liveItem.buildUpon()
+              .setMediaMetadata(buildMediaMetadata(target))
+              .build()
+            p.replaceMediaItem(updatedActiveIdx, updatedItem)
+          }
         }
         replaceCurrentTracks(nextTracks)
         applyReplayGain()

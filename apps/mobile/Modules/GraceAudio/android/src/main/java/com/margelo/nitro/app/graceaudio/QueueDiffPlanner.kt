@@ -38,9 +38,10 @@ data class QueueDiffPlan(
   val incremental: Boolean,
   val afterActive: QueueRangeOp = QueueRangeOp(),
   val beforeActive: QueueRangeOp = QueueRangeOp(),
+  val activeMetadataChanged: Boolean = false,
 ) {
   val isNoOp: Boolean
-    get() = incremental && afterActive.isNoOp && beforeActive.isNoOp
+    get() = incremental && afterActive.isNoOp && beforeActive.isNoOp && !activeMetadataChanged
 }
 
 /**
@@ -96,7 +97,16 @@ object QueueDiffPlanner {
     if (activeOldIndex !in oldTracks.indices || activeNewIndex !in newTracks.indices) {
       return fallback
     }
-    if (oldTracks[activeOldIndex].id != newTracks[activeNewIndex].id) return fallback
+    val oldActive = oldTracks[activeOldIndex]
+    val newActive = newTracks[activeNewIndex]
+    if (oldActive.id != newActive.id) return fallback
+
+    val activeMetadataChanged =
+      oldActive.coverUrl != newActive.coverUrl ||
+        oldActive.title != newActive.title ||
+        oldActive.artist != newActive.artist ||
+        oldActive.album != newActive.album ||
+        oldActive.authHeader != newActive.authHeader
 
     val afterActive = diffSlice(
       oldTracks = oldTracks,
@@ -119,6 +129,7 @@ object QueueDiffPlanner {
       incremental = true,
       afterActive = afterActive,
       beforeActive = beforeActive,
+      activeMetadataChanged = activeMetadataChanged,
     )
   }
 }

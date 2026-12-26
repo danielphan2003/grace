@@ -18,6 +18,7 @@ import android.util.Log
 import androidx.annotation.OptIn
 import androidx.media3.common.DeviceInfo
 import androidx.media3.common.ForwardingPlayer
+import androidx.media3.common.MediaMetadata
 import androidx.media3.common.Player
 import androidx.media3.common.util.UnstableApi
 import java.util.concurrent.CopyOnWriteArraySet
@@ -304,6 +305,14 @@ internal class ScreenOffVolumeForwardingPlayer(
   override fun removeListener(listener: Player.Listener) {
     directListeners.remove(listener)
     super.removeListener(listener)
+  }
+
+  override fun getMediaMetadata(): MediaMetadata {
+    val base = super.getMediaMetadata()
+    if (base.artworkUri != null && base.artworkData != null) {
+      return base.buildUpon().setArtworkData(null, null).build()
+    }
+    return base
   }
 
   override fun getDeviceInfo(): DeviceInfo {

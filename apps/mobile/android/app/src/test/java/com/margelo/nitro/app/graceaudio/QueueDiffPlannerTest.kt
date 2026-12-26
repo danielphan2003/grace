@@ -210,16 +210,33 @@ class QueueDiffPlannerTest {
   }
 
   @Test
-  fun changedActiveStreamOrCoverUrlDoesNotRebuildQueue() {
+  fun changedActiveStreamUrlAloneIsNoOpWithoutRebuildingQueue() {
     val old = tracks("a", "b", "c")
     val new = listOf(
       snap("a"),
-      snap("b", streamUrl = "file:///offline/b.flac", coverUrl = "file:///offline/b.jpg"),
+      snap("b", streamUrl = "file:///offline/b.flac"),
       snap("c"),
     )
     val plan = QueueDiffPlanner.plan(old, new, playerItemCount = 3, activeOldIndex = 1, activeNewIndex = 1)
     assertTrue(plan.incremental)
+    assertFalse(plan.activeMetadataChanged)
     assertTrue(plan.isNoOp)
+  }
+
+  @Test
+  fun changedActiveMetadataOrCoverUrlFlagsInPlaceMetadataUpdate() {
+    val old = tracks("a", "b", "c")
+    val new = listOf(
+      snap("a"),
+      snap("b", coverUrl = "https://example.test/cover/b-refetched", title = "Refetched B"),
+      snap("c"),
+    )
+    val plan = QueueDiffPlanner.plan(old, new, playerItemCount = 3, activeOldIndex = 1, activeNewIndex = 1)
+    assertTrue(plan.incremental)
+    assertTrue(plan.beforeActive.isNoOp)
+    assertTrue(plan.afterActive.isNoOp)
+    assertTrue(plan.activeMetadataChanged)
+    assertFalse(plan.isNoOp)
   }
 
   @Test

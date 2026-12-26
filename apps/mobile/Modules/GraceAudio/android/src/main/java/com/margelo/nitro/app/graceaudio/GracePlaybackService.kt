@@ -248,8 +248,12 @@ object GraceAudioController {
   private var stallRecoveryCount: Int = 0
 
   private const val AUTH_ORIGIN_CACHE_LIMIT = 8_192
+  private const val AUTH_ORIGIN_PREFIX_LIMIT = 16_384
   private val authHeadersByOrigin = ConcurrentHashMap<String, String>()
-  private val authOriginKeyByUrl = ConcurrentHashMap<String, String>()
+  private val authOriginByUrl = ConcurrentHashMap<String, OriginDescriptor>()
+  private val authOriginPrefixLock = Any()
+  private val authOriginPrefixesLocked = LinkedHashMap<String, AuthOriginPrefix>()
+  @Volatile private var authOriginPrefixSnapshot: Array<AuthOriginPrefix> = emptyArray()
   @Volatile private var replayGainMode: String = "track"
   @Volatile private var repeatMode: Int = Player.REPEAT_MODE_OFF
   @Volatile private var playbackSpeed: Float = 1.0f
@@ -330,6 +334,22 @@ object GraceAudioController {
     }
   }
 
+  private class OriginDescriptor(
+    val key: String,
+    val scheme: String,
+    val host: String,
+    val port: Int,
+    val relayNodeId: String?,
+  )
+
+  private class AuthOriginPrefix(
+    val prefix: String,
+    val descriptor: OriginDescriptor,
+    val relay: Boolean,
+  ) {
+    val key: String get() = descriptor.key
+  }
+
   private fun originKey(url: HttpUrl): String {
     val base = "${url.scheme.lowercase()}://${url.host.lowercase()}:${url.port}"
     return if (url.host.equals(RelayE2eeRegistry.VIRTUAL_HOST, ignoreCase = true)) {
@@ -340,7 +360,17 @@ object GraceAudioController {
     }
   }
 
-  private fun fastOriginKey(raw: String): String? {
+  private fun originDescriptor(url: HttpUrl): OriginDescriptor {
+    val scheme = url.scheme.lowercase()
+    val host = url.host.lowercase()
+    val port = url.port
+    val relay = host.equals(RelayE2eeRegistry.VIRTUAL_HOST, ignoreCase = true)
+    val relayNodeId = if (relay) url.pathSegments.firstOrNull().orEmpty() else null
+    val key = if (relayNodeId != null) "$scheme://$host:$port/$relayNodeId" else "$scheme://$host:$port"
+    return OriginDescriptor(key, scheme, host, port, relayNodeId)
+  }
+
+  private fun fastOrigin(raw: String): OriginDescriptor? {
     val len = raw.length
     val schemeEnd = raw.indexOf("://")
     if (schemeEnd <= 0 || schemeEnd + 3 >= len) return null
@@ -401,39 +431,146 @@ object GraceAudioController {
     val first = raw[authStart]
     val last = raw[hostEnd - 1]
     if (first == '.' || first == '-' || last == '.' || last == '-') return null
-    val sb = StringBuilder(hostLen + 12)
-    if (isHttps) sb.append("https://") else sb.append("http://")
+    val host = StringBuilder(hostLen)
     var prevDot = false
     for (j in authStart until hostEnd) {
       val c = raw[j]
       when {
-        c in 'A'..'Z' -> sb.append((c.code + 32).toChar())
-        c in 'a'..'z' || c in '0'..'9' || c == '-' -> sb.append(c)
+        c in 'A'..'Z' -> host.append((c.code + 32).toChar())
+        c in 'a'..'z' || c in '0'..'9' || c == '-' -> host.append(c)
         c == '.' -> {
           if (prevDot) return null
-          sb.append(c)
+          host.append(c)
         }
         else -> return null
       }
       prevDot = c == '.'
     }
-    sb.append(':').append(port)
-    return sb.toString()
+    val scheme = if (isHttps) "https" else "http"
+    val normalizedHost = host.toString()
+    return OriginDescriptor("$scheme://$normalizedHost:$port", scheme, normalizedHost, port, null)
   }
 
-  private fun resolveOriginKey(url: String): String? {
-    authOriginKeyByUrl[url]?.let { return it }
-    val key = fastOriginKey(url) ?: url.toHttpUrlOrNull()?.let(::originKey) ?: return null
-    if (authOriginKeyByUrl.size >= AUTH_ORIGIN_CACHE_LIMIT) {
-      authOriginKeyByUrl.clear()
+  private fun isSafePrefixHost(host: String): Boolean {
+    if (host.isEmpty()) return false
+    for (i in host.indices) {
+      val c = host[i]
+      if (c in 'a'..'z' || c in '0'..'9' || c == '-' || c == '.') continue
+      return false
     }
-    authOriginKeyByUrl[url] = key
-    return key
+    return true
+  }
+
+  private fun isSafePrefixNodeId(nodeId: String): Boolean {
+    if (nodeId.isEmpty() || nodeId == "." || nodeId == "..") return false
+    for (i in nodeId.indices) {
+      val c = nodeId[i]
+      if (c in 'a'..'z' || c in 'A'..'Z' || c in '0'..'9' || c == '-' || c == '_' || c == '.' || c == '~') {
+        continue
+      }
+      return false
+    }
+    return true
+  }
+
+  private fun registerOriginPrefixes(descriptor: OriginDescriptor) {
+    if (!isSafePrefixHost(descriptor.host)) return
+    val scheme = descriptor.scheme
+    val defaultPort = when (scheme) {
+      "https" -> 443
+      "http" -> 80
+      else -> return
+    }
+    val explicitBase = "$scheme://${descriptor.host}:${descriptor.port}"
+    val bareBase = "$scheme://${descriptor.host}"
+    val relayNodeId = descriptor.relayNodeId
+    val explicitPrefix: String
+    var barePrefix: String? = null
+    if (relayNodeId != null) {
+      if (!isSafePrefixNodeId(relayNodeId)) return
+      explicitPrefix = "$explicitBase/$relayNodeId/"
+      if (descriptor.port == defaultPort) barePrefix = "$bareBase/$relayNodeId/"
+    } else {
+      explicitPrefix = "$explicitBase/"
+      if (descriptor.port == defaultPort) barePrefix = "$bareBase/"
+    }
+    val relay = relayNodeId != null
+    synchronized(authOriginPrefixLock) {
+      var changed = false
+      if (!authOriginPrefixesLocked.containsKey(explicitPrefix)) {
+        if (authOriginPrefixesLocked.size >= AUTH_ORIGIN_PREFIX_LIMIT) authOriginPrefixesLocked.clear()
+        authOriginPrefixesLocked[explicitPrefix] = AuthOriginPrefix(explicitPrefix, descriptor, relay)
+        changed = true
+      }
+      if (barePrefix != null && !authOriginPrefixesLocked.containsKey(barePrefix)) {
+        if (authOriginPrefixesLocked.size >= AUTH_ORIGIN_PREFIX_LIMIT) authOriginPrefixesLocked.clear()
+        authOriginPrefixesLocked[barePrefix] = AuthOriginPrefix(barePrefix, descriptor, relay)
+        changed = true
+      }
+      if (changed) {
+        authOriginPrefixSnapshot = authOriginPrefixesLocked.values.toTypedArray()
+      }
+    }
+  }
+
+  private fun isSafeRelayPrefixMatch(url: String, start: Int): Boolean {
+    val len = url.length
+    var i = start
+    while (i < len) {
+      val c = url[i]
+      if (c == '?' || c == '#') return true
+      if (c == '%' || c == '\\' || c <= ' ' || c.code >= 128) return false
+      if (c == '.' && i > 0 && url[i - 1] == '/') {
+        val next = if (i + 1 < len) url[i + 1] else '\u0000'
+        if (next == '/' || next == '?' || next == '#' || next == '\u0000') return false
+        if (next == '.') {
+          val after = if (i + 2 < len) url[i + 2] else '\u0000'
+          if (after == '/' || after == '?' || after == '#' || after == '\u0000') return false
+        }
+      }
+      i += 1
+    }
+    return true
+  }
+
+  private fun resolveOriginDescriptor(url: String): OriginDescriptor? {
+    val descriptor = fastOrigin(url) ?: url.toHttpUrlOrNull()?.let(::originDescriptor) ?: return null
+    cacheOriginDescriptor(url, descriptor)
+    return descriptor
+  }
+
+  private fun cacheOriginDescriptor(url: String, descriptor: OriginDescriptor) {
+    if (authOriginByUrl.size >= AUTH_ORIGIN_CACHE_LIMIT) {
+      authOriginByUrl.clear()
+    }
+    authOriginByUrl[url] = descriptor
   }
 
   private fun registerAuthHeader(url: String, header: String) {
     if (url.isBlank() || header.isBlank() || isLocalUri(url)) return
-    val key = resolveOriginKey(url) ?: return
+    val cached = authOriginByUrl[url]
+    val key = if (cached != null) {
+      cached.key
+    } else {
+      val prefixes = authOriginPrefixSnapshot
+      var matched: AuthOriginPrefix? = null
+      for (i in prefixes.indices) {
+        val entry = prefixes[i]
+        if (!url.startsWith(entry.prefix)) continue
+        if (entry.relay && !isSafeRelayPrefixMatch(url, entry.prefix.length)) continue
+        matched = entry
+        break
+      }
+      if (matched != null) {
+        val descriptor = matched.descriptor
+        cacheOriginDescriptor(url, descriptor)
+        descriptor.key
+      } else {
+        val descriptor = resolveOriginDescriptor(url) ?: return
+        registerOriginPrefixes(descriptor)
+        descriptor.key
+      }
+    }
     if (authHeadersByOrigin[key] == header) return
     authHeadersByOrigin[key] = header
   }
@@ -1597,7 +1734,11 @@ object GraceAudioController {
 
   fun clearAuth() {
     authHeadersByOrigin.clear()
-    authOriginKeyByUrl.clear()
+    authOriginByUrl.clear()
+    synchronized(authOriginPrefixLock) {
+      authOriginPrefixesLocked.clear()
+      authOriginPrefixSnapshot = emptyArray()
+    }
     cancelPendingPrewarms()
   }
 

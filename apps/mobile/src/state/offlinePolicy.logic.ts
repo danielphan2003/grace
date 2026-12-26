@@ -16,9 +16,9 @@ function isUnupgradedOnDemandId(id: string): boolean {
   return raw.startsWith("od_") || raw.startsWith("yt_");
 }
 
-const validTrackIdsCache = new WeakMap<ReadonlyArray<Track>, ReadonlySet<TrackId>>();
+const validTrackIdsCache = new WeakMap<ReadonlyArray<Track>, Set<TrackId>>();
 
-function validOfflineTrackIds(tracks: ReadonlyArray<Track>): ReadonlySet<TrackId> {
+function validOfflineTrackIds(tracks: ReadonlyArray<Track>): Set<TrackId> {
   const cached = validTrackIdsCache.get(tracks);
   if (cached !== undefined) return cached;
   const valid = new Set<TrackId>();

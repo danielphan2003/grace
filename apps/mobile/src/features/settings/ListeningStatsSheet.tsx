@@ -107,14 +107,24 @@ export function ListeningStatsSheet(props: { readonly navigation: RootNavigation
     statsStore.getSnapshot,
   );
 
-  const skipReport = store.getSkipFrequencyReport();
-  const mlStatus = store.getMlStatus();
-  const activePlatforms = skipReport.byPlatform.filter((p) => p.plays > 0);
-  const topDayparts = [...skipReport.byDaypart]
-    .filter((d) => d.plays > 0)
-    .sort((a, b) => b.skipRate - a.skipRate || b.plays - a.plays)
-    .slice(0, 3);
-  const topSources = skipReport.bySkipSource.slice(0, 3);
+  const skipReport = useMemo(
+    () => store.getSkipFrequencyReport(),
+    [store, state.telemetryRevision, state.favoriteCount, state.queueLength],
+  );
+  const mlStatus = useMemo(() => store.getMlStatus(), [store, state.telemetryRevision]);
+  const activePlatforms = useMemo(
+    () => skipReport.byPlatform.filter((p) => p.plays > 0),
+    [skipReport],
+  );
+  const topDayparts = useMemo(
+    () =>
+      [...skipReport.byDaypart]
+        .filter((d) => d.plays > 0)
+        .sort((a, b) => b.skipRate - a.skipRate || b.plays - a.plays)
+        .slice(0, 3),
+    [skipReport],
+  );
+  const topSources = useMemo(() => skipReport.bySkipSource.slice(0, 3), [skipReport]);
   const topFlow = skipReport.byAudioFlow[0] ?? null;
 
   const rangeIdx = Math.max(

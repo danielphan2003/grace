@@ -353,6 +353,11 @@ class MemoryIndexedDbFactory {
     string,
     Map<string, { readonly keyPath: string; readonly records: Map<string, unknown> }>
   >();
+  readonly transactions: Array<{
+    readonly stores: ReadonlyArray<string>;
+    readonly mode: string;
+    puts: number;
+  }> = [];
 
   open(name: string): IDBOpenDBRequest {
     let stores = this.dbs.get(name);
@@ -373,61 +378,67 @@ class MemoryIndexedDbFactory {
         }
         return {};
       },
-      transaction: (storeName: string) => {
+      transaction: (storeName: string | ReadonlyArray<string>, mode = "readonly") => {
         const txListeners = new Map<string, Array<() => void>>();
         const emitTx = (ev: string) => {
           for (const fn of txListeners.get(ev) ?? []) fn();
         };
-        const store = stores!.get(storeName);
+        const storeNames = Array.isArray(storeName) ? storeName : [storeName];
+        const record = { stores: storeNames, mode, puts: 0 };
+        this.transactions.push(record);
         return {
           addEventListener: (ev: string, fn: () => void) => {
             const list = txListeners.get(ev) ?? [];
             list.push(fn);
             txListeners.set(ev, list);
           },
-          objectStore: () => ({
-            get: (key: string) => {
-              const req = {
-                result: undefined as unknown,
-                addEventListener: (ev: string, fn: () => void) => {
-                  if (ev === "success") {
-                    queueMicrotask(() => {
-                      req.result = store?.records.get(key);
-                      fn();
-                      emitTx("complete");
-                    });
-                  }
-                },
-              };
-              return req;
-            },
-            getAll: () => {
-              const req = {
-                result: [] as Array<unknown>,
-                addEventListener: (ev: string, fn: () => void) => {
-                  if (ev === "success") {
-                    queueMicrotask(() => {
-                      req.result = store ? [...store.records.values()] : [];
-                      fn();
-                      emitTx("complete");
-                    });
-                  }
-                },
-              };
-              return req;
-            },
-            put: (value: Record<string, unknown>) => {
-              if (store) {
-                const key = String(value[store.keyPath]);
-                store.records.set(key, value);
-              }
-              queueMicrotask(() => emitTx("complete"));
-            },
-            delete: (key: string) => {
-              store?.records.delete(String(key));
-              queueMicrotask(() => emitTx("complete"));
-            },
-          }),
+          objectStore: (name?: string) => {
+            const store = stores!.get(name ?? storeNames[0]!);
+            return {
+              get: (key: string) => {
+                const req = {
+                  result: undefined as unknown,
+                  addEventListener: (ev: string, fn: () => void) => {
+                    if (ev === "success") {
+                      queueMicrotask(() => {
+                        req.result = store?.records.get(key);
+                        fn();
+                        emitTx("complete");
+                      });
+                    }
+                  },
+                };
+                return req;
+              },
+              getAll: () => {
+                const req = {
+                  result: [] as Array<unknown>,
+                  addEventListener: (ev: string, fn: () => void) => {
+                    if (ev === "success") {
+                      queueMicrotask(() => {
+                        req.result = store ? [...store.records.values()] : [];
+                        fn();
+                        emitTx("complete");
+                      });
+                    }
+                  },
+                };
+                return req;
+              },
+              put: (value: Record<string, unknown>) => {
+                record.puts += 1;
+                if (store) {
+                  const key = String(value[store.keyPath]);
+                  store.records.set(key, value);
+                }
+                queueMicrotask(() => emitTx("complete"));
+              },
+              delete: (key: string) => {
+                store?.records.delete(String(key));
+                queueMicrotask(() => emitTx("complete"));
+              },
+            };
+          },
         };
       },
       close: () => {},
@@ -779,5 +790,160 @@ describe("LocalLibrary storage and import", () => {
     const picked = await pickLocalDirectoryFiles();
     expect(picked).toHaveLength(1);
     expect(picked![0]?.relativePath).toBe("Music/Album/song.flac");
+  });
+
+  it("loads tracks lazily without reading covers or creating cover object URLs", async () => {
+    const factory = new MemoryIndexedDbFactory();
+    vi.stubGlobal("indexedDB", factory);
+    const lib = new LocalLibrary();
+    const cover = new Uint8Array([0x89, 0x50, 0x4e, 0x47, 1, 2, 3, 4]);
+    const flac = buildFlacFile({
+      comments: ["TITLE=Lazy Cover"],
+      coverBytes: cover,
+    });
+    const result = await lib.importFiles(
+      [createFakeFile("lazy.flac", flac, "audio/flac")],
+      FIXED_NOW_MS,
+    );
+    const track = result.importedTracks[0]!;
+    const createObjectUrl = vi.fn(
+      (_blob: Blob | MediaSource) => `blob:lazy-${createObjectUrl.mock.calls.length}`,
+    );
+    const originalCreateObjectUrl = URL.createObjectURL;
+    URL.createObjectURL = createObjectUrl;
+    try {
+      const reloaded = new LocalLibrary();
+      const txBefore = factory.transactions.length;
+      const tracks = await reloaded.loadTracks();
+      expect(tracks.map((item) => item.id)).toEqual([track.id]);
+      expect(createObjectUrl).not.toHaveBeenCalled();
+      expect(reloaded.getCoverObjectUrl(track.coverHash)).toBeUndefined();
+      const loadTransactions = factory.transactions.slice(txBefore);
+      expect(loadTransactions.map((tx) => tx.stores)).toEqual([["tracks"]]);
+
+      const blob = await reloaded.readCoverBlob(track.coverHash!);
+      expect(blob).not.toBeNull();
+      expect(new Uint8Array(await blob!.arrayBuffer())).toEqual(cover);
+      expect(createObjectUrl).toHaveBeenCalledOnce();
+      expect(reloaded.getCoverObjectUrl(track.coverHash)).toBeDefined();
+    } finally {
+      URL.createObjectURL = originalCreateObjectUrl;
+    }
+  });
+
+  it("keeps metadata memory-first and coalesces debounced favorite and history writes", async () => {
+    vi.useFakeTimers();
+    try {
+      vi.stubGlobal("indexedDB", new MemoryIndexedDbFactory());
+      const stored = new Map<string, string>();
+      const setItem = vi.fn((key: string, value: string) => {
+        stored.set(key, value);
+      });
+      vi.stubGlobal("localStorage", {
+        getItem: (key: string) => stored.get(key) ?? null,
+        setItem,
+        removeItem: (key: string) => {
+          stored.delete(key);
+        },
+      });
+      const lib = new LocalLibrary();
+      const first = TrackId.make("local_meta_1");
+      const second = TrackId.make("local_meta_2");
+
+      await lib.setLocalFavorite(first, true, FIXED_NOW_MS);
+      await lib.setLocalFavorite(second, true, FIXED_NOW_MS + 1);
+      await lib.setLocalFavorite(first, false, FIXED_NOW_MS + 2);
+      await lib.recordLocalPlay(first, 100, FIXED_NOW_MS);
+      await lib.recordLocalPlay(first, 250, FIXED_NOW_MS + 5);
+
+      expect(setItem).not.toHaveBeenCalled();
+      expect((await lib.loadLocalFavorites()).trackIds).toEqual([second]);
+      expect((await lib.loadLocalHistory())[0]).toMatchObject({
+        trackId: first,
+        lastPositionMs: 250,
+        playCount: 2,
+      });
+
+      await vi.advanceTimersByTimeAsync(250);
+      await lib.flushMeta();
+      expect(setItem.mock.calls.filter(([key]) => key === "grace.local_favorites.v1")).toHaveLength(
+        1,
+      );
+      expect(setItem.mock.calls.filter(([key]) => key === "grace.local_history.v1")).toHaveLength(
+        1,
+      );
+
+      const reloaded = new LocalLibrary();
+      expect((await reloaded.loadLocalFavorites()).trackIds).toEqual([second]);
+      expect((await reloaded.loadLocalHistory())[0]?.lastPositionMs).toBe(250);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("cancels pending debounced metadata writes on dispose", async () => {
+    vi.useFakeTimers();
+    try {
+      vi.stubGlobal("indexedDB", new MemoryIndexedDbFactory());
+      const stored = new Map<string, string>();
+      const setItem = vi.fn((key: string, value: string) => {
+        stored.set(key, value);
+      });
+      vi.stubGlobal("localStorage", {
+        getItem: (key: string) => stored.get(key) ?? null,
+        setItem,
+        removeItem: (key: string) => {
+          stored.delete(key);
+        },
+      });
+      const lib = new LocalLibrary();
+      const id = TrackId.make("local_dispose_1");
+      await lib.setLocalFavorite(id, true, FIXED_NOW_MS);
+      expect(setItem).not.toHaveBeenCalled();
+      lib.dispose();
+      await vi.advanceTimersByTimeAsync(500);
+      await lib.flushMeta();
+      expect(setItem).not.toHaveBeenCalled();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("batches import IndexedDB writes into one transaction and passes byte views to WebCrypto", async () => {
+    const factory = new MemoryIndexedDbFactory();
+    vi.stubGlobal("indexedDB", factory);
+    const digestSpy = vi.spyOn(crypto.subtle, "digest");
+    try {
+      const lib = new LocalLibrary();
+      const cover = new Uint8Array([1, 2, 3, 4]);
+      const flac = buildFlacFile({
+        comments: ["TITLE=Batch One"],
+        coverBytes: cover,
+      });
+      const mp3 = buildMp3WithId3({
+        version: 3,
+        frames: [buildId3v23Frame("TIT2", buildTextFramePayload("Batch Two"))],
+      });
+      const result = await lib.importFiles(
+        [
+          createFakeFile("batch-one.flac", flac, "audio/flac"),
+          createFakeFile("batch-two.mp3", mp3, "audio/mpeg"),
+        ],
+        FIXED_NOW_MS,
+      );
+      expect(result.importedTracks).toHaveLength(2);
+      const writeTransactions = factory.transactions.filter((tx) => tx.mode === "readwrite");
+      expect(writeTransactions).toHaveLength(1);
+      expect(writeTransactions[0]!.stores).toEqual(
+        expect.arrayContaining(["tracks", "covers", "audioBlobs"]),
+      );
+      expect(writeTransactions[0]!.puts).toBeGreaterThanOrEqual(5);
+      expect(digestSpy.mock.calls.length).toBeGreaterThanOrEqual(3);
+      for (const call of digestSpy.mock.calls) {
+        expect(ArrayBuffer.isView(call[1])).toBe(true);
+      }
+    } finally {
+      digestSpy.mockRestore();
+    }
   });
 });

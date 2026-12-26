@@ -1,4 +1,4 @@
-// @effect-diagnostics globalFetch:off globalDate:off -- browser OPFS prefetch cache outside Effect runtime.
+// @effect-diagnostics globalFetch:off globalDate:off globalTimers:off -- browser OPFS prefetch cache outside Effect runtime with debounced index persistence.
 import { LOCAL_ENVIRONMENT_ID, parseTrackRef, type EnvironmentId } from "@grace/client-runtime";
 import { WEB_TRANSIENT_CACHE_DEFAULT_BYTES, DEFAULT_PREFETCH_BYTE_BUDGET } from "@grace/domain";
 import type { LyricsDocument, Track, TrackId } from "@grace/contracts";
@@ -242,15 +242,16 @@ const fetchTarget = (
   target: EnvFetchTarget,
   options?: { readonly signal?: AbortSignal },
 ): Promise<Response> => {
+  const fetchFn = target.fetchFn;
   const hasHeaders = Object.keys(target.headers).length > 0;
   if (options?.signal === undefined && !hasHeaders) {
-    return target.fetchFn(target.url);
+    return fetchFn(target.url);
   }
   const init: RequestInit = {
     ...(options?.signal !== undefined ? { signal: options.signal } : {}),
     ...(hasHeaders ? { headers: target.headers } : {}),
   };
-  return target.fetchFn(target.url, init);
+  return fetchFn(target.url, init);
 };
 
 const buildCacheMetaEntry = (
@@ -271,16 +272,119 @@ const buildCacheMetaEntry = (
 });
 
 export class OpfsAudioCache {
+  private static readonly INDEX_PERSIST_DEBOUNCE_MS = 300;
   private readonly records = new Map<string, CacheMetaEntry>();
+  private readonly cachedTrackIds = new Set<TrackId>();
+  private readonly trackIdRecordCounts = new Map<TrackId, number>();
+  private cachedBytesTotal = 0;
   private readonly memoryFallback = new Map<string, ArrayBuffer>();
   private readonly inflight = new Map<string, Promise<ArrayBuffer>>();
   private readonly knownTrackRevisions = new Map<TrackId, AudioRevision>();
   private readonly maxCacheBytes: number;
   private dirPromise: Promise<FileSystemDirectoryHandle | null> | null = null;
   private storageMode: "opfs" | "memory" = "memory";
+  private indexDirty = false;
+  private indexTimer: ReturnType<typeof setTimeout> | undefined;
+  private disposed = false;
 
   constructor(maxCacheBytes = WEB_TRANSIENT_CACHE_DEFAULT_BYTES) {
     this.maxCacheBytes = maxCacheBytes;
+  }
+
+  private incrementTrackId(trackId: TrackId): void {
+    const next = (this.trackIdRecordCounts.get(trackId) ?? 0) + 1;
+    this.trackIdRecordCounts.set(trackId, next);
+    this.cachedTrackIds.add(trackId);
+  }
+
+  private decrementTrackId(trackId: TrackId): void {
+    const next = (this.trackIdRecordCounts.get(trackId) ?? 0) - 1;
+    if (next <= 0) {
+      this.trackIdRecordCounts.delete(trackId);
+      this.cachedTrackIds.delete(trackId);
+    } else {
+      this.trackIdRecordCounts.set(trackId, next);
+    }
+  }
+
+  private setRecord(cacheKey: string, entry: CacheMetaEntry): void {
+    const existing = this.records.get(cacheKey);
+    if (existing !== undefined) {
+      this.cachedBytesTotal -= existing.sizeBytes;
+      if (existing.trackId !== entry.trackId) {
+        this.decrementTrackId(existing.trackId);
+        this.incrementTrackId(entry.trackId);
+      }
+    } else {
+      this.incrementTrackId(entry.trackId);
+    }
+    this.records.set(cacheKey, entry);
+    this.cachedBytesTotal += entry.sizeBytes;
+  }
+
+  private deleteRecord(cacheKey: string): boolean {
+    const existing = this.records.get(cacheKey);
+    if (existing === undefined) return false;
+    this.records.delete(cacheKey);
+    this.cachedBytesTotal = Math.max(0, this.cachedBytesTotal - existing.sizeBytes);
+    this.decrementTrackId(existing.trackId);
+    return true;
+  }
+
+  private clearRecords(): void {
+    this.records.clear();
+    this.cachedTrackIds.clear();
+    this.trackIdRecordCounts.clear();
+    this.cachedBytesTotal = 0;
+  }
+
+  private cancelIndexPersist(): void {
+    if (this.indexTimer !== undefined) {
+      clearTimeout(this.indexTimer);
+      this.indexTimer = undefined;
+    }
+    this.indexDirty = false;
+  }
+
+  dispose(): void {
+    this.disposed = true;
+    this.cancelIndexPersist();
+  }
+
+  private schedulePersistIndex(): void {
+    if (this.disposed) return;
+    this.indexDirty = true;
+    if (this.indexTimer !== undefined) clearTimeout(this.indexTimer);
+    const timer: ReturnType<typeof setTimeout> = setTimeout(() => {
+      this.indexTimer = undefined;
+      void this.flushIndex().catch(() => undefined);
+    }, OpfsAudioCache.INDEX_PERSIST_DEBOUNCE_MS);
+    (timer as unknown as { unref?: () => void }).unref?.();
+    this.indexTimer = timer;
+  }
+
+  async flushIndex(): Promise<void> {
+    if (this.indexTimer !== undefined) {
+      clearTimeout(this.indexTimer);
+      this.indexTimer = undefined;
+    }
+    if (this.disposed || !this.indexDirty) return;
+    await this.serialize(async () => {
+      if (this.disposed || !this.indexDirty) return;
+      this.indexDirty = false;
+      const dir = await this.getDirectory();
+      if (dir === null || this.disposed) return;
+      const persisted = await this.persistIndex(dir);
+      if (!persisted && !this.disposed) this.indexDirty = true;
+    });
+  }
+
+  private async evictStaleRecord(cacheKey: string): Promise<void> {
+    const removed = this.deleteRecord(cacheKey);
+    this.memoryFallback.delete(cacheKey);
+    if (!removed) return;
+    this.schedulePersistIndex();
+    await this.flushIndex();
   }
 
   rememberTrackRevision(trackId: TrackId, revision: AudioRevision): void {
@@ -363,14 +467,16 @@ export class OpfsAudioCache {
     return map;
   }
 
-  private async persistIndex(dir: FileSystemDirectoryHandle): Promise<void> {
+  private async persistIndex(dir: FileSystemDirectoryHandle): Promise<boolean> {
     try {
       const handle = await dir.getFileHandle(CACHE_INDEX_FILE, { create: true });
       const writable = await handle.createWritable();
       await writable.write(JSON.stringify([...this.records.values()]));
       await writable.close();
+      return true;
     } catch {
       // Ignore index write errors when OPFS is restricted.
+      return false;
     }
   }
 
@@ -379,6 +485,12 @@ export class OpfsAudioCache {
     if (dir === null) return;
     const indexedByFileName = await this.readIndexFile(dir);
     let removedStale = false;
+    const staleNames: Array<string> = [];
+    const unindexed: Array<{
+      readonly handle: FileSystemFileHandle;
+      readonly trackId: TrackId;
+      readonly cacheKey: string;
+    }> = [];
     try {
       for await (const [name, handle] of dir.entries()) {
         if (handle.kind !== "file" || !name.endsWith(".bin")) continue;
@@ -388,47 +500,86 @@ export class OpfsAudioCache {
         if (!indexed && rawId.length === 0) continue;
         const trackId = indexed?.trackId ?? (rawId as TrackId);
         const cacheKey = indexed?.cacheKey ?? (isOpus ? `${trackId}${OPUS_KEY_SUFFIX}` : trackId);
-        const knownRevision = this.knownTrackRevisions.get(trackId);
-        const indexedRevision = indexed ? storedRevisionOfEntry(indexed) : undefined;
-        if (knownRevision !== undefined && isRevisionStale(indexedRevision, knownRevision)) {
-          try {
-            await dir.removeEntry(name);
-            removedStale = true;
-          } catch {
-            // Entry may already be absent.
-          }
-          continue;
-        }
         if (this.records.has(cacheKey)) continue;
-        try {
-          const file = await (handle as FileSystemFileHandle).getFile();
-          this.records.set(
+        if (indexed !== undefined) {
+          const knownRevision = this.knownTrackRevisions.get(trackId);
+          if (
+            knownRevision !== undefined &&
+            isRevisionStale(storedRevisionOfEntry(indexed), knownRevision)
+          ) {
+            staleNames.push(name);
+            continue;
+          }
+          this.setRecord(
             cacheKey,
             buildCacheMetaEntry(
               {
                 cacheKey,
                 trackId,
-                sizeBytes: file.size,
-                lastUsedAtMs:
-                  indexed?.lastUsedAtMs ?? (file.lastModified > 0 ? file.lastModified : Date.now()),
+                sizeBytes: indexed.sizeBytes,
+                lastUsedAtMs: indexed.lastUsedAtMs,
               },
               {
-                updatedAtMs: indexed?.updatedAtMs,
-                audioRevision: indexed?.audioRevision,
+                updatedAtMs: indexed.updatedAtMs,
+                audioRevision: indexed.audioRevision,
               },
             ),
           );
-        } catch {
-          // Skip unreadable OPFS cache entry.
+        } else {
+          unindexed.push({ handle: handle as FileSystemFileHandle, trackId, cacheKey });
         }
       }
     } catch {
       // Directory iteration unsupported or restricted.
     }
+    for (const name of staleNames) {
+      try {
+        await dir.removeEntry(name);
+        removedStale = true;
+      } catch {
+        // Entry may already be absent.
+      }
+    }
+    if (unindexed.length > 0) {
+      const sizes = new Array<{ readonly size: number; readonly lastModified: number } | null>(
+        unindexed.length,
+      ).fill(null);
+      let cursor = 0;
+      const workerCount = Math.min(16, unindexed.length);
+      await Promise.all(
+        Array.from({ length: workerCount }, async () => {
+          while (cursor < unindexed.length) {
+            const index = cursor;
+            cursor += 1;
+            try {
+              const file = await unindexed[index]!.handle.getFile();
+              sizes[index] = { size: file.size, lastModified: file.lastModified };
+            } catch {
+              sizes[index] = null;
+            }
+          }
+        }),
+      );
+      for (let i = 0; i < unindexed.length; i += 1) {
+        const entry = unindexed[i]!;
+        const meta = sizes[i];
+        if (meta === null || meta === undefined || this.records.has(entry.cacheKey)) continue;
+        this.setRecord(
+          entry.cacheKey,
+          buildCacheMetaEntry({
+            cacheKey: entry.cacheKey,
+            trackId: entry.trackId,
+            sizeBytes: meta.size,
+            lastUsedAtMs: meta.lastModified > 0 ? meta.lastModified : Date.now(),
+          }),
+        );
+      }
+    }
     await this.serialize(async () => {
       await this.trim();
       if (removedStale) {
-        await this.persistIndex(dir);
+        const persisted = await this.persistIndex(dir);
+        if (persisted) this.indexDirty = false;
       }
     });
   }
@@ -452,10 +603,12 @@ export class OpfsAudioCache {
     if (expired.length) await this.evict(expired);
   }
   clear() {
+    this.cancelIndexPersist();
     return this.serialize(() => this.removeAll());
   }
   private async removeAll() {
-    this.records.clear();
+    this.cancelIndexPersist();
+    this.clearRecords();
     this.memoryFallback.clear();
     const dir = await this.getDirectory();
     if (dir === null) return;
@@ -484,15 +637,11 @@ export class OpfsAudioCache {
   }
 
   getCachedCount(): number {
-    return this.getCachedTrackIds().size;
+    return this.cachedTrackIds.size;
   }
 
   getCachedBytes(): number {
-    let total = 0;
-    for (const entry of this.records.values()) {
-      total += entry.sizeBytes;
-    }
-    return total;
+    return this.cachedBytesTotal;
   }
 
   getStorageMode(): "opfs" | "memory" {
@@ -507,7 +656,7 @@ export class OpfsAudioCache {
   }
 
   getCachedTrackIds(): ReadonlySet<TrackId> {
-    return new Set([...this.records.values()].map((entry) => entry.trackId));
+    return this.cachedTrackIds;
   }
 
   async listPins() {
@@ -798,20 +947,24 @@ export class OpfsAudioCache {
     dir: FileSystemDirectoryHandle,
     cacheKey: string,
   ): Promise<ArrayBuffer | null> {
+    const trackId = trackIdFromCacheKey(cacheKey);
+    const existingRecord = this.records.get(cacheKey);
+    const knownRevision = this.knownTrackRevisions.get(trackId);
+    if (
+      knownRevision !== undefined &&
+      existingRecord !== undefined &&
+      isRevisionStale(storedRevisionOfEntry(existingRecord), knownRevision)
+    ) {
+      await this.evictStaleRecord(cacheKey);
+      return null;
+    }
     try {
-      const trackId = trackIdFromCacheKey(cacheKey);
-      const existingRecord = this.records.get(cacheKey);
-      const knownRevision = this.knownTrackRevisions.get(trackId);
-      if (
-        knownRevision !== undefined &&
-        existingRecord !== undefined &&
-        isRevisionStale(storedRevisionOfEntry(existingRecord), knownRevision)
-      ) {
-        return null;
-      }
       const handle = await dir.getFileHandle(this.fileNameFor(cacheKey));
       const file = await handle.getFile();
-      if (!file.size || file.size > this.maxCacheBytes) return null;
+      if (!file.size || file.size > this.maxCacheBytes) {
+        await this.evictStaleRecord(cacheKey);
+        return null;
+      }
       const buffer = await file.arrayBuffer();
 
       if (existingRecord === undefined) {
@@ -821,7 +974,7 @@ export class OpfsAudioCache {
         if (knownRevision !== undefined && isRevisionStale(indexedRevision, knownRevision)) {
           return null;
         }
-        this.records.set(
+        this.setRecord(
           cacheKey,
           buildCacheMetaEntry(
             {
@@ -839,6 +992,8 @@ export class OpfsAudioCache {
       }
       return buffer;
     } catch {
+      // Missing or unreadable file: evict the stale index entry so callers fall back to network.
+      await this.evictStaleRecord(cacheKey);
       return null;
     }
   }
@@ -907,14 +1062,14 @@ export class OpfsAudioCache {
         const writable = await handle.createWritable();
         await writable.write(buffer);
         await writable.close();
-        this.records.set(cacheKey, {
+        this.setRecord(cacheKey, {
           cacheKey,
           trackId,
           sizeBytes: buffer.byteLength,
           lastUsedAtMs: Date.now(),
           ...revisionMeta,
         });
-        await this.persistIndex(dir);
+        this.schedulePersistIndex();
         return;
       } catch {
         // Fall through to memory cache when OPFS write is restricted.
@@ -922,7 +1077,7 @@ export class OpfsAudioCache {
     }
 
     this.memoryFallback.set(cacheKey, buffer.slice(0));
-    this.records.set(cacheKey, {
+    this.setRecord(cacheKey, {
       cacheKey,
       trackId,
       sizeBytes: buffer.byteLength,
@@ -935,7 +1090,7 @@ export class OpfsAudioCache {
     const dir = await this.getDirectory();
     let changed = false;
     for (const cacheKey of cacheKeys) {
-      if (this.records.delete(cacheKey)) changed = true;
+      if (this.deleteRecord(cacheKey)) changed = true;
       this.memoryFallback.delete(cacheKey);
       if (dir !== null) {
         try {
@@ -946,7 +1101,7 @@ export class OpfsAudioCache {
       }
     }
     if (dir !== null && changed) {
-      await this.persistIndex(dir);
+      this.schedulePersistIndex();
     }
   }
 
@@ -992,8 +1147,7 @@ export class OpfsAudioCache {
       }
       const cacheKey =
         isOpusRequest && !transcodeFallback ? streamCacheKey(trackId, targetUrl) : trackId;
-      const copyForDisk = buffer.slice(0);
-      void this.write(cacheKey, copyForDisk, effectiveRevision).catch(() => undefined);
+      void this.write(cacheKey, buffer, effectiveRevision).catch(() => undefined);
       return buffer;
     })();
 

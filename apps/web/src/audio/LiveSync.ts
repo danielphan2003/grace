@@ -43,6 +43,8 @@ import {
 } from "./webAuth.ts";
 
 const HIDDEN_GRACE_MS = 5_000;
+const SYNC_PAGE_LIMIT = 1_000;
+const STABLE_CONNECTION_WINDOW_MS = 10_000;
 
 export const jitteredReconnectDelayMs = (attempt: number, randomUnit = Math.random()): number => {
   const base = Math.min(60_000, 1_000 * 2 ** Math.min(Math.max(0, attempt), 6));
@@ -75,6 +77,7 @@ export interface LiveSyncReceivers {
     upserted: ReadonlyArray<Track>,
     removedIds: ReadonlyArray<TrackId>,
     cursor: number,
+    options?: { readonly deferPersist?: boolean },
   ) => Promise<void> | void;
   flushLibrary?: () => Promise<boolean> | Promise<void> | void;
   playlists?: (value: readonly LibraryPlaylist[]) => void;
@@ -103,7 +106,9 @@ export class LiveSync {
   private socket: WebSocket | RelayClientWebSocket | null = null;
   private retry: ReturnType<typeof setTimeout> | undefined;
   private hiddenTimer: ReturnType<typeof setTimeout> | undefined;
+  private stableTimer: ReturnType<typeof setTimeout> | undefined;
   private attempts = 0;
+  private coldStartIncomplete = false;
 
   private cursor = 0;
   private cursorInitialized = false;
@@ -181,6 +186,7 @@ export class LiveSync {
     this.cursorInitialized = false;
     this.targetCursor = 0;
     this.attempts = 0;
+    this.coldStartIncomplete = false;
     this.pendingPublish = null;
     this.authenticated = authenticated;
     if (authenticated) {
@@ -217,6 +223,8 @@ export class LiveSync {
   private closeSocket() {
     clearTimeout(this.hiddenTimer);
     this.hiddenTimer = undefined;
+    clearTimeout(this.stableTimer);
+    this.stableTimer = undefined;
     clearTimeout(this.retry);
     this.retry = undefined;
     this.ticketInFlight = false;
@@ -370,7 +378,11 @@ export class LiveSync {
         case "Hello": {
           this.receive.playlists?.(frame.playlists ?? []);
           hadHello = true;
-          this.attempts = 0;
+          clearTimeout(this.stableTimer);
+          this.stableTimer = setTimeout(() => {
+            this.stableTimer = undefined;
+            if (this.socket === socket) this.attempts = 0;
+          }, STABLE_CONNECTION_WINDOW_MS);
           if (frame.environmentId !== undefined) {
             this.receive.onEnvironmentId?.(frame.environmentId);
           }
@@ -450,6 +462,8 @@ export class LiveSync {
       this.socket = null;
       clearTimeout(this.hiddenTimer);
       this.hiddenTimer = undefined;
+      clearTimeout(this.stableTimer);
+      this.stableTimer = undefined;
       this.receive.status("offline");
       if (this.enabled() && isNavigatorOnline()) {
         if (!hadHello && !this.hasRemoteConn()) {
@@ -513,10 +527,16 @@ export class LiveSync {
     if (remoteCursor > this.cursor) {
       this.targetCursor = Math.max(this.targetCursor, remoteCursor);
       void this.drain();
+    } else if (this.coldStartIncomplete) {
+      void this.drain();
     }
   }
-  private async bootstrapColdStart(signal: AbortSignal): Promise<number | null> {
-    const firstSyncRes = await this.fetchApi("/api/sync?cursor=0&limit=200", { signal });
+  private async bootstrapColdStart(signal: AbortSignal, startCursor = 0): Promise<number | null> {
+    this.coldStartIncomplete = true;
+    const firstSyncRes = await this.fetchApi(
+      `/api/sync?cursor=${startCursor}&limit=${SYNC_PAGE_LIMIT}`,
+      { signal },
+    );
     if (firstSyncRes.status === 401) {
       this.handleUnauthorized();
       return null;
@@ -527,30 +547,57 @@ export class LiveSync {
 
     const firstPage = parseSyncDeltaResponse(await firstSyncRes.json());
     if (
-      firstPage.fromCursor !== 0 ||
-      firstPage.cursor < 0 ||
-      (firstPage.hasMore && firstPage.cursor === 0)
+      firstPage.fromCursor !== startCursor ||
+      firstPage.cursor < startCursor ||
+      (firstPage.hasMore && firstPage.cursor === startCursor)
     ) {
       throw new Error("Invalid sync cursor");
     }
 
     const boundaryCursor = Math.max(firstPage.cursor, firstPage.serverMaxCursor ?? 0);
-    let cursor = firstPage.cursor;
+    let cursor = Math.max(startCursor, firstPage.cursor);
     let observedMaxCursor = boundaryCursor;
+    const incremental = this.receive.libraryDelta !== undefined;
     const upsertedMap = new Map<TrackId, Track>();
     const removedSet = new Set<TrackId>();
+    let appliedIncremental = false;
+    let lastAppliedCursor = startCursor;
+    let lastPersistedCursor = startCursor;
 
-    for (const id of firstPage.removedTrackIds) {
-      upsertedMap.delete(id);
-      removedSet.add(id);
-    }
-    for (const track of firstPage.upsertedTracks) {
-      removedSet.delete(track.id);
-      upsertedMap.set(track.id, track);
-    }
+    const applyPage = async (page: ReturnType<typeof parseSyncDeltaResponse>): Promise<void> => {
+      if (incremental) {
+        const hasChanges = page.upsertedTracks.length > 0 || page.removedTrackIds.length > 0;
+        if (hasChanges || page.cursor > lastAppliedCursor) {
+          await this.receive.libraryDelta!(page.upsertedTracks, page.removedTrackIds, page.cursor, {
+            deferPersist: true,
+          });
+          if (hasChanges) appliedIncremental = true;
+          lastAppliedCursor = Math.max(lastAppliedCursor, page.cursor);
+          this.cursor = Math.max(this.cursor, page.cursor);
+          if (this.cursor !== lastPersistedCursor) {
+            await this.receive.onCursor?.(this.cursor);
+            lastPersistedCursor = this.cursor;
+          }
+        }
+        return;
+      }
+      for (const id of page.removedTrackIds) {
+        upsertedMap.delete(id);
+        removedSet.add(id);
+      }
+      for (const track of page.upsertedTracks) {
+        removedSet.delete(track.id);
+        upsertedMap.set(track.id, track);
+      }
+    };
 
-    this.bootstrapWsFavoritesSeen = false;
-    this.bootstrapWsHistoryEntries = [];
+    await applyPage(firstPage);
+    if (signal.aborted) return null;
+
+    if (startCursor === 0) {
+      this.bootstrapWsFavoritesSeen = false;
+      this.bootstrapWsHistoryEntries = [];
+    }
 
     const fetchOptionalQueue = async (): Promise<Response | null> => {
       try {
@@ -574,7 +621,9 @@ export class LiveSync {
     const fetchRemainingSyncPages = async () => {
       let more = firstPage.hasMore;
       while (more && !signal.aborted) {
-        const nextRes = await this.fetchApi(`/api/sync?cursor=${cursor}&limit=200`, { signal });
+        const nextRes = await this.fetchApi(`/api/sync?cursor=${cursor}&limit=${SYNC_PAGE_LIMIT}`, {
+          signal,
+        });
         if (nextRes.status === 401) {
           this.handleUnauthorized();
           return false;
@@ -588,14 +637,7 @@ export class LiveSync {
         ) {
           throw new Error("Invalid sync cursor");
         }
-        for (const id of page.removedTrackIds) {
-          upsertedMap.delete(id);
-          removedSet.add(id);
-        }
-        for (const track of page.upsertedTracks) {
-          removedSet.delete(track.id);
-          upsertedMap.set(track.id, track);
-        }
+        await applyPage(page);
         cursor = Math.max(cursor, page.cursor);
         observedMaxCursor = Math.max(observedMaxCursor, page.cursor, page.serverMaxCursor ?? 0);
         more = page.hasMore;
@@ -664,13 +706,21 @@ export class LiveSync {
       this.targetCursor = Math.max(this.targetCursor, observedMaxCursor);
     }
 
-    if (upsertedMap.size > 0 || removedSet.size > 0) {
-      if (this.receive.libraryDelta) {
-        await this.receive.libraryDelta([...upsertedMap.values()], [...removedSet], commitCursor);
-        await this.receive.flushLibrary?.();
-      } else {
-        await this.receive.library();
+    if (incremental) {
+      if (commitCursor > lastAppliedCursor) {
+        await this.receive.libraryDelta!([], [], commitCursor, { deferPersist: true });
+        lastAppliedCursor = commitCursor;
       }
+      if (appliedIncremental) {
+        await this.receive.flushLibrary?.();
+      }
+      this.cursor = Math.max(this.cursor, commitCursor);
+      if (this.cursor !== lastPersistedCursor) {
+        await this.receive.onCursor?.(this.cursor);
+        lastPersistedCursor = this.cursor;
+      }
+    } else if (upsertedMap.size > 0 || removedSet.size > 0) {
+      await this.receive.library();
     }
     if (signal.aborted) return null;
 
@@ -712,6 +762,7 @@ export class LiveSync {
       this.receive.memoriesUpdated?.(memoriesSnapshot);
     }
 
+    this.coldStartIncomplete = false;
     return commitCursor;
   }
 
@@ -720,14 +771,16 @@ export class LiveSync {
     this.running = true;
     const { signal } = this.controller;
     let coldBootstrapped = false;
+    let usedBootstrap = false;
     try {
-      while (this.targetCursor > this.cursor && !signal.aborted) {
+      while ((this.targetCursor > this.cursor || this.coldStartIncomplete) && !signal.aborted) {
         const startCursor = this.cursor;
         let pageCursor: number;
 
-        if (startCursor === 0 && !coldBootstrapped) {
+        if ((startCursor === 0 || this.coldStartIncomplete) && !coldBootstrapped) {
           coldBootstrapped = true;
-          const bootstrapped = await this.bootstrapColdStart(signal);
+          usedBootstrap = true;
+          const bootstrapped = await this.bootstrapColdStart(signal, startCursor);
           if (bootstrapped === null || signal.aborted) return;
           pageCursor = bootstrapped;
         } else {
@@ -866,8 +919,11 @@ export class LiveSync {
         }
 
         if (!signal.aborted) {
+          const previousCursor = this.cursor;
           this.cursor = Math.max(this.cursor, pageCursor);
-          await this.receive.onCursor?.(this.cursor);
+          if (!usedBootstrap || previousCursor !== this.cursor) {
+            await this.receive.onCursor?.(this.cursor);
+          }
         }
         if (pageCursor <= startCursor && !(startCursor === 0 && this.targetCursor > this.cursor)) {
           // A successful response made no forward cursor progress; clamp any stale

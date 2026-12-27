@@ -1,12 +1,14 @@
 // @effect-diagnostics nodeBuiltinImport:off -- tests cover cache invalidation and bounded memory caps with real byte buffers.
 import { MemoryId, MusicMemory, Track, TrackId, UserId } from "@grace/contracts";
 import { spyOn } from "bun:test";
+import * as NodeChildProcess from "node:child_process";
 import * as NodeFSP from "node:fs/promises";
 import * as NodeOS from "node:os";
 import * as NodePath from "node:path";
 import * as Effect from "effect/Effect";
 import * as Option from "effect/Option";
 import * as SqlClient from "effect/sql/SqlClient";
+import * as TestClock from "effect/testing/TestClock";
 import { describe, expect, it } from "../testing/effectTest.ts";
 import { makeTestServicesLayer } from "../testing/app.testkit.ts";
 import * as CoverVariants from "./CoverVariants.ts";
@@ -17,6 +19,59 @@ const makeWebp = (size: number, fill: number): Uint8Array => {
   bytes.set([0x52, 0x49, 0x46, 0x46, 0, 0, 0, 0, 0x57, 0x45, 0x42, 0x50], 0);
   return bytes;
 };
+
+const withFailingCoverTranscode = <A, E, R>(
+  use: (spawnCalls: () => number) => Effect.Effect<A, E, R>,
+): Effect.Effect<A, E, R> =>
+  Effect.acquireUseRelease(
+    Effect.sync(() => {
+      CoverVariants.clearCoverVariantMemoryCache();
+      const bunGlobal = (globalThis as { Bun?: { Image?: unknown } }).Bun;
+      const originalImage = bunGlobal?.Image;
+      let spawnCalls = 0;
+      class FailingBunImage {
+        resize() {
+          return this;
+        }
+        webp() {
+          return this;
+        }
+        jpeg() {
+          return this;
+        }
+        async bytes(): Promise<Uint8Array> {
+          throw new Error("decode failed");
+        }
+      }
+      if (bunGlobal !== undefined) {
+        bunGlobal.Image = FailingBunImage;
+      }
+      const spawnSpy = spyOn(NodeChildProcess, "spawn").mockImplementation((() => {
+        spawnCalls += 1;
+        const child = {
+          on(event: string, listener: (...args: Array<unknown>) => void) {
+            if (event === "close") {
+              queueMicrotask(() => listener(1, null));
+            }
+            return child;
+          },
+        };
+        return child as unknown as ReturnType<typeof NodeChildProcess.spawn>;
+      }) as typeof NodeChildProcess.spawn);
+      return {
+        spawnCalls: () => spawnCalls,
+        restore: () => {
+          spawnSpy.mockRestore();
+          if (bunGlobal !== undefined) {
+            bunGlobal.Image = originalImage;
+          }
+          CoverVariants.clearCoverVariantMemoryCache();
+        },
+      };
+    }),
+    (state) => use(state.spawnCalls),
+    (state) => Effect.sync(() => state.restore()),
+  );
 
 const memory = (
   userId: string,
@@ -280,6 +335,123 @@ describe("LibraryStore and cover caches", () => {
         const afterReplace = Option.getOrThrow(yield* concurrentVariant());
         expect(afterReplace.bytes).toEqual(nextBytes);
       }).pipe(Effect.provide(makeTestServicesLayer())),
+  );
+
+  it.effect(
+    "caches failed-transcode fallback, retries after TTL expiry, and clears on replaceCover",
+    () =>
+      Effect.gen(function* () {
+        const store = yield* LibraryStore.LibraryStore;
+        const hash = "fallbackmemorycache000001";
+        const original = makeWebp(256, 0x11);
+        const replacement = makeWebp(384, 0x22);
+        yield* store.upsertCover({
+          hash,
+          mimeType: "image/webp",
+          data: original,
+          sizeBytes: original.byteLength,
+        });
+        yield* TestClock.setTime(1_000_000);
+        let loads = 0;
+        const call = () =>
+          CoverVariants.getOrCreateVariant({
+            dbPath: ":memory:",
+            hash,
+            width: 128,
+            format: "webp",
+            loadOriginal: Effect.gen(function* () {
+              loads += 1;
+              return yield* store.getCover(hash);
+            }),
+          });
+        yield* withFailingCoverTranscode((spawnCalls) =>
+          Effect.gen(function* () {
+            const first = Option.getOrThrow(yield* call());
+            expect(first.isFallback).toBe(true);
+            expect(first.bytes).toEqual(original);
+            expect(first.contentType).toBe("image/webp");
+            expect(loads).toBe(1);
+            expect(spawnCalls()).toBe(1);
+            const statsAfterFirst = CoverVariants.getCoverVariantMemoryCacheStats();
+            expect(statsAfterFirst.entries).toBe(1);
+            expect(statsAfterFirst.totalBytes).toBe(original.byteLength);
+
+            const cached = Option.getOrThrow(yield* call());
+            expect(cached.isFallback).toBe(true);
+            expect(cached.bytes).toEqual(original);
+            expect(loads).toBe(1);
+            expect(spawnCalls()).toBe(1);
+
+            yield* TestClock.adjust("59 seconds");
+            yield* call();
+            expect(loads).toBe(1);
+            expect(spawnCalls()).toBe(1);
+
+            yield* TestClock.adjust("1 second");
+            const expired = Option.getOrThrow(yield* call());
+            expect(expired.isFallback).toBe(true);
+            expect(loads).toBe(2);
+            expect(spawnCalls()).toBe(2);
+
+            yield* store.replaceCover({
+              hash,
+              mimeType: "image/webp",
+              data: replacement,
+              sizeBytes: replacement.byteLength,
+            });
+            expect(CoverVariants.getCoverVariantMemoryCacheStats().totalBytes).toBe(0);
+            const afterReplace = Option.getOrThrow(yield* call());
+            expect(afterReplace.isFallback).toBe(true);
+            expect(afterReplace.bytes).toEqual(replacement);
+            expect(loads).toBe(3);
+            expect(spawnCalls()).toBe(3);
+          }),
+        );
+      }).pipe(Effect.provide(makeTestServicesLayer())),
+  );
+
+  it.effect(
+    "keeps failed-transcode fallback entries within the cover variant memory byte cap",
+    () =>
+      Effect.gen(function* () {
+        const big = makeWebp(1024 * 1024, 0x77);
+        const maxBytes = CoverVariants.COVER_VARIANT_MEMORY_CACHE_MAX_BYTES;
+        yield* withFailingCoverTranscode((spawnCalls) =>
+          Effect.gen(function* () {
+            for (let i = 0; i < 70; i += 1) {
+              const result = yield* CoverVariants.getOrCreateVariant({
+                dbPath: ":memory:",
+                hash: `fallbackcap${String(i).padStart(6, "0")}`,
+                width: 128,
+                format: "webp",
+                loadOriginal: Effect.succeedSome({ data: big, mimeType: "image/webp" }),
+              });
+              expect(Option.getOrThrow(result).isFallback).toBe(true);
+            }
+            const stats = CoverVariants.getCoverVariantMemoryCacheStats();
+            expect(stats.maxBytes).toBe(maxBytes);
+            expect(stats.totalBytes).toBeLessThanOrEqual(maxBytes);
+            expect(stats.entries).toBeLessThan(70);
+            expect(stats.entries).toBeLessThanOrEqual(Math.floor(maxBytes / big.byteLength));
+            expect(spawnCalls()).toBe(70);
+
+            let reloads = 0;
+            const reloaded = yield* CoverVariants.getOrCreateVariant({
+              dbPath: ":memory:",
+              hash: "fallbackcap000000",
+              width: 128,
+              format: "webp",
+              loadOriginal: Effect.sync(() => {
+                reloads += 1;
+                return Option.some({ data: big, mimeType: "image/webp" });
+              }),
+            });
+            expect(Option.getOrThrow(reloaded).isFallback).toBe(true);
+            expect(reloads).toBe(1);
+            expect(spawnCalls()).toBe(71);
+          }),
+        );
+      }),
   );
 
   it.effect(

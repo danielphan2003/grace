@@ -225,7 +225,9 @@ const decodeCreateTokenBody = Schema.decodeUnknownEffect(CreateTokenBody);
 const textDecoder = new TextDecoder("utf-8");
 
 export const COVER_CACHE_CONTROL = "private, max-age=31536000, immutable";
-export const COVER_FALLBACK_CACHE_CONTROL = "private, max-age=60";
+export const COVER_FALLBACK_CACHE_CONTROL = `private, max-age=${Math.floor(
+  CoverVariants.COVER_VARIANT_FALLBACK_TTL_MS / 1_000,
+)}`;
 
 export const generatedCoverResponse = (
   request: HttpServerRequest.HttpServerRequest,
@@ -800,7 +802,7 @@ const apiRoutes = Effect.gen(function* () {
   const statsPayloadCache = createBoundedPayloadCache(128, 4 * 1024 * 1024);
   const listeningStatsPayloadCache = createBoundedPayloadCache(256, 8 * 1024 * 1024);
   const historyPayloadCache = createBoundedPayloadCache(256, 4 * 1024 * 1024);
-  const mlPriorsPayloadCache = createBoundedPayloadCache(64, 4 * 1024 * 1024);
+  const mlPriorsPayloadCache = createBoundedPayloadCache(64, 32 * 1024 * 1024);
   const favoritesPayloadCache = createBoundedPayloadCache(128, 4 * 1024 * 1024);
   const queuePayloadCache = createBoundedPayloadCache(256, 4 * 1024 * 1024);
   const memoriesPayloadCache = createBoundedPayloadCache(256, 4 * 1024 * 1024);

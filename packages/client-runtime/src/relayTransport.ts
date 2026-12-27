@@ -12,6 +12,7 @@ import {
   encryptRelayFrameAsync,
   encryptRelayFrameForVersion,
   RELAY_FRAME_VERSION_V2,
+  supportsAsyncAesGcm,
   supportsSyncAesGcm,
   utf8Decode,
   utf8Encode,
@@ -783,6 +784,17 @@ export function createRelayWebSocket(
   const pendingOutbound: Array<string> = [];
   let closed = false;
   let opened = baseWs.readyState !== 0;
+  // Web has no synchronous native AES-GCM backend, so serialize async v2 frames to keep wire order.
+  const useAsyncV2 = !supportsSyncAesGcm() && supportsAsyncAesGcm();
+  let outboundChain: Promise<void> = Promise.resolve();
+  let inboundChain: Promise<void> = Promise.resolve();
+  let inboundPending = 0;
+
+  const notifyError = (event: { readonly data?: unknown } = {}) => {
+    for (const listener of errorListeners) {
+      listener(event);
+    }
+  };
 
   const flushPending = () => {
     if (closed || typeof baseWs.send !== "function") return;
@@ -792,25 +804,89 @@ export function createRelayWebSocket(
     }
   };
 
-  const sendEncrypted = (data: string | Uint8Array): void => {
+  const sendWire = (wire: string): void => {
     if (closed || typeof baseWs.send !== "function") return;
-    const plainBytes = typeof data === "string" ? utf8Encode(data) : data;
-    const encrypted = supportsSyncAesGcm()
-      ? encryptRelayFrameForVersion(
-          keys.encKey,
-          plainBytes,
-          "ws-c2n",
-          RELAY_FRAME_VERSION_V2,
-          undefined,
-          options?.randomBytes,
-        )
-      : encryptRelayFrame(keys.encKey, plainBytes, "ws-c2n", undefined, options?.randomBytes);
-    const wire = bytesToBase64Url(encrypted);
     if (baseWs.readyState === 0) {
       pendingOutbound.push(wire);
     } else {
       baseWs.send(wire);
     }
+  };
+
+  const sendEncrypted = (data: string | Uint8Array): void => {
+    if (closed || typeof baseWs.send !== "function") return;
+    const plainBytes =
+      typeof data === "string" ? utf8Encode(data) : useAsyncV2 ? new Uint8Array(data) : data;
+    if (!useAsyncV2) {
+      const encrypted = supportsSyncAesGcm()
+        ? encryptRelayFrameForVersion(
+            keys.encKey,
+            plainBytes,
+            "ws-c2n",
+            RELAY_FRAME_VERSION_V2,
+            undefined,
+            options?.randomBytes,
+          )
+        : encryptRelayFrame(keys.encKey, plainBytes, "ws-c2n", undefined, options?.randomBytes);
+      sendWire(bytesToBase64Url(encrypted));
+      return;
+    }
+    outboundChain = outboundChain
+      .then(async () => {
+        if (closed || typeof baseWs.send !== "function") return;
+        const encrypted = await encryptRelayFrameAsync(
+          keys.encKey,
+          plainBytes,
+          "ws-c2n",
+          undefined,
+          options?.randomBytes,
+        );
+        if (closed) return;
+        sendWire(bytesToBase64Url(encrypted));
+      })
+      .catch(() => {
+        if (!closed) notifyError();
+      })
+      .catch(() => {
+        // Listener failures must not poison later outbound sends.
+      });
+  };
+
+  const decodeFrameBytes = (frameBytes: Uint8Array): string => {
+    const plaintext = decryptRelayFrame(keys.encKey, frameBytes, "ws-n2c");
+    return utf8Decode(plaintext);
+  };
+
+  const dispatchMessage = (decoded: string): void => {
+    for (const listener of messageListeners) {
+      listener({ data: decoded });
+    }
+  };
+
+  const dispatchSyncFrame = (frameBytes: Uint8Array): void => {
+    let decoded: string;
+    try {
+      decoded = decodeFrameBytes(frameBytes);
+    } catch {
+      notifyError();
+      return;
+    }
+    dispatchMessage(decoded);
+  };
+
+  const enqueueInbound = (task: () => void | Promise<void>): void => {
+    inboundPending += 1;
+    inboundChain = inboundChain
+      .then(task)
+      .catch(() => {
+        if (!closed) notifyError();
+      })
+      .finally(() => {
+        inboundPending -= 1;
+      })
+      .catch(() => {
+        // Listener failures must not poison later inbound frame delivery.
+      });
   };
 
   const notifyOpened = (event: { readonly data?: unknown }) => {
@@ -838,9 +914,8 @@ export function createRelayWebSocket(
 
   baseWs.addEventListener("message", (event) => {
     if (closed) return;
-    let decoded: string;
+    let frameBytes: Uint8Array;
     try {
-      let frameBytes: Uint8Array;
       if (event.data instanceof Uint8Array) {
         frameBytes = event.data;
       } else if (event.data instanceof ArrayBuffer) {
@@ -850,17 +925,32 @@ export function createRelayWebSocket(
       } else {
         throw new Error("Unsupported relay WebSocket message payload");
       }
-      const plaintext = decryptRelayFrame(keys.encKey, frameBytes, "ws-n2c");
-      decoded = utf8Decode(plaintext);
     } catch {
-      for (const listener of errorListeners) {
-        listener({});
-      }
+      notifyError();
       return;
     }
-    for (const listener of messageListeners) {
-      listener({ data: decoded });
+    const needsAsyncDecrypt = frameBytes[0] === RELAY_FRAME_VERSION_V2 && !supportsSyncAesGcm();
+    if (!needsAsyncDecrypt && inboundPending === 0) {
+      dispatchSyncFrame(frameBytes);
+      return;
     }
+    enqueueInbound(async () => {
+      if (closed) return;
+      if (!needsAsyncDecrypt) {
+        dispatchSyncFrame(frameBytes);
+        return;
+      }
+      let decoded: string;
+      try {
+        const plaintext = await decryptRelayFrameAsync(keys.encKey, frameBytes, "ws-n2c");
+        decoded = utf8Decode(plaintext);
+      } catch {
+        if (!closed) notifyError();
+        return;
+      }
+      if (closed) return;
+      dispatchMessage(decoded);
+    });
   });
 
   baseWs.addEventListener("close", (event) => {

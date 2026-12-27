@@ -2137,11 +2137,26 @@ const downloadYoutubeAudio = async (
         MAX_AUDIO_BYTES,
       );
     };
+    const downloadViaYtDlpWithRetries = async (): Promise<Buffer> => {
+      let lastError: unknown;
+      const attempts = formatId !== undefined ? 3 : 2;
+      for (let attempt = 0; attempt < attempts; attempt += 1) {
+        try {
+          return await downloadViaYtDlp();
+        } catch (error) {
+          lastError = error;
+          if (attempt + 1 < attempts) {
+            await new Promise((resolve) => setTimeout(resolve, 250 * (attempt + 1)));
+          }
+        }
+      }
+      throw lastError instanceof Error ? lastError : new Error("yt-dlp download failed");
+    };
     const data =
       formatId !== undefined
-        ? await downloadViaYtDlp()
+        ? await downloadViaYtDlpWithRetries()
         : executable !== undefined
-          ? await downloadViaYtDlp().catch(async () => downloadViaSabr())
+          ? await downloadViaYtDlpWithRetries().catch(async () => downloadViaSabr())
           : await downloadViaSabr();
     if (data.byteLength === 0) throw new Error("empty audio stream");
     const detected = detectAudioFormat(data);

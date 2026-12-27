@@ -163,8 +163,33 @@ PY
 
     return [DefaultInfo(files = depset([out_dir]))]
 
+def _js_node_modules_tree_transition_impl(settings, _attr):
+    # node_modules unpacking is configuration-independent. Pin the options that
+    # Android split/platform transitions vary so every consumer shares one
+    # TreeArtifact instead of unpacking it per configuration.
+    return {
+        "//command_line_option:platforms": [Label("@bazel_tools//tools:host_platform")],
+        "//command_line_option:dynamic_mode": "default",
+        "@rules_android//flags:android_platforms": [],
+    }
+
+_js_node_modules_tree_transition = transition(
+    implementation = _js_node_modules_tree_transition_impl,
+    inputs = [
+        "//command_line_option:platforms",
+        "//command_line_option:dynamic_mode",
+        "@rules_android//flags:android_platforms",
+    ],
+    outputs = [
+        "//command_line_option:platforms",
+        "//command_line_option:dynamic_mode",
+        "@rules_android//flags:android_platforms",
+    ],
+)
+
 js_node_modules_tree = rule(
     implementation = _js_node_modules_tree_impl,
+    cfg = _js_node_modules_tree_transition,
     attrs = {
         "src": attr.label(allow_single_file = True, mandatory = True),
         "_tools": attr.label(default = Label("@factory_tools//:all_tools")),

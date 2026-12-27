@@ -35,7 +35,6 @@ import { DEFAULT_GRACE_HUE, NEUTRAL_ARTWORK_HUE } from "../ui/materialYou.logic.
 import { useBlurredCoverLoader } from "../ui/RemoteImage.tsx";
 import type { GraceAppearancePref } from "../ui/theme.ts";
 import { applyAppearanceMode } from "../ui/uikit.ts";
-import { selectGraceSnapshot, type GraceSelectorCacheRef } from "./graceSelectorCache.ts";
 import { shouldSkipLocalTrackRefresh, type ScannedLocalTrackRecord } from "./localLibrary.logic.ts";
 import {
   computeDesiredOfflineTrackIds,
@@ -47,6 +46,7 @@ import {
   planOfflinePolicyReconcile,
   runBoundedPool,
 } from "./offlinePolicy.logic.ts";
+import { selectGraceSnapshot, type GraceSelectorCacheRef } from "./graceSelectorCache.ts";
 
 export type { ArtworkStylePref, OfflinePolicyId, SeekbarStylePref };
 

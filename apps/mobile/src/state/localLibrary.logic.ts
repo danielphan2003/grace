@@ -1,5 +1,6 @@
 // @effect-diagnostics globalDate:off -- preserves the legacy parser fallback timestamp for cached records missing updatedAtMs.
 import type { AudioCodec } from "@grace/contracts";
+import * as Predicate from "effect/Predicate";
 
 export interface ScannedLocalTrackRecord {
   readonly id: string;
@@ -159,7 +160,7 @@ export function parseUnchangedLocalScanToken(rawJson: string): UnchangedLocalSca
   } catch {
     return null;
   }
-  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return null;
+  if (!Predicate.isObject(parsed)) return null;
   const obj = parsed as Record<string, unknown>;
   if (obj.unchanged !== true) return null;
   const revision = parseLocalScanRevision(typeof obj.revision === "string" ? obj.revision : null);
@@ -178,7 +179,7 @@ export function parseLocalScanFullRevision(rawJson: string): string | null {
   } catch {
     return null;
   }
-  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return null;
+  if (!Predicate.isObject(parsed)) return null;
   const obj = parsed as Record<string, unknown>;
   if (!Array.isArray(obj.records)) return null;
   return parseLocalScanRevision(typeof obj.revision === "string" ? obj.revision : null);

@@ -88,6 +88,34 @@ const codecMimeType = (track: Track, isOpus: boolean): string => {
     case "wav":
       return "audio/wav";
   }
+  return "application/octet-stream";
+};
+
+type AudioContextConstructor = new () => AudioContext;
+type OfflineAudioContextConstructor = new (
+  channels: number,
+  length: number,
+  sampleRate: number,
+) => OfflineAudioContext;
+
+const audioContextConstructor = (): AudioContextConstructor | undefined => {
+  const scope = globalThis as typeof globalThis & {
+    readonly AudioContext?: AudioContextConstructor;
+    readonly webkitAudioContext?: AudioContextConstructor;
+  };
+  if (typeof scope.AudioContext === "function") return scope.AudioContext;
+  if (typeof scope.webkitAudioContext === "function") return scope.webkitAudioContext;
+  return undefined;
+};
+
+const offlineAudioContextConstructor = (): OfflineAudioContextConstructor | undefined => {
+  const scope = globalThis as typeof globalThis & {
+    readonly OfflineAudioContext?: OfflineAudioContextConstructor;
+    readonly webkitOfflineAudioContext?: OfflineAudioContextConstructor;
+  };
+  if (typeof scope.OfflineAudioContext === "function") return scope.OfflineAudioContext;
+  if (typeof scope.webkitOfflineAudioContext === "function") return scope.webkitOfflineAudioContext;
+  return undefined;
 };
 
 export interface WebAudioEngineOptions {
@@ -101,6 +129,8 @@ export interface WebAudioEngineOptions {
   readonly resolveCoverUrl?: (track: Track) => string | undefined;
   readonly publicLookaheadDownlinkUtilization?: number;
   readonly publicLookaheadSafetyMs?: number;
+  readonly mediaHandoffCrossfade?: boolean;
+  readonly mediaHandoffPrerollMs?: number;
 }
 
 export class WebAudioEngine {
@@ -123,6 +153,9 @@ export class WebAudioEngine {
   private readonly resolveCoverUrl: ((track: Track) => string | undefined) | undefined;
   private readonly publicLookaheadDownlinkUtilization: number;
   private readonly publicLookaheadSafetyMs: number;
+  private readonly mediaHandoffCrossfadeEnabled: boolean;
+  private readonly mediaHandoffPrerollMs: number;
+  private readonly mediaMimeSupport = new Map<string, boolean>();
 
   private ctx: AudioContext | null = null;
   private gainNode: GainNode | null = null;
@@ -337,21 +370,27 @@ export class WebAudioEngine {
   }
   private scheduleMediaHandoff(): void {
     this.clearMediaHandoffTimer();
+    if (!this.mediaHandoffCrossfadeEnabled) return;
     if (!this.hasMediaHandoffCandidate()) return;
     this.unschedule();
     if (!this.isActiveMediaBufferHealthy()) return;
+    if (this.ctx !== null && this.ctx.state === "running") {
+      this.contextResumeBlocked = false;
+    }
     if (this.ctx !== null && this.ctx.state !== "running" && this.contextResumeBlocked) return;
     const remainingMs = this.computeRemainingTrackMs();
     if (remainingMs === null) return;
     const trackId = this.nextBuffer!.trackId;
     const rate = Math.max(0.5, this.playbackRate);
+    const prerollMs = this.mediaHandoffPrerollMs;
     const wakeLeadMs =
-      this.ctx?.state === "running" ? MEDIA_HANDOFF_PREROLL_MS : MEDIA_HANDOFF_WAKE_LEAD_MS;
+      this.ctx?.state === "running" ? prerollMs : Math.max(MEDIA_HANDOFF_WAKE_LEAD_MS, prerollMs);
     const token = this.mediaHandoffResumeToken;
     const gen = this.playGeneration;
     this.armMediaHandoffTimer((remainingMs - wakeLeadMs) / rate, trackId, gen, token);
   }
   private async prepareMediaHandoff(trackId: TrackId, gen: number, token: number): Promise<void> {
+    if (!this.mediaHandoffCrossfadeEnabled) return;
     if (!this.hasMediaHandoffCandidate()) return;
     if (this.nextBuffer?.trackId !== trackId || this.scheduled !== null) return;
     if (!this.isActiveMediaBufferHealthy()) return;
@@ -377,9 +416,9 @@ export class WebAudioEngine {
     const remainingMs = this.computeRemainingTrackMs();
     if (remainingMs === null) return;
     const rate = Math.max(0.5, this.playbackRate);
-    if (remainingMs > MEDIA_HANDOFF_PREROLL_MS + 25) {
+    if (remainingMs > this.mediaHandoffPrerollMs + 25) {
       this.armMediaHandoffTimer(
-        (remainingMs - MEDIA_HANDOFF_PREROLL_MS) / rate,
+        (remainingMs - this.mediaHandoffPrerollMs) / rate,
         trackId,
         gen,
         token,
@@ -389,6 +428,7 @@ export class WebAudioEngine {
     this.startMediaHandoffSource(trackId, token);
   }
   private startMediaHandoffSource(trackId: TrackId, token: number): void {
+    if (!this.mediaHandoffCrossfadeEnabled) return;
     if (token !== this.mediaHandoffResumeToken) return;
     if (!this.hasMediaHandoffCandidate() || this.scheduled !== null) return;
     if (this.nextBuffer?.trackId !== trackId) return;
@@ -483,6 +523,12 @@ export class WebAudioEngine {
       safetyMs !== undefined && Number.isFinite(safetyMs) && safetyMs >= 0
         ? safetyMs
         : PUBLIC_LOOKAHEAD_DOWNLOAD_SAFETY_MS;
+    this.mediaHandoffCrossfadeEnabled = options?.mediaHandoffCrossfade !== false;
+    const prerollMs = options?.mediaHandoffPrerollMs;
+    this.mediaHandoffPrerollMs =
+      prerollMs !== undefined && Number.isFinite(prerollMs)
+        ? Math.max(0, Math.min(500, prerollMs))
+        : MEDIA_HANDOFF_PREROLL_MS;
   }
 
   private isLocalAudioTrack(track: Track): boolean {
@@ -495,18 +541,40 @@ export class WebAudioEngine {
     this.emit();
   }
 
+  private attachContextStateListener(ctx: AudioContext): void {
+    const target = ctx as AudioContext & {
+      readonly addEventListener?: (type: string, listener: () => void) => void;
+    };
+    if (typeof target.addEventListener !== "function") return;
+    try {
+      target.addEventListener("statechange", () => {
+        if (this.ctx !== ctx || ctx.state !== "running") return;
+        this.contextResumeBlocked = false;
+        if (this.isPlaying && this.hasMediaHandoffCandidate() && this.scheduled === null) {
+          this.scheduleMediaHandoff();
+        }
+      });
+    } catch {
+      // Some AudioContext implementations do not support statechange listeners.
+    }
+  }
+
   private ensureContext(): AudioContext {
     if (this.ctx === null || this.ctx.state === "closed") {
-      this.ctx = new AudioContext();
-      this.gainNode = this.ctx.createGain();
-      this.gainNode.connect(this.ctx.destination);
+      const Ctor = audioContextConstructor();
+      if (Ctor === undefined) throw new Error("AudioContext unavailable.");
+      const ctx = new Ctor();
+      this.ctx = ctx;
+      this.gainNode = ctx.createGain();
+      this.gainNode.connect(ctx.destination);
       this.contextResumeBlocked = false;
+      this.attachContextStateListener(ctx);
     }
     return this.ctx;
   }
 
   private primeAudioContextForGesture(): void {
-    if (typeof AudioContext === "undefined") return;
+    if (audioContextConstructor() === undefined) return;
     try {
       const ctx = this.ensureContext();
       if (ctx.state === "running") {
@@ -572,9 +640,10 @@ export class WebAudioEngine {
     raw: ArrayBuffer,
   ): Promise<AudioBuffer> {
     const decodeRate = this.decodeSampleRateFor(track, ctx.sampleRate);
-    if (decodeRate !== ctx.sampleRate && typeof OfflineAudioContext !== "undefined") {
+    const OfflineCtor = offlineAudioContextConstructor();
+    if (decodeRate !== ctx.sampleRate && OfflineCtor !== undefined) {
       try {
-        const offline = new OfflineAudioContext(2, 1, decodeRate);
+        const offline = new OfflineCtor(2, 1, decodeRate);
         return await offline.decodeAudioData(raw);
       } catch {
         // Fall back to the playback context when an offline decoder is unavailable or rejects.
@@ -598,8 +667,14 @@ export class WebAudioEngine {
 
   private updateMediaSession(track: Track | undefined): void {
     if (typeof navigator === "undefined" || !("mediaSession" in navigator)) return;
+    const ms = navigator.mediaSession;
+    if (ms === null || ms === undefined) return;
     if (track === undefined) {
-      navigator.mediaSession.metadata = null;
+      try {
+        ms.metadata = null;
+      } catch {
+        // Media Session metadata may be read-only or unavailable.
+      }
       return;
     }
     const coverSrc =
@@ -607,21 +682,56 @@ export class WebAudioEngine {
       (track.coverHash !== undefined && !this.isLocalAudioTrack(track)
         ? `/api/covers/${encodeURIComponent(track.coverHash)}?w=512`
         : undefined);
-    navigator.mediaSession.metadata = new MediaMetadata({
-      title: track.title,
-      artist: track.artist,
-      album: track.album,
-      artwork:
-        coverSrc !== undefined
-          ? [
-              {
-                src: coverSrc,
-                sizes: "512x512",
-              },
-            ]
-          : [],
-    });
-    navigator.mediaSession.playbackState = this.isPlaying ? "playing" : "paused";
+    if (typeof MediaMetadata !== "undefined") {
+      try {
+        ms.metadata = new MediaMetadata({
+          title: track.title,
+          artist: track.artist,
+          album: track.album,
+          artwork:
+            coverSrc !== undefined
+              ? [
+                  {
+                    src: coverSrc,
+                    sizes: "512x512",
+                  },
+                ]
+              : [],
+        });
+      } catch {
+        // Skip metadata when MediaMetadata rejects browser-specific fields.
+      }
+    }
+    try {
+      ms.playbackState = this.isPlaying ? "playing" : "paused";
+    } catch {
+      // Some browsers expose a partial Media Session implementation.
+    }
+  }
+
+  private mediaCanPlayMimeType(mime: string): boolean {
+    const cached = this.mediaMimeSupport.get(mime);
+    if (cached !== undefined) return cached;
+    let supported = true;
+    if (typeof document !== "undefined" && typeof document.createElement === "function") {
+      try {
+        const probe = document.createElement("audio") as HTMLAudioElement | null;
+        if (probe !== null && typeof probe.canPlayType === "function") {
+          const result = probe.canPlayType(mime);
+          if (typeof result === "string") supported = result.length > 0;
+        }
+      } catch {
+        supported = true;
+      }
+    }
+    this.mediaMimeSupport.set(mime, supported);
+    return supported;
+  }
+
+  private mediaCanPlayTrack(track: Track, streamUrl?: string): boolean {
+    const url = streamUrl ?? (this.isLocalAudioTrack(track) ? "" : this.getStreamUrl(track));
+    const isOpus = url.includes("format=opus") && !this.cache.isCached(track.id);
+    return this.mediaCanPlayMimeType(codecMimeType(track, isOpus));
   }
 
   registerMediaSessionHandlers(handlers: {
@@ -633,10 +743,12 @@ export class WebAudioEngine {
   }): void {
     if (typeof navigator === "undefined" || !("mediaSession" in navigator)) return;
     const ms = navigator.mediaSession;
+    if (ms === null || ms === undefined) return;
     const register = (
       action: Parameters<typeof ms.setActionHandler>[0],
       handler: Parameters<typeof ms.setActionHandler>[1],
     ) => {
+      if (typeof ms.setActionHandler !== "function") return;
       try {
         ms.setActionHandler(action, handler);
       } catch {
@@ -1314,7 +1426,7 @@ export class WebAudioEngine {
     this.updateMediaSession(track);
     this.emit();
 
-    if (typeof Audio !== "undefined" && armed === null) {
+    if (typeof Audio !== "undefined" && armed === null && this.mediaCanPlayTrack(track)) {
       await this.startMediaFallback(track, gen, preloadedMedia);
       if (this.loadAbort === loadController) this.loadAbort = null;
       return;
@@ -1337,7 +1449,7 @@ export class WebAudioEngine {
       } catch (contextError) {
         if (this.playGeneration !== gen) return;
         disposeDetachedScheduled();
-        if (typeof Audio !== "undefined") {
+        if (typeof Audio !== "undefined" && this.mediaCanPlayTrack(track)) {
           await this.startMediaFallback(track, gen, preloadedMedia);
           return;
         }
@@ -1459,6 +1571,7 @@ export class WebAudioEngine {
   ): boolean {
     if (track === undefined || remainingMs === null || remainingMs <= 0) return false;
     if (!this.isPublicSameOriginLookaheadTrack(track)) return false;
+    if (this.cache.isCached(track.id, this.getStreamUrl(track))) return false;
     const leadMs = this.computePublicSameOriginLookaheadLeadMs(track);
     return leadMs > 0 && leadMs >= remainingMs;
   }

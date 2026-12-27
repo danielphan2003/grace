@@ -864,18 +864,207 @@ export function selectSearchScreenState(s: GraceClientSnapshot) {
     tracks: s.tracks,
     recentTrackIds: s.recentTrackIds,
     searchIndex: s.searchIndex,
-    favoriteIds: s.favoriteIds,
-    pinnedTrackIds: s.pinnedTrackIds,
-    pinningTrackIds: s.pinningTrackIds,
-    unavailableTrackIds: s.unavailableTrackIds,
-    environments: s.environments,
-    activeTrackId: s.currentTrack?.id ?? null,
-    isPlaying: s.audio.isPlaying,
+    hasCurrentTrack: s.currentTrack !== null,
     canAcquisition: s.effectiveCapabilities.acquisition,
     onDemandQuery: s.onDemandQuery,
     onDemandSearching: s.onDemandSearching,
     onDemandResults: s.onDemandResults,
   };
+}
+
+export type SearchScreenState = ReturnType<typeof selectSearchScreenState>;
+
+export function selectTrackRowFlags(trackId: TrackId) {
+  return (s: GraceClientSnapshot): TrackRowFlags => trackRowFlags(s, trackId);
+}
+
+export function dedupeTracksById(tracks: ReadonlyArray<Track>): ReadonlyArray<Track> {
+  if (tracks.length < 2) return tracks;
+  const seen = new Set<TrackId>();
+  let out: Array<Track> | null = null;
+  for (let i = 0; i < tracks.length; i += 1) {
+    const track = tracks[i]!;
+    if (seen.has(track.id)) {
+      if (out === null) out = tracks.slice(0, i);
+      continue;
+    }
+    seen.add(track.id);
+    if (out !== null) out.push(track);
+  }
+  return out ?? tracks;
+}
+
+export function findSearchTrackActionIndex(
+  tracks: ReadonlyArray<Track>,
+  track: Track,
+  fallbackIndex: number,
+): number {
+  if (tracks[fallbackIndex] === track) return fallbackIndex;
+  const byIdentity = tracks.indexOf(track);
+  if (byIdentity >= 0) return byIdentity;
+  for (let i = 0; i < tracks.length; i += 1) {
+    if (tracks[i]!.id === track.id) return i;
+  }
+  return -1;
+}
+
+export function resolveLatestSearchTrack(
+  tracks: ReadonlyArray<Track>,
+  libraryById: ReadonlyMap<TrackId, Track> | null,
+  track: Track,
+): Track {
+  const direct = libraryById?.get(track.id);
+  if (direct !== undefined) return direct;
+  return tracks.find((candidate) => candidate.id === track.id) ?? track;
+}
+
+export type SearchRowTypes = {
+  readonly heading: {
+    readonly title: string;
+    readonly icon?: "public";
+    readonly loading?: boolean;
+  };
+  readonly albumsStrip: {
+    readonly albums: ReadonlyArray<AlbumSummary>;
+  };
+  readonly track: {
+    readonly track: Track;
+    readonly index: number;
+  };
+  readonly onDemand: {
+    readonly result: GraceClientSnapshot["onDemandResults"][number];
+  };
+  readonly empty: {
+    readonly message: string;
+  };
+  readonly spacer: {
+    readonly height: number;
+  };
+};
+
+export interface SearchListItemsInput {
+  readonly trimmed: string;
+  readonly matchingTracks: ReadonlyArray<Track>;
+  readonly matchingAlbums: ReadonlyArray<AlbumSummary>;
+  readonly canAcquisition: boolean;
+  readonly onDemandQuery: string;
+  readonly onDemandSearching: boolean;
+  readonly onDemandResults: GraceClientSnapshot["onDemandResults"];
+  readonly bottomSpacerHeight: number;
+}
+
+export function buildSearchListItems(
+  input: SearchListItemsInput,
+): ReadonlyArray<ListItem<SearchRowTypes>> {
+  const rows: Array<ListItem<SearchRowTypes>> = [];
+  const pushTrackRows = (prefix: string, tracks: ReadonlyArray<Track>): void => {
+    const seen = new Set<string>();
+    let index = 0;
+    for (const track of tracks) {
+      if (seen.has(track.id)) continue;
+      seen.add(track.id);
+      rows.push({
+        key: `${prefix}:${track.id}`,
+        type: "track",
+        data: { track, index },
+      });
+      index += 1;
+    }
+  };
+
+  if (input.trimmed.length === 0) {
+    rows.push({
+      key: "hdr-recent",
+      type: "heading",
+      data: { title: "Recently played" },
+    });
+    if (input.matchingTracks.length === 0) {
+      rows.push({
+        key: "empty-recent",
+        type: "empty",
+        data: { message: "Recently played songs will appear here." },
+      });
+    } else {
+      pushTrackRows("rec", input.matchingTracks);
+    }
+  } else {
+    const seenAlbumKeys = new Set<string>();
+    const albums = input.matchingAlbums.filter((album) => {
+      if (seenAlbumKeys.has(album.key)) return false;
+      seenAlbumKeys.add(album.key);
+      return true;
+    });
+    if (albums.length > 0) {
+      rows.push({
+        key: "hdr-albums",
+        type: "heading",
+        data: { title: "Albums" },
+      });
+      rows.push({
+        key: `albums-strip:${input.trimmed}`,
+        type: "albumsStrip",
+        data: { albums },
+      });
+    }
+
+    rows.push({
+      key: "hdr-library",
+      type: "heading",
+      data: { title: "In Library" },
+    });
+
+    if (input.matchingTracks.length === 0) {
+      rows.push({
+        key: "empty-library",
+        type: "empty",
+        data: { message: "No library matches. Try another title, album, or artist." },
+      });
+    } else {
+      pushTrackRows("lib", input.matchingTracks);
+    }
+
+    if (input.trimmed.length >= 2 && input.canAcquisition) {
+      const isCurrentQuery =
+        input.onDemandQuery.trim().toLowerCase() === input.trimmed.toLowerCase();
+      const odLoading = input.onDemandSearching || !isCurrentQuery;
+      const odResults = isCurrentQuery && !odLoading ? input.onDemandResults : [];
+      rows.push({
+        key: "hdr-ondemand",
+        type: "heading",
+        data: {
+          title: "On Demand",
+          icon: "public",
+          loading: odLoading,
+        },
+      });
+      if (!odLoading && odResults.length === 0) {
+        rows.push({
+          key: "empty-ondemand",
+          type: "empty",
+          data: { message: "No On Demand matches found." },
+        });
+      } else {
+        const seenResultIds = new Set<string>();
+        for (const result of odResults) {
+          if (seenResultIds.has(result.id)) continue;
+          seenResultIds.add(result.id);
+          rows.push({
+            key: `od:${result.id}`,
+            type: "onDemand",
+            data: { result },
+          });
+        }
+      }
+    }
+  }
+
+  rows.push({
+    key: "spacer",
+    type: "spacer",
+    data: { height: input.bottomSpacerHeight },
+  });
+
+  return rows;
 }
 
 export function buildTrackMenuActions(options: {

@@ -10,24 +10,30 @@ import type { MemoryId, MusicMemory, Track, TrackId, UserId } from "@grace/contr
 import type { ListItem } from "nitro-ui-renderer";
 import { describe, expect, it } from "vite-plus/test";
 import {
+  type AlbumSummary,
+  buildSearchListItems,
   buildTrackMenuActions,
   chunkPairs,
   collectChangedTrackRowIds,
   createLibraryListRowState,
   createMemoryTrackResolver,
+  dedupeTracksById,
   filterAlbumTracks,
   filterAndSortTracks,
   filterMemories,
   filterMemoriesByEnvironment,
+  findSearchTrackActionIndex,
   getFilterableEnvironments,
   groupAlbums,
   type LibraryListRowState,
   type LibraryListTypes,
   type LibrarySuggestedCard,
   reconcileLibraryListRows,
+  resolveLatestSearchTrack,
   sameTrackRowFlags,
   selectDetailTrackState,
   selectSearchScreenState,
+  selectTrackRowFlags,
   trackRowFlags,
   tracksByIdFor,
   type TrackRowFlagInputs,
@@ -1021,6 +1027,27 @@ describe("libraryList.logic", () => {
     expect(
       shallowEqual(
         searchBase,
+        selectSearchScreenState(
+          makeSnap({
+            environments: [
+              {
+                id: "env-home" as GraceClientSnapshot["environments"][number]["id"],
+                name: "Home",
+                kind: "remote",
+                status: "offline",
+                capabilities: defaultRemoteCapabilities("env-home", "Home"),
+                trackCount: 2,
+                isPrimary: true,
+                error: null,
+              },
+            ],
+          }),
+        ),
+      ),
+    ).toBe(true);
+    expect(
+      shallowEqual(
+        searchBase,
         selectSearchScreenState(makeSnap({ recentTrackIds: ["t2" as TrackId] })),
       ),
     ).toBe(false);
@@ -1047,21 +1074,199 @@ describe("libraryList.logic", () => {
       ),
     ).toBe(false);
 
-    // Row flags still update immediately when favorite/pin sets change on narrowed state.
-    const toggledFav = selectSearchScreenState(
-      makeSnap({
-        favoriteIds: new Set<TrackId>(["t2" as TrackId]),
-        pinnedTrackIds: new Set<TrackId>(["t2" as TrackId]),
-      }),
-    );
-    expect(trackRowFlags(searchBase, "t2" as TrackId)).toMatchObject({
-      isFavorite: false,
+    // Favorites, pins, play state, and active-track switches are row-local; they must not
+    // invalidate the screen selector.
+    const flagSnapshots = [
+      makeSnap({ favoriteIds: new Set<TrackId>(["t2" as TrackId]) }),
+      makeSnap({ pinnedTrackIds: new Set<TrackId>(["t2" as TrackId]) }),
+      makeSnap({ pinningTrackIds: new Set<TrackId>(["t2" as TrackId]) }),
+      makeSnap({ unavailableTrackIds: new Set<TrackId>(["t2" as TrackId]) }),
+      makeSnap({ audio: { isPlaying: true } as GraceClientSnapshot["audio"] }),
+      makeSnap({ currentTrack: trackB }),
+    ];
+    for (const snapshot of flagSnapshots) {
+      expect(shallowEqual(searchBase, selectSearchScreenState(snapshot))).toBe(true);
+    }
+    expect(
+      shallowEqual(searchBase, selectSearchScreenState(makeSnap({ currentTrack: null }))),
+    ).toBe(false);
+
+    // Per-row selectors update immediately when favorite, pin, play, or active state changes.
+    const t1Flags = selectTrackRowFlags("t1" as TrackId);
+    const t2Flags = selectTrackRowFlags("t2" as TrackId);
+    const baseT1 = t1Flags(base);
+    const baseT2 = t2Flags(base);
+    expect(baseT1).toMatchObject({
+      isActive: true,
+      isPlaying: false,
+      isFavorite: true,
       isPinned: false,
     });
-    expect(trackRowFlags(toggledFav, "t2" as TrackId)).toMatchObject({
-      isFavorite: true,
-      isPinned: true,
+    expect(baseT2).toMatchObject({ isActive: false, isPlaying: false, isFavorite: false });
+
+    const otherFavorite = makeSnap({
+      favoriteIds: new Set<TrackId>(["t1" as TrackId, "t2" as TrackId]),
     });
+    expect(sameTrackRowFlags(baseT1, t1Flags(otherFavorite))).toBe(true);
+    expect(sameTrackRowFlags(baseT2, t2Flags(otherFavorite))).toBe(false);
+    expect(t2Flags(otherFavorite)).toMatchObject({ isFavorite: true, isPinned: false });
+
+    const playing = makeSnap({
+      audio: { isPlaying: true } as GraceClientSnapshot["audio"],
+    });
+    expect(sameTrackRowFlags(baseT1, t1Flags(playing))).toBe(false);
+    expect(t1Flags(playing)).toMatchObject({ isActive: true, isPlaying: true });
+    expect(sameTrackRowFlags(baseT2, t2Flags(playing))).toBe(true);
+
+    const pinned = makeSnap({ pinnedTrackIds: new Set<TrackId>(["t2" as TrackId]) });
+    expect(sameTrackRowFlags(baseT2, t2Flags(pinned))).toBe(false);
+    expect(t2Flags(pinned)).toMatchObject({ isFavorite: false, isPinned: true });
+
+    const pinning = makeSnap({ pinningTrackIds: new Set<TrackId>(["t2" as TrackId]) });
+    expect(t2Flags(pinning)).toMatchObject({ isPinning: true });
+
+    const unavailable = makeSnap({ unavailableTrackIds: new Set<TrackId>(["t2" as TrackId]) });
+    expect(t2Flags(unavailable)).toMatchObject({ isUnavailable: true });
+
+    const activeT2 = makeSnap({ currentTrack: trackB });
+    expect(t1Flags(activeT2)).toMatchObject({ isActive: false, isPlaying: false });
+    expect(t2Flags(activeT2)).toMatchObject({ isActive: true, isPlaying: false });
+  });
+
+  it("builds search rows without per-row flags and updates rows on query changes", () => {
+    const t1 = makeTrack({ id: "t1", title: "Alpha", artist: "Artist A", album: "Album One" });
+    const t2 = makeTrack({ id: "t2", title: "Beta", artist: "Artist B", album: "Album Two" });
+    const album: AlbumSummary = {
+      key: "album-one",
+      album: "Album One",
+      artist: "Artist A",
+      trackCount: 1,
+      seed: t1,
+    };
+    const recent = buildSearchListItems({
+      trimmed: "",
+      matchingTracks: [t1, t2],
+      matchingAlbums: [],
+      canAcquisition: false,
+      onDemandQuery: "",
+      onDemandSearching: false,
+      onDemandResults: [],
+      bottomSpacerHeight: 20,
+    });
+    expect(recent.map((item) => item.key)).toEqual(["hdr-recent", "rec:t1", "rec:t2", "spacer"]);
+    for (const item of recent) {
+      if (item.type !== "track") continue;
+      expect(Object.keys(item.data).sort()).toEqual(["index", "track"]);
+      expect("isActive" in item.data).toBe(false);
+      expect("isPlaying" in item.data).toBe(false);
+      expect("isFavorite" in item.data).toBe(false);
+      expect("isPinned" in item.data).toBe(false);
+      expect("isPinning" in item.data).toBe(false);
+      expect("isUnavailable" in item.data).toBe(false);
+    }
+
+    const query = buildSearchListItems({
+      trimmed: "beta",
+      matchingTracks: [t2],
+      matchingAlbums: [album],
+      canAcquisition: true,
+      onDemandQuery: "beta",
+      onDemandSearching: false,
+      onDemandResults: [
+        {
+          id: "od1",
+          title: "Beta Live",
+          artist: "Artist B",
+          album: "Live",
+          durationMs: 123_000,
+        },
+      ],
+      bottomSpacerHeight: 48,
+    });
+    expect(query.map((item) => item.key)).toEqual([
+      "hdr-albums",
+      "albums-strip:beta",
+      "hdr-library",
+      "lib:t2",
+      "hdr-ondemand",
+      "od:od1",
+      "spacer",
+    ]);
+    const libraryTrack = query.find((item) => item.key === "lib:t2");
+    expect(libraryTrack?.type).toBe("track");
+    if (libraryTrack?.type === "track") {
+      expect(Object.keys(libraryTrack.data).sort()).toEqual(["index", "track"]);
+      expect(libraryTrack.data.track).toBe(t2);
+    }
+  });
+
+  it("dedupes search tracks and builds empty result rows", () => {
+    const t1 = makeTrack({ id: "t1", title: "Alpha" });
+    const t2 = makeTrack({ id: "t2", title: "Beta" });
+    const duplicateT1 = makeTrack({ id: "t1", title: "Alpha (duplicate)" });
+    const input = {
+      trimmed: "a",
+      matchingTracks: [t1, duplicateT1, t2],
+      matchingAlbums: [],
+      canAcquisition: false,
+      onDemandQuery: "",
+      onDemandSearching: false,
+      onDemandResults: [],
+      bottomSpacerHeight: 20,
+    } as const;
+    expect(dedupeTracksById([t1, duplicateT1, t2])).toEqual([t1, t2]);
+    const unique = [t1, t2];
+    expect(dedupeTracksById(unique)).toBe(unique);
+    const deduped = dedupeTracksById(input.matchingTracks);
+    expect(deduped).toEqual([t1, t2]);
+    const rows = buildSearchListItems({ ...input, matchingTracks: deduped });
+    expect(rows.map((item) => item.key)).toEqual(["hdr-library", "lib:t1", "lib:t2", "spacer"]);
+    expect(
+      buildSearchListItems({ ...input, matchingTracks: [t1, duplicateT1, t2] }).map(
+        (item) => item.key,
+      ),
+    ).toEqual(["hdr-library", "lib:t1", "lib:t2", "spacer"]);
+    const t2Row = rows.find((item) => item.key === "lib:t2");
+    expect(t2Row?.type).toBe("track");
+    if (t2Row?.type === "track") expect(t2Row.data.index).toBe(1);
+
+    expect(
+      buildSearchListItems({ ...input, trimmed: "", matchingTracks: [] }).map((item) => item.key),
+    ).toEqual(["hdr-recent", "empty-recent", "spacer"]);
+    expect(buildSearchListItems({ ...input, matchingTracks: [] }).map((item) => item.key)).toEqual([
+      "hdr-library",
+      "empty-library",
+      "spacer",
+    ]);
+    expect(
+      buildSearchListItems({
+        ...input,
+        trimmed: "ab",
+        matchingTracks: [],
+        canAcquisition: true,
+        onDemandQuery: "ab",
+      }).map((item) => item.key),
+    ).toEqual(["hdr-library", "empty-library", "hdr-ondemand", "empty-ondemand", "spacer"]);
+  });
+
+  it("resolves latest track and action index after reorder, refresh, or removal", () => {
+    const t1 = makeTrack({ id: "t1", title: "Alpha" });
+    const t2 = makeTrack({ id: "t2", title: "Beta" });
+    const refreshedT2 = makeTrack({ id: "t2", title: "Beta (refreshed)" });
+    const reordered = [t2, t1];
+    expect(findSearchTrackActionIndex(reordered, t1, 0)).toBe(1);
+    expect(findSearchTrackActionIndex(reordered, t2, 0)).toBe(0);
+    expect(findSearchTrackActionIndex([refreshedT2, t1], t2, 0)).toBe(0);
+    expect(findSearchTrackActionIndex([t1], t2, 5)).toBe(-1);
+
+    const libraryById = new Map<TrackId, Track>([
+      [t1.id, t1],
+      [t2.id, refreshedT2],
+    ]);
+    expect(resolveLatestSearchTrack([t2], libraryById, t2)).toBe(refreshedT2);
+    expect(resolveLatestSearchTrack([], new Map(), t1)).toBe(t1);
+    const lyricOnly = makeTrack({ id: "lyric1", title: "Lyric" });
+    expect(resolveLatestSearchTrack([lyricOnly], null, lyricOnly)).toBe(lyricOnly);
   });
 
   it("keeps Songs filter output invariant to favoriteIds and pinnedTrackIds", () => {

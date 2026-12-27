@@ -146,8 +146,17 @@ export interface CoverMeta {
   readonly hash: string;
   readonly mimeType: string;
   readonly sizeBytes: number;
+  readonly optimizeAttempted: boolean;
+  readonly version: number;
   readonly width?: number;
   readonly height?: number;
+}
+
+export interface CoverOptimizationCandidate {
+  readonly hash: string;
+  readonly mimeType: string;
+  readonly sizeBytes: number;
+  readonly optimizeAttempts: number;
 }
 
 export interface CompactStorageSummary {
@@ -470,10 +479,28 @@ export class LibraryStore extends Context.Service<
       maxBytes?: number,
     ) => Effect.Effect<Option.Option<Uint8Array>, LibraryStoreError>;
     readonly markCoverOptimizeAttempted: (hash: string) => Effect.Effect<void, LibraryStoreError>;
+    readonly recordCoverOptimizeFailure: (
+      hash: string,
+      nowMs: number,
+      maxAttempts: number,
+      backoffMs: number,
+    ) => Effect.Effect<void, LibraryStoreError>;
     readonly listOptimizableCoverHashes: (
       minBytes: number,
       limit?: number,
     ) => Effect.Effect<ReadonlyArray<string>, LibraryStoreError>;
+    readonly getPendingCoverOptimization: (
+      hash: string,
+      minBytes: number,
+      nowMs: number,
+      maxAttempts: number,
+    ) => Effect.Effect<Option.Option<CoverOptimizationCandidate>, LibraryStoreError>;
+    readonly listPendingCoverOptimizations: (
+      minBytes: number,
+      limit: number,
+      nowMs: number,
+      maxAttempts: number,
+    ) => Effect.Effect<ReadonlyArray<CoverOptimizationCandidate>, LibraryStoreError>;
     readonly deleteOrphanedCovers: () => Effect.Effect<number, LibraryStoreError>;
     readonly propagateAlbumCovers: () => Effect.Effect<
       { readonly updatedTracks: number; readonly cursor: SyncCursor },
@@ -1014,10 +1041,22 @@ const CoverMetaRow = Schema.Struct({
   hash: Schema.String,
   mime_type: Schema.String,
   size_bytes: Schema.Int,
+  optimize_attempted: Schema.Int,
+  content_version: Schema.Int,
   width: Schema.NullOr(Schema.Int),
   height: Schema.NullOr(Schema.Int),
 });
 const decodeCoverMetaRows = Schema.decodeUnknownEffect(Schema.Array(CoverMetaRow));
+
+const CoverOptimizationCandidateRow = Schema.Struct({
+  hash: Schema.String,
+  mime_type: Schema.String,
+  size_bytes: Schema.Int,
+  optimize_attempts: Schema.Int,
+});
+const decodeCoverOptimizationCandidateRows = Schema.decodeUnknownEffect(
+  Schema.Array(CoverOptimizationCandidateRow),
+);
 
 const SyncEventRow = Schema.Struct({
   cursor: Schema.Int,
@@ -3577,7 +3616,7 @@ const make = Effect.gen(function* () {
       );
       yield* writer`
         UPDATE covers
-        SET mime_type = ${cover.mimeType}, data = ${EMPTY_BLOB}, size_bytes = ${cover.sizeBytes}, optimize_attempted = ${optimizeAttempted}, width = ${width}, height = ${height}
+        SET mime_type = ${cover.mimeType}, data = ${EMPTY_BLOB}, size_bytes = ${cover.sizeBytes}, optimize_attempted = ${optimizeAttempted}, optimize_attempts = 0, optimize_next_attempt_at = 0, content_version = content_version + 1, width = ${width}, height = ${height}
         WHERE hash = ${cover.hash}
       `;
       yield* invalidateCoverCaches(cover.hash);
@@ -3585,7 +3624,7 @@ const make = Effect.gen(function* () {
     }
     yield* writer`
         UPDATE covers
-        SET mime_type = ${cover.mimeType}, data = ${cover.data}, size_bytes = ${cover.sizeBytes}, optimize_attempted = ${optimizeAttempted}, width = ${width}, height = ${height}
+        SET mime_type = ${cover.mimeType}, data = ${cover.data}, size_bytes = ${cover.sizeBytes}, optimize_attempted = ${optimizeAttempted}, optimize_attempts = 0, optimize_next_attempt_at = 0, content_version = content_version + 1, width = ${width}, height = ${height}
         WHERE hash = ${cover.hash}
       `;
     yield* invalidateCoverCaches(cover.hash);
@@ -3668,8 +3707,30 @@ const make = Effect.gen(function* () {
         SET optimize_attempted = 1
         WHERE hash = ${hash}
       `;
+      coverMetaCache.delete(hash);
     },
     storeError("LibraryStore.markCoverOptimizeAttempted"),
+  );
+
+  const recordCoverOptimizeFailure = Effect.fn("LibraryStore.recordCoverOptimizeFailure")(
+    function* (hash: string, nowMs: number, maxAttempts: number, backoffMs: number) {
+      const nextAttemptAt = nowMs + Math.max(0, backoffMs);
+      yield* writer`
+        UPDATE covers
+        SET optimize_attempts = optimize_attempts + 1,
+            optimize_next_attempt_at = CASE
+              WHEN optimize_attempts + 1 >= ${maxAttempts} THEN 0
+              ELSE ${nextAttemptAt}
+            END,
+            optimize_attempted = CASE
+              WHEN optimize_attempts + 1 >= ${maxAttempts} THEN 1
+              ELSE optimize_attempted
+            END
+        WHERE hash = ${hash} AND optimize_attempted = 0
+      `;
+      coverMetaCache.delete(hash);
+    },
+    storeError("LibraryStore.recordCoverOptimizeFailure"),
   );
 
   const listOptimizableCoverHashes = Effect.fn("LibraryStore.listOptimizableCoverHashes")(
@@ -3686,6 +3747,55 @@ const make = Effect.gen(function* () {
       return rows.map((row) => row.hash);
     },
     storeError("LibraryStore.listOptimizableCoverHashes"),
+  );
+
+  const getPendingCoverOptimization = Effect.fn("LibraryStore.getPendingCoverOptimization")(
+    function* (hash: string, minBytes: number, nowMs: number, maxAttempts: number) {
+      const rows = yield* reader`
+          SELECT hash, mime_type, size_bytes, optimize_attempts
+          FROM covers
+          WHERE hash = ${hash}
+            AND mime_type NOT IN ('image/webp', 'image/avif')
+            AND size_bytes > ${minBytes}
+            AND optimize_attempted = 0
+            AND optimize_attempts < ${maxAttempts}
+            AND optimize_next_attempt_at <= ${nowMs}
+          LIMIT 1
+        `.pipe(Effect.flatMap(decodeCoverOptimizationCandidateRows));
+      const row = rows[0];
+      if (row === undefined) return Option.none<CoverOptimizationCandidate>();
+      return Option.some({
+        hash: row.hash,
+        mimeType: row.mime_type,
+        sizeBytes: row.size_bytes,
+        optimizeAttempts: row.optimize_attempts,
+      });
+    },
+    storeError("LibraryStore.getPendingCoverOptimization"),
+  );
+
+  const listPendingCoverOptimizations = Effect.fn("LibraryStore.listPendingCoverOptimizations")(
+    function* (minBytes: number, limit: number, nowMs: number, maxAttempts: number) {
+      const safeLimit = clampLimit(limit, 2000);
+      const rows = yield* reader`
+          SELECT hash, mime_type, size_bytes, optimize_attempts
+          FROM covers
+          WHERE mime_type NOT IN ('image/webp', 'image/avif')
+            AND size_bytes > ${minBytes}
+            AND optimize_attempted = 0
+            AND optimize_attempts < ${maxAttempts}
+            AND optimize_next_attempt_at <= ${nowMs}
+          ORDER BY size_bytes DESC, hash ASC
+          LIMIT ${safeLimit}
+        `.pipe(Effect.flatMap(decodeCoverOptimizationCandidateRows));
+      return rows.map((row) => ({
+        hash: row.hash,
+        mimeType: row.mime_type,
+        sizeBytes: row.size_bytes,
+        optimizeAttempts: row.optimize_attempts,
+      }));
+    },
+    storeError("LibraryStore.listPendingCoverOptimizations"),
   );
 
   const deleteOrphanedCovers = Effect.fn("LibraryStore.deleteOrphanedCovers")(function* () {
@@ -3897,6 +4007,8 @@ const make = Effect.gen(function* () {
           hash,
           mime_type,
           CASE WHEN size_bytes > 0 THEN size_bytes ELSE length(data) END AS size_bytes,
+          optimize_attempted,
+          content_version,
           width,
           height
         FROM covers
@@ -3914,6 +4026,8 @@ const make = Effect.gen(function* () {
       hash: row.hash,
       mimeType: row.mime_type,
       sizeBytes: row.size_bytes,
+      optimizeAttempted: row.optimize_attempted === 1,
+      version: row.content_version,
       ...(row.width !== null && row.width > 0 ? { width: row.width } : {}),
       ...(row.height !== null && row.height > 0 ? { height: row.height } : {}),
     };
@@ -7968,7 +8082,10 @@ const make = Effect.gen(function* () {
     setCoverDimensionsBatch,
     readCoverHeader,
     markCoverOptimizeAttempted,
+    recordCoverOptimizeFailure,
     listOptimizableCoverHashes,
+    getPendingCoverOptimization,
+    listPendingCoverOptimizations,
     deleteOrphanedCovers,
     propagateAlbumCovers,
     reclaimFreeSpace,

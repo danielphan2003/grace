@@ -10,6 +10,7 @@ import * as HttpServerResponse from "effect/http/HttpServerResponse";
 import * as AuthService from "../auth/AuthService.ts";
 import * as ServerConfig from "../config/ServerConfig.ts";
 import * as AudioMuseClient from "../library/AudioMuseClient.ts";
+import * as CoverOptimizer from "../library/CoverOptimizer.ts";
 import * as CoverVariants from "../library/CoverVariants.ts";
 import * as LibraryStore from "../library/LibraryStore.ts";
 import * as MediaFiles from "../library/MediaFiles.ts";
@@ -316,6 +317,7 @@ const subsonicRoutes = Effect.gen(function* () {
   const config = yield* ServerConfig.ServerConfig;
   const auth = yield* AuthService.AuthService;
   const store = yield* LibraryStore.LibraryStore;
+  const coverOptimizer = yield* CoverOptimizer.CoverOptimizer;
   const audioMuse = yield* AudioMuseClient.AudioMuseClient;
   const media = yield* MediaFiles.MediaFiles;
   const hub = yield* SyncHub.SyncHub;
@@ -651,7 +653,7 @@ const subsonicRoutes = Effect.gen(function* () {
       if (Option.isNone(meta)) {
         return yield* subsonicError(request, 70, "Cover art not found", format);
       }
-      return yield* Routes.coverAssetResponse(
+      const response = yield* Routes.coverAssetResponse(
         request,
         config.dbPath,
         meta.value,
@@ -662,6 +664,13 @@ const subsonicRoutes = Effect.gen(function* () {
           store,
         },
       );
+      if (
+        meta.value.optimizeAttempted === false &&
+        CoverVariants.isCanonicalCoverOptimizable(meta.value.mimeType, meta.value.sizeBytes)
+      ) {
+        yield* coverOptimizer.requestOptimize(meta.value.hash);
+      }
+      return response;
     }),
   );
 

@@ -7,6 +7,7 @@ import * as AuthService from "./auth/AuthService.ts";
 import * as Routes from "./http/Routes.ts";
 import * as SubsonicRoutes from "./http/SubsonicRoutes.ts";
 import * as AudioMuseClient from "./library/AudioMuseClient.ts";
+import * as CoverOptimizer from "./library/CoverOptimizer.ts";
 import * as LibraryStore from "./library/LibraryStore.ts";
 import * as MediaFiles from "./library/MediaFiles.ts";
 import * as RelayServer from "./relay/RelayServer.ts";
@@ -16,6 +17,7 @@ import * as SyncHub from "./sync/SyncHub.ts";
 const coreServices = Layer.mergeAll(
   AuthService.layer,
   AudioMuseClient.layer,
+  CoverOptimizer.layer,
   MediaFiles.layer,
   SyncHub.layer,
   RelayServer.layer,

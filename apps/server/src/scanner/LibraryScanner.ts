@@ -643,6 +643,7 @@ const readFlacMetadataBlocks = Effect.fnUntraced(function* (
 
 const make = Effect.gen(function* () {
   const config = yield* ServerConfig.ServerConfig;
+  const deferCoverOptimization = config.deferCoverOptimization !== false;
   const fs = yield* FileSystem.FileSystem;
   const path = yield* Path.Path;
   const store = yield* LibraryStore.LibraryStore;
@@ -875,7 +876,9 @@ const make = Effect.gen(function* () {
       coverJobs.set(sourceHash, job);
       const work = Effect.gen(function* () {
         const effectiveHash = yield* coverSemaphore.withPermits(1)(
-          CoverStorage.storeCanonicalCoverFromSource(store, data, mimeType),
+          CoverStorage.storeCanonicalCoverFromSource(store, data, mimeType, {
+            deferOptimization: deferCoverOptimization,
+          }),
         );
         knownCoverHashes.set(sourceHash, effectiveHash);
         return effectiveHash;
@@ -1209,42 +1212,11 @@ const make = Effect.gen(function* () {
       latestCursor = propagated.cursor;
     }
 
-    let compactedCovers = 0;
     const prunedCovers =
       indexedTracks > 0 || removedTracks > 0 || propagated.updatedTracks > 0
         ? yield* store.deleteOrphanedCovers()
         : 0;
-    const optimizableHashes = yield* store.listOptimizableCoverHashes(
-      CoverVariants.CANONICAL_COVER_OPTIMIZE_MIN_BYTES,
-      1000,
-    );
-    if (optimizableHashes.length > 0) {
-      yield* Effect.forEach(
-        optimizableHashes,
-        (hash) =>
-          Effect.gen(function* () {
-            const cover = yield* store.getCover(hash);
-            if (Option.isNone(cover)) return;
-            const optimized = yield* Effect.promise(() =>
-              CoverVariants.optimizeCanonicalCover(cover.value.data, cover.value.mimeType),
-            );
-            if (optimized.optimized) {
-              yield* store.replaceCover({
-                hash,
-                mimeType: optimized.mimeType,
-                data: optimized.data,
-                sizeBytes: optimized.data.byteLength,
-                optimizeAttempted: true,
-              });
-              compactedCovers += 1;
-            } else if (optimized.attempted) {
-              yield* store.markCoverOptimizeAttempted(hash);
-            }
-          }),
-        { concurrency: 4, discard: true },
-      );
-    }
-    if (prunedCovers > 0 || compactedCovers > 0) {
+    if (prunedCovers > 0) {
       yield* store.reclaimFreeSpace();
     }
 
@@ -1609,41 +1581,8 @@ const make = Effect.gen(function* () {
       folderCoverTouched ||
       removedTracks > 0 ||
       propagated.updatedTracks > 0;
-    let compactedCovers = 0;
     const prunedCovers = coversTouched ? yield* store.deleteOrphanedCovers() : 0;
-    if (coversTouched) {
-      const optimizableHashes = yield* store.listOptimizableCoverHashes(
-        CoverVariants.CANONICAL_COVER_OPTIMIZE_MIN_BYTES,
-        1000,
-      );
-      if (optimizableHashes.length > 0) {
-        yield* Effect.forEach(
-          optimizableHashes,
-          (hash) =>
-            Effect.gen(function* () {
-              const cover = yield* store.getCover(hash);
-              if (Option.isNone(cover)) return;
-              const optimized = yield* Effect.promise(() =>
-                CoverVariants.optimizeCanonicalCover(cover.value.data, cover.value.mimeType),
-              );
-              if (optimized.optimized) {
-                yield* store.replaceCover({
-                  hash,
-                  mimeType: optimized.mimeType,
-                  data: optimized.data,
-                  sizeBytes: optimized.data.byteLength,
-                  optimizeAttempted: true,
-                });
-                compactedCovers += 1;
-              } else if (optimized.attempted) {
-                yield* store.markCoverOptimizeAttempted(hash);
-              }
-            }),
-          { concurrency: 4, discard: true },
-        );
-      }
-    }
-    if (prunedCovers > 0 || compactedCovers > 0) {
+    if (prunedCovers > 0) {
       yield* store.reclaimFreeSpace();
     }
 

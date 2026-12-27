@@ -748,7 +748,13 @@ export const applyTrackMetadata = Effect.fn("GraceOperations.applyTrackMetadata"
   const acquisitionBaseUrl = Option.getOrUndefined(config.acquisitionUrl ?? Option.none());
   const importBaseUrl = Option.getOrUndefined(config.importUrl ?? Option.none());
   const appliedOpt = yield* applyTrackMetadataToLibrary(
-    { store, scanner, acquisitionBaseUrl, importBaseUrl },
+    {
+      store,
+      scanner,
+      acquisitionBaseUrl,
+      importBaseUrl,
+      deferCoverOptimization: config.deferCoverOptimization !== false,
+    },
     {
       trackId,
       input: parsed,
@@ -974,6 +980,7 @@ export const saveOnDemandTrack = Effect.fn("GraceOperations.saveOnDemandTrack")(
         store,
         fetched.data,
         fetched.mimeType,
+        { deferOptimization: config.deferCoverOptimization !== false },
       );
     }
   }

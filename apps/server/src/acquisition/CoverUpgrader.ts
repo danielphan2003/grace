@@ -344,6 +344,7 @@ export const layer = Layer.effect(
             store,
             fetched.data,
             fetched.mimeType,
+            { deferOptimization: config.deferCoverOptimization !== false },
           ).pipe(Effect.option);
           if (Option.isSome(hashOpt)) {
             const cursorOpt = yield* store
@@ -363,6 +364,7 @@ export const layer = Layer.effect(
         store,
         fetched.data,
         fetched.mimeType,
+        { deferOptimization: config.deferCoverOptimization !== false },
       ).pipe(Effect.orElseSucceed(() => undefined));
       if (hash === undefined) {
         yield* recordState(candidate.id, "failed", now);

@@ -280,7 +280,13 @@ export const layer = Layer.effect(
 
                   // Best-effort automatic compilation cleanup before preserving fallback covers.
                   const cleaned = yield* cleanupImportedTrackMetadata(
-                    { store, scanner, acquisitionBaseUrl, importBaseUrl },
+                    {
+                      store,
+                      scanner,
+                      acquisitionBaseUrl,
+                      importBaseUrl,
+                      deferCoverOptimization: config.deferCoverOptimization !== false,
+                    },
                     importedId,
                   );
                   if (cleaned.cleaned && cleaned.cursor !== undefined) {

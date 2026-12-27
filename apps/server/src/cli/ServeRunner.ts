@@ -19,6 +19,7 @@ import * as LosslessUpgrader from "../acquisition/LosslessUpgrader.ts";
 import * as LyricsEnricher from "../acquisition/LyricsEnricher.ts";
 import * as AuthService from "../auth/AuthService.ts";
 import * as ServerConfig from "../config/ServerConfig.ts";
+import * as CoverOptimizer from "../library/CoverOptimizer.ts";
 import * as LibraryStore from "../library/LibraryStore.ts";
 import * as Main from "../Main.ts";
 import * as Sqlite from "../persistence/Sqlite.ts";
@@ -61,6 +62,7 @@ const backgroundScanLayer = Layer.effectDiscard(
       return;
     }
     const scanner = yield* LibraryScanner.LibraryScanner;
+    const coverOptimizer = yield* CoverOptimizer.CoverOptimizer;
     const lyricsEnricher = yield* LyricsEnricher.LyricsEnricher;
     const losslessUpgrader = yield* LosslessUpgrader.LosslessUpgrader;
     const coverUpgrader = yield* CoverUpgrader.CoverUpgrader;
@@ -156,6 +158,11 @@ const backgroundScanLayer = Layer.effectDiscard(
               yield* losslessUpgrader.reconcileSavedOnDemandMatches();
               Queue.offerUnsafe(enrichTriggers, undefined);
             }
+            yield* Effect.forkDetach(
+              coverOptimizer
+                .processPending(CoverOptimizer.COVER_OPTIMIZE_BACKGROUND_BATCH_LIMIT)
+                .pipe(logBackgroundFailure("Background cover optimization failed")),
+            );
           }),
         ),
         Effect.catchTags({
@@ -292,6 +299,21 @@ const storageCompactionLayer = Layer.effectDiscard(
   }),
 ).pipe(Layer.provide(Main.services));
 
+const backgroundCoverOptimizeLayer = Layer.effectDiscard(
+  Effect.gen(function* () {
+    const coverOptimizer = yield* CoverOptimizer.CoverOptimizer;
+    yield* Effect.forkScoped(
+      coverOptimizer
+        .processPending(CoverOptimizer.COVER_OPTIMIZE_BACKGROUND_BATCH_LIMIT)
+        .pipe(
+          logBackgroundFailure("Background cover optimization failed"),
+          Effect.delay(Duration.seconds(5)),
+          Effect.repeat(Schedule.spaced(Duration.seconds(2))),
+        ),
+    );
+  }),
+).pipe(Layer.provide(Main.services));
+
 const makeServeAppLayer = <E = never, R = never>(
   configLayer: Layer.Layer<ServerConfig.ServerConfig, Config.ConfigError>,
   extraLayer?: Layer.Layer<never, E, R>,
@@ -301,6 +323,7 @@ const makeServeAppLayer = <E = never, R = never>(
       disableLogger: false,
     }),
     backgroundScanLayer,
+    backgroundCoverOptimizeLayer,
     storageCompactionLayer,
     ...(extraLayer !== undefined ? [extraLayer] : []),
   ).pipe(

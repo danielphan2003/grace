@@ -64,6 +64,7 @@ import { cleanupImportedTrackMetadata } from "../acquisition/TrackMetadataServic
 import * as AuthService from "../auth/AuthService.ts";
 import * as ServerConfig from "../config/ServerConfig.ts";
 import * as AudioMuseClient from "../library/AudioMuseClient.ts";
+import * as CoverOptimizer from "../library/CoverOptimizer.ts";
 import * as CoverVariants from "../library/CoverVariants.ts";
 import * as ShazamImport from "../library/ShazamImport.ts";
 import * as Recognition from "../library/Recognition.ts";
@@ -348,7 +349,12 @@ export const buildStreamTrackInput = (
 export const coverAssetResponse = Effect.fn("Routes.coverAssetResponse")(function* (
   request: HttpServerRequest.HttpServerRequest,
   dbPath: string,
-  meta: { readonly hash: string; readonly mimeType: string; readonly sizeBytes: number },
+  meta: {
+    readonly hash: string;
+    readonly mimeType: string;
+    readonly sizeBytes: number;
+    readonly version?: number | undefined;
+  },
   requestedWidth: CoverVariants.CoverWidth | undefined,
   options: {
     readonly allowCanonicalAvifPassthrough: boolean;
@@ -375,7 +381,7 @@ export const coverAssetResponse = Effect.fn("Routes.coverAssetResponse")(functio
         ? ("avif" as const)
         : CoverVariants.selectCoverFormat(acceptHeader)
       : undefined;
-  const etag = CoverVariants.coverVariantEtag(meta.hash, width, variantFormat);
+  const etag = CoverVariants.coverVariantEtag(meta.hash, width, variantFormat, meta.version ?? 0);
   const vary = width !== undefined || meta.mimeType === "image/avif" ? "Accept" : undefined;
 
   if (
@@ -433,7 +439,9 @@ export const coverAssetResponse = Effect.fn("Routes.coverAssetResponse")(functio
     return yield* HttpConditional.respondWithConditionalBytes(request, {
       data: variant.value.bytes,
       contentType: variant.value.contentType,
-      etag: variant.value.isFallback ? meta.hash : etag,
+      etag: variant.value.isFallback
+        ? CoverVariants.coverVariantEtag(meta.hash, undefined, undefined, meta.version ?? 0)
+        : etag,
       cacheControl: variant.value.isFallback ? COVER_FALLBACK_CACHE_CONTROL : COVER_CACHE_CONTROL,
       vary: "Accept",
     });
@@ -771,6 +779,7 @@ const apiRoutes = Effect.gen(function* () {
   const db = yield* Sqlite.Database;
   const store = yield* LibraryStore.LibraryStore;
   const scanner = yield* LibraryScanner.LibraryScanner;
+  const coverOptimizer = yield* CoverOptimizer.CoverOptimizer;
   const losslessUpgrader = yield* LosslessUpgrader.LosslessUpgrader;
   const media = yield* MediaFiles.MediaFiles;
   const auth = yield* AuthService.AuthService;
@@ -788,6 +797,7 @@ const apiRoutes = Effect.gen(function* () {
     | LyricsEnricher.LyricsEnricher
     | LosslessUpgrader.LosslessUpgrader
     | CoverUpgrader.CoverUpgrader
+    | CoverOptimizer.CoverOptimizer
     | MediaFiles.MediaFiles
     | SyncHub.SyncHub
     | ServerConfig.ServerConfig
@@ -1086,7 +1096,13 @@ const apiRoutes = Effect.gen(function* () {
       return httpBadGateway("imported track was not indexed");
     }
     const cleaned = yield* cleanupImportedTrackMetadata(
-      { store, scanner, acquisitionBaseUrl, importBaseUrl },
+      {
+        store,
+        scanner,
+        acquisitionBaseUrl,
+        importBaseUrl,
+        deferCoverOptimization: config.deferCoverOptimization !== false,
+      },
       importedId,
     );
     if (cleaned.cleaned && cleaned.cursor !== undefined) {
@@ -1860,11 +1876,18 @@ const apiRoutes = Effect.gen(function* () {
     }
 
     const requestedWidth = CoverVariants.parseCoverWidth(requestUrl(request).searchParams.get("w"));
-    return yield* coverAssetResponse(request, config.dbPath, meta.value, requestedWidth, {
+    const response = yield* coverAssetResponse(request, config.dbPath, meta.value, requestedWidth, {
       allowCanonicalAvifPassthrough: true,
       notFound: () => Effect.succeed(httpNotFound("cover not found")),
       store,
     });
+    if (
+      meta.value.optimizeAttempted === false &&
+      CoverVariants.isCanonicalCoverOptimizable(meta.value.mimeType, meta.value.sizeBytes)
+    ) {
+      yield* coverOptimizer.requestOptimize(meta.value.hash);
+    }
+    return response;
   }).pipe(
     Effect.catchTags({
       UnauthorizedError: () => Effect.succeed(httpUnauthorized("unauthorized")),

@@ -95,6 +95,7 @@ interface TestServerConfigOverrides {
   readonly dbPath?: string;
   readonly musicDir?: string;
   readonly version?: string;
+  readonly deferCoverOptimization?: boolean;
   readonly trustProxyAuth?: boolean;
   readonly devUser?: Option.Option<string>;
   readonly audioMuseUrl?: Option.Option<string>;
@@ -118,6 +119,9 @@ const makeTestConfigLayer = (overrides: TestServerConfigOverrides = {}) =>
     devUser: overrides.devUser ?? Option.some("danie"),
     scanOnStart: false,
     scanIntervalSec: 0,
+    ...(overrides.deferCoverOptimization === undefined
+      ? {}
+      : { deferCoverOptimization: overrides.deferCoverOptimization }),
     audioMuseUrl: overrides.audioMuseUrl ?? Option.none(),
     audioMuseApiToken: Option.none(),
     subsonicServiceUser: Option.none(),

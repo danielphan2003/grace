@@ -8,8 +8,6 @@ import * as NodeProcess from "node:process";
 import * as NodeURL from "node:url";
 import * as NodeZlib from "node:zlib";
 
-import { runCommand } from "./run-parallel.ts";
-
 const graceDir = NodePath.resolve(import.meta.dirname, "..");
 const mobileDir = NodePath.join(graceDir, "apps/mobile");
 const repositoryDir = NodePath.resolve(graceDir, "../..");
@@ -50,7 +48,7 @@ export function resolveAndroidBazelBuildConfig(
     diskCache,
     ninjaJobs,
     startupFlags: [`--output_base=${outputBase}`],
-    buildFlags: [`--disk_cache=${diskCache}`],
+    buildFlags: [`--disk_cache=${diskCache}`, `--symlink_prefix=${outputBase}/symlinks/`],
   };
 }
 
@@ -216,6 +214,118 @@ export const verifyApkContents = (
   return expected.length;
 };
 
+export interface BazelBuildOutputPaths {
+  readonly apkPath: string | undefined;
+  readonly jniClassesPath: string | undefined;
+}
+
+const ANSI_ESCAPE_RE = /\u001b\[[0-9;]*m/gu;
+
+export const parseBazelBuildOutputPaths = (
+  output: string,
+  cwd: string = repositoryDir,
+): BazelBuildOutputPaths => {
+  let apkPath: string | undefined;
+  let jniClassesPath: string | undefined;
+  for (const rawLine of output.split(/\r?\n/u)) {
+    const line = rawLine.replace(ANSI_ESCAPE_RE, "").trim();
+    if (line.length === 0) continue;
+    const resolved = NodePath.isAbsolute(line) ? line : NodePath.resolve(cwd, line);
+    if (apkPath === undefined && line.endsWith("/app.apk")) {
+      apkPath = resolved;
+    } else if (jniClassesPath === undefined && line.endsWith("/nitro_prepare_jni_classes.txt")) {
+      jniClassesPath = resolved;
+    }
+  }
+  return { apkPath, jniClassesPath };
+};
+
+interface CapturedCommandResult {
+  readonly stdout: string;
+  readonly stderr: string;
+}
+
+class CommandFailedError extends Error {
+  readonly exitCode: number;
+
+  constructor(message: string, exitCode: number) {
+    super(message);
+    this.exitCode = exitCode;
+  }
+}
+
+const runCommandCaptured = (
+  command: string,
+  args: ReadonlyArray<string>,
+  cwd: string,
+  env?: NodeJS.ProcessEnv,
+): Promise<CapturedCommandResult> =>
+  new Promise((resolve, reject) => {
+    console.log(`> ${command} ${args.join(" ")}`);
+    const child = NodeChildProcess.spawn(command, [...args], {
+      cwd,
+      ...(env === undefined ? {} : { env }),
+      stdio: ["ignore", "pipe", "pipe"],
+    });
+    const stdoutChunks: Array<Buffer> = [];
+    const stderrChunks: Array<Buffer> = [];
+    child.stdout.on("data", (chunk: Buffer) => {
+      stdoutChunks.push(chunk);
+      NodeProcess.stdout.write(chunk);
+    });
+    child.stderr.on("data", (chunk: Buffer) => {
+      stderrChunks.push(chunk);
+      NodeProcess.stderr.write(chunk);
+    });
+    child.on("error", reject);
+    child.on("close", (code, signal) => {
+      if (code === 0) {
+        resolve({
+          stdout: Buffer.concat(stdoutChunks).toString("utf8"),
+          stderr: Buffer.concat(stderrChunks).toString("utf8"),
+        });
+        return;
+      }
+      reject(
+        new CommandFailedError(
+          `${command} exited with ${code ?? signal ?? "unknown status"}`,
+          code ?? 1,
+        ),
+      );
+    });
+  });
+
+const CONVENIENCE_SYMLINK_PREFIXES: ReadonlyArray<readonly [string, string]> = [
+  ["bazel-bin/", "bin/"],
+  ["bazel-out/", "out/"],
+  ["bazel-testlogs/", "testlogs/"],
+];
+
+// cquery may print workspace-relative bazel-bin/bazel-out paths while
+// --symlink_prefix keeps those convenience symlinks under outputBase/symlinks.
+export const resolveBazelOutputPath = (
+  rawPath: string,
+  outputBase: string,
+  cwd: string,
+): string | undefined => {
+  const trimmed = rawPath.trim();
+  if (trimmed.length === 0) return undefined;
+  const candidates: Array<string> = [];
+  if (NodePath.isAbsolute(trimmed)) {
+    candidates.push(trimmed);
+  } else {
+    candidates.push(NodePath.resolve(cwd, trimmed));
+    const symlinksDir = NodePath.join(outputBase, "symlinks");
+    for (const [prefix, target] of CONVENIENCE_SYMLINK_PREFIXES) {
+      if (trimmed.startsWith(prefix)) {
+        candidates.push(NodePath.resolve(symlinksDir, `${target}${trimmed.slice(prefix.length)}`));
+      }
+    }
+    candidates.push(NodePath.resolve(symlinksDir, trimmed));
+  }
+  return candidates.find((candidate) => NodeFS.existsSync(candidate));
+};
+
 const resolveBazelTargetFile = (
   target: string,
   fallbackPath: string,
@@ -251,10 +361,8 @@ const resolveBazelTargetFile = (
   if (result.status === 0) {
     const candidates = result.stdout
       .split(/\r?\n/)
-      .map((line) => line.trim())
-      .filter((line) => line.length > 0)
-      .map((rel) => NodePath.resolve(repositoryDir, rel))
-      .filter((abs) => NodeFS.existsSync(abs));
+      .map((line) => resolveBazelOutputPath(line, bazelConfig.outputBase, repositoryDir))
+      .filter((abs): abs is string => abs !== undefined);
     const expectedName = NodePath.basename(fallbackPath);
     const exactCandidate = candidates.find((abs) => NodePath.basename(abs) === expectedName);
     if (exactCandidate) return exactCandidate;
@@ -264,11 +372,11 @@ const resolveBazelTargetFile = (
     if (apkCandidate) return apkCandidate;
   }
   throw new Error(
-    `Expected Bazel output for ${target} at ${fallbackPath} (or transitioned cquery path).`,
+    `Expected Bazel output for ${target} at ${fallbackPath} (or printed build output / transitioned cquery path).`,
   );
 };
 
-const main = (): void => {
+const main = async (): Promise<void> => {
   const androidPlatform = androidPlatformForAbi(abi);
   const bazelConfig = resolveAndroidBazelBuildConfig();
   const bazelEnv: NodeJS.ProcessEnv = {
@@ -290,7 +398,7 @@ const main = (): void => {
     "bazel-bin/projects/grace/apps/mobile/android/nitro_prepare_jni_classes.txt",
   );
 
-  runCommand(
+  const buildResult = await runCommandCaptured(
     "nix",
     [
       "develop",
@@ -311,21 +419,31 @@ const main = (): void => {
     repositoryDir,
     bazelEnv,
   );
+  const printedPaths = parseBazelBuildOutputPaths(
+    `${buildResult.stdout}\n${buildResult.stderr}`,
+    repositoryDir,
+  );
 
-  const resolvedBazelApkPath = resolveBazelTargetFile(
-    "//projects/grace/apps/mobile/android:app",
-    bazelApkPath,
-    androidPlatform,
-    bazelConfig,
-    bazelEnv,
-  );
-  const resolvedExpectedClassesPath = resolveBazelTargetFile(
-    "//projects/grace/apps/mobile/android:nitro_jni_classes",
-    expectedClassesPath,
-    androidPlatform,
-    bazelConfig,
-    bazelEnv,
-  );
+  const resolvedBazelApkPath =
+    printedPaths.apkPath !== undefined && NodeFS.existsSync(printedPaths.apkPath)
+      ? printedPaths.apkPath
+      : resolveBazelTargetFile(
+          "//projects/grace/apps/mobile/android:app",
+          bazelApkPath,
+          androidPlatform,
+          bazelConfig,
+          bazelEnv,
+        );
+  const resolvedExpectedClassesPath =
+    printedPaths.jniClassesPath !== undefined && NodeFS.existsSync(printedPaths.jniClassesPath)
+      ? printedPaths.jniClassesPath
+      : resolveBazelTargetFile(
+          "//projects/grace/apps/mobile/android:nitro_jni_classes",
+          expectedClassesPath,
+          androidPlatform,
+          bazelConfig,
+          bazelEnv,
+        );
 
   NodeFS.mkdirSync(NodePath.dirname(apkPath), { recursive: true });
   NodeFS.rmSync(apkPath, { force: true });
@@ -358,5 +476,8 @@ const main = (): void => {
 };
 
 if (NodeProcess.argv[1] === NodeURL.fileURLToPath(import.meta.url)) {
-  main();
+  main().catch((error: unknown) => {
+    console.error(error);
+    NodeProcess.exit(error instanceof CommandFailedError ? error.exitCode : 1);
+  });
 }

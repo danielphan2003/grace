@@ -181,19 +181,18 @@ export default Effect.gen(function* () {
     if (cluster.members.length === 0) continue;
     const target = cluster.target;
     let targetCover = target.cover_hash;
-    const readCoverMin = (hash: string | null) =>
-      Effect.gen(function* () {
-        if (hash === null) return 0;
-        const meta = (yield* sql.unsafe(`SELECT width, height FROM covers WHERE hash = ?`, [
-          hash,
-        ])) as unknown as ReadonlyArray<{
-          readonly width: number | null;
-          readonly height: number | null;
-        }>;
-        const row = meta[0];
-        if (row === undefined || row.width === null || row.height === null) return 0;
-        return Math.min(row.width, row.height);
-      });
+    const readCoverMin = Effect.fn("readCoverMin")(function* (hash: string | null) {
+      if (hash === null) return 0;
+      const meta = (yield* sql.unsafe(`SELECT width, height FROM covers WHERE hash = ?`, [
+        hash,
+      ])) as unknown as ReadonlyArray<{
+        readonly width: number | null;
+        readonly height: number | null;
+      }>;
+      const row = meta[0];
+      if (row === undefined || row.width === null || row.height === null) return 0;
+      return Math.min(row.width, row.height);
+    });
     let targetCoverPx = yield* readCoverMin(targetCover);
     let hasLyrics = target.has_lyrics;
     let lyricsFormat = target.lyrics_format;

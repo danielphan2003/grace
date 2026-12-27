@@ -1667,9 +1667,9 @@ describe("WebAudioEngine adaptive public lookahead", () => {
     const engine = new WebAudioEngine(cache, vi.fn(), vi.fn());
     await engine.loadAndPlay(current, next);
     await flushMicrotasks();
-    // 100 kB at 0.1 Mbps with 50% utilization plus 5 s safety needs a 21 s lead.
+    // 100 kB at 0.1 Mbps with 40% utilization plus 6 s safety needs a 26 s lead.
     expect(fetchMock).not.toHaveBeenCalled();
-    await vi.advanceTimersByTimeAsync(38_999);
+    await vi.advanceTimersByTimeAsync(33_999);
     expect(fetchMock).not.toHaveBeenCalled();
     await vi.advanceTimersByTimeAsync(1);
     await flushMicrotasks();
@@ -1917,8 +1917,8 @@ describe("WebAudioEngine adaptive public lookahead", () => {
     await engine.loadAndPlay(current, next);
     await flushMicrotasks();
     expect(fetchMock).not.toHaveBeenCalled();
-    // 100 kB at 10 Mbps with 50% utilization and 5 s safety needs a 5.16 s lead.
-    await vi.advanceTimersByTimeAsync(54_839);
+    // 100 kB at 10 Mbps with 40% utilization and 6 s safety needs a 6.2 s lead.
+    await vi.advanceTimersByTimeAsync(53_799);
     expect(fetchMock).not.toHaveBeenCalled();
     await vi.advanceTimersByTimeAsync(1);
     await flushMicrotasks();
@@ -1970,8 +1970,8 @@ describe("WebAudioEngine adaptive public lookahead", () => {
     await engine.loadAndPlay(current, next);
     await flushMicrotasks();
     expect(fetchMock).not.toHaveBeenCalled();
-    // effectiveType 3g caps the estimate at 1.5 Mbps, needing a 6.067 s lead.
-    await vi.advanceTimersByTimeAsync(53_932);
+    // effectiveType 3g caps the estimate at 1.5 Mbps, needing a 7.334 s lead.
+    await vi.advanceTimersByTimeAsync(52_665);
     expect(fetchMock).not.toHaveBeenCalled();
     await vi.advanceTimersByTimeAsync(1);
     await flushMicrotasks();
@@ -2037,6 +2037,7 @@ describe("WebAudioEngine media handoff and autoplay safety", () => {
       readonly durationSec?: number;
       readonly initialState?: "running" | "suspended";
       readonly resume?: () => Promise<void>;
+      readonly play?: () => Promise<void>;
     } = {},
   ) => {
     const state = { value: config.initialState ?? "running" };
@@ -2070,7 +2071,9 @@ describe("WebAudioEngine media handoff and autoplay safety", () => {
       readonly stop: ReturnType<typeof vi.fn>;
       readonly connect: ReturnType<typeof vi.fn>;
       readonly disconnect: ReturnType<typeof vi.fn>;
+      readonly listeners: Map<string, Set<() => void>>;
       readonly addEventListener: ReturnType<typeof vi.fn>;
+      readonly dispatch: (event: string) => void;
     }> = [];
     class Context {
       get state() {
@@ -2095,6 +2098,7 @@ describe("WebAudioEngine media handoff and autoplay safety", () => {
         return node;
       }
       createBufferSource() {
+        const listeners = new Map<string, Set<() => void>>();
         const source = {
           buffer: null as unknown,
           playbackRate: { value: 1, setValueAtTime: vi.fn() },
@@ -2102,7 +2106,18 @@ describe("WebAudioEngine media handoff and autoplay safety", () => {
           stop: vi.fn(),
           connect: vi.fn(),
           disconnect: vi.fn(),
-          addEventListener: vi.fn(),
+          listeners,
+          addEventListener: vi.fn((event: string, cb: () => void) => {
+            let set = listeners.get(event);
+            if (!set) {
+              set = new Set();
+              listeners.set(event, set);
+            }
+            set.add(cb);
+          }),
+          dispatch(event: string) {
+            for (const cb of Array.from(listeners.get(event) ?? [])) cb();
+          },
         };
         sources.push(source);
         return source;
@@ -2120,6 +2135,7 @@ describe("WebAudioEngine media handoff and autoplay safety", () => {
       playbackRate: number;
       currentTime: number;
       duration: number;
+      ended: boolean;
       readyState: number;
       readonly listeners: Map<string, Set<() => void>>;
       readonly play: ReturnType<typeof vi.fn>;
@@ -2135,9 +2151,10 @@ describe("WebAudioEngine media handoff and autoplay safety", () => {
       playbackRate = 1;
       currentTime = 0;
       duration = config.durationSec ?? 10;
+      ended = false;
       readyState = 1;
       listeners = new Map<string, Set<() => void>>();
-      play = vi.fn(async () => undefined);
+      play = vi.fn(config.play ?? (async () => undefined));
       pause = vi.fn();
       load = vi.fn();
       removeAttribute = vi.fn();
@@ -2162,8 +2179,25 @@ describe("WebAudioEngine media handoff and autoplay safety", () => {
     let objectUrlCount = 0;
     const createObjectURL = vi.fn(() => `blob:handoff-${++objectUrlCount}`);
     const revokeObjectURL = vi.fn();
+    const visibilityListeners = new Set<() => void>();
+    const documentStub = {
+      hidden: false,
+      visibilityState: "visible",
+      addEventListener: vi.fn((event: string, cb: () => void) => {
+        if (event === "visibilitychange") visibilityListeners.add(cb);
+      }),
+      removeEventListener: vi.fn((event: string, cb: () => void) => {
+        if (event === "visibilitychange") visibilityListeners.delete(cb);
+      }),
+    };
+    const setVisibility = (hidden: boolean) => {
+      documentStub.hidden = hidden;
+      documentStub.visibilityState = hidden ? "hidden" : "visible";
+      for (const cb of Array.from(visibilityListeners)) cb();
+    };
     vi.stubGlobal("AudioContext", Context);
     vi.stubGlobal("Audio", MockAudio);
+    vi.stubGlobal("document", documentStub);
     vi.stubGlobal("URL", { createObjectURL, revokeObjectURL });
     vi.stubGlobal("navigator", { connection: { type: "wifi" }, maxTouchPoints: 0 });
     vi.stubGlobal("location", { hostname: "127.0.0.1", href: "http://127.0.0.1/" });
@@ -2178,6 +2212,8 @@ describe("WebAudioEngine media handoff and autoplay safety", () => {
       audios,
       createObjectURL,
       revokeObjectURL,
+      documentStub,
+      setVisibility,
     };
   };
 
@@ -2402,6 +2438,762 @@ describe("WebAudioEngine media handoff and autoplay safety", () => {
     expect(env.resume).toHaveBeenCalledOnce();
     expect(env.gains.length).toBeGreaterThanOrEqual(1);
     engine.pause();
+  });
+
+  it("cancels a pre-rolled next source cleanly when skipping to another track near the end", async () => {
+    vi.useFakeTimers();
+    const env = createHandoffHarness({ durationSec: 10, initialState: "running" });
+    const cache = new OpfsAudioCache();
+    const current: Track = {
+      ...track,
+      id: tid("skip-preroll-a"),
+      durationMs: 10_000,
+      sizeBytes: 4,
+    };
+    const next: Track = { ...track, id: tid("skip-preroll-b"), durationMs: 10_000, sizeBytes: 4 };
+    const third: Track = {
+      ...track,
+      id: tid("skip-preroll-c"),
+      durationMs: 10_000,
+      sizeBytes: 4,
+    };
+    await cache.write(current.id, new ArrayBuffer(4));
+    await cache.write(next.id, new ArrayBuffer(4));
+    await cache.write(third.id, new ArrayBuffer(4));
+    const engine = new WebAudioEngine(cache, vi.fn(), vi.fn());
+    const internals = engine as unknown as {
+      nextBuffer: unknown;
+      activeMedia: { readonly trackId: TrackId } | null;
+      scheduled: unknown;
+    };
+    await engine.loadAndPlay(current, next);
+    await flushMicrotasks();
+    env.audios[0]!.currentTime = 9.88;
+    env.ctxTime.value = 9.88;
+    await vi.advanceTimersByTimeAsync(9_880);
+    expect(env.sources).toHaveLength(1);
+    const handoffSource = env.sources[0]!;
+    const handoffGain = env.gains[1]!;
+    await engine.loadAndPlay(third);
+    expect(handoffSource.stop).toHaveBeenCalledOnce();
+    expect(handoffSource.disconnect).toHaveBeenCalled();
+    expect(handoffGain.disconnect).toHaveBeenCalled();
+    expect(internals.scheduled).toBeNull();
+    expect(internals.nextBuffer).toBeNull();
+    expect(internals.activeMedia?.trackId).toBe(third.id);
+    expect(engine.getSnapshot().isPlaying).toBe(true);
+    expect(env.audios).toHaveLength(2);
+    expect(env.audios[1]!.play).toHaveBeenCalledOnce();
+    expect(env.revokeObjectURL).toHaveBeenCalledWith("blob:handoff-1");
+  });
+
+  it("cancels a pre-rolled source when auto-skip advances past the pre-rolled track", async () => {
+    vi.useFakeTimers();
+    const env = createHandoffHarness({ durationSec: 10, initialState: "running" });
+    const cache = new OpfsAudioCache();
+    const current: Track = {
+      ...track,
+      id: tid("autoskip-preroll-a"),
+      durationMs: 10_000,
+      sizeBytes: 4,
+    };
+    const next: Track = {
+      ...track,
+      id: tid("autoskip-preroll-b"),
+      durationMs: 10_000,
+      sizeBytes: 4,
+    };
+    const third: Track = {
+      ...track,
+      id: tid("autoskip-preroll-c"),
+      durationMs: 10_000,
+      sizeBytes: 4,
+    };
+    await cache.write(current.id, new ArrayBuffer(4));
+    await cache.write(next.id, new ArrayBuffer(4));
+    await cache.write(third.id, new ArrayBuffer(4));
+    let engine!: WebAudioEngine;
+    const onEndedAdvance = vi.fn(() => {
+      void engine.loadAndPlay(third);
+    });
+    engine = new WebAudioEngine(cache, vi.fn(), onEndedAdvance);
+    const internals = engine as unknown as {
+      activeMedia: { readonly trackId: TrackId } | null;
+      scheduled: unknown;
+    };
+    await engine.loadAndPlay(current, next);
+    await flushMicrotasks();
+    env.audios[0]!.currentTime = 9.88;
+    env.ctxTime.value = 9.88;
+    await vi.advanceTimersByTimeAsync(9_880);
+    const handoffSource = env.sources[0]!;
+    const handoffGain = env.gains[1]!;
+    env.audios[0]!.currentTime = 10;
+    env.ctxTime.value = 10;
+    env.audios[0]!.dispatch("ended");
+    await flushMicrotasks();
+    expect(onEndedAdvance).toHaveBeenCalledOnce();
+    expect(handoffSource.stop).toHaveBeenCalledOnce();
+    expect(handoffSource.disconnect).toHaveBeenCalled();
+    expect(handoffGain.disconnect).toHaveBeenCalled();
+    expect(internals.scheduled).toBeNull();
+    expect(internals.activeMedia?.trackId).toBe(third.id);
+    expect(engine.getSnapshot().isPlaying).toBe(true);
+    expect(env.audios).toHaveLength(2);
+    expect(env.revokeObjectURL).toHaveBeenCalledWith("blob:handoff-1");
+  });
+
+  it("cancels pre-roll and starts the same track from a new offset on restart", async () => {
+    vi.useFakeTimers();
+    const env = createHandoffHarness({ durationSec: 10, initialState: "running" });
+    const cache = new OpfsAudioCache();
+    const current: Track = {
+      ...track,
+      id: tid("restart-preroll-a"),
+      durationMs: 10_000,
+      sizeBytes: 4,
+    };
+    const next: Track = {
+      ...track,
+      id: tid("restart-preroll-b"),
+      durationMs: 10_000,
+      sizeBytes: 4,
+    };
+    await cache.write(current.id, new ArrayBuffer(4));
+    await cache.write(next.id, new ArrayBuffer(4));
+    const engine = new WebAudioEngine(cache, vi.fn(), vi.fn());
+    const internals = engine as unknown as {
+      activeMedia: unknown;
+      currentBuffer: unknown;
+      scheduled: unknown;
+    };
+    await engine.loadAndPlay(current, next);
+    await flushMicrotasks();
+    env.audios[0]!.currentTime = 9.88;
+    env.ctxTime.value = 9.88;
+    await vi.advanceTimersByTimeAsync(9_880);
+    const handoffSource = env.sources[0]!;
+    const handoffGain = env.gains[1]!;
+    await engine.loadAndPlay(next, undefined, 5_000);
+    expect(handoffSource.stop).toHaveBeenCalledOnce();
+    expect(handoffSource.disconnect).toHaveBeenCalled();
+    expect(handoffGain.disconnect).toHaveBeenCalled();
+    expect(env.sources).toHaveLength(2);
+    expect(env.sources[1]!.buffer).toBe(env.decodeBuffer);
+    expect(env.sources[1]!.start).toHaveBeenCalledWith(0, 5);
+    expect(internals.scheduled).toBeNull();
+    expect(internals.activeMedia).toBeNull();
+    expect(internals.currentBuffer).not.toBeNull();
+    expect(engine.getSnapshot().gaplessArmedTrackId).toBeNull();
+    expect(engine.getSnapshot().isPlaying).toBe(true);
+  });
+
+  it("cancels pre-roll on pause without leaving a lingering gain node or armed lookahead", async () => {
+    vi.useFakeTimers();
+    const env = createHandoffHarness({ durationSec: 10, initialState: "running" });
+    const cache = new OpfsAudioCache();
+    const current: Track = { ...track, id: tid("pause-preroll-a"), durationMs: 10_000 };
+    const next: Track = { ...track, id: tid("pause-preroll-b"), durationMs: 10_000 };
+    await cache.write(current.id, new ArrayBuffer(4));
+    await cache.write(next.id, new ArrayBuffer(4));
+    const engine = new WebAudioEngine(cache, vi.fn(), vi.fn());
+    const internals = engine as unknown as {
+      nextBuffer: unknown;
+      scheduled: unknown;
+    };
+    await engine.loadAndPlay(current, next);
+    await flushMicrotasks();
+    env.audios[0]!.currentTime = 9.88;
+    env.ctxTime.value = 9.88;
+    await vi.advanceTimersByTimeAsync(9_880);
+    const handoffSource = env.sources[0]!;
+    const handoffGain = env.gains[1]!;
+    engine.pause();
+    expect(handoffSource.stop).toHaveBeenCalledOnce();
+    expect(handoffSource.disconnect).toHaveBeenCalled();
+    expect(handoffGain.disconnect).toHaveBeenCalled();
+    expect(internals.scheduled).toBeNull();
+    expect(internals.nextBuffer).toBeNull();
+    expect(engine.getSnapshot().isPlaying).toBe(false);
+    expect(engine.getSnapshot().gaplessArmedTrackId).toBeNull();
+    expect(env.audios[0]!.pause).toHaveBeenCalled();
+  });
+
+  it("cancels stale pre-roll on seek and re-arms for the new position", async () => {
+    vi.useFakeTimers();
+    const env = createHandoffHarness({ durationSec: 10, initialState: "running" });
+    const cache = new OpfsAudioCache();
+    const current: Track = { ...track, id: tid("seek-preroll-a"), durationMs: 10_000 };
+    const next: Track = { ...track, id: tid("seek-preroll-b"), durationMs: 10_000 };
+    await cache.write(current.id, new ArrayBuffer(4));
+    await cache.write(next.id, new ArrayBuffer(4));
+    const engine = new WebAudioEngine(cache, vi.fn(), vi.fn());
+    const internals = engine as unknown as {
+      nextBuffer: unknown;
+      scheduled: unknown;
+    };
+    await engine.loadAndPlay(current, next);
+    await flushMicrotasks();
+    env.audios[0]!.currentTime = 9.88;
+    env.ctxTime.value = 9.88;
+    await vi.advanceTimersByTimeAsync(9_880);
+    const handoffSource = env.sources[0]!;
+    const handoffGain = env.gains[1]!;
+    engine.seekTo(5_000);
+    expect(env.audios[0]!.currentTime).toBe(5);
+    expect(handoffSource.stop).toHaveBeenCalledOnce();
+    expect(handoffSource.disconnect).toHaveBeenCalled();
+    expect(handoffGain.disconnect).toHaveBeenCalled();
+    expect(internals.scheduled).toBeNull();
+    expect(internals.nextBuffer).not.toBeNull();
+    env.audios[0]!.currentTime = 9.88;
+    await vi.advanceTimersByTimeAsync(4_879);
+    expect(env.sources).toHaveLength(1);
+    await vi.advanceTimersByTimeAsync(1);
+    expect(env.sources).toHaveLength(2);
+    expect(env.sources[1]!.buffer).toBe(env.decodeBuffer);
+    expect(env.sources[1]!.start).toHaveBeenCalledWith(9.88);
+  });
+
+  it("replaces the pre-rolled next source when the queue changes during pre-roll", async () => {
+    vi.useFakeTimers();
+    const env = createHandoffHarness({ durationSec: 10, initialState: "running" });
+    const cache = new OpfsAudioCache();
+    const current: Track = { ...track, id: tid("queue-preroll-a"), durationMs: 10_000 };
+    const next: Track = { ...track, id: tid("queue-preroll-b"), durationMs: 10_000 };
+    const replacement: Track = {
+      ...track,
+      id: tid("queue-preroll-c"),
+      durationMs: 10_000,
+    };
+    await cache.write(current.id, new ArrayBuffer(4));
+    await cache.write(next.id, new ArrayBuffer(4));
+    await cache.write(replacement.id, new ArrayBuffer(4));
+    const engine = new WebAudioEngine(cache, vi.fn(), vi.fn());
+    const internals = engine as unknown as {
+      scheduled: unknown;
+      nextBuffer: { readonly trackId: TrackId } | null;
+    };
+    await engine.loadAndPlay(current, next);
+    await flushMicrotasks();
+    env.audios[0]!.currentTime = 9.88;
+    env.ctxTime.value = 9.88;
+    await vi.advanceTimersByTimeAsync(9_880);
+    const handoffSource = env.sources[0]!;
+    const handoffGain = env.gains[1]!;
+    engine.reconcileTracks(current, replacement);
+    expect(handoffSource.stop).toHaveBeenCalledOnce();
+    expect(handoffSource.disconnect).toHaveBeenCalled();
+    expect(handoffGain.disconnect).toHaveBeenCalled();
+    await flushMicrotasks(64);
+    expect(internals.scheduled).toBeNull();
+    expect(internals.nextBuffer?.trackId).toBe(replacement.id);
+    expect(engine.getSnapshot().gaplessArmedTrackId).toBe(replacement.id);
+    expect(env.decodeSpy).toHaveBeenCalledTimes(2);
+  });
+
+  it("cancels pre-roll and revokes media URLs on stream error during pre-roll", async () => {
+    vi.useFakeTimers();
+    const env = createHandoffHarness({ durationSec: 10, initialState: "running" });
+    const cache = new OpfsAudioCache();
+    const current: Track = { ...track, id: tid("error-preroll-a"), durationMs: 10_000 };
+    const next: Track = { ...track, id: tid("error-preroll-b"), durationMs: 10_000 };
+    await cache.write(current.id, new ArrayBuffer(4));
+    await cache.write(next.id, new ArrayBuffer(4));
+    const engine = new WebAudioEngine(cache, vi.fn(), vi.fn());
+    const internals = engine as unknown as {
+      activeMedia: unknown;
+      nextBuffer: unknown;
+      scheduled: unknown;
+    };
+    await engine.loadAndPlay(current, next);
+    await flushMicrotasks();
+    env.audios[0]!.currentTime = 9.88;
+    env.ctxTime.value = 9.88;
+    await vi.advanceTimersByTimeAsync(9_880);
+    const handoffSource = env.sources[0]!;
+    const handoffGain = env.gains[1]!;
+    env.audios[0]!.dispatch("error");
+    expect(handoffSource.stop).toHaveBeenCalledOnce();
+    expect(handoffSource.disconnect).toHaveBeenCalled();
+    expect(handoffGain.disconnect).toHaveBeenCalled();
+    expect(internals.scheduled).toBeNull();
+    expect(internals.nextBuffer).toBeNull();
+    expect(internals.activeMedia).toBeNull();
+    expect(engine.getSnapshot().isPlaying).toBe(false);
+    expect(engine.getSnapshot().errorMessage).toBe("Could not play audio stream.");
+    expect(env.audios[0]!.pause).toHaveBeenCalled();
+    expect(env.revokeObjectURL).toHaveBeenCalledWith("blob:handoff-1");
+  });
+
+  it("cancels pre-roll on media stall and restarts it when playback resumes", async () => {
+    vi.useFakeTimers();
+    const env = createHandoffHarness({ durationSec: 10, initialState: "running" });
+    const cache = new OpfsAudioCache();
+    const current: Track = { ...track, id: tid("stall-preroll-a"), durationMs: 10_000 };
+    const next: Track = { ...track, id: tid("stall-preroll-b"), durationMs: 10_000 };
+    await cache.write(current.id, new ArrayBuffer(4));
+    await cache.write(next.id, new ArrayBuffer(4));
+    const engine = new WebAudioEngine(cache, vi.fn(), vi.fn());
+    const internals = engine as unknown as {
+      activeMedia: unknown;
+      nextBuffer: unknown;
+      scheduled: unknown;
+    };
+    await engine.loadAndPlay(current, next);
+    await flushMicrotasks();
+    env.audios[0]!.currentTime = 9.88;
+    env.ctxTime.value = 9.88;
+    await vi.advanceTimersByTimeAsync(9_880);
+    const handoffSource = env.sources[0]!;
+    const handoffGain = env.gains[1]!;
+    env.audios[0]!.dispatch("waiting");
+    expect(handoffSource.stop).toHaveBeenCalledOnce();
+    expect(handoffSource.disconnect).toHaveBeenCalled();
+    expect(handoffGain.disconnect).toHaveBeenCalled();
+    expect(internals.scheduled).toBeNull();
+    expect(internals.nextBuffer).not.toBeNull();
+    expect(internals.activeMedia).not.toBeNull();
+    expect(engine.getSnapshot().isPlaying).toBe(true);
+    env.audios[0]!.dispatch("playing");
+    await vi.advanceTimersByTimeAsync(1);
+    expect(env.sources).toHaveLength(2);
+    expect(env.sources[1]!.start).toHaveBeenCalledWith(9.88);
+  });
+
+  it("advances once on timeupdate fallback and ignores duplicate ended events", async () => {
+    vi.useFakeTimers();
+    const env = createHandoffHarness({ durationSec: 10, initialState: "running" });
+    const cache = new OpfsAudioCache();
+    const current: Track = { ...track, id: tid("duplicate-end-a"), durationMs: 10_000 };
+    const next: Track = { ...track, id: tid("duplicate-end-b"), durationMs: 10_000 };
+    await cache.write(current.id, new ArrayBuffer(4));
+    await cache.write(next.id, new ArrayBuffer(4));
+    const onEndedAdvance = vi.fn();
+    const engine = new WebAudioEngine(cache, vi.fn(), onEndedAdvance);
+    await engine.loadAndPlay(current, next);
+    await flushMicrotasks();
+    env.audios[0]!.currentTime = 10;
+    env.audios[0]!.ended = true;
+    env.audios[0]!.dispatch("timeupdate");
+    env.audios[0]!.dispatch("ended");
+    env.audios[0]!.dispatch("timeupdate");
+    expect(onEndedAdvance).toHaveBeenCalledOnce();
+    expect(engine.getSnapshot().isPlaying).toBe(false);
+    expect(env.revokeObjectURL).toHaveBeenCalledWith("blob:handoff-1");
+    expect(env.revokeObjectURL).toHaveBeenCalledTimes(1);
+  });
+
+  it("does not start pre-roll when the handoff timer fires after the track already ended", async () => {
+    vi.useFakeTimers();
+    const env = createHandoffHarness({ durationSec: 10, initialState: "running" });
+    const cache = new OpfsAudioCache();
+    const current: Track = { ...track, id: tid("late-timer-a"), durationMs: 10_000 };
+    const next: Track = { ...track, id: tid("late-timer-b"), durationMs: 10_000 };
+    await cache.write(current.id, new ArrayBuffer(4));
+    await cache.write(next.id, new ArrayBuffer(4));
+    const onEndedAdvance = vi.fn();
+    const engine = new WebAudioEngine(cache, vi.fn(), onEndedAdvance);
+    const internals = engine as unknown as { scheduled: unknown };
+    await engine.loadAndPlay(current, next);
+    await flushMicrotasks();
+    env.audios[0]!.currentTime = 10;
+    env.audios[0]!.ended = true;
+    await vi.advanceTimersByTimeAsync(9_880);
+    expect(onEndedAdvance).toHaveBeenCalledOnce();
+    expect(env.sources).toHaveLength(0);
+    expect(internals.scheduled).toBeNull();
+  });
+
+  it("advances on visibility resync when an ended event was missed while hidden", async () => {
+    vi.useFakeTimers();
+    const env = createHandoffHarness({ durationSec: 10, initialState: "running" });
+    const cache = new OpfsAudioCache();
+    const current: Track = { ...track, id: tid("visibility-end-a"), durationMs: 10_000 };
+    const next: Track = { ...track, id: tid("visibility-end-b"), durationMs: 10_000 };
+    await cache.write(current.id, new ArrayBuffer(4));
+    await cache.write(next.id, new ArrayBuffer(4));
+    const onEndedAdvance = vi.fn();
+    const engine = new WebAudioEngine(cache, vi.fn(), onEndedAdvance);
+    const internals = engine as unknown as { activeMedia: unknown };
+    await engine.loadAndPlay(current, next);
+    await flushMicrotasks();
+    env.setVisibility(true);
+    env.audios[0]!.currentTime = 10;
+    env.audios[0]!.ended = true;
+    env.setVisibility(false);
+    expect(onEndedAdvance).toHaveBeenCalledOnce();
+    expect(internals.activeMedia).toBeNull();
+    expect(env.sources).toHaveLength(0);
+    expect(env.revokeObjectURL).toHaveBeenCalledWith("blob:handoff-1");
+    env.setVisibility(false);
+    expect(onEndedAdvance).toHaveBeenCalledOnce();
+  });
+
+  it("resyncs and starts pre-roll from timeupdate when the handoff timer would be late", async () => {
+    vi.useFakeTimers();
+    const env = createHandoffHarness({ durationSec: 10, initialState: "running" });
+    const cache = new OpfsAudioCache();
+    const current: Track = { ...track, id: tid("timeupdate-handoff-a"), durationMs: 10_000 };
+    const next: Track = { ...track, id: tid("timeupdate-handoff-b"), durationMs: 10_000 };
+    await cache.write(current.id, new ArrayBuffer(4));
+    await cache.write(next.id, new ArrayBuffer(4));
+    const engine = new WebAudioEngine(cache, vi.fn(), vi.fn());
+    await engine.loadAndPlay(current, next);
+    await flushMicrotasks();
+    await vi.advanceTimersByTimeAsync(100);
+    env.audios[0]!.currentTime = 9.9;
+    env.ctxTime.value = 9.9;
+    env.audios[0]!.dispatch("timeupdate");
+    await vi.advanceTimersByTimeAsync(1);
+    expect(env.sources).toHaveLength(1);
+    expect(env.sources[0]!.start).toHaveBeenCalledWith(9.9);
+  });
+
+  it("re-arms handoff when a throttled timer fires early relative to media time", async () => {
+    vi.useFakeTimers();
+    const env = createHandoffHarness({ durationSec: 10, initialState: "running" });
+    const cache = new OpfsAudioCache();
+    const current: Track = { ...track, id: tid("early-timer-a"), durationMs: 10_000 };
+    const next: Track = { ...track, id: tid("early-timer-b"), durationMs: 10_000 };
+    await cache.write(current.id, new ArrayBuffer(4));
+    await cache.write(next.id, new ArrayBuffer(4));
+    const engine = new WebAudioEngine(cache, vi.fn(), vi.fn());
+    const internals = engine as unknown as {
+      playGeneration: number;
+      mediaHandoffResumeToken: number;
+      prepareMediaHandoff: (trackId: TrackId, gen: number, token: number) => Promise<void>;
+    };
+    await engine.loadAndPlay(current, next);
+    await flushMicrotasks();
+    env.audios[0]!.currentTime = 5;
+    env.ctxTime.value = 5;
+    await internals.prepareMediaHandoff(
+      next.id,
+      internals.playGeneration,
+      internals.mediaHandoffResumeToken,
+    );
+    expect(env.sources).toHaveLength(0);
+    env.audios[0]!.currentTime = 9.88;
+    env.ctxTime.value = 9.88;
+    await vi.advanceTimersByTimeAsync(4_879);
+    expect(env.sources).toHaveLength(0);
+    await vi.advanceTimersByTimeAsync(1);
+    expect(env.sources).toHaveLength(1);
+    expect(env.sources[0]!.start).toHaveBeenCalledWith(9.88);
+  });
+
+  it("advances once when a throttled buffer source ends without its ended event", async () => {
+    vi.useFakeTimers();
+    const env = createHandoffHarness({ durationSec: 10, initialState: "running" });
+    const cache = new OpfsAudioCache();
+    const current: Track = { ...track, id: tid("buffer-visibility-a"), durationMs: 10_000 };
+    const next: Track = { ...track, id: tid("buffer-visibility-b"), durationMs: 10_000 };
+    await cache.write(current.id, new ArrayBuffer(4));
+    await cache.write(next.id, new ArrayBuffer(4));
+    let engine!: WebAudioEngine;
+    let advances = 0;
+    const onEndedAdvance = vi.fn(() => {
+      advances += 1;
+      if (advances === 1) void engine.loadAndPlay(next);
+    });
+    engine = new WebAudioEngine(cache, vi.fn(), onEndedAdvance);
+    const internals = engine as unknown as {
+      activeMedia: unknown;
+      currentBuffer: unknown;
+      currentSource: { readonly dispatch: (event: string) => void } | null;
+    };
+    await engine.loadAndPlay(current, next);
+    await flushMicrotasks();
+    env.audios[0]!.currentTime = 9.88;
+    env.ctxTime.value = 9.88;
+    await vi.advanceTimersByTimeAsync(9_880);
+    const source = env.sources[0]!;
+    env.audios[0]!.currentTime = 10;
+    env.ctxTime.value = 10;
+    env.audios[0]!.dispatch("ended");
+    await flushMicrotasks();
+    expect(advances).toBe(1);
+    expect(internals.activeMedia).toBeNull();
+    expect(internals.currentBuffer).not.toBeNull();
+    expect(internals.currentSource).toBe(source);
+    expect(engine.getSnapshot().isPlaying).toBe(true);
+    env.ctxTime.value = 25;
+    env.setVisibility(false);
+    expect(advances).toBe(2);
+    expect(engine.getSnapshot().isPlaying).toBe(false);
+    expect(source.disconnect).toHaveBeenCalled();
+    source.dispatch("ended");
+    env.setVisibility(false);
+    expect(advances).toBe(2);
+  });
+
+  it("recovers from repeated resume rejection through media fallback and a later user gesture", async () => {
+    vi.useFakeTimers();
+    let allowResume = false;
+    let env!: ReturnType<typeof createHandoffHarness>;
+    env = createHandoffHarness({
+      durationSec: 10,
+      initialState: "suspended",
+      resume: () => {
+        if (allowResume) {
+          env.state.value = "running";
+          return Promise.resolve();
+        }
+        return Promise.reject(new Error("AudioContext blocked"));
+      },
+    });
+    const cache = new OpfsAudioCache();
+    const current: Track = { ...track, id: tid("reject-repeat-a"), durationMs: 10_000 };
+    const next: Track = { ...track, id: tid("reject-repeat-b"), durationMs: 10_000 };
+    const third: Track = { ...track, id: tid("reject-repeat-c"), durationMs: 10_000 };
+    await cache.write(current.id, new ArrayBuffer(4));
+    await cache.write(next.id, new ArrayBuffer(4));
+    await cache.write(third.id, new ArrayBuffer(4));
+    let engine!: WebAudioEngine;
+    const onEndedAdvance = vi.fn(() => {
+      void engine.loadAndPlay(next);
+    });
+    engine = new WebAudioEngine(cache, vi.fn(), onEndedAdvance);
+    const internals = engine as unknown as {
+      activeMedia: { readonly trackId: TrackId } | null;
+      currentBuffer: unknown;
+      contextResumeBlocked: boolean;
+    };
+    await engine.loadAndPlay(current, next);
+    await flushMicrotasks();
+    env.audios[0]!.currentTime = 9.5;
+    await vi.advanceTimersByTimeAsync(9_500);
+    expect(env.resume).toHaveBeenCalledOnce();
+    await flushMicrotasks();
+    expect(internals.contextResumeBlocked).toBe(true);
+    env.audios[0]!.currentTime = 10;
+    env.audios[0]!.ended = true;
+    env.audios[0]!.dispatch("ended");
+    await flushMicrotasks(64);
+    expect(env.resume).toHaveBeenCalledOnce();
+    expect(internals.activeMedia?.trackId).toBe(next.id);
+    expect(internals.currentBuffer).toBeNull();
+    expect(engine.getSnapshot().isPlaying).toBe(true);
+    expect(engine.getSnapshot().errorMessage).toBeNull();
+    allowResume = true;
+    await engine.loadAndPlay(third, undefined, 0, { userGesture: true });
+    await flushMicrotasks();
+    expect(env.resume).toHaveBeenCalledTimes(2);
+    expect(internals.contextResumeBlocked).toBe(false);
+    expect(internals.activeMedia?.trackId).toBe(third.id);
+  });
+
+  it("does not wedge on repeated hanging resume attempts and recovers after a gesture", async () => {
+    vi.useFakeTimers();
+    let hang = true;
+    let env!: ReturnType<typeof createHandoffHarness>;
+    env = createHandoffHarness({
+      durationSec: 10,
+      initialState: "suspended",
+      resume: () => {
+        if (hang) return new Promise<void>(() => {});
+        env.state.value = "running";
+        return Promise.resolve();
+      },
+    });
+    const cache = new OpfsAudioCache();
+    const first: Track = { ...track, id: tid("hang-repeat-a"), durationMs: 10_000 };
+    const second: Track = { ...track, id: tid("hang-repeat-b"), durationMs: 10_000 };
+    const third: Track = { ...track, id: tid("hang-repeat-c"), durationMs: 10_000 };
+    const fourth: Track = { ...track, id: tid("hang-repeat-d"), durationMs: 10_000 };
+    await cache.write(first.id, new ArrayBuffer(4));
+    await cache.write(second.id, new ArrayBuffer(4));
+    await cache.write(third.id, new ArrayBuffer(4));
+    await cache.write(fourth.id, new ArrayBuffer(4));
+    const engine = new WebAudioEngine(cache, vi.fn(), vi.fn());
+    const internals = engine as unknown as {
+      activeMedia: { readonly trackId: TrackId } | null;
+      contextResumeBlocked: boolean;
+    };
+    await engine.loadAndPlay(first);
+    await flushMicrotasks();
+    await engine.loadAndPlay(second, undefined, 0, { userGesture: true });
+    await engine.loadAndPlay(third, undefined, 0, { userGesture: true });
+    await flushMicrotasks();
+    expect(env.resume).toHaveBeenCalledTimes(2);
+    await vi.advanceTimersByTimeAsync(250);
+    await flushMicrotasks();
+    expect(internals.contextResumeBlocked).toBe(true);
+    expect(internals.activeMedia?.trackId).toBe(third.id);
+    expect(engine.getSnapshot().isPlaying).toBe(true);
+    expect(engine.getSnapshot().errorMessage).toBeNull();
+    hang = false;
+    await engine.loadAndPlay(fourth, undefined, 0, { userGesture: true });
+    await flushMicrotasks();
+    expect(env.resume).toHaveBeenCalledTimes(3);
+    expect(internals.contextResumeBlocked).toBe(false);
+    expect(internals.activeMedia?.trackId).toBe(fourth.id);
+  });
+
+  it("cleans up media fallback state and revokes object URLs when play rejects", async () => {
+    vi.useFakeTimers();
+    const env = createHandoffHarness({
+      durationSec: 10,
+      initialState: "running",
+      play: () => Promise.reject(new Error("play failed")),
+    });
+    const cache = new OpfsAudioCache();
+    const cold: Track = { ...track, id: tid("play-reject-a"), durationMs: 10_000 };
+    await cache.write(cold.id, new ArrayBuffer(4));
+    const engine = new WebAudioEngine(cache, vi.fn(), vi.fn());
+    const internals = engine as unknown as { activeMedia: unknown };
+    await engine.loadAndPlay(cold);
+    expect(internals.activeMedia).toBeNull();
+    expect(engine.getSnapshot().isPlaying).toBe(false);
+    expect(engine.getSnapshot().isLoading).toBe(false);
+    expect(engine.getSnapshot().errorMessage).toBe("play failed");
+    expect(env.audios).toHaveLength(1);
+    expect(env.audios[0]!.pause).toHaveBeenCalled();
+    expect(env.audios[0]!.removeAttribute).toHaveBeenCalledWith("src");
+    expect(env.audios[0]!.load).toHaveBeenCalled();
+    expect(env.revokeObjectURL).toHaveBeenCalledWith("blob:handoff-1");
+  });
+
+  it("disposes a superseded media fallback and revokes only its object URL", async () => {
+    vi.useFakeTimers();
+    let resolveFirstPlay!: () => void;
+    let playCalls = 0;
+    const env = createHandoffHarness({
+      durationSec: 10,
+      initialState: "running",
+      play: () => {
+        playCalls += 1;
+        if (playCalls === 1) {
+          return new Promise<void>((resolve) => {
+            resolveFirstPlay = resolve;
+          });
+        }
+        return Promise.resolve();
+      },
+    });
+    const cache = new OpfsAudioCache();
+    const first: Track = { ...track, id: tid("supersede-media-a"), durationMs: 10_000 };
+    const second: Track = { ...track, id: tid("supersede-media-b"), durationMs: 10_000 };
+    await cache.write(first.id, new ArrayBuffer(4));
+    await cache.write(second.id, new ArrayBuffer(4));
+    const engine = new WebAudioEngine(cache, vi.fn(), vi.fn());
+    const internals = engine as unknown as {
+      activeMedia: { readonly trackId: TrackId } | null;
+    };
+    const firstLoad = engine.loadAndPlay(first);
+    await flushMicrotasks();
+    expect(internals.activeMedia?.trackId).toBe(first.id);
+    await engine.loadAndPlay(second);
+    await flushMicrotasks();
+    expect(internals.activeMedia?.trackId).toBe(second.id);
+    expect(env.audios).toHaveLength(2);
+    expect(env.audios[0]!.pause).toHaveBeenCalled();
+    expect(env.revokeObjectURL).toHaveBeenCalledWith("blob:handoff-1");
+    expect(env.revokeObjectURL).not.toHaveBeenCalledWith("blob:handoff-2");
+    resolveFirstPlay();
+    await firstLoad;
+    await flushMicrotasks();
+    expect(internals.activeMedia?.trackId).toBe(second.id);
+    expect(engine.getSnapshot().isPlaying).toBe(true);
+    expect(env.revokeObjectURL).toHaveBeenCalledTimes(1);
+  });
+
+  it("honors configured public lookahead utilization and safety margins", async () => {
+    vi.useFakeTimers();
+    const env = createHandoffHarness({ durationSec: 60, initialState: "running" });
+    vi.stubGlobal("navigator", {
+      connection: { type: "wifi", downlink: 10 },
+      maxTouchPoints: 0,
+    });
+    vi.stubGlobal("location", { hostname: "grace.test", href: "http://grace.test/" });
+    const cache = new OpfsAudioCache();
+    const current: Track = {
+      ...track,
+      id: tid("config-lookahead-a"),
+      durationMs: 60_000,
+      sizeBytes: 4,
+    };
+    const next: Track = {
+      ...track,
+      id: tid("config-lookahead-b"),
+      durationMs: 10_000,
+      sizeBytes: 100_000,
+    };
+    await cache.write(current.id, new ArrayBuffer(4));
+    const fetchMock = vi.fn(
+      async () =>
+        new Response(new Uint8Array(next.sizeBytes), {
+          headers: { "content-length": String(next.sizeBytes) },
+        }),
+    );
+    vi.stubGlobal("fetch", fetchMock);
+    const engine = new WebAudioEngine(cache, vi.fn(), vi.fn(), undefined, undefined, {
+      publicLookaheadDownlinkUtilization: 0.25,
+      publicLookaheadSafetyMs: 10_000,
+    });
+    await engine.loadAndPlay(current, next);
+    await flushMicrotasks();
+    expect(fetchMock).not.toHaveBeenCalled();
+    // 100 kB at 10 Mbps with 25% utilization plus 10 s safety needs a 10.32 s lead.
+    await vi.advanceTimersByTimeAsync(49_679);
+    expect(fetchMock).not.toHaveBeenCalled();
+    await vi.advanceTimersByTimeAsync(1);
+    await flushMicrotasks();
+    expect(fetchMock).toHaveBeenCalledOnce();
+    expect(engine.getSnapshot().gaplessArmedTrackId).toBe(next.id);
+    expect(env.sources).toHaveLength(0);
+  });
+
+  it("cancels a stalled lookahead fetch at track end and falls back to media playback", async () => {
+    vi.useFakeTimers();
+    const env = createHandoffHarness({ durationSec: 10, initialState: "running" });
+    const cache = new OpfsAudioCache();
+    const current: Track = { ...track, id: tid("stalled-lookahead-a"), durationMs: 10_000 };
+    const next: Track = { ...track, id: tid("stalled-lookahead-b"), durationMs: 10_000 };
+    await cache.write(current.id, new ArrayBuffer(4));
+    let lookaheadSignal: AbortSignal | undefined;
+    let resolveFetch!: (response: Response) => void;
+    const fetchMock = vi.fn((_url: string, init?: RequestInit) => {
+      lookaheadSignal = init?.signal ?? undefined;
+      return new Promise<Response>((resolve) => {
+        resolveFetch = resolve;
+      });
+    });
+    vi.stubGlobal("fetch", fetchMock);
+    let engine!: WebAudioEngine;
+    const onEndedAdvance = vi.fn(() => {
+      void engine.loadAndPlay(next);
+    });
+    engine = new WebAudioEngine(cache, vi.fn(), onEndedAdvance);
+    const internals = engine as unknown as {
+      activeMedia: { readonly trackId: TrackId } | null;
+      nextBuffer: unknown;
+      nextMedia: unknown;
+      lookahead: unknown;
+    };
+    await engine.loadAndPlay(current, next);
+    await flushMicrotasks();
+    expect(fetchMock).toHaveBeenCalledOnce();
+    expect(internals.nextBuffer).toBeNull();
+    expect(lookaheadSignal?.aborted).toBe(false);
+    env.audios[0]!.currentTime = 10;
+    env.audios[0]!.ended = true;
+    env.audios[0]!.dispatch("ended");
+    await flushMicrotasks(64);
+    expect(lookaheadSignal?.aborted).toBe(true);
+    expect(onEndedAdvance).toHaveBeenCalledOnce();
+    expect(internals.activeMedia?.trackId).toBe(next.id);
+    expect(internals.nextBuffer).toBeNull();
+    expect(internals.nextMedia).toBeNull();
+    expect(internals.lookahead).toBeNull();
+    expect(env.sources).toHaveLength(0);
+    expect(env.decodeSpy).not.toHaveBeenCalled();
+    resolveFetch(new Response(new ArrayBuffer(4), { headers: { "content-length": "4" } }));
+    await flushMicrotasks(64);
+    expect(env.decodeSpy).not.toHaveBeenCalled();
+    expect(engine.getSnapshot().gaplessArmedTrackId).toBeNull();
+    expect(engine.getSnapshot().isPlaying).toBe(true);
   });
 });
 
@@ -6432,19 +7224,19 @@ describe("Wave 5 Round 5 fixes", () => {
     const engine = new WebAudioEngine(cache, onSnapshot, vi.fn());
     await engine.loadAndPlay(tWan1, tShortNext, 0);
 
-    // 1 Mbps downlink at 50% utilization needs 16s plus 5s safety for 1 MB, so lookahead starts 21s before end.
-    // At 2x, lookahead triggers at 79.5s instead of 159s.
+    // 1 Mbps downlink at 40% utilization needs 20s plus 6s safety for 1 MB, so lookahead starts 26s before end.
+    // At 2x, lookahead triggers at 77s instead of 154s.
     engine.setPlaybackRate(2);
-    await vi.advanceTimersByTimeAsync(79_400);
+    await vi.advanceTimersByTimeAsync(76_900);
     expect(lookaheadFetches).toHaveLength(0);
     await vi.advanceTimersByTimeAsync(150);
     expect(lookaheadFetches).toContain(`/api/tracks/${tShortNext.id}/stream`);
 
-    // Slow down: 0.5x doubles the 159s remaining delay to 318s.
+    // Slow down: 0.5x doubles the 154s remaining delay to 308s.
     lookaheadFetches.length = 0;
     await engine.loadAndPlay(tWan1, tShortNext, 0);
     engine.setPlaybackRate(0.5);
-    await vi.advanceTimersByTimeAsync(317_900);
+    await vi.advanceTimersByTimeAsync(307_900);
     expect(lookaheadFetches).toHaveLength(0);
     await vi.advanceTimersByTimeAsync(150);
     expect(lookaheadFetches).toContain(`/api/tracks/${tShortNext.id}/stream`);

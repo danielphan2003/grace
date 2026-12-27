@@ -5038,7 +5038,7 @@ export class GracePlayerStore {
         this.clearSleepTimer();
       }
       if (this.engine.getLoadedTrackId() === this.state.currentTrack.id) {
-        this.engine.resume();
+        this.engine.resume({ userGesture: true });
         this.syncQueueToServer(this.state.queueIndex, true);
       } else {
         void this.playQueueAt(Math.max(0, this.state.queueIndex), this.remotePosition);

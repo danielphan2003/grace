@@ -12,6 +12,7 @@ import {
   decodeMobileExchangeRequest,
   decodeMutationEnvelope,
   decodeRecordPlayInput,
+  decodeStreamTicketRequest,
   decodeTrackLyricsCandidatesRequest,
   decodeTrackMetadataCandidatesRequest,
   decodeProviderEnvironmentUpdate,
@@ -29,6 +30,7 @@ import {
   ShazamImportInput,
   MemoryId,
   MobilePairResponse,
+  StreamTicketResponse,
   Track,
   TrackId,
   WsClientMessage,
@@ -1628,10 +1630,27 @@ const apiRoutes = Effect.gen(function* () {
 
   const streamTrack = Effect.gen(function* () {
     const request = yield* HttpServerRequest.HttpServerRequest;
-    yield* auth.authenticateRequest(request);
     const params = yield* HttpRouter.params;
     const rawId = routeParamOrError(params.id, "missing track id");
     if (typeof rawId !== "string") return rawId;
+    const url = requestUrl(request);
+    if (url.searchParams.has("ticket")) {
+      const ticketUser = yield* auth.resolveStreamTicket(
+        url.searchParams.get("ticket") ?? "",
+        TrackId.make(rawId),
+      );
+      const authHeader = HttpConditional.readHeaderValue(request.headers, "authorization");
+      if (authHeader !== undefined && /^bearer\s+/iu.test(authHeader)) {
+        const bearerUser = yield* auth.authenticateRequest(request);
+        if (bearerUser.id !== ticketUser.id) {
+          return yield* new AuthService.UnauthorizedError({
+            reason: "stream_ticket_user_mismatch",
+          });
+        }
+      }
+    } else {
+      yield* auth.authenticateRequest(request);
+    }
     const found = yield* store.getTrackFile(TrackId.make(rawId));
     if (Option.isNone(found)) {
       return httpNotFound("track not found");
@@ -1647,7 +1666,6 @@ const apiRoutes = Effect.gen(function* () {
       }
       return firstResponse;
     }
-    const url = requestUrl(request);
     return yield* media.streamTrack(
       buildStreamTrackInput(request, found.value, url.searchParams, "bitrate"),
     );
@@ -2246,6 +2264,22 @@ const apiRoutes = Effect.gen(function* () {
     }),
   );
 
+  const streamTicket = Effect.gen(function* () {
+    const request = yield* HttpServerRequest.HttpServerRequest;
+    const user = yield* auth.authenticateRequest(request);
+    const rawBody = yield* request.json;
+    const input = yield* decodeStreamTicketRequest(rawBody);
+    const issued = yield* auth.issueStreamTicket(user, input.trackId);
+    return yield* HttpConditional.jsonResponse(request, StreamTicketResponse.make(issued));
+  }).pipe(
+    Effect.catchTags({
+      HttpServerError: () => Effect.succeed(httpBadRequest("invalid json body")),
+      SchemaError: () => Effect.succeed(httpBadRequest("invalid stream ticket payload")),
+      UnauthorizedError: () => Effect.succeed(httpUnauthorized("unauthorized")),
+      LibraryStoreError: () => Effect.succeed(httpUnavailable("auth unavailable")),
+    }),
+  );
+
   const mobilePair = Effect.gen(function* () {
     const request = yield* HttpServerRequest.HttpServerRequest;
     const user = yield* auth.authenticateRequest(request);
@@ -2765,6 +2799,7 @@ const apiRoutes = Effect.gen(function* () {
           mobileLogin: () => finalizeHandler(mobileLogin),
           logout: () => finalizeHandler(logout),
           wsTicket: () => finalizeHandler(wsTicket),
+          streamTicket: () => finalizeHandler(streamTicket),
           pair: () => finalizeHandler(mobilePair),
           tokens: () => finalizeHandler(listTokens),
           revokeToken: () => finalizeHandler(deleteToken),

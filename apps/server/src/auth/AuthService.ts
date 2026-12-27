@@ -1,7 +1,7 @@
 // @effect-diagnostics nodeBuiltinImport:off -- OpenSubsonic token auth specifies MD5(password + salt) with constant-time compare.
 import * as NodeCrypto from "node:crypto";
 
-import { UserIdentity, type UserRole } from "@grace/contracts";
+import { UserIdentity, type TrackId, type UserRole } from "@grace/contracts";
 import * as Clock from "effect/Clock";
 import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
@@ -163,6 +163,17 @@ export class AuthService extends Context.Service<
     readonly consumeWsTicket: (
       rawTicket: string,
     ) => Effect.Effect<UserIdentity, UnauthorizedError | LibraryStore.LibraryStoreError>;
+    readonly issueStreamTicket: (
+      user: UserIdentity,
+      trackId: TrackId,
+    ) => Effect.Effect<
+      { readonly ticket: string; readonly expiresAtMs: number },
+      LibraryStore.LibraryStoreError
+    >;
+    readonly resolveStreamTicket: (
+      rawTicket: string,
+      trackId: TrackId,
+    ) => Effect.Effect<UserIdentity, UnauthorizedError | LibraryStore.LibraryStoreError>;
     readonly requireAdmin: (user: UserIdentity) => Effect.Effect<UserIdentity, ForbiddenError>;
   }
 >()("@grace/server/auth/AuthService") {}
@@ -174,6 +185,7 @@ const make = Effect.gen(function* () {
   const MOBILE_CODE_TTL_MS = 120_000;
   const SHORT_PAIR_CODE_TTL_MS = 300_000;
   const WS_TICKET_TTL_MS = 60_000;
+  const STREAM_TICKET_TTL_MS = 60_000;
   const VERIFIED_USERS_CACHE_TTL_MS = 60_000;
   const MAX_VERIFIED_USERS_CACHE = 256;
   const verifiedUsersCache = new Map<
@@ -575,6 +587,39 @@ const make = Effect.gen(function* () {
     return matched.value;
   });
 
+  const issueStreamTicket = Effect.fn("AuthService.issueStreamTicket")(function* (
+    user: UserIdentity,
+    trackId: TrackId,
+  ) {
+    const now = yield* Clock.currentTimeMillis;
+    const ticket = NodeCrypto.randomBytes(24).toString("base64url");
+    const expiresAtMs = now + STREAM_TICKET_TTL_MS;
+    yield* store.createStreamTicket({
+      ticketHash: hashApiToken(ticket),
+      user,
+      trackId,
+      expiresAtMs,
+      nowMs: now,
+    });
+    return { ticket, expiresAtMs };
+  });
+
+  const resolveStreamTicket = Effect.fn("AuthService.resolveStreamTicket")(function* (
+    rawTicket: string,
+    trackId: TrackId,
+  ) {
+    const trimmed = rawTicket.trim();
+    if (trimmed.length === 0) {
+      return yield* new UnauthorizedError({ reason: "empty_stream_ticket" });
+    }
+    const now = yield* Clock.currentTimeMillis;
+    const matched = yield* store.resolveStreamTicket(hashApiToken(trimmed), trackId, now);
+    if (Option.isNone(matched)) {
+      return yield* new UnauthorizedError({ reason: "invalid_or_expired_stream_ticket" });
+    }
+    return matched.value;
+  });
+
   const requireAdmin = Effect.fn("AuthService.requireAdmin")(function* (user: UserIdentity) {
     if (user.role !== "admin") {
       return yield* new ForbiddenError({ requiredRole: "admin" });
@@ -594,6 +639,8 @@ const make = Effect.gen(function* () {
     pollDevicePairCode,
     issueWsTicket,
     consumeWsTicket,
+    issueStreamTicket,
+    resolveStreamTicket,
     requireAdmin,
   });
 });

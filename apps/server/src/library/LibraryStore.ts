@@ -317,6 +317,14 @@ interface CreateWsTicketInput {
   readonly nowMs: number;
 }
 
+interface CreateStreamTicketInput {
+  readonly ticketHash: string;
+  readonly user: UserIdentity;
+  readonly trackId: TrackId;
+  readonly expiresAtMs: number;
+  readonly nowMs: number;
+}
+
 export class LibraryStore extends Context.Service<
   LibraryStore,
   {
@@ -578,6 +586,14 @@ export class LibraryStore extends Context.Service<
     readonly createWsTicket: (input: CreateWsTicketInput) => Effect.Effect<void, LibraryStoreError>;
     readonly consumeWsTicket: (
       ticketHash: string,
+      nowMs: number,
+    ) => Effect.Effect<Option.Option<UserIdentity>, LibraryStoreError>;
+    readonly createStreamTicket: (
+      input: CreateStreamTicketInput,
+    ) => Effect.Effect<void, LibraryStoreError>;
+    readonly resolveStreamTicket: (
+      ticketHash: string,
+      trackId: TrackId,
       nowMs: number,
     ) => Effect.Effect<Option.Option<UserIdentity>, LibraryStoreError>;
     readonly matchSong: (
@@ -1184,6 +1200,15 @@ const WsTicketRow = Schema.Struct({
   expires_at_ms: Schema.Int,
 });
 const decodeWsTicketRows = Schema.decodeUnknownEffect(Schema.Array(WsTicketRow));
+
+const StreamTicketRow = Schema.Struct({
+  user_id: Schema.String,
+  username: Schema.NullOr(Schema.String),
+  display_name: Schema.String,
+  role: UserRole,
+  expires_at_ms: Schema.Int,
+});
+const decodeStreamTicketRows = Schema.decodeUnknownEffect(Schema.Array(StreamTicketRow));
 
 const HistoryRow = Schema.Struct({
   track_id: Schema.String,
@@ -4952,6 +4977,44 @@ const make = Effect.gen(function* () {
     );
   }, storeError("LibraryStore.consumeWsTicket"));
 
+  const createStreamTicket = Effect.fn("LibraryStore.createStreamTicket")(function* (
+    input: CreateStreamTicketInput,
+  ) {
+    yield* writer.withTransaction(
+      Effect.gen(function* () {
+        yield* writer`DELETE FROM stream_tickets WHERE expires_at_ms <= ${input.nowMs}`;
+        yield* writer`
+          INSERT INTO stream_tickets (ticket_hash, user_id, display_name, role, track_id, expires_at_ms)
+          VALUES (${input.ticketHash}, ${input.user.id}, ${input.user.displayName}, ${input.user.role}, ${input.trackId}, ${input.expiresAtMs})
+        `;
+      }),
+    );
+  }, storeError("LibraryStore.createStreamTicket"));
+
+  const resolveStreamTicket = Effect.fn("LibraryStore.resolveStreamTicket")(function* (
+    ticketHash: string,
+    trackId: TrackId,
+    nowMs: number,
+  ) {
+    return yield* writer.withTransaction(
+      Effect.gen(function* () {
+        const rows = yield* writer`
+          SELECT t.user_id, u.username, t.display_name, t.role, t.expires_at_ms
+          FROM stream_tickets t
+          LEFT JOIN users u ON u.id = t.user_id
+          WHERE t.ticket_hash = ${ticketHash} AND t.track_id = ${trackId}
+          LIMIT 1
+        `.pipe(Effect.flatMap(decodeStreamTicketRows));
+        yield* writer`DELETE FROM stream_tickets WHERE expires_at_ms <= ${nowMs}`;
+        const row = rows[0];
+        if (row === undefined || row.expires_at_ms <= nowMs) {
+          return Option.none<UserIdentity>();
+        }
+        return Option.some(makeUserIdentity(row.user_id, row.username, row.display_name, row.role));
+      }),
+    );
+  }, storeError("LibraryStore.resolveStreamTicket"));
+
   const insertPlayEventTx = Effect.fnUntraced(function* (
     userId: UserId,
     trackId: TrackId,
@@ -6873,6 +6936,8 @@ const make = Effect.gen(function* () {
     pollDevicePairCode,
     createWsTicket,
     consumeWsTicket,
+    createStreamTicket,
+    resolveStreamTicket,
     matchSong,
     importShazam,
     recordMemory,

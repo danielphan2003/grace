@@ -1,11 +1,11 @@
-// @effect-diagnostics globalTimers:off -- Web Audio playback engine drives browser AudioContext and MediaSession.
+// @effect-diagnostics globalTimers:off globalDate:off -- Web Audio playback engine drives browser AudioContext, MediaSession, timers, and stream ticket expiry.
 import { DEFAULT_PREFETCH_BYTE_BUDGET } from "@grace/domain";
 import type { Track, TrackId } from "@grace/contracts";
 
 import { audioRevisionOf } from "@grace/client-runtime";
 import { isLocalTrackId } from "./LocalLibrary.ts";
 import { getNetworkProfile, isPrivateOrLocalOrigin, type OpfsAudioCache } from "./OpfsCache.ts";
-import { hasRemoteConnection } from "./webAuth.ts";
+import { findRemoteConnectionForUrl } from "./webAuth.ts";
 import { fetchWithRemoteAuth } from "./webHost.ts";
 
 export type ReplayGainMode = "track" | "album" | "off";
@@ -13,6 +13,7 @@ export type ReplayGainMode = "track" | "album" | "off";
 const DESKTOP_PCM_BYTE_BUDGET = 64 * 1024 * 1024;
 const LOOKAHEAD_PLAYBACK_THRESHOLD_MS = 15_000;
 const LOOKAHEAD_COMMIT_WINDOW_MS = 30_000;
+const STREAM_TICKET_REFRESH_MARGIN_MS = 5_000;
 
 export interface AudioEngineSnapshot {
   readonly isPlaying: boolean;
@@ -74,6 +75,10 @@ export interface WebAudioEngineOptions {
   readonly hasLocalAudio?: (track: Track) => boolean;
   readonly readLocalAudio?: (track: Track) => Promise<Blob | null>;
   readonly fetchStream?: (track: Track, streamUrl: string) => Promise<Response>;
+  readonly issueStreamTicket?: (
+    track: Track,
+    streamUrl: string,
+  ) => Promise<{ readonly ticket: string; readonly expiresAtMs: number } | null>;
   readonly resolveCoverUrl?: (track: Track) => string | undefined;
 }
 
@@ -87,6 +92,12 @@ export class WebAudioEngine {
   private readonly readLocalAudio: ((track: Track) => Promise<Blob | null>) | undefined;
   private readonly fetchStream:
     | ((track: Track, streamUrl: string) => Promise<Response>)
+    | undefined;
+  private readonly issueStreamTicket:
+    | ((
+        track: Track,
+        streamUrl: string,
+      ) => Promise<{ readonly ticket: string; readonly expiresAtMs: number } | null>)
     | undefined;
   private readonly resolveCoverUrl: ((track: Track) => string | undefined) | undefined;
 
@@ -119,11 +130,16 @@ export class WebAudioEngine {
     readonly audio: HTMLAudioElement;
     readonly objectUrl: string | null;
     readonly cleanup: () => void;
+    readonly isStreamTicketExpired?: () => boolean;
+    readonly refreshStreamTicket?: (positionSec?: number) => Promise<boolean>;
+    readonly failStream?: () => void;
   } | null = null;
   private nextMedia: {
     readonly trackId: TrackId;
     readonly audio: HTMLAudioElement;
     readonly objectUrl: string | null;
+    readonly ticketed?: boolean;
+    readonly ticketExpiresAtMs?: number;
   } | null = null;
 
   private getDecodedPcmBudgetBytes(): number {
@@ -255,6 +271,7 @@ export class WebAudioEngine {
     this.hasLocalAudio = options?.hasLocalAudio;
     this.readLocalAudio = options?.readLocalAudio;
     this.fetchStream = options?.fetchStream;
+    this.issueStreamTicket = options?.issueStreamTicket;
     this.resolveCoverUrl = options?.resolveCoverUrl;
   }
 
@@ -519,6 +536,8 @@ export class WebAudioEngine {
       readonly trackId: TrackId;
       readonly audio: HTMLAudioElement;
       readonly objectUrl: string | null;
+      readonly ticketed?: boolean;
+      readonly ticketExpiresAtMs?: number;
     } | null,
   ): Promise<void> {
     this.stopLookahead();
@@ -527,11 +546,14 @@ export class WebAudioEngine {
     if (this.ctx !== null && this.ctx.state === "running") {
       void this.ctx.suspend().catch(() => undefined);
     }
+    const streamUrl = this.isLocalAudioTrack(track) ? "" : this.getStreamUrl(track);
+    let ticketed = preloaded?.ticketed === true;
+    let ticketExpiresAtMs = preloaded?.ticketExpiresAtMs ?? null;
     let audio = preloaded?.audio ?? null;
     let objectUrl = preloaded?.objectUrl ?? null;
     try {
       if (audio === null) {
-        if (this.isLocalAudioTrack(track)) {
+        if (streamUrl.length === 0) {
           const localBlob = (await this.readLocalAudio?.(track)) ?? null;
           if (this.playGeneration !== gen) return;
           if (localBlob === null) {
@@ -542,7 +564,6 @@ export class WebAudioEngine {
           objectUrl = URL.createObjectURL(localBlob);
           audio.src = objectUrl;
         } else {
-          const streamUrl = this.getStreamUrl(track);
           const cached = await this.cache.read(track.id, streamUrl);
           if (this.playGeneration !== gen) return;
           audio = new Audio();
@@ -553,17 +574,25 @@ export class WebAudioEngine {
             );
             audio.src = objectUrl;
           } else if (this.isRemoteStream(streamUrl)) {
-            const res = this.fetchStream
-              ? await this.fetchStream(track, streamUrl)
-              : await fetchWithRemoteAuth(streamUrl);
+            const issued = await this.ticketedStreamUrl(track, streamUrl);
             if (this.playGeneration !== gen) return;
-            if (!res.ok) {
-              throw new Error(`Stream fetch failed (${res.status})`);
+            if (issued !== null) {
+              ticketed = true;
+              ticketExpiresAtMs = issued.expiresAtMs;
+              audio.src = issued.url;
+            } else {
+              const res = this.fetchStream
+                ? await this.fetchStream(track, streamUrl)
+                : await fetchWithRemoteAuth(streamUrl);
+              if (this.playGeneration !== gen) return;
+              if (!res.ok) {
+                throw new Error(`Stream fetch failed (${res.status})`);
+              }
+              const blob = await res.blob();
+              if (this.playGeneration !== gen) return;
+              objectUrl = URL.createObjectURL(blob);
+              audio.src = objectUrl;
             }
-            const blob = await res.blob();
-            if (this.playGeneration !== gen) return;
-            objectUrl = URL.createObjectURL(blob);
-            audio.src = objectUrl;
           } else {
             audio.src = streamUrl;
           }
@@ -573,9 +602,23 @@ export class WebAudioEngine {
       }
       const mediaAudio = audio;
 
-      const targetSec = Math.max(0, this.offsetSec);
+      let targetSec = Math.max(0, this.offsetSec);
       let appliedTargetSeek = false;
       let active!: NonNullable<WebAudioEngine["activeMedia"]>;
+      let ticketRefreshUsed = false;
+      let ticketRefreshPromise: Promise<boolean> | null = null;
+      const failMedia = () => {
+        if (this.activeMedia !== active) return;
+        this.stopLookahead();
+        this.isLoading = false;
+        this.isPlaying = false;
+        this.errorMessage = "Could not play audio stream.";
+        this.disposeMedia(active);
+        this.activeMedia = null;
+        this.scheduleIdleSuspend();
+        this.updateMediaSession(this.currentTrack);
+        this.emit();
+      };
       const onEnded = () => {
         if (this.activeMedia !== active || !this.isPlaying) return;
         this.clearLookaheadTimers();
@@ -590,17 +633,70 @@ export class WebAudioEngine {
         this.emit();
         this.onTrackEndedAdvance();
       };
+      const refreshTicket = (seekPositionSec?: number): Promise<boolean> => {
+        if (ticketRefreshUsed) return Promise.resolve(false);
+        if (ticketRefreshPromise !== null) return ticketRefreshPromise;
+        ticketRefreshUsed = true;
+        ticketRefreshPromise = (async () => {
+          const positionSec =
+            seekPositionSec ??
+            (Number.isFinite(mediaAudio.currentTime) ? mediaAudio.currentTime : this.offsetSec);
+          const wasPlaying = this.isPlaying;
+          if (streamUrl.length === 0) return false;
+          const issued = await this.ticketedStreamUrl(track, streamUrl);
+          if (this.playGeneration !== gen || this.activeMedia !== active) return true;
+          if (issued === null) return false;
+          ticketed = true;
+          ticketExpiresAtMs = issued.expiresAtMs;
+          targetSec = Math.max(0, positionSec);
+          appliedTargetSeek = false;
+          this.offsetSec = targetSec;
+          mediaAudio.src = issued.url;
+          mediaAudio.load();
+          if (targetSec > 0 && mediaAudio.readyState >= 1) {
+            appliedTargetSeek = true;
+            mediaAudio.currentTime = targetSec;
+          }
+          if (wasPlaying) {
+            try {
+              await mediaAudio.play();
+            } catch {
+              return false;
+            }
+          }
+          if (this.playGeneration !== gen || this.activeMedia !== active) return true;
+          this.isLoading = false;
+          this.isPlaying = wasPlaying;
+          this.errorMessage = null;
+          this.emit();
+          return true;
+        })().finally(() => {
+          ticketRefreshPromise = null;
+        });
+        return ticketRefreshPromise;
+      };
       const onError = () => {
         if (this.activeMedia !== active) return;
-        this.stopLookahead();
-        this.isLoading = false;
-        this.isPlaying = false;
-        this.errorMessage = "Could not play audio stream.";
-        this.disposeMedia(active);
-        this.activeMedia = null;
-        this.scheduleIdleSuspend();
-        this.updateMediaSession(this.currentTrack);
-        this.emit();
+        if (ticketRefreshPromise !== null) return;
+        if (
+          ticketed &&
+          ticketExpiresAtMs !== null &&
+          this.isStreamTicketExpiredAt(ticketExpiresAtMs) &&
+          !ticketRefreshUsed
+        ) {
+          void refreshTicket()
+            .then((ok) => {
+              if (ok) return;
+              if (this.playGeneration !== gen || this.activeMedia !== active) return;
+              failMedia();
+            })
+            .catch(() => {
+              if (this.playGeneration !== gen || this.activeMedia !== active) return;
+              failMedia();
+            });
+          return;
+        }
+        failMedia();
       };
       const emitResolvedDuration = () => {
         if (this.activeMedia !== active) return;
@@ -637,6 +733,14 @@ export class WebAudioEngine {
           mediaAudio.removeEventListener("loadedmetadata", onMetadata);
           mediaAudio.removeEventListener("durationchange", onDurationChange);
         },
+        ...(ticketed
+          ? {
+              isStreamTicketExpired: () =>
+                ticketExpiresAtMs !== null && this.isStreamTicketExpiredAt(ticketExpiresAtMs),
+              refreshStreamTicket: (positionSec?: number) => refreshTicket(positionSec),
+              failStream: failMedia,
+            }
+          : {}),
       };
 
       mediaAudio.addEventListener("ended", onEnded);
@@ -734,12 +838,10 @@ export class WebAudioEngine {
       !this.isLocalAudioTrack(track)
     ) {
       const streamUrl = this.getStreamUrl(track);
-      if (!this.isRemoteStream(streamUrl)) {
-        uncachedColdStream = !(await this.cache.hasCachedTrack(track.id, streamUrl));
-        if (gen !== this.playGeneration) {
-          if (this.loadAbort === loadController) this.loadAbort = null;
-          return;
-        }
+      uncachedColdStream = !(await this.cache.hasCachedTrack(track.id, streamUrl));
+      if (gen !== this.playGeneration) {
+        if (this.loadAbort === loadController) this.loadAbort = null;
+        return;
       }
     }
     if (
@@ -873,7 +975,44 @@ export class WebAudioEngine {
   }
 
   private isRemoteStream(streamUrl: string): boolean {
-    return hasRemoteConnection() || /^https?:\/\//iu.test(streamUrl);
+    if (!/^https?:\/\//iu.test(streamUrl)) return false;
+    if (findRemoteConnectionForUrl(streamUrl) !== null) return true;
+    if (
+      typeof location !== "undefined" &&
+      typeof location.origin === "string" &&
+      location.origin.length > 0
+    ) {
+      const url = streamUrl.toLowerCase();
+      const origin = location.origin.toLowerCase();
+      if (url === origin || url.startsWith(`${origin}/`) || url.startsWith(`${origin}?`)) {
+        return false;
+      }
+    }
+    return true;
+  }
+
+  private isStreamTicketExpiredAt(expiresAtMs: number): boolean {
+    return Date.now() >= expiresAtMs - STREAM_TICKET_REFRESH_MARGIN_MS;
+  }
+
+  private async ticketedStreamUrl(
+    track: Track,
+    streamUrl: string,
+  ): Promise<{ readonly url: string; readonly expiresAtMs: number } | null> {
+    if (this.issueStreamTicket === undefined) return null;
+    try {
+      const issued = await this.issueStreamTicket(track, streamUrl);
+      if (issued === null || issued.ticket.length === 0 || !Number.isFinite(issued.expiresAtMs)) {
+        return null;
+      }
+      const separator = streamUrl.includes("?") ? "&" : "?";
+      return {
+        url: `${streamUrl}${separator}ticket=${encodeURIComponent(issued.ticket)}`,
+        expiresAtMs: issued.expiresAtMs,
+      };
+    } catch {
+      return null;
+    }
   }
 
   private cachedAudioMimeType(track: Track, streamUrl: string): string {
@@ -897,9 +1036,6 @@ export class WebAudioEngine {
     const streamUrl = this.getStreamUrl(track);
     const cached = await this.cache.read(track.id, streamUrl);
     if (signal.aborted) return;
-    if (this.isRemoteStream(streamUrl) && cached === null) {
-      return;
-    }
     if (
       cached === null &&
       (getNetworkProfile() !== "lan-wifi" ||
@@ -909,18 +1045,34 @@ export class WebAudioEngine {
     ) {
       return;
     }
-    const audio = new Audio();
     const remainingMs = this.computeRemainingTrackMs();
     const atCommitPoint = remainingMs !== null && remainingMs <= LOOKAHEAD_COMMIT_WINDOW_MS;
-    audio.preload = cached !== null || atCommitPoint ? "auto" : "metadata";
-    const objectUrl =
-      cached !== null
-        ? URL.createObjectURL(
-            new Blob([cached], { type: this.cachedAudioMimeType(track, streamUrl) }),
-          )
-        : null;
-    audio.src = objectUrl ?? streamUrl;
-    this.nextMedia = { trackId: track.id, audio, objectUrl };
+    const preload = cached !== null || atCommitPoint ? "auto" : "metadata";
+    let objectUrl: string | null = null;
+    let sourceUrl: string;
+    let ticketExpiresAtMs: number | undefined;
+    if (cached !== null) {
+      objectUrl = URL.createObjectURL(
+        new Blob([cached], { type: this.cachedAudioMimeType(track, streamUrl) }),
+      );
+      sourceUrl = objectUrl;
+    } else if (this.isRemoteStream(streamUrl)) {
+      const issued = await this.ticketedStreamUrl(track, streamUrl);
+      if (signal.aborted || issued === null) return;
+      sourceUrl = issued.url;
+      ticketExpiresAtMs = issued.expiresAtMs;
+    } else {
+      sourceUrl = streamUrl;
+    }
+    const audio = new Audio();
+    audio.preload = preload;
+    audio.src = sourceUrl;
+    this.nextMedia = {
+      trackId: track.id,
+      audio,
+      objectUrl,
+      ...(ticketExpiresAtMs !== undefined ? { ticketed: true, ticketExpiresAtMs } : {}),
+    };
     this.scheduleMediaCommitTimer();
     this.emit();
   }
@@ -930,7 +1082,9 @@ export class WebAudioEngine {
     const track = this.nextTrack;
     if (
       typeof Audio !== "undefined" &&
-      (getNetworkProfile() === "cellular" || this.exceedsDecodedPcmBudget(track))
+      (getNetworkProfile() === "cellular" ||
+        this.exceedsDecodedPcmBudget(track) ||
+        this.isRemoteStream(this.getStreamUrl(track)))
     ) {
       const controller = new AbortController();
       this.lookahead = controller;
@@ -1065,7 +1219,31 @@ export class WebAudioEngine {
   seekTo(positionMs: number): void {
     const targetSec = Math.max(0, positionMs / 1_000);
     if (this.activeMedia !== null) {
-      this.activeMedia.audio.currentTime = targetSec;
+      const active = this.activeMedia;
+      const refresh = active.refreshStreamTicket;
+      if (refresh !== undefined && active.isStreamTicketExpired?.() === true) {
+        const gen = this.playGeneration;
+        this.offsetSec = targetSec;
+        this.emit();
+        void refresh(targetSec)
+          .then((ok) => {
+            if (this.playGeneration !== gen || this.activeMedia !== active) return;
+            if (!ok) {
+              active.failStream?.();
+              return;
+            }
+            if (this.isPlaying) {
+              this.schedulePrepareNext();
+              this.scheduleMediaCommitTimer();
+            }
+          })
+          .catch(() => {
+            if (this.playGeneration !== gen || this.activeMedia !== active) return;
+            active.failStream?.();
+          });
+        return;
+      }
+      active.audio.currentTime = targetSec;
       this.offsetSec = targetSec;
       this.emit();
       if (this.isPlaying) {

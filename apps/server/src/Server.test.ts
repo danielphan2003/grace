@@ -1775,7 +1775,7 @@ describe("@grace/server", () => {
           path.join(tmpDir, "cover.png"),
         );
 
-        const totalFiles = 40;
+        const totalFiles = 260;
         for (let i = 1; i <= totalFiles; i += 1) {
           const name = `${String(i).padStart(2, "0")}-track.flac`;
           yield* fs.copyFile(i % 2 === 0 ? srcFlac : srcFolderFlac, path.join(tmpDir, name));
@@ -1794,8 +1794,8 @@ describe("@grace/server", () => {
           expect(first.skippedUnchanged).toBe(0);
           expect(first.removedTracks).toBe(0);
           expect(first.lyricsIndexed).toBe(2);
-          // 20 tracks with embedded covers + 1 folder cover extracted once across batches.
-          expect(first.coversExtracted).toBe(21);
+          // Half the tracks with embedded covers + 1 folder cover extracted once across batches.
+          expect(first.coversExtracted).toBe(totalFiles / 2 + 1);
 
           const stats1 = yield* store.stats();
           expect(stats1.trackCount).toBe(totalFiles);
@@ -1807,7 +1807,7 @@ describe("@grace/server", () => {
 
           // Remove two tracks (one from batch 1, one from batch 2) and verify cleanup.
           yield* fs.remove(path.join(tmpDir, "02-track.flac"));
-          yield* fs.remove(path.join(tmpDir, "38-track.flac"));
+          yield* fs.remove(path.join(tmpDir, "258-track.flac"));
           const third = yield* scanner.scanNow();
           expect(third.scannedFiles).toBe(totalFiles - 2);
           expect(third.skippedUnchanged).toBe(totalFiles - 2);

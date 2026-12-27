@@ -467,6 +467,10 @@ export class LibraryStore extends Context.Service<
     ) => Effect.Effect<Option.Option<CoverMeta>, LibraryStoreError>;
     readonly getCoverCacheStats: () => Effect.Effect<CoverCacheStats>;
     readonly getStatsGeneration: () => Effect.Effect<number>;
+    readonly getCatalogGeneration: () => number;
+    readonly getFavoritesGeneration: () => number;
+    readonly getMemoryGeneration: () => number;
+    readonly getQueueGeneration: () => number;
     readonly getMaxPlayEventId: () => Effect.Effect<number, LibraryStoreError>;
     readonly getGlobalSyncCursor: () => Effect.Effect<SyncCursor, LibraryStoreError>;
     readonly syncDelta: (
@@ -1518,7 +1522,7 @@ const chunked = <T>(items: ReadonlyArray<T>, size: number): Array<Array<T>> => {
 
 // Keep every multi-row statement well below SQLite's bind parameter limit.
 const ID_QUERY_CHUNK = 500;
-const TRACK_UPSERT_CHUNK = 32; // 27 columns
+const TRACK_UPSERT_CHUNK = 128; // 27 columns
 const TRACK_ARTIST_INSERT_CHUNK = 250; // 3 columns
 const LYRICS_UPSERT_CHUNK = 100; // 7 columns
 const SYNC_EVENT_CHUNK = 100; // 5 columns
@@ -1617,6 +1621,9 @@ const make = Effect.gen(function* () {
   let catalogCountsGeneration = 0;
   let cachedSongCatalog: Map<string, TrackId> | undefined = undefined;
   let cachedSongCatalogGen = -1;
+  let cachedKnownArtistNames:
+    | { readonly generation: number; readonly names: ReadonlySet<string> }
+    | undefined = undefined;
   let cachedMemoryCount: number | undefined = undefined;
   let memoryCountGeneration = 0;
   let userMutationEpoch = 0;
@@ -1626,6 +1633,8 @@ const make = Effect.gen(function* () {
   const coverBytesCache = new Map<string, CoverAsset>();
   let coverBytesTotalBytes = 0;
   let statsGeneration = 0;
+  let favoritesGeneration = 0;
+  let queueGeneration = 0;
   const cachedListeningStats = new Map<string, ListeningStatsResponse>();
   const MAX_HISTORY_ML_PRIOR_CACHE_ENTRIES = 16;
   interface HistoryMlTrackAcc {
@@ -2009,13 +2018,21 @@ const make = Effect.gen(function* () {
   };
 
   const loadKnownArtistNames = Effect.fnUntraced(function* () {
+    const generation = catalogCountsGeneration;
+    if (cachedKnownArtistNames !== undefined && cachedKnownArtistNames.generation === generation) {
+      return new Set(cachedKnownArtistNames.names);
+    }
     const rows = yield* reader`
       SELECT DISTINCT artist FROM track_artists
     `.pipe(
       Effect.flatMap(decodeTrackArtistNameRows),
       Effect.orElseSucceed(() => []),
     );
-    return new Set(rows.map((row) => normalizeArtistLookupKey(row.artist)).filter(Boolean));
+    const names = new Set(rows.map((row) => normalizeArtistLookupKey(row.artist)).filter(Boolean));
+    if (catalogCountsGeneration === generation) {
+      cachedKnownArtistNames = { generation, names };
+    }
+    return new Set(names);
   });
 
   const resolveTrackArtists = (
@@ -2263,6 +2280,12 @@ const make = Effect.gen(function* () {
         };
       }),
     );
+    for (const entry of prepared) {
+      for (const artist of entry.trackArtistList) {
+        const key = normalizeArtistLookupKey(artist);
+        if (key.length > 0) knownArtists.add(key);
+      }
+    }
     const ids = prepared.map((entry) => entry.input.track.id as string);
 
     const cursor = yield* writer.withTransaction(
@@ -2471,6 +2494,7 @@ const make = Effect.gen(function* () {
       }),
     );
     invalidateCatalogCounts();
+    cachedKnownArtistNames = { generation: catalogCountsGeneration, names: knownArtists };
     return cursor;
   }, storeError("LibraryStore.upsertTrackBatch"));
 
@@ -2877,6 +2901,7 @@ const make = Effect.gen(function* () {
       }),
     );
     invalidateCatalogCounts();
+    favoritesGeneration += 1;
     return cursor;
   }, storeError("LibraryStore.removeTrackBatch"));
 
@@ -3941,6 +3966,7 @@ const make = Effect.gen(function* () {
   ) {
     const now = yield* Clock.currentTimeMillis;
     const saved = yield* writer.withTransaction(replaceQueueTx(userId, input, now));
+    queueGeneration += 1;
     return saved.queue;
   }, storeError("LibraryStore.saveQueue"));
 
@@ -3950,6 +3976,9 @@ const make = Effect.gen(function* () {
   ) {
     const now = yield* Clock.currentTimeMillis;
     const result = yield* writer.withTransaction(updatePlaybackStateTx(userId, input, now));
+    if (result.applied) {
+      queueGeneration += 1;
+    }
     return result;
   }, storeError("LibraryStore.updatePlaybackState"));
 
@@ -4513,6 +4542,9 @@ const make = Effect.gen(function* () {
         invalidateTasteProfiles();
       }
     }
+    if (result.favorites !== undefined) {
+      favoritesGeneration += 1;
+    }
     return result;
   }, storeError("LibraryStore.importYoutubeMusic"));
 
@@ -4556,6 +4588,7 @@ const make = Effect.gen(function* () {
       }),
     );
     invalidateTasteProfiles();
+    favoritesGeneration += 1;
     return trackIds;
   }, storeError("LibraryStore.setFavorite"));
 
@@ -4689,6 +4722,9 @@ const make = Effect.gen(function* () {
         }),
       );
       invalidateCatalogCounts();
+      if (result.updatedFavorites.length > 0) {
+        favoritesGeneration += 1;
+      }
       return result;
     },
     storeError("LibraryStore.transferFavoritesAndRemoveTrack"),
@@ -6535,6 +6571,9 @@ const make = Effect.gen(function* () {
         invalidateStats();
       } else if (envelope.mutation._tag === "Favorite") {
         invalidateTasteProfiles();
+        favoritesGeneration += 1;
+      } else if (envelope.mutation._tag === "Queue") {
+        queueGeneration += 1;
       }
     }
     return applied;
@@ -6900,6 +6939,10 @@ const make = Effect.gen(function* () {
     getCoverMeta,
     getCoverCacheStats,
     getStatsGeneration,
+    getCatalogGeneration: () => catalogCountsGeneration,
+    getFavoritesGeneration: () => favoritesGeneration,
+    getMemoryGeneration: () => memoryCountGeneration,
+    getQueueGeneration: () => queueGeneration,
     getMaxPlayEventId,
     getGlobalSyncCursor,
     syncDelta,

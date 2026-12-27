@@ -522,4 +522,62 @@ describe("Playback and import perf regressions", () => {
         expect(finalSyncCount[0]?.cnt).toBe(total + 1);
       }).pipe(Effect.provide(testServicesLayer)),
   );
+
+  it.effect(
+    "loads known artist names once across batched upserts and reuses them for collaboration splits",
+    () => {
+      const queries: string[] = [];
+      return Effect.gen(function* () {
+        const store = yield* LibraryStore.LibraryStore;
+        const needle = "SELECT DISTINCT artist FROM track_artists";
+        yield* store.upsertTrackBatch([
+          {
+            input: {
+              track: makeTrack({ id: "trk_ka_1", title: "A", artist: "tlinh" }),
+              filePath: "ka/1.flac",
+            },
+          },
+          {
+            input: {
+              track: makeTrack({ id: "trk_ka_2", title: "B", artist: "2pillz" }),
+              filePath: "ka/2.flac",
+            },
+          },
+        ]);
+        expect(countMatching(queries, needle)).toBe(1);
+        yield* store.upsertTrackBatch([
+          {
+            input: {
+              track: makeTrack({ id: "trk_ka_3", title: "C", artist: "tlinh & 2pillz" }),
+              filePath: "ka/3.flac",
+            },
+          },
+        ]);
+        expect(countMatching(queries, needle)).toBe(1);
+        const collab = Option.getOrThrow(yield* store.getTrack(TrackId.make("trk_ka_3")));
+        expect(collab.artist).toBe("tlinh, 2pillz");
+        expect(collab.artists).toEqual(["tlinh", "2pillz"]);
+
+        yield* store.removeTrackBatch([TrackId.make("trk_ka_1")]);
+        yield* store.upsertTrackBatch([
+          {
+            input: {
+              track: makeTrack({ id: "trk_ka_4", title: "D", artist: "Solo" }),
+              filePath: "ka/4.flac",
+            },
+          },
+        ]);
+        expect(countMatching(queries, needle)).toBe(2);
+        yield* store.upsertTrackBatch([
+          {
+            input: {
+              track: makeTrack({ id: "trk_ka_5", title: "E", artist: "Solo Two" }),
+              filePath: "ka/5.flac",
+            },
+          },
+        ]);
+        expect(countMatching(queries, needle)).toBe(2);
+      }).pipe(Effect.provide(makeSpiedStoreLayer(queries)));
+    },
+  );
 });

@@ -6,11 +6,13 @@ import * as NodePath from "node:path";
 
 import { Track, TrackId } from "@grace/contracts";
 import * as BunServices from "@effect/platform-bun/BunServices";
+import * as Clock from "effect/Clock";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as Reactivity from "effect/reactivity/Reactivity";
 import * as SqlClient from "effect/sql/SqlClient";
+import * as TestClock from "effect/testing/TestClock";
 
 import * as CoverVariants from "../library/CoverVariants.ts";
 import * as LibraryStore from "../library/LibraryStore.ts";
@@ -388,6 +390,119 @@ describe("@grace/server/acquisition/CoverUpgrader", () => {
           ),
         );
       }),
+  );
+
+  it.effect(
+    "filters cover backoff in SQL so blocked smallest covers do not starve eligible wider covers",
+    () =>
+      Effect.gen(function* () {
+        let candidateRequests = 0;
+        const acquisitionServer: NodeHttp.Server = yield* Effect.promise(() =>
+          startLoopbackServer((req, res) => {
+            if (req.method === "POST" && req.url === "/metadata/candidates") {
+              candidateRequests += 1;
+            }
+            res.writeHead(404);
+            res.end();
+          }),
+        );
+        const tempMusicDir = yield* Effect.promise(() =>
+          NodeFSP.mkdtemp(NodePath.join(NodeOS.tmpdir(), "grace-cover-backoff-")),
+        );
+        const servicesLayer = makeTestServicesLayer({
+          musicDir: tempMusicDir,
+          acquisitionUrl: Option.some(serverUrl(acquisitionServer)),
+        });
+
+        yield* Effect.gen(function* () {
+          const sql = yield* SqlClient.SqlClient;
+          const upgrader = yield* CoverUpgrader.CoverUpgrader;
+          const now = yield* Clock.currentTimeMillis;
+          yield* sql`
+            WITH RECURSIVE seq(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM seq WHERE n < 40)
+            INSERT INTO covers (hash, mime_type, data, size_bytes, width, height)
+            SELECT printf('blocked_%02d', n), 'image/jpeg', X'00', 1, 100, 100 FROM seq
+          `;
+          yield* sql`
+            WITH RECURSIVE seq(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM seq WHERE n < 40)
+            INSERT INTO tracks (
+              id, title, artist, artists_json, album, duration_ms, size_bytes, codec,
+              file_path, updated_at_ms, cover_hash
+            )
+            SELECT
+              printf('trk_blocked_%02d', n), printf('Blocked %02d', n), 'Blocked Artist',
+              '["Blocked Artist"]', 'Album', 180000, 1000, 'flac',
+              printf('blocked_%02d.flac', n), 1, printf('blocked_%02d', n)
+            FROM seq
+          `;
+          yield* sql`
+            WITH RECURSIVE seq(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM seq WHERE n < 40)
+            INSERT INTO cover_upgrade_state (track_id, status, attempt_count, last_attempted_at)
+            SELECT printf('trk_blocked_%02d', n), 'no_match', 4, ${now} FROM seq
+          `;
+          yield* sql`
+            WITH RECURSIVE seq(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM seq WHERE n < 10)
+            INSERT INTO covers (hash, mime_type, data, size_bytes, width, height)
+            SELECT printf('eligible_%02d', n), 'image/jpeg', X'00', 1, 500, 500 FROM seq
+          `;
+          yield* sql`
+            WITH RECURSIVE seq(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM seq WHERE n < 10)
+            INSERT INTO tracks (
+              id, title, artist, artists_json, album, duration_ms, size_bytes, codec,
+              file_path, updated_at_ms, cover_hash
+            )
+            SELECT
+              printf('trk_eligible_%02d', n), printf('Eligible %02d', n), 'Eligible Artist',
+              '["Eligible Artist"]', 'Album', 180000, 1000, 'flac',
+              printf('eligible_%02d.flac', n), 1, printf('eligible_%02d', n)
+            FROM seq
+          `;
+
+          const normal = yield* upgrader.sweepLowResCovers(10, false);
+          expect(normal.checked).toBe(10);
+          expect(candidateRequests).toBe(10);
+          const eligibleStates = yield* sql<{
+            readonly status: string;
+            readonly attempt_count: number;
+          }>`
+            SELECT status, attempt_count
+            FROM cover_upgrade_state
+            WHERE track_id LIKE 'trk_eligible_%'
+            ORDER BY track_id
+          `;
+          expect(eligibleStates).toHaveLength(10);
+          expect(
+            eligibleStates.every((row) => row.status === "failed" && row.attempt_count === 1),
+          ).toBe(true);
+
+          const skipped = yield* upgrader.sweepLowResCovers(10, false);
+          expect(skipped.checked).toBe(0);
+          expect(candidateRequests).toBe(10);
+
+          const forced = yield* upgrader.sweepLowResCovers(10, true);
+          expect(forced.checked).toBe(10);
+          expect(candidateRequests).toBe(20);
+          const retriedBlocked = yield* sql<{ readonly count: number }>`
+            SELECT COUNT(*) AS count
+            FROM cover_upgrade_state
+            WHERE track_id LIKE 'trk_blocked_%' AND attempt_count = 5
+          `;
+          expect(retriedBlocked[0]?.count).toBe(10);
+
+          yield* TestClock.adjust("2 hours");
+          const afterBackoff = yield* upgrader.sweepLowResCovers(10, false);
+          expect(afterBackoff.checked).toBe(10);
+          expect(candidateRequests).toBe(30);
+        }).pipe(
+          Effect.provide(servicesLayer),
+          Effect.ensuring(
+            Effect.promise(async () => {
+              await closeLoopbackServer(acquisitionServer);
+              await NodeFSP.rm(tempMusicDir, { recursive: true, force: true });
+            }),
+          ),
+        );
+      }).pipe(Effect.provide(BunServices.layer)),
   );
 
   it.effect(

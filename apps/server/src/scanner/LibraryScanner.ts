@@ -95,7 +95,7 @@ const FFPROBE_TIMEOUT_MS = 10_000;
 const FFPROBE_MAX_OUTPUT_BYTES = 1024 * 1024;
 const MAX_EMBEDDED_COVER_BYTES = 20 * 1024 * 1024;
 const SCAN_STAT_CONCURRENCY = 8;
-const SCAN_BATCH_SIZE = 32;
+const SCAN_BATCH_SIZE = 256;
 
 interface ProbedTrackMetadata {
   readonly codec?: AudioCodec;

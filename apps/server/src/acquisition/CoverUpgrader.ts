@@ -381,6 +381,21 @@ export const layer = Layer.effect(
               OR (c.size_bytes >= ${LOW_QUALITY_COVER_MIN_BYTES} AND c.size_bytes * 100 < c.width * c.height * ${Math.round(LOW_QUALITY_COVER_MAX_BYTES_PER_PIXEL * 100)})
             )
             AND (s.status IS NULL OR s.status <> 'upgraded')
+            AND (
+              substr(t.file_path, 1, 10) = 'youtube://'
+              OR lower(t.file_path) LIKE '%.flac'
+              OR lower(t.file_path) LIKE '%.mp3'
+            )
+            AND (
+              ${ignoreBackoff ? 1 : 0} = 1
+              OR COALESCE(s.attempt_count, 0) <= 0
+              OR ${now} - COALESCE(s.last_attempted_at, 0) >= CASE COALESCE(s.attempt_count, 0)
+                WHEN 1 THEN ${BACKOFF_STEPS_MS[0]}
+                WHEN 2 THEN ${BACKOFF_STEPS_MS[1]}
+                WHEN 3 THEN ${BACKOFF_STEPS_MS[2]}
+                ELSE ${BACKOFF_STEPS_MS[3]}
+              END
+            )
           ORDER BY CASE WHEN c.width < c.height THEN c.width ELSE c.height END ASC, COALESCE(s.last_attempted_at, 0) ASC
           LIMIT ${Math.max(limit * 4, 40)}
         `.pipe(

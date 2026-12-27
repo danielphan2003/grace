@@ -6,6 +6,9 @@ js_rules.bzl without depending on rules_android.
 
 load("//tools/bazel:js_rules.bzl", "js_node_modules_tree_impl")
 
+# Single rules_android option reference shared by Android-pinned transitions.
+ANDROID_PLATFORMS_FLAG = "@rules_android//flags:android_platforms"
+
 def _js_node_modules_tree_android_transition_impl(settings, _attr):
     # node_modules unpacking is configuration-independent. Pin the options that
     # rules_android split/platform transitions vary so Android consumers share
@@ -13,7 +16,7 @@ def _js_node_modules_tree_android_transition_impl(settings, _attr):
     return {
         "//command_line_option:platforms": [Label("@bazel_tools//tools:host_platform")],
         "//command_line_option:dynamic_mode": "default",
-        "@rules_android//flags:android_platforms": [],
+        ANDROID_PLATFORMS_FLAG: [],
     }
 
 _js_node_modules_tree_android_transition = transition(
@@ -21,12 +24,12 @@ _js_node_modules_tree_android_transition = transition(
     inputs = [
         "//command_line_option:platforms",
         "//command_line_option:dynamic_mode",
-        "@rules_android//flags:android_platforms",
+        ANDROID_PLATFORMS_FLAG,
     ],
     outputs = [
         "//command_line_option:platforms",
         "//command_line_option:dynamic_mode",
-        "@rules_android//flags:android_platforms",
+        ANDROID_PLATFORMS_FLAG,
     ],
 )
 

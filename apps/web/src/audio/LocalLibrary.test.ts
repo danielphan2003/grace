@@ -1275,6 +1275,120 @@ describe("LocalLibrary storage and import", () => {
       expect(readXmlAttr(attrs, name)).toBe(refReadXmlAttr(attrs, name));
     }
   });
+
+  it("skips existingByKey scan when importing no audio files while preserving lyrics-only and mixed parity", async () => {
+    vi.stubGlobal("indexedDB", new MemoryIndexedDbFactory());
+    const lib = new LocalLibrary();
+    const internals = lib as unknown as {
+      memoryTracks: Map<TrackId, unknown>;
+    };
+    const valuesSpy = vi.spyOn(internals.memoryTracks, "values");
+
+    // Empty import: zero memoryTracks scans.
+    const emptyRes = await lib.importFiles([], FIXED_NOW_MS);
+    expect(emptyRes).toEqual({ importedTracks: [], skippedCount: 0, updatedLyricsCount: 0 });
+    expect(valuesSpy).toHaveBeenCalledTimes(0);
+
+    // Unsupported-only import: zero memoryTracks scans.
+    const ignored = createFakeFile("notes.txt", "ignore", "text/plain");
+    const unsupportedRes = await lib.importFiles([ignored], FIXED_NOW_MS);
+    expect(unsupportedRes).toEqual({ importedTracks: [], skippedCount: 1, updatedLyricsCount: 0 });
+    expect(valuesSpy).toHaveBeenCalledTimes(0);
+
+    // Seed one audio track without lyrics.
+    const flacBytes = buildFlacFile({ comments: ["TITLE=Echoes", "ARTIST=Test"] });
+    const seedRes = await lib.importFiles(
+      [createFakeFile("echoes.flac", flacBytes, "audio/flac")],
+      FIXED_NOW_MS,
+    );
+    expect(seedRes.importedTracks).toHaveLength(1);
+    const seededTrack = seedRes.importedTracks[0]!;
+    expect(seededTrack.hasLyrics).toBe(false);
+    valuesSpy.mockClear();
+
+    // Lyrics-only import skips existingByKey (1 scan for sidecar attach instead of 2).
+    const lyricsRes = await lib.importFiles(
+      [createFakeFile("echoes.lrc", "[00:01.00]Hello\n")],
+      FIXED_NOW_MS + 1,
+    );
+    expect(lyricsRes.importedTracks).toHaveLength(0);
+    expect(lyricsRes.skippedCount).toBe(0);
+    expect(lyricsRes.updatedLyricsCount).toBe(1);
+    expect(valuesSpy).toHaveBeenCalledTimes(1);
+    const attached = await lib.readLyrics(seededTrack.id);
+    expect(attached?.lines[0]?.text).toBe("Hello");
+
+    // Mixed import (audio + sidecar + unsupported) updates counts and imports properly.
+    valuesSpy.mockClear();
+    const flac2 = buildFlacFile({ comments: ["TITLE=Wave", "ARTIST=Test"] });
+    const mixedRes = await lib.importFiles(
+      [
+        createFakeFile("wave.flac", flac2, "audio/flac"),
+        createFakeFile("wave.lrc", "[00:02.00]World\n"),
+        createFakeFile("cover.txt", "nope", "text/plain"),
+      ],
+      FIXED_NOW_MS + 2,
+    );
+    expect(mixedRes.importedTracks).toHaveLength(1);
+    expect(mixedRes.skippedCount).toBe(1);
+    expect(mixedRes.importedTracks[0]?.hasLyrics).toBe(true);
+    expect(valuesSpy).toHaveBeenCalledTimes(2);
+  });
+
+  it("removeTrack preserves shared cover across first, middle, and last positions and exits early", async () => {
+    vi.stubGlobal("indexedDB", new MemoryIndexedDbFactory());
+    const lib = new LocalLibrary();
+    const sharedCover = new Uint8Array([0x89, 0x50, 0x4e, 0x47, 1, 2, 3, 4]);
+    const files = [0, 1, 2].map((i) =>
+      createFakeFile(
+        `shared-${i}.flac`,
+        buildFlacFile({ comments: [`TITLE=Shared ${i}`], coverBytes: sharedCover }),
+        "audio/flac",
+      ),
+    );
+    const res = await lib.importFiles(files, FIXED_NOW_MS);
+    expect(res.importedTracks).toHaveLength(3);
+    const [first, middle, last] = res.importedTracks;
+    const coverHash = first!.coverHash!;
+    expect(middle!.coverHash).toBe(coverHash);
+    expect(last!.coverHash).toBe(coverHash);
+
+    // Removing first leaves cover intact.
+    await lib.removeTrack(first!.id);
+    expect(await lib.readCoverBlob(coverHash)).not.toBeNull();
+
+    // Removing last leaves cover intact.
+    await lib.removeTrack(last!.id);
+    expect(await lib.readCoverBlob(coverHash)).not.toBeNull();
+
+    // Removing final (middle) reference deletes cover.
+    await lib.removeTrack(middle!.id);
+    expect(await lib.readCoverBlob(coverHash)).toBeNull();
+
+    // Verify early exit on shared cover match without allocating an array of all records.
+    const internals = lib as unknown as {
+      memoryTracks: Map<TrackId, { readonly track: { readonly coverHash?: string } }>;
+    };
+    const origValues = internals.memoryTracks.values.bind(internals.memoryTracks);
+    let yielded = 0;
+    internals.memoryTracks.set("local_keep" as TrackId, {
+      track: { coverHash: "local_cov_early" },
+    });
+    internals.memoryTracks.set("local_other" as TrackId, {
+      track: { coverHash: "local_cov_other" },
+    });
+    internals.memoryTracks.set("local_drop" as TrackId, {
+      track: { coverHash: "local_cov_early" },
+    });
+    vi.spyOn(internals.memoryTracks, "values").mockImplementation(function* () {
+      for (const entry of origValues()) {
+        yielded += 1;
+        yield entry;
+      }
+    } as never);
+    await lib.removeTrack("local_drop" as TrackId);
+    expect(yielded).toBe(1);
+  });
 });
 
 function buildOggPage(options: {

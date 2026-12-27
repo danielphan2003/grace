@@ -58,7 +58,6 @@ import * as HttpServerResponse from "effect/http/HttpServerResponse";
 
 import { renderCoverArtSvg } from "../../../../packages/client-runtime/src/coverArt.ts";
 import * as CoverUpgrader from "../acquisition/CoverUpgrader.ts";
-import * as MetadataRefresh from "./MetadataRefresh.ts";
 import * as LosslessUpgrader from "../acquisition/LosslessUpgrader.ts";
 import * as LyricsEnricher from "../acquisition/LyricsEnricher.ts";
 import { cleanupImportedTrackMetadata } from "../acquisition/TrackMetadataService.ts";
@@ -78,6 +77,7 @@ import * as SyncHub from "../sync/SyncHub.ts";
 import * as GraceOperations from "./GraceOperations.ts";
 import { makeRpcRoutes } from "./GraceRpcRoutes.ts";
 import * as HttpConditional from "./HttpConditional.ts";
+import * as MetadataRefresh from "./MetadataRefresh.ts";
 import {
   httpBadGateway,
   httpBadRequest,
@@ -789,10 +789,10 @@ const apiRoutes = Effect.gen(function* () {
     | LyricsEnricher.LyricsEnricher
     | LosslessUpgrader.LosslessUpgrader
     | CoverUpgrader.CoverUpgrader
-    | MetadataRefresh.MetadataRefresh
     | MediaFiles.MediaFiles
     | SyncHub.SyncHub
     | ServerConfig.ServerConfig
+    | MetadataRefresh.MetadataRefresh
   >();
   const finalizeHandler = <A, E, R>(effect: Effect.Effect<A, E, R>) =>
     withHttpFailureResponse(Effect.provideContext(effect, apiServices));

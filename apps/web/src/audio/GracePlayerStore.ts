@@ -337,6 +337,8 @@ const readPersistedPolicyPins = (): Set<TrackId> => {
   return set;
 };
 
+const OFFLINE_RECONCILE_BATCH_SIZE = 32;
+
 const writePersistedPolicyPins = (pins: ReadonlySet<TrackId>): void => {
   try {
     if (typeof localStorage === "undefined") return;
@@ -1648,8 +1650,24 @@ export class GracePlayerStore {
     );
 
     let managedChanged = false;
+    const pendingUnpins: Array<TrackId> = [];
+    const flushUnpins = (allowPersist: boolean): void => {
+      if (pendingUnpins.length > 0) {
+        const nextPinned = new Set(this.state.pinned);
+        for (const unpinId of pendingUnpins) nextPinned.delete(unpinId);
+        pendingUnpins.length = 0;
+        this.setState({ pinned: nextPinned });
+      }
+      if (allowPersist && managedChanged && this.state.offlinePolicy !== "custom") {
+        writePersistedPolicyPins(this.policyManagedPinIds);
+        managedChanged = false;
+      }
+    };
     for (const id of this.policyManagedPinIds) {
-      if (epoch !== this.policyReconcileEpoch) return;
+      if (epoch !== this.policyReconcileEpoch || this.state.offlinePolicy !== policy) {
+        flushUnpins(true);
+        return;
+      }
       if (!desired.has(id)) {
         this.policyManagedPinIds.delete(id);
         managedChanged = true;
@@ -1663,14 +1681,15 @@ export class GracePlayerStore {
                 rawTrackId: origin.rawTrackId,
               })
               .catch(() => undefined);
-            const nextPinned = new Set(this.state.pinned);
-            nextPinned.delete(id);
-            this.setState({ pinned: nextPinned });
+            pendingUnpins.push(id);
+            if (pendingUnpins.length >= OFFLINE_RECONCILE_BATCH_SIZE) {
+              flushUnpins(false);
+            }
           }
         }
       }
     }
-    if (managedChanged) writePersistedPolicyPins(this.policyManagedPinIds);
+    flushUnpins(true);
 
     const total = desired.size;
     let completed = 0;
@@ -1712,62 +1731,88 @@ export class GracePlayerStore {
         failed: 0,
       },
     });
+    const pendingPinIds: Array<TrackId> = [];
+    const pendingPinSet = new Set<TrackId>();
+    let managedDirty = false;
+    const flushPins = (progress?: OfflineProgress, allowPersist = true): void => {
+      const patch: {
+        pinned?: ReadonlySet<TrackId>;
+        offlineProgress?: OfflineProgress;
+      } = {};
+      if (pendingPinIds.length > 0) {
+        const nextPinned = new Set(this.state.pinned);
+        for (const pinId of pendingPinIds) nextPinned.add(pinId);
+        pendingPinIds.length = 0;
+        pendingPinSet.clear();
+        patch.pinned = nextPinned;
+      }
+      if (allowPersist && managedDirty && this.state.offlinePolicy !== "custom") {
+        writePersistedPolicyPins(this.policyManagedPinIds);
+        managedDirty = false;
+      }
+      if (progress !== undefined) {
+        patch.offlineProgress = progress;
+      }
+      if (patch.pinned !== undefined || patch.offlineProgress !== undefined) {
+        this.setState(patch);
+      }
+    };
     for (const track of pending) {
-      if (epoch !== this.policyReconcileEpoch || this.state.offlinePolicy !== policy) return;
-      if (this.state.pinned.has(track.id) || this.state.pinning.has(track.id)) continue;
-      this.setState({
-        pinning: new Set(this.state.pinning).add(track.id),
-        offlineProgress: {
-          active: true,
-          completed,
-          total,
-          currentTitle: track.title,
-          failed,
-        },
-      });
+      if (epoch !== this.policyReconcileEpoch || this.state.offlinePolicy !== policy) {
+        flushPins(undefined, true);
+        return;
+      }
+      if (
+        this.state.pinned.has(track.id) ||
+        this.state.pinning.has(track.id) ||
+        this.inFlightPinIds.has(track.id) ||
+        pendingPinSet.has(track.id)
+      ) {
+        continue;
+      }
+      this.inFlightPinIds.add(track.id);
       try {
         const origin = this.getTrackOrigin(track.id);
         await this.cache.setPinned(track, true, {
           environmentId: origin.environmentId,
           rawTrackId: origin.rawTrackId,
         });
-        const nextPinned = new Set(this.state.pinned);
-        nextPinned.add(track.id);
+        pendingPinIds.push(track.id);
+        pendingPinSet.add(track.id);
+        if (epoch !== this.policyReconcileEpoch || this.state.offlinePolicy !== policy) {
+          flushPins(undefined, true);
+          return;
+        }
         this.policyManagedPinIds.add(track.id);
-        writePersistedPolicyPins(this.policyManagedPinIds);
+        managedDirty = true;
         completed += 1;
-        this.setState({
-          pinned: nextPinned,
-          offlineProgress: {
-            active: completed + failed < total,
+        if (pendingPinIds.length >= OFFLINE_RECONCILE_BATCH_SIZE && completed + failed < total) {
+          flushPins({
+            active: true,
             completed,
             total,
             currentTitle: track.title,
             failed,
-          },
-        });
+          });
+        }
       } catch {
         failed += 1;
-        this.setState({
-          offlineProgress: {
-            active: false,
-            completed,
-            total,
-            currentTitle: track.title,
-            failed,
-          },
+        flushPins({
+          active: false,
+          completed,
+          total,
+          currentTitle: track.title,
+          failed,
         });
         break;
       } finally {
-        const nextPinning = new Set(this.state.pinning);
-        nextPinning.delete(track.id);
-        this.setState({ pinning: nextPinning });
+        this.inFlightPinIds.delete(track.id);
       }
     }
     if (epoch === this.policyReconcileEpoch && this.state.offlinePolicy === policy) {
-      this.setState({
-        offlineProgress: { active: false, completed, total, currentTitle: "", failed },
-      });
+      flushPins({ active: false, completed, total, currentTitle: "", failed });
+    } else {
+      flushPins(undefined, true);
     }
   }
 
@@ -1956,51 +2001,73 @@ export class GracePlayerStore {
     if (!online || this.isMeteredOrSaveData()) return;
 
     const trackById = new Map(tracks.map((track) => [track.id, track]));
+    const pendingPinAdds: Array<TrackId> = [];
+    const pendingPinAddSet = new Set<TrackId>();
     let pendingChanged = false;
-    for (const trackId of Array.from(this.pendingRepinIds)) {
-      const track = trackById.get(trackId);
-      if (track === undefined || this.state.pinned.has(trackId)) {
-        this.pendingRepinIds.delete(trackId);
-        pendingChanged = true;
-        continue;
-      }
-      const stillOnline = typeof navigator === "undefined" || navigator.onLine !== false;
-      if (!stillOnline || this.isMeteredOrSaveData()) break;
-
-      this.setState({ pinning: new Set(this.state.pinning).add(track.id) });
-      try {
-        const origin = this.getTrackOrigin(track.id);
-        await this.cache.setPinned(track, true, {
-          environmentId: origin.environmentId,
-          rawTrackId: origin.rawTrackId,
-        });
-        this.reconciledPinSignatures.delete(track.id);
-        this.pendingRepinIds.delete(track.id);
-        pendingChanged = true;
+    const flushRepins = (persist: boolean): void => {
+      if (pendingPinAdds.length > 0) {
         const pinnedAfterRepin = new Set(this.state.pinned);
-        pinnedAfterRepin.add(track.id);
+        for (const pinId of pendingPinAdds) pinnedAfterRepin.add(pinId);
+        pendingPinAdds.length = 0;
+        pendingPinAddSet.clear();
         this.setState({ pinned: pinnedAfterRepin });
-        if (
-          this.state.currentTrack?.id === track.id &&
-          track.hasLyrics &&
-          (this.canFetchLyricsRemotely() || this.state.lyricsStatus !== "idle")
-        ) {
-          void this.loadLyricsFor(track, false, this.canFetchLyricsRemotely());
-        }
-      } catch {
-        // Offline or stream unavailable; retain pending repin intent.
-      } finally {
-        const pinning = new Set(this.state.pinning);
-        pinning.delete(track.id);
-        this.setState({ pinning });
       }
-    }
-    if (pendingChanged) {
-      writePersistedPendingRepins(this.pendingRepinIds);
+      if (persist && pendingChanged) {
+        writePersistedPendingRepins(this.pendingRepinIds);
+        pendingChanged = false;
+      }
+    };
+    try {
+      for (const trackId of Array.from(this.pendingRepinIds)) {
+        const track = trackById.get(trackId);
+        if (
+          track === undefined ||
+          this.state.pinned.has(trackId) ||
+          pendingPinAddSet.has(trackId)
+        ) {
+          this.pendingRepinIds.delete(trackId);
+          pendingChanged = true;
+          continue;
+        }
+        const stillOnline = typeof navigator === "undefined" || navigator.onLine !== false;
+        if (!stillOnline || this.isMeteredOrSaveData()) break;
+        if (this.state.pinning.has(track.id) || this.inFlightPinIds.has(track.id)) continue;
+
+        this.inFlightPinIds.add(track.id);
+        try {
+          const origin = this.getTrackOrigin(track.id);
+          await this.cache.setPinned(track, true, {
+            environmentId: origin.environmentId,
+            rawTrackId: origin.rawTrackId,
+          });
+          this.reconciledPinSignatures.delete(track.id);
+          this.pendingRepinIds.delete(track.id);
+          pendingChanged = true;
+          pendingPinAdds.push(track.id);
+          pendingPinAddSet.add(track.id);
+          if (pendingPinAdds.length >= OFFLINE_RECONCILE_BATCH_SIZE) {
+            flushRepins(false);
+          }
+          if (
+            this.state.currentTrack?.id === track.id &&
+            track.hasLyrics &&
+            (this.canFetchLyricsRemotely() || this.state.lyricsStatus !== "idle")
+          ) {
+            void this.loadLyricsFor(track, false, this.canFetchLyricsRemotely());
+          }
+        } catch {
+          // Offline or stream unavailable; retain pending repin intent.
+        } finally {
+          this.inFlightPinIds.delete(track.id);
+        }
+      }
+    } finally {
+      flushRepins(true);
     }
   }
 
   private readonly reconciledPinSignatures = new Map<TrackId, string>();
+  private readonly inFlightPinIds = new Set<TrackId>();
 
   private pinRevisionSignature(track: Track, online: boolean): string {
     return `${online ? 1 : 0}:${track.updatedAtMs}:${track.audioUpdatedAtMs ?? ""}:${track.coverHash ?? ""}:${track.hasLyrics ? 1 : 0}`;
@@ -2072,20 +2139,33 @@ export class GracePlayerStore {
 
     if (stalePinnedTracks.length > 0) {
       this.engine.invalidateLookahead();
-      for (const track of stalePinnedTracks) {
-        this.lyricsCache.delete(track.id);
-        this.reconciledPinSignatures.delete(track.id);
-        const origin = this.getTrackOrigin(track.id);
-        await this.cache.setPinned(track, false, {
-          environmentId: origin.environmentId,
-          rawTrackId: origin.rawTrackId,
-        });
+      const pendingEvicts: Array<TrackId> = [];
+      const flushEvicts = (): void => {
+        if (pendingEvicts.length === 0) return;
         const pinnedAfterEvict = new Set(this.state.pinned);
-        pinnedAfterEvict.delete(track.id);
+        for (const evictId of pendingEvicts) pinnedAfterEvict.delete(evictId);
+        pendingEvicts.length = 0;
         this.setState({ pinned: pinnedAfterEvict });
-        this.pendingRepinIds.add(track.id);
+      };
+      try {
+        for (const track of stalePinnedTracks) {
+          this.lyricsCache.delete(track.id);
+          this.reconciledPinSignatures.delete(track.id);
+          const origin = this.getTrackOrigin(track.id);
+          await this.cache.setPinned(track, false, {
+            environmentId: origin.environmentId,
+            rawTrackId: origin.rawTrackId,
+          });
+          pendingEvicts.push(track.id);
+          this.pendingRepinIds.add(track.id);
+          if (pendingEvicts.length >= OFFLINE_RECONCILE_BATCH_SIZE) {
+            flushEvicts();
+          }
+        }
+      } finally {
+        flushEvicts();
+        writePersistedPendingRepins(this.pendingRepinIds);
       }
-      writePersistedPendingRepins(this.pendingRepinIds);
     }
 
     const staleAudioIds = new Set(stalePinnedTracks.map((track) => track.id));
@@ -2099,7 +2179,7 @@ export class GracePlayerStore {
   }
 
   private async setTrackPinned(track: Track, shouldPin: boolean): Promise<void> {
-    if (this.state.pinning.has(track.id)) return;
+    if (this.state.pinning.has(track.id) || this.inFlightPinIds.has(track.id)) return;
     if (this.pendingRepinIds.delete(track.id)) {
       writePersistedPendingRepins(this.pendingRepinIds);
     }

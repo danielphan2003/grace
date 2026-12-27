@@ -23,11 +23,18 @@ import type {
   ApplyTrackMetadataResponse,
   ArtistDetailResponse,
   EnvironmentCapabilities,
+  LibraryPlaylist,
   LibraryStats,
   ListeningHistoryEntry,
   ListeningHistoryResponse,
+  LyricLine,
+  LyricVoice,
+  LyricWord,
+  LyricWordPart,
   LyricsCandidate,
   LyricsDocument,
+  LyricsFormat,
+  LyricsTimingSource,
   MemoryId,
   MetadataCandidate,
   MusicMemory,
@@ -35,6 +42,7 @@ import type {
   PlaybackQueueStatePatch,
   ProviderSettingsResponse,
   SyncDeltaResponse,
+  SyncEvent,
   SyncEventsResponse,
   Track,
   TrackId,
@@ -201,13 +209,20 @@ export interface OnDemandEntry {
   readonly upgradeError?: string;
 }
 
+const decodeSyncCache = new WeakMap<object, (input: unknown) => unknown>();
+
 const decodeSync = <A, I>(
   schema: Schema.ConstraintCodec<A, I, never, never>,
   raw: unknown,
   message: string,
 ): A => {
+  let decode = decodeSyncCache.get(schema);
+  if (decode === undefined) {
+    decode = Schema.decodeUnknownSync(schema);
+    decodeSyncCache.set(schema, decode);
+  }
   try {
-    return Schema.decodeUnknownSync(schema)(raw);
+    return decode(raw) as A;
   } catch {
     throw new Error(message);
   }
@@ -505,7 +520,371 @@ export const parseSyncDeltaResponse = (raw: unknown): SyncDeltaResponse => {
   return out;
 };
 
+const isLyricsTimingSource = (value: unknown): value is LyricsTimingSource =>
+  value === "provider" || value === "aligned";
+
+const isLyricVoice = (value: unknown): value is LyricVoice =>
+  value === "lead" || value === "duet" || value === "background";
+
+const decodeTrackIdArrayFast = (raw: unknown): Array<TrackId> | null => {
+  if (!Array.isArray(raw)) return null;
+  const out = new Array<TrackId>(raw.length);
+  for (let i = 0; i < raw.length; i += 1) {
+    const id = raw[i];
+    if (!isNonEmptyString(id)) return null;
+    out[i] = id as TrackId;
+  }
+  return out;
+};
+
+const decodePlaybackQueueStateFast = (raw: unknown): PlaybackQueueState | null => {
+  if (!isRecord(raw)) return null;
+  const userId = raw.userId;
+  const trackIds = decodeTrackIdArrayFast(raw.trackIds);
+  const currentIndex = raw.currentIndex;
+  const positionMs = raw.positionMs;
+  const isPlaying = raw.isPlaying;
+  const revision = raw.revision;
+  const updatedAtMs = raw.updatedAtMs;
+  if (
+    !isNonEmptyString(userId) ||
+    trackIds === null ||
+    !isSafeInt(currentIndex) ||
+    currentIndex < -1 ||
+    !isNonNegativeInt(positionMs) ||
+    typeof isPlaying !== "boolean" ||
+    !isNonNegativeInt(revision) ||
+    !isSafeInt(updatedAtMs)
+  ) {
+    return null;
+  }
+  const rawMembershipRevision = raw.membershipRevision;
+  const hasMembershipRevision = rawMembershipRevision !== undefined || "membershipRevision" in raw;
+  if (hasMembershipRevision && !isNonNegativeInt(rawMembershipRevision)) return null;
+
+  const out: Record<string, unknown> = {
+    userId: userId as UserId,
+    trackIds,
+    currentIndex,
+    positionMs,
+    isPlaying,
+    revision,
+  };
+  if (hasMembershipRevision) {
+    out.membershipRevision = rawMembershipRevision;
+  }
+  out.updatedAtMs = updatedAtMs;
+  return out as unknown as PlaybackQueueState;
+};
+
+const decodePlaybackQueueStatePatchFast = (raw: unknown): PlaybackQueueStatePatch | null => {
+  if (!isRecord(raw)) return null;
+  const userId = raw.userId;
+  const currentIndex = raw.currentIndex;
+  const positionMs = raw.positionMs;
+  const isPlaying = raw.isPlaying;
+  const revision = raw.revision;
+  const membershipRevision = raw.membershipRevision;
+  const updatedAtMs = raw.updatedAtMs;
+  if (
+    !isNonEmptyString(userId) ||
+    !isSafeInt(currentIndex) ||
+    currentIndex < -1 ||
+    !isNonNegativeInt(positionMs) ||
+    typeof isPlaying !== "boolean" ||
+    !isNonNegativeInt(revision) ||
+    !isNonNegativeInt(membershipRevision) ||
+    !isSafeInt(updatedAtMs)
+  ) {
+    return null;
+  }
+  return {
+    userId: userId as UserId,
+    currentIndex,
+    positionMs,
+    isPlaying,
+    revision,
+    membershipRevision,
+    updatedAtMs,
+  };
+};
+
+const decodeLibraryPlaylistFast = (raw: unknown): LibraryPlaylist | null => {
+  if (!isRecord(raw)) return null;
+  const name = raw.name;
+  const trackIds = decodeTrackIdArrayFast(raw.trackIds);
+  if (!isNonEmptyString(name) || trackIds === null) return null;
+
+  const rawDescription = raw.description;
+  const hasDescription = rawDescription !== undefined || "description" in raw;
+  if (hasDescription && typeof rawDescription !== "string") return null;
+
+  const rawCreatedAtMs = raw.createdAtMs;
+  const hasCreatedAtMs = rawCreatedAtMs !== undefined || "createdAtMs" in raw;
+  if (hasCreatedAtMs && !isSafeInt(rawCreatedAtMs)) return null;
+
+  const rawCopyOf = raw.copyOf;
+  const hasCopyOf = rawCopyOf !== undefined || "copyOf" in raw;
+  if (hasCopyOf && typeof rawCopyOf !== "string") return null;
+
+  const out: Record<string, unknown> = { name, trackIds };
+  if (hasDescription) out.description = rawDescription;
+  if (hasCreatedAtMs) out.createdAtMs = rawCreatedAtMs;
+  if (hasCopyOf) out.copyOf = rawCopyOf;
+  return out as unknown as LibraryPlaylist;
+};
+
+const decodeLyricWordPartFast = (raw: unknown): LyricWordPart | null => {
+  if (!isRecord(raw)) return null;
+  const startMs = raw.startMs;
+  const endMs = raw.endMs;
+  const text = raw.text;
+  if (!isSafeInt(startMs) || !isSafeInt(endMs) || typeof text !== "string") return null;
+  return { startMs, endMs, text };
+};
+
+const decodeLyricWordFast = (raw: unknown): LyricWord | null => {
+  if (!isRecord(raw)) return null;
+  const startMs = raw.startMs;
+  const endMs = raw.endMs;
+  const text = raw.text;
+  if (!isSafeInt(startMs) || !isSafeInt(endMs) || typeof text !== "string") return null;
+
+  const rawSpaceBefore = raw.spaceBefore;
+  const hasSpaceBefore = rawSpaceBefore !== undefined || "spaceBefore" in raw;
+  if (hasSpaceBefore && typeof rawSpaceBefore !== "boolean") return null;
+
+  let parts: Array<LyricWordPart> | undefined;
+  const rawParts = raw.parts;
+  const hasParts = rawParts !== undefined || "parts" in raw;
+  if (hasParts) {
+    if (!Array.isArray(rawParts)) return null;
+    parts = new Array<LyricWordPart>(rawParts.length);
+    for (let i = 0; i < rawParts.length; i += 1) {
+      const part = decodeLyricWordPartFast(rawParts[i]);
+      if (part === null) return null;
+      parts[i] = part;
+    }
+  }
+
+  const rawRomanization = raw.romanization;
+  const hasRomanization = rawRomanization !== undefined || "romanization" in raw;
+  if (hasRomanization && typeof rawRomanization !== "string") return null;
+
+  const out: Record<string, unknown> = { startMs, endMs, text };
+  if (hasSpaceBefore) out.spaceBefore = rawSpaceBefore;
+  if (hasParts) out.parts = parts;
+  if (hasRomanization) out.romanization = rawRomanization;
+  return out as unknown as LyricWord;
+};
+
+const decodeStringRecordFast = (raw: unknown): Record<string, string> | null => {
+  if (!isRecord(raw)) return null;
+  if (Object.getPrototypeOf(raw) !== Object.prototype && Object.getPrototypeOf(raw) !== null) {
+    return null;
+  }
+  const keys = Object.keys(raw);
+  const out: Record<string, string> = {};
+  for (let i = 0; i < keys.length; i += 1) {
+    const key = keys[i]!;
+    if (key === "__proto__") return null;
+    const value = raw[key];
+    if (typeof value !== "string") return null;
+    out[key] = value;
+  }
+  return out;
+};
+
+const decodeLyricsDocumentFast = (raw: unknown): LyricsDocument | null => {
+  if (!isRecord(raw)) return null;
+  const trackId = raw.trackId;
+  const format = raw.format === "synced" ? "lrc" : raw.format;
+  if (!isNonEmptyString(trackId) || !isLyricsFormat(format)) return null;
+
+  const rawLanguage = raw.language;
+  const keepLanguage = isNonEmptyString(rawLanguage);
+
+  const rawTimingSource = raw.timingSource;
+  const keepTimingSource = rawTimingSource !== null && rawTimingSource !== undefined;
+  if (keepTimingSource && !isLyricsTimingSource(rawTimingSource)) return null;
+
+  const rawLines = Array.isArray(raw.lines) ? raw.lines : [];
+  const lines = new Array<LyricLine>(rawLines.length);
+  for (let i = 0; i < rawLines.length; i += 1) {
+    const rawLine = rawLines[i];
+    if (!isRecord(rawLine)) return null;
+    const next = rawLines[i + 1];
+    const nextStartMs = isRecord(next) && isInt(next.startMs) ? next.startMs : undefined;
+    const startMs = isInt(rawLine.startMs) ? rawLine.startMs : 0;
+    const endMs = isInt(rawLine.endMs) ? rawLine.endMs : (nextStartMs ?? startMs);
+    const text = rawLine.text;
+    const voice = isNonEmptyString(rawLine.voice) ? rawLine.voice : "lead";
+    if (
+      !isSafeInt(startMs) ||
+      !isSafeInt(endMs) ||
+      typeof text !== "string" ||
+      !isLyricVoice(voice)
+    ) {
+      return null;
+    }
+
+    const rawRomanization = rawLine.romanization;
+    const hasRomanization = rawRomanization !== undefined || "romanization" in rawLine;
+    if (hasRomanization && typeof rawRomanization !== "string") return null;
+
+    const rawTranslation = rawLine.translation;
+    const hasTranslation = rawTranslation !== undefined || "translation" in rawLine;
+    if (hasTranslation && typeof rawTranslation !== "string") return null;
+
+    let translations: Record<string, string> | undefined;
+    const rawTranslations = rawLine.translations;
+    const hasTranslations = rawTranslations !== undefined || "translations" in rawLine;
+    if (hasTranslations) {
+      const decoded = decodeStringRecordFast(rawTranslations);
+      if (decoded === null) return null;
+      translations = decoded;
+    }
+
+    const rawWords = Array.isArray(rawLine.words) ? rawLine.words : [];
+    const words = new Array<LyricWord>(rawWords.length);
+    for (let j = 0; j < rawWords.length; j += 1) {
+      const word = decodeLyricWordFast(rawWords[j]);
+      if (word === null) return null;
+      words[j] = word;
+    }
+
+    const lineOut: Record<string, unknown> = { startMs, endMs, text };
+    if (hasRomanization) lineOut.romanization = rawRomanization;
+    if (hasTranslation) lineOut.translation = rawTranslation;
+    if (hasTranslations) lineOut.translations = translations;
+    lineOut.voice = voice;
+    lineOut.words = words;
+    lines[i] = lineOut as unknown as LyricLine;
+  }
+
+  const out: Record<string, unknown> = {
+    trackId: trackId as TrackId,
+    format: format as LyricsFormat,
+  };
+  if (keepLanguage) out.language = rawLanguage;
+  if (keepTimingSource) out.timingSource = rawTimingSource;
+  out.lines = lines;
+  return out as unknown as LyricsDocument;
+};
+
+const decodeSyncEventFast = (raw: unknown): SyncEvent | null => {
+  if (!isRecord(raw)) return null;
+  const tag = raw._tag;
+  const cursor = raw.cursor;
+  if (!isNonNegativeInt(cursor)) return null;
+
+  switch (tag) {
+    case "TrackUpserted": {
+      const track = decodeTrackFast(raw.track);
+      if (track === null) return null;
+      return { _tag: "TrackUpserted", cursor, track };
+    }
+    case "TrackRemoved": {
+      if (!isNonEmptyString(raw.trackId)) return null;
+      return { _tag: "TrackRemoved", cursor, trackId: raw.trackId as TrackId };
+    }
+    case "MemoryRecorded": {
+      const rawMemory = raw.memory;
+      if (
+        !isRecord(rawMemory) ||
+        rawMemory.trackId === "" ||
+        rawMemory.placeLabel === "" ||
+        rawMemory.note === ""
+      ) {
+        return null;
+      }
+      const memory = decodeMusicMemoryFast(rawMemory);
+      if (memory === null) return null;
+      return { _tag: "MemoryRecorded", cursor, memory };
+    }
+    case "MemoryDeleted": {
+      if (!isNonEmptyString(raw.memoryId)) return null;
+      return { _tag: "MemoryDeleted", cursor, memoryId: raw.memoryId as MemoryId };
+    }
+    case "PlaylistsChanged": {
+      if (!isNonEmptyString(raw.userId) || !Array.isArray(raw.playlists)) return null;
+      const playlists = new Array<LibraryPlaylist>(raw.playlists.length);
+      for (let i = 0; i < raw.playlists.length; i += 1) {
+        const playlist = decodeLibraryPlaylistFast(raw.playlists[i]);
+        if (playlist === null) return null;
+        playlists[i] = playlist;
+      }
+      return {
+        _tag: "PlaylistsChanged",
+        cursor,
+        userId: raw.userId as UserId,
+        playlists,
+      };
+    }
+    case "FavoritesChanged": {
+      if (!isNonEmptyString(raw.userId)) return null;
+      const trackIds = decodeTrackIdArrayFast(raw.trackIds);
+      if (trackIds === null) return null;
+      return {
+        _tag: "FavoritesChanged",
+        cursor,
+        userId: raw.userId as UserId,
+        trackIds,
+      };
+    }
+    case "QueueChanged": {
+      const queue = decodePlaybackQueueStateFast(raw.queue);
+      if (queue === null) return null;
+      return { _tag: "QueueChanged", cursor, queue };
+    }
+    case "QueueStateChanged": {
+      const state = decodePlaybackQueueStatePatchFast(raw.state);
+      if (state === null) return null;
+      return { _tag: "QueueStateChanged", cursor, state };
+    }
+    case "HistoryChanged": {
+      if (!isNonEmptyString(raw.userId)) return null;
+      const entry = decodeListeningHistoryEntryFast(raw.entry);
+      if (entry === null) return null;
+      return {
+        _tag: "HistoryChanged",
+        cursor,
+        userId: raw.userId as UserId,
+        entry,
+      };
+    }
+    default:
+      return null;
+  }
+};
+
+const decodeSyncEventsResponseFast = (raw: unknown): SyncEventsResponse | null => {
+  if (!isRecord(raw)) return null;
+  const fromCursor = raw.fromCursor;
+  const cursor = raw.cursor;
+  const serverMaxCursor = raw.serverMaxCursor;
+  const hasMore = raw.hasMore;
+  const rawEvents = raw.events;
+  if (
+    !isNonNegativeInt(fromCursor) ||
+    !isNonNegativeInt(cursor) ||
+    !isNonNegativeInt(serverMaxCursor) ||
+    typeof hasMore !== "boolean" ||
+    !Array.isArray(rawEvents)
+  ) {
+    return null;
+  }
+  const events = new Array<SyncEvent>(rawEvents.length);
+  for (let i = 0; i < rawEvents.length; i += 1) {
+    const event = decodeSyncEventFast(rawEvents[i]);
+    if (event === null) return null;
+    events[i] = event;
+  }
+  return { fromCursor, cursor, serverMaxCursor, hasMore, events };
+};
+
 export const parsePlaybackQueueState = (raw: unknown): PlaybackQueueState =>
+  decodePlaybackQueueStateFast(raw) ??
   decodeSync(PlaybackQueueStateSchema, raw, "Invalid queue state");
 
 export const parsePlaybackQueueStatePatch = (raw: unknown): PlaybackQueueStatePatch =>
@@ -602,6 +981,7 @@ const normalizeLyricsDocumentRaw = (raw: unknown): unknown => {
 };
 
 export const parseLyricsDocument = (raw: unknown): LyricsDocument =>
+  decodeLyricsDocumentFast(raw) ??
   decodeSync(LyricsDocumentSchema, normalizeLyricsDocumentRaw(raw), "Invalid lyrics document");
 
 export const parseProviderSettingsResponse = (raw: unknown): ProviderSettingsResponse =>
@@ -694,6 +1074,7 @@ export const parseWsServerMessage = (raw: unknown): WsServerMessage => {
 };
 
 export const parseSyncEventsResponse = (raw: unknown): SyncEventsResponse =>
+  decodeSyncEventsResponseFast(raw) ??
   decodeSync(SyncEventsResponseSchema, raw, "Invalid sync events response");
 
 const normalizeMetadataCandidateRaw = (raw: unknown): unknown => {

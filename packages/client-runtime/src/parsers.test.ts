@@ -4,8 +4,11 @@ import {
   FavoritesResponse as FavoritesResponseSchema,
   ListeningHistoryEntry as ListeningHistoryEntrySchema,
   ListeningHistoryResponse as ListeningHistoryResponseSchema,
+  LyricsDocument as LyricsDocumentSchema,
   MusicMemory as MusicMemorySchema,
+  PlaybackQueueState as PlaybackQueueStateSchema,
   SyncDeltaResponse as SyncDeltaResponseSchema,
+  SyncEventsResponse as SyncEventsResponseSchema,
   Track as TrackSchema,
 } from "@grace/contracts";
 
@@ -13,8 +16,11 @@ import {
   parseFavoritesWithTimestamps,
   parseListeningHistoryEntry,
   parseListeningHistoryResponse,
+  parseLyricsDocument,
   parseMusicMemory,
+  parsePlaybackQueueState,
   parseSyncDeltaResponse,
+  parseSyncEventsResponse,
   parseTrack,
   sanitizeFavoriteTimestamps,
 } from "./parsers.ts";
@@ -25,6 +31,9 @@ const decodeMusicMemorySchema = Schema.decodeUnknownSync(MusicMemorySchema);
 const decodeHistoryEntrySchema = Schema.decodeUnknownSync(ListeningHistoryEntrySchema);
 const decodeHistoryResponseSchema = Schema.decodeUnknownSync(ListeningHistoryResponseSchema);
 const decodeFavoritesSchema = Schema.decodeUnknownSync(FavoritesResponseSchema);
+const decodePlaybackQueueStateSchema = Schema.decodeUnknownSync(PlaybackQueueStateSchema);
+const decodeLyricsDocumentSchema = Schema.decodeUnknownSync(LyricsDocumentSchema);
+const decodeSyncEventsResponseSchema = Schema.decodeUnknownSync(SyncEventsResponseSchema);
 
 const runResult = <T>(
   fn: () => T,
@@ -392,6 +401,393 @@ describe("parsers direct validator parity", () => {
         () => parseFavoritesWithTimestamps(input),
         () => oldFavs(input),
         "Invalid favorites response",
+      );
+    }
+  });
+
+  it("matches PlaybackQueueState schema for valid, stripped-extra, and invalid payloads", () => {
+    const baseQueue = {
+      userId: "usr_1",
+      trackIds: ["trk_1", "trk_2"],
+      currentIndex: 0,
+      positionMs: 12_345,
+      isPlaying: true,
+      revision: 7,
+      updatedAtMs: 1_760_000_000_000,
+    };
+    const validCases: Array<unknown> = [
+      baseQueue,
+      { ...baseQueue, membershipRevision: 0 },
+      { ...baseQueue, membershipRevision: 4, extraKey: "stripped" },
+      { ...baseQueue, trackIds: [], currentIndex: -1, positionMs: 0, revision: 0 },
+      Object.assign(Object.create(null), baseQueue),
+    ];
+    for (const input of validCases) {
+      assertParity(
+        () => parsePlaybackQueueState(input),
+        () => decodePlaybackQueueStateSchema(input),
+        "Invalid queue state",
+      );
+    }
+
+    const mutableQueue = { ...baseQueue, trackIds: ["trk_1"] };
+    const parsedQueue = parsePlaybackQueueState(mutableQueue);
+    mutableQueue.trackIds.push("trk_2");
+    expect(parsedQueue.trackIds).toEqual(["trk_1"]);
+
+    const invalidCases: Array<unknown> = [
+      null,
+      undefined,
+      [],
+      {},
+      { ...baseQueue, userId: "" },
+      { ...baseQueue, trackIds: [""] },
+      { ...baseQueue, trackIds: "bad" },
+      { ...baseQueue, currentIndex: -2 },
+      { ...baseQueue, currentIndex: 1.5 },
+      { ...baseQueue, positionMs: -1 },
+      { ...baseQueue, isPlaying: "yes" },
+      { ...baseQueue, revision: -1 },
+      { ...baseQueue, membershipRevision: -1 },
+      { ...baseQueue, membershipRevision: undefined },
+      { ...baseQueue, updatedAtMs: 1.5 },
+      { ...baseQueue, updatedAtMs: 1e20 },
+    ];
+    for (const input of invalidCases) {
+      assertParity(
+        () => parsePlaybackQueueState(input),
+        () => decodePlaybackQueueStateSchema(input),
+        "Invalid queue state",
+      );
+    }
+  });
+
+  it("matches LyricsDocument normalization and schema for valid and invalid payloads", () => {
+    const normalizeLyricsLikeOld = (raw: unknown): unknown => {
+      if (typeof raw !== "object" || raw === null || Array.isArray(raw)) return raw;
+      const obj = raw as Record<string, unknown>;
+      const lines = Array.isArray(obj.lines) ? obj.lines : [];
+      const normalizedLines = lines.map((line, index) => {
+        if (typeof line !== "object" || line === null || Array.isArray(line)) return line;
+        const lineObj = line as Record<string, unknown>;
+        const next = lines[index + 1];
+        const nextStartMs =
+          typeof next === "object" &&
+          next !== null &&
+          !Array.isArray(next) &&
+          typeof (next as Record<string, unknown>).startMs === "number" &&
+          Number.isInteger((next as Record<string, unknown>).startMs)
+            ? ((next as Record<string, unknown>).startMs as number)
+            : undefined;
+        const startMs =
+          typeof lineObj.startMs === "number" && Number.isInteger(lineObj.startMs)
+            ? lineObj.startMs
+            : 0;
+        const out: Record<string, unknown> = Object.assign({}, lineObj);
+        out.startMs = startMs;
+        out.endMs =
+          typeof lineObj.endMs === "number" && Number.isInteger(lineObj.endMs)
+            ? lineObj.endMs
+            : (nextStartMs ?? startMs);
+        out.voice =
+          typeof lineObj.voice === "string" && lineObj.voice.length > 0 ? lineObj.voice : "lead";
+        out.words = Array.isArray(lineObj.words) ? lineObj.words : [];
+        return out;
+      });
+      const format = obj.format === "synced" ? "lrc" : obj.format;
+      const normalized: Record<string, unknown> = { ...obj, format, lines: normalizedLines };
+      if (typeof obj.language !== "string" || obj.language.length === 0) delete normalized.language;
+      if (obj.timingSource === null || obj.timingSource === undefined) {
+        delete normalized.timingSource;
+      }
+      return normalized;
+    };
+
+    const fullDoc = {
+      trackId: "trk_1",
+      format: "ttml",
+      language: "ja",
+      timingSource: "aligned",
+      extraDocKey: "stripped",
+      lines: [
+        {
+          startMs: 1000,
+          endMs: 3000,
+          text: "星を聴く",
+          romanization: "hoshi o kiku",
+          translation: "listen to the stars",
+          translations: { en: "listen to the stars", es: "escucha las estrellas" },
+          voice: "duet",
+          extraLineKey: "stripped",
+          words: [
+            {
+              startMs: 1000,
+              endMs: 2000,
+              text: "星を",
+              spaceBefore: false,
+              parts: [{ startMs: 1000, endMs: 1500, text: "星", extraPartKey: "stripped" }],
+              romanization: "hoshi o",
+              extraWordKey: "stripped",
+            },
+          ],
+        },
+        {
+          startMs: 4000,
+          text: "next line defaults",
+        },
+        {
+          startMs: "bad",
+          text: "missing startMs falls back to 0",
+        },
+      ],
+    };
+    const validCases: Array<unknown> = [
+      fullDoc,
+      {
+        trackId: "trk_2",
+        format: "synced",
+        language: "",
+        timingSource: null,
+        lines: [
+          { startMs: 500, text: "hello", voice: "", words: null },
+          { startMs: 1500, endMs: 2500, text: "world", voice: "background", words: [] },
+        ],
+      },
+      { trackId: "trk_3", format: "plain", lines: "not-an-array" },
+      { trackId: "trk_4", format: "elrc" },
+    ];
+    for (const input of validCases) {
+      assertParity(
+        () => parseLyricsDocument(input),
+        () => decodeLyricsDocumentSchema(normalizeLyricsLikeOld(input)),
+        "Invalid lyrics document",
+      );
+    }
+
+    const invalidCases: Array<unknown> = [
+      null,
+      [],
+      { trackId: "", format: "lrc", lines: [] },
+      { trackId: "trk_1", format: "srt", lines: [] },
+      { trackId: "trk_1", format: "lrc", timingSource: "manual", lines: [] },
+      {
+        trackId: "trk_1",
+        format: "lrc",
+        lines: [{ startMs: 0, endMs: 100, text: 123, voice: "lead", words: [] }],
+      },
+      {
+        trackId: "trk_1",
+        format: "lrc",
+        lines: [{ startMs: 0, endMs: 100, text: "x", voice: "choir", words: [] }],
+      },
+      {
+        trackId: "trk_1",
+        format: "lrc",
+        lines: [{ startMs: 0, endMs: 100, text: "x", romanization: undefined, words: [] }],
+      },
+      {
+        trackId: "trk_1",
+        format: "lrc",
+        lines: [{ startMs: 0, endMs: 100, text: "x", translations: { en: 42 }, words: [] }],
+      },
+      {
+        trackId: "trk_1",
+        format: "lrc",
+        lines: [
+          { startMs: 0, endMs: 100, text: "x", words: [{ startMs: 1.5, endMs: 2, text: "a" }] },
+        ],
+      },
+      {
+        trackId: "trk_1",
+        format: "lrc",
+        lines: [
+          {
+            startMs: 0,
+            endMs: 100,
+            text: "x",
+            words: [
+              { startMs: 0, endMs: 2, text: "a", parts: [{ startMs: 0, endMs: 1.2, text: "b" }] },
+            ],
+          },
+        ],
+      },
+      {
+        trackId: "trk_1",
+        format: "lrc",
+        lines: [{ startMs: 1e20, endMs: 1e20, text: "x", words: [] }],
+      },
+      { trackId: "trk_1", format: "lrc", lines: ["not-a-line"] },
+    ];
+    for (const input of invalidCases) {
+      assertParity(
+        () => parseLyricsDocument(input),
+        () => decodeLyricsDocumentSchema(normalizeLyricsLikeOld(input)),
+        "Invalid lyrics document",
+      );
+    }
+  });
+
+  it("matches SyncEventsResponse schema across all event tags, extra-key stripping, and invalid cases", () => {
+    const validResponse = {
+      fromCursor: 0,
+      cursor: 9,
+      serverMaxCursor: 9,
+      hasMore: false,
+      extraTop: "stripped",
+      events: [
+        { _tag: "TrackUpserted", cursor: 1, track: { ...baseTrack, extra: 1 }, extraEv: 1 },
+        { _tag: "TrackRemoved", cursor: 2, trackId: "trk_001" },
+        {
+          _tag: "MemoryRecorded",
+          cursor: 3,
+          memory: { ...baseMemory, trackId: "trk_001", placeLabel: "Osaka", note: "Cafe" },
+        },
+        { _tag: "MemoryDeleted", cursor: 4, memoryId: "mem_1" },
+        {
+          _tag: "PlaylistsChanged",
+          cursor: 5,
+          userId: "usr_1",
+          playlists: [
+            {
+              name: "Late Night",
+              trackIds: ["trk_001"],
+              description: "Calm",
+              createdAtMs: 1_760_000_000_000,
+              copyOf: "orig",
+              extraPl: "stripped",
+            },
+          ],
+        },
+        { _tag: "FavoritesChanged", cursor: 6, userId: "usr_1", trackIds: ["trk_001"] },
+        {
+          _tag: "QueueChanged",
+          cursor: 7,
+          queue: {
+            userId: "usr_1",
+            trackIds: ["trk_001"],
+            currentIndex: 0,
+            positionMs: 0,
+            isPlaying: false,
+            revision: 1,
+            membershipRevision: 1,
+            updatedAtMs: 1_760_000_000_000,
+          },
+        },
+        {
+          _tag: "QueueStateChanged",
+          cursor: 8,
+          state: {
+            userId: "usr_1",
+            currentIndex: -1,
+            positionMs: 0,
+            isPlaying: true,
+            revision: 2,
+            membershipRevision: 1,
+            updatedAtMs: 1_760_000_000_001,
+          },
+        },
+        {
+          _tag: "HistoryChanged",
+          cursor: 9,
+          userId: "usr_1",
+          entry: {
+            trackId: "trk_001",
+            lastPlayedAtMs: 1_760_000_000_000,
+            lastPositionMs: 1000,
+            playCount: 2,
+          },
+        },
+      ],
+    };
+
+    const validCases: Array<unknown> = [
+      validResponse,
+      { fromCursor: 0, cursor: 0, serverMaxCursor: 0, hasMore: true, events: [] },
+      {
+        ...validResponse,
+        events: [
+          {
+            _tag: "MemoryRecorded",
+            cursor: 3,
+            memory: { ...baseMemory, note: "" },
+          },
+        ],
+      },
+    ];
+    for (const input of validCases) {
+      assertParity(
+        () => parseSyncEventsResponse(input),
+        () => decodeSyncEventsResponseSchema(input),
+        "Invalid sync events response",
+      );
+    }
+
+    const invalidCases: Array<unknown> = [
+      null,
+      {},
+      { ...validResponse, fromCursor: -1 },
+      { ...validResponse, cursor: 1.5 },
+      { ...validResponse, serverMaxCursor: -1 },
+      { ...validResponse, hasMore: "no" },
+      { ...validResponse, events: "bad" },
+      { ...validResponse, events: [{ _tag: "UnknownTag", cursor: 1 }] },
+      {
+        ...validResponse,
+        events: [{ _tag: "MemoryRecorded", cursor: 1, memory: { ...baseMemory, trackId: "" } }],
+      },
+      {
+        ...validResponse,
+        events: [{ _tag: "MemoryRecorded", cursor: 1, memory: { ...baseMemory, placeLabel: "" } }],
+      },
+      {
+        ...validResponse,
+        events: [
+          {
+            _tag: "PlaylistsChanged",
+            cursor: 1,
+            userId: "usr_1",
+            playlists: [{ name: "", trackIds: [] }],
+          },
+        ],
+      },
+      {
+        ...validResponse,
+        events: [{ _tag: "FavoritesChanged", cursor: 1, userId: "usr_1", trackIds: [""] }],
+      },
+      {
+        ...validResponse,
+        events: [
+          {
+            _tag: "QueueStateChanged",
+            cursor: 1,
+            state: {
+              userId: "usr_1",
+              currentIndex: 0,
+              positionMs: 0,
+              isPlaying: false,
+              revision: 1,
+              updatedAtMs: 1,
+            },
+          },
+        ],
+      },
+      {
+        ...validResponse,
+        events: [
+          {
+            _tag: "HistoryChanged",
+            cursor: 1,
+            userId: "usr_1",
+            entry: { trackId: "trk_1", lastPlayedAtMs: 1, lastPositionMs: 0, playCount: 0 },
+          },
+        ],
+      },
+    ];
+    for (const input of invalidCases) {
+      assertParity(
+        () => parseSyncEventsResponse(input),
+        () => decodeSyncEventsResponseSchema(input),
+        "Invalid sync events response",
       );
     }
   });

@@ -1049,10 +1049,7 @@ export const isYoutubeDurationMismatch = (
   ) {
     return true;
   }
-  return (
-    expectedDurationMs >= 60_000 &&
-    candidateDurationMs > expectedDurationMs * 2 + 120_000
-  );
+  return expectedDurationMs >= 60_000 && candidateDurationMs > expectedDurationMs * 2 + 120_000;
 };
 
 export const scoreYoutubeCandidate = (

@@ -60,7 +60,6 @@ export function getArtistTracksIndex(tracks: ReadonlyArray<Track>): ArtistTracks
       if (key.length > 0) keys.add(key);
     }
     for (const key of keys) {
-      if (key.length === 0) continue;
       const bucket = index.get(key);
       if (bucket) {
         if (!bucket.includes(track)) bucket.push(track);

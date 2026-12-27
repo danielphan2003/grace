@@ -606,9 +606,7 @@ describe("@grace/server/persistence/Sqlite", () => {
           const collab = yield* writer<{ readonly artist: string; readonly artists_json: string }>`
             SELECT artist, artists_json FROM tracks WHERE id = 't_collab'
           `;
-          expect(collab).toEqual([
-            { artist: "tlinh, 2pillz", artists_json: '["tlinh","2pillz"]' },
-          ]);
+          expect(collab).toEqual([{ artist: "tlinh, 2pillz", artists_json: '["tlinh","2pillz"]' }]);
           const collaborators = yield* writer<{ readonly artist: string }>`
             SELECT artist FROM track_artists WHERE track_id = 't_collab' ORDER BY position
           `;
@@ -619,7 +617,10 @@ describe("@grace/server/persistence/Sqlite", () => {
           `;
           expect(band[0]?.artist).toBe("Selena Gomez & The Scene");
 
-          const summaries = yield* writer<{ readonly artist: string; readonly track_count: number }>`
+          const summaries = yield* writer<{
+            readonly artist: string;
+            readonly track_count: number;
+          }>`
             SELECT artist, track_count FROM artist_summary ORDER BY artist
           `;
           expect(summaries).toContainEqual({ artist: "tlinh", track_count: 2 });

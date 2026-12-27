@@ -1,6 +1,6 @@
 export const LOW_RES_COVER_MIN_PX = 600 as const;
 export const LOW_QUALITY_COVER_MAX_BYTES_PER_PIXEL = 0.06 as const;
-export const LOW_QUALITY_COVER_MIN_BYTES = 16 * 1024 as const;
+export const LOW_QUALITY_COVER_MIN_BYTES = 16384;
 
 /**
  * Returns the declared square-ish pixel size encoded in a provider artwork URL

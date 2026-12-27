@@ -127,11 +127,8 @@ export interface NormalizeArtistsOptions {
 }
 
 /**
- * Splits explicit multi-artist delimiters and repeated tag entries into ordered,
- * case-insensitively deduplicated artist names. Ambiguous credits using `&` or
- * commas are split only when every resulting name is already known in the
- * library, preserving compound band names such as "Tyler, The Creator" and
- * "Selena Gomez & The Scene" unless their parts are independently established.
+ * Splits explicit multi-artist delimiters; splits ambiguous `&`/comma credits only
+ * when every part is already a known library artist, preserving compound band names.
  */
 export const normalizeArtists = (
   values: ReadonlyArray<string>,
@@ -157,10 +154,7 @@ export const normalizeArtists = (
           .split(AMBIGUOUS_ARTIST_SPLIT_RE)
           .map((piece) => piece.trim())
           .filter((piece) => piece.length > 0);
-        if (
-          parts.length > 1 &&
-          parts.every((piece) => known.has(piece.toLowerCase()))
-        ) {
+        if (parts.length > 1 && parts.every((piece) => known.has(piece.toLowerCase()))) {
           for (const piece of parts) pushArtist(piece);
           continue;
         }

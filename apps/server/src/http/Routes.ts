@@ -2594,20 +2594,19 @@ const apiRoutes = Effect.gen(function* () {
     Effect.provideService(HttpServerRequest.MaxBodySize, ByteSize.mebibytes(7)),
     Effect.catchTags({
       ...memoryErrors,
-      RecognitionError: ({ status, retryAfterSec }) => {
-        if (status === 429) {
-          return Effect.succeed(httpTooManyRequests("recognition rate limited", retryAfterSec));
+      RecognitionError: ({ reason, retryAfterSec }) => {
+        switch (reason) {
+          case "rate_limited":
+            return Effect.succeed(httpTooManyRequests("recognition rate limited", retryAfterSec));
+          case "unavailable":
+            return Effect.succeed(httpUnavailable("recognition unavailable"));
+          case "clip_too_large":
+            return Effect.succeed(httpPayloadTooLarge("invalid audio clip"));
+          case "unsupported_media_type":
+            return Effect.succeed(httpUnsupportedMediaType("invalid audio clip"));
+          case "invalid_audio":
+            return Effect.succeed(httpBadRequest("invalid audio clip"));
         }
-        if (status === 503) {
-          return Effect.succeed(httpUnavailable("recognition unavailable"));
-        }
-        if (status === 413) {
-          return Effect.succeed(httpPayloadTooLarge("invalid audio clip"));
-        }
-        if (status === 415) {
-          return Effect.succeed(httpUnsupportedMediaType("invalid audio clip"));
-        }
-        return Effect.succeed(httpBadRequest("invalid audio clip"));
       },
     }),
   );

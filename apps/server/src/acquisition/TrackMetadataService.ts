@@ -75,11 +75,22 @@ const extractYoutubeThumbnailVideoId = (rawUrl: string): string | null => {
     return null;
   }
 };
-export const fetchRemoteCover = async (
+export type RemoteCoverResult =
+  | { readonly ok: true; readonly mimeType: string; readonly data: Uint8Array }
+  | {
+      readonly ok: false;
+      readonly permanent: boolean;
+      readonly status?: number;
+      readonly reason: string;
+    };
+
+const PERMANENT_COVER_FAILURE_STATUSES = new Set([400, 404, 410, 413, 415]);
+
+export const fetchRemoteCoverResult = async (
   acquisitionBaseUrl: string,
   artworkUrl: string,
   timeoutMs = 10_000,
-): Promise<{ readonly mimeType: string; readonly data: Uint8Array } | null> => {
+): Promise<RemoteCoverResult> => {
   try {
     const res = await fetch(
       new URL(`/cover?url=${encodeURIComponent(artworkUrl)}`, acquisitionBaseUrl),
@@ -89,13 +100,36 @@ export const fetchRemoteCover = async (
         signal: AbortSignal.timeout(timeoutMs),
       },
     );
-    if (!res.ok) return null;
+    if (!res.ok) {
+      return {
+        ok: false,
+        permanent: PERMANENT_COVER_FAILURE_STATUSES.has(res.status),
+        status: res.status,
+        reason: `http ${res.status}`,
+      };
+    }
     const mimeType = res.headers.get("content-type") ?? "image/jpeg";
     const data = new Uint8Array(await res.arrayBuffer());
-    return data.byteLength > 0 ? { mimeType, data } : null;
-  } catch {
-    return null;
+    if (data.byteLength === 0) {
+      return { ok: false, permanent: true, status: res.status, reason: "empty cover body" };
+    }
+    return { ok: true, mimeType, data };
+  } catch (error) {
+    return {
+      ok: false,
+      permanent: false,
+      reason: error instanceof Error ? error.message : String(error),
+    };
   }
+};
+
+export const fetchRemoteCover = async (
+  acquisitionBaseUrl: string,
+  artworkUrl: string,
+  timeoutMs = 10_000,
+): Promise<{ readonly mimeType: string; readonly data: Uint8Array } | null> => {
+  const result = await fetchRemoteCoverResult(acquisitionBaseUrl, artworkUrl, timeoutMs);
+  return result.ok ? { mimeType: result.mimeType, data: result.data } : null;
 };
 
 export const fetchYoutubeThumbnailCover = async (

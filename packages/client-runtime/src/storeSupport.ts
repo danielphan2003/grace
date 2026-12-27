@@ -317,13 +317,8 @@ export const displayNameForServerUrl = (serverUrl: string): string => {
 export const isProvisionalEnvId = (envId: EnvironmentId): boolean =>
   envId === PROVISIONAL_PRIMARY_ENV_ID || envId.startsWith(PROVISIONAL_ENV_PREFIX);
 
-export const isAuthError = (error: unknown): boolean => {
-  if (error instanceof GraceHttpError && (error.status === 401 || error.status === 403)) {
-    return true;
-  }
-  const msg = error instanceof Error ? error.message : String(error);
-  return /\b(401|403|unauthorized|invalid token|expired token)\b/iu.test(msg);
-};
+export const isAuthError = (error: unknown): boolean =>
+  error instanceof GraceHttpError && (error.status === 401 || error.status === 403);
 
 export const parseCachedTracks = (raw: unknown): Array<Track> => {
   const out: Array<Track> = [];

@@ -79,7 +79,7 @@ describe("RelayHub backpressure", () => {
       const slowError = yield* Effect.flip(slow.tunnel.rest.pipe(Stream.runDrain));
       expect(slowError).toMatchObject({
         _tag: "RelayTunnelError",
-        status: 429,
+        code: "tunnel_backpressure",
         reason: "tunnel_backpressure",
       });
       expect(
@@ -258,7 +258,7 @@ describe("RelayHub backpressure", () => {
       const error = yield* Effect.flip(tunnel.rest.pipe(Stream.runDrain));
       expect(error).toMatchObject({
         _tag: "RelayTunnelError",
-        status: 429,
+        code: "tunnel_backpressure",
         reason: "tunnel_backpressure",
       });
       expect(

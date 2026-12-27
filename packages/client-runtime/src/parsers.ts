@@ -67,12 +67,16 @@ import type {
   WsServerMessage,
 } from "@grace/contracts";
 
-export class InvalidCapabilitiesError extends Error {
-  constructor() {
-    super("Invalid capabilities payload");
-    this.name = "InvalidCapabilitiesError";
+export class InvalidCapabilitiesError extends Schema.TaggedError<InvalidCapabilitiesError>()(
+  "InvalidCapabilitiesError",
+  {},
+) {
+  override get message(): string {
+    return "Invalid capabilities payload";
   }
 }
+
+export const isInvalidCapabilitiesError = Schema.is(InvalidCapabilitiesError);
 
 export const isInt = (value: unknown): value is number =>
   typeof value === "number" && Number.isInteger(value);

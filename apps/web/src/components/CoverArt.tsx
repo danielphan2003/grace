@@ -43,6 +43,7 @@ export function resolveCoverImage({
   resolvedRemoteOrLocal,
   onDemandUrl,
   compact = true,
+  defer = false,
 }: {
   track: Pick<Track, "album" | "artist" | "title"> | undefined;
   hash: string | undefined;
@@ -51,9 +52,11 @@ export function resolveCoverImage({
   resolvedRemoteOrLocal: string | undefined;
   onDemandUrl: string | undefined;
   compact?: boolean;
+  defer?: boolean;
 }) {
   const coverKey = hash ?? onDemandArtwork;
   const original = Boolean(coverKey && coverKey !== failed);
+  if (defer) return { src: undefined, original, coverKey };
   const fallback = () => fallbackCoverSrc(track, compact);
   const src =
     original && hash
@@ -85,11 +88,13 @@ export function CoverArt({
   large = false,
   size,
   envId,
+  defer = false,
 }: {
   track?: Track | undefined;
   large?: boolean;
   size?: number;
   envId?: EnvironmentId;
+  defer?: boolean;
 }) {
   const [failed, setFailed] = useState<string>();
   const hash = track?.coverHash;
@@ -97,14 +102,14 @@ export function CoverArt({
   const onDemandArtwork = track ? player.getSnapshot().onDemand[track.id]?.artworkUrl : undefined;
   const onDemandEnvId = resolvedEnvId ?? player.getEnvIdForCapability("acquisition") ?? undefined;
   const onDemandUrl = useSyncExternalStore(subscribeCoverUrls, () =>
-    resolveDiscoveryCoverSrc(onDemandArtwork, onDemandEnvId),
+    defer ? undefined : resolveDiscoveryCoverSrc(onDemandArtwork, onDemandEnvId),
   );
   const targetWidth = (size ?? (large ? 1024 : 46)) <= 96 ? 128 : large ? 1024 : 512;
   const resolvedRemoteOrLocal = useSyncExternalStore(subscribeCoverUrls, () =>
-    resolveCoverArtSrc(hash, targetWidth, resolvedEnvId),
+    defer ? undefined : resolveCoverArtSrc(hash, targetWidth, resolvedEnvId),
   );
   const resolvedThumb = useSyncExternalStore(subscribeCoverUrls, () =>
-    large ? resolveCoverArtSrc(hash, 128, resolvedEnvId) : undefined,
+    !defer && large ? resolveCoverArtSrc(hash, 128, resolvedEnvId) : undefined,
   );
   const { src, original, coverKey } = resolveCoverImage({
     track,
@@ -114,6 +119,7 @@ export function CoverArt({
     resolvedRemoteOrLocal,
     onDemandUrl,
     compact: !large,
+    defer,
   });
   const thumbFallback =
     large && original && resolvedThumb
@@ -132,9 +138,9 @@ export function CoverArt({
       loading={large ? "eager" : "lazy"}
       fetchPriority={large ? "high" : undefined}
       decoding="async"
-      style={thumbFallback}
-      src={src}
-      onError={original && coverKey ? () => setFailed(coverKey) : undefined}
+      style={defer ? undefined : thumbFallback}
+      src={defer ? undefined : src}
+      onError={!defer && original && coverKey ? () => setFailed(coverKey) : undefined}
     />
   );
 }

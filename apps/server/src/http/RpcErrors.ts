@@ -8,40 +8,21 @@ import {
   GraceRpcUnauthorizedError,
   type GraceRpcError,
 } from "@grace/contracts";
-import * as Schema from "effect/Schema";
+import * as Predicate from "effect/Predicate";
 
 import {
-  OperationBadGatewayError,
-  OperationBadRequestError,
-  OperationNotFoundError,
-  OperationUnavailableError,
-  OperationUnprocessableError,
-  OperationUpstreamResponseError,
+  isOperationBadGatewayError,
+  isOperationBadRequestError,
+  isOperationNotFoundError,
+  isOperationUnavailableError,
+  isOperationUnprocessableError,
+  isOperationUpstreamResponseError,
 } from "./GraceOperations.ts";
 
-const hasTag = (error: unknown, tag: string): boolean =>
-  typeof error === "object" && error !== null && "_tag" in error && error._tag === tag;
-
 const rpcMessage = (error: unknown, fallback: string): string => {
-  if (typeof error !== "object" || error === null || !("error" in error)) return fallback;
+  if (!Predicate.isObject(error) || !("error" in error)) return fallback;
   return typeof error.error === "string" && error.error.length > 0 ? error.error : fallback;
 };
-
-const upstreamErrorMessage = (payload: unknown): string => {
-  if (typeof payload !== "object" || payload === null || !("error" in payload)) {
-    return "provider request failed";
-  }
-  return typeof payload.error === "string" && payload.error.length > 0
-    ? payload.error
-    : "provider request failed";
-};
-
-const isOperationBadRequestError = Schema.is(OperationBadRequestError);
-const isOperationNotFoundError = Schema.is(OperationNotFoundError);
-const isOperationUnprocessableError = Schema.is(OperationUnprocessableError);
-const isOperationUnavailableError = Schema.is(OperationUnavailableError);
-const isOperationBadGatewayError = Schema.is(OperationBadGatewayError);
-const isOperationUpstreamResponseError = Schema.is(OperationUpstreamResponseError);
 
 export const toGraceRpcError = (error: unknown): GraceRpcError => {
   if (isOperationBadRequestError(error)) {
@@ -60,7 +41,7 @@ export const toGraceRpcError = (error: unknown): GraceRpcError => {
     return new GraceRpcServiceUnavailableError({ error: error.error });
   }
   if (isOperationUpstreamResponseError(error)) {
-    const message = upstreamErrorMessage(error.payload);
+    const message = rpcMessage(error.payload, "provider request failed");
     if (error.status === 404) {
       return new GraceRpcNotFoundError({ error: message });
     }
@@ -69,48 +50,48 @@ export const toGraceRpcError = (error: unknown): GraceRpcError => {
     }
     return new GraceRpcServiceUnavailableError({ error: message });
   }
-  if (hasTag(error, "SchemaError")) {
+  if (Predicate.isTagged(error, "SchemaError")) {
     return new GraceRpcBadRequestError({ error: "invalid payload" });
   }
-  if (hasTag(error, "UnauthorizedError")) {
+  if (Predicate.isTagged(error, "UnauthorizedError")) {
     return new GraceRpcUnauthorizedError({ error: "unauthorized" });
   }
-  if (hasTag(error, "ForbiddenError")) {
+  if (Predicate.isTagged(error, "ForbiddenError")) {
     return new GraceRpcForbiddenError({ error: "forbidden" });
   }
-  if (hasTag(error, "LibraryStoreError")) {
+  if (Predicate.isTagged(error, "LibraryStoreError")) {
     return new GraceRpcServiceUnavailableError({ error: "library unavailable" });
   }
-  if (hasTag(error, "LibraryScanError")) {
+  if (Predicate.isTagged(error, "LibraryScanError")) {
     return new GraceRpcInternalError({ error: "scan failed" });
   }
-  if (hasTag(error, "ProviderSettingsError")) {
+  if (Predicate.isTagged(error, "ProviderSettingsError")) {
     return new GraceRpcServiceUnavailableError({ error: "provider settings unavailable" });
   }
-  if (hasTag(error, "SlowConsumerError")) {
+  if (Predicate.isTagged(error, "SlowConsumerError")) {
     return new GraceRpcServiceUnavailableError({ error: "slow_consumer" });
   }
-  if (hasTag(error, "GraceRpcBadRequestError")) {
+  if (Predicate.isTagged(error, "GraceRpcBadRequestError")) {
     return new GraceRpcBadRequestError({ error: rpcMessage(error, "invalid request") });
   }
-  if (hasTag(error, "GraceRpcUnauthorizedError")) {
+  if (Predicate.isTagged(error, "GraceRpcUnauthorizedError")) {
     return new GraceRpcUnauthorizedError({ error: rpcMessage(error, "unauthorized") });
   }
-  if (hasTag(error, "GraceRpcForbiddenError")) {
+  if (Predicate.isTagged(error, "GraceRpcForbiddenError")) {
     return new GraceRpcForbiddenError({ error: rpcMessage(error, "forbidden") });
   }
-  if (hasTag(error, "GraceRpcNotFoundError")) {
+  if (Predicate.isTagged(error, "GraceRpcNotFoundError")) {
     return new GraceRpcNotFoundError({ error: rpcMessage(error, "not found") });
   }
-  if (hasTag(error, "GraceRpcConflictError")) {
+  if (Predicate.isTagged(error, "GraceRpcConflictError")) {
     return new GraceRpcConflictError({ error: rpcMessage(error, "conflict") });
   }
-  if (hasTag(error, "GraceRpcServiceUnavailableError")) {
+  if (Predicate.isTagged(error, "GraceRpcServiceUnavailableError")) {
     return new GraceRpcServiceUnavailableError({
       error: rpcMessage(error, "service unavailable"),
     });
   }
-  if (hasTag(error, "GraceRpcInternalError")) {
+  if (Predicate.isTagged(error, "GraceRpcInternalError")) {
     return new GraceRpcInternalError({ error: rpcMessage(error, "internal error") });
   }
   return new GraceRpcInternalError({ error: "internal error" });

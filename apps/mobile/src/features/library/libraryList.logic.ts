@@ -10,6 +10,7 @@ import type { MusicMemory, Track, TrackId } from "@grace/contracts";
 import type { ListItem } from "nitro-ui-renderer";
 import type { LibraryFilter, LibrarySort } from "../../state/graceStore.ts";
 import type { NativeMenuAction } from "../../ui/uikit.ts";
+import { collationSortKey, compareCollationWithKeys } from "@grace/client-runtime";
 
 export interface AlbumSummary {
   readonly key: string;
@@ -396,15 +397,6 @@ export function formatAlbumCount(count: number): string {
   return `${count} ${count === 1 ? "album" : "albums"}`;
 }
 
-const textCollator =
-  typeof Intl !== "undefined" && typeof Intl.Collator === "function"
-    ? new Intl.Collator(undefined, { sensitivity: "variant" })
-    : null;
-
-function compareText(a: string, b: string): number {
-  return textCollator ? textCollator.compare(a, b) : a.localeCompare(b);
-}
-
 function matchesTrackQuery(
   track: Track,
   query: string,
@@ -425,13 +417,34 @@ function sortTracks(
   sort: LibrarySort,
   favoriteOrder?: ReadonlyMap<string, number>,
 ): ReadonlyArray<Track> {
+  if (sort === "Title" || sort === "Artist") {
+    const entries = new Array<KeyedTrackSortEntry>(tracks.length);
+    for (let i = 0; i < tracks.length; i += 1) {
+      const track = tracks[i]!;
+      entries[i] = {
+        track,
+        titleKey: collationSortKey(track.title),
+        artistKey: sort === "Artist" ? collationSortKey(track.artist) : null,
+      };
+    }
+    entries.sort((a, b) => {
+      if (sort === "Artist") {
+        const byArtist = compareCollationWithKeys(
+          a.track.artist,
+          a.artistKey,
+          b.track.artist,
+          b.artistKey,
+        );
+        if (byArtist !== 0) return byArtist;
+      }
+      return compareCollationWithKeys(a.track.title, a.titleKey, b.track.title, b.titleKey);
+    });
+    const sorted = new Array<Track>(tracks.length);
+    for (let i = 0; i < entries.length; i += 1) sorted[i] = entries[i]!.track;
+    return sorted;
+  }
   const copy = [...tracks];
   copy.sort((a, b) => {
-    if (sort === "Title") return compareText(a.title, b.title);
-    if (sort === "Artist") {
-      const byArtist = compareText(a.artist, b.artist);
-      return byArtist !== 0 ? byArtist : compareText(a.title, b.title);
-    }
     if (favoriteOrder) {
       const orderA = favoriteOrder.get(a.id) ?? Number.MAX_SAFE_INTEGER;
       const orderB = favoriteOrder.get(b.id) ?? Number.MAX_SAFE_INTEGER;
@@ -443,6 +456,12 @@ function sortTracks(
     return b.updatedAtMs - a.updatedAtMs;
   });
   return copy;
+}
+
+interface KeyedTrackSortEntry {
+  readonly track: Track;
+  readonly titleKey: string | null;
+  readonly artistKey: string | null;
 }
 
 export function filterAndSortTracks(params: {
@@ -629,13 +648,29 @@ function albumGroupingFor(tracks: ReadonlyArray<Track>): AlbumGroupingCache {
   return built;
 }
 
+interface KeyedAlbumSortEntry {
+  readonly album: AlbumSummary;
+  readonly key: string | null;
+  readonly text: string;
+}
+
 function sortAlbumSummaries(albums: Array<AlbumSummary>, sort: LibrarySort): void {
-  albums.sort((a, b) => {
-    if (sort === "Title") return compareText(a.album, b.album);
-    if (sort === "Artist") return compareText(a.artist, b.artist);
-    if (sort === "Oldest") return a.seed.updatedAtMs - b.seed.updatedAtMs;
-    return b.seed.updatedAtMs - a.seed.updatedAtMs;
-  });
+  if (sort === "Title" || sort === "Artist") {
+    const entries = new Array<KeyedAlbumSortEntry>(albums.length);
+    for (let i = 0; i < albums.length; i += 1) {
+      const album = albums[i]!;
+      const text = sort === "Title" ? album.album : album.artist;
+      entries[i] = { album, key: collationSortKey(text), text };
+    }
+    entries.sort((a, b) => compareCollationWithKeys(a.text, a.key, b.text, b.key));
+    for (let i = 0; i < entries.length; i += 1) albums[i] = entries[i]!.album;
+    return;
+  }
+  albums.sort((a, b) =>
+    sort === "Oldest"
+      ? a.seed.updatedAtMs - b.seed.updatedAtMs
+      : b.seed.updatedAtMs - a.seed.updatedAtMs,
+  );
 }
 
 function baseAlbumsFor(cache: AlbumGroupingCache, sort: LibrarySort): ReadonlyArray<AlbumSummary> {

@@ -9,6 +9,11 @@ import {
   type YoutubeMusicReport,
   AudioCodec,
   FederatedGlobalModelResponse,
+  isNonEmptyString,
+  isNonNegativeSafeInt,
+  isNullOrFinite,
+  isNullOrSafeInt,
+  isNullOrString,
   type FederatedModelUpdateInput,
   FederatedModelWeights,
   HistoryMlArtistPrior,
@@ -21,6 +26,7 @@ import {
   LyricsDocument,
   LyricsFormat,
   MemoryId,
+  MemorySource,
   type ShazamImportReport,
   MusicMemory,
   type MutationEnvelope,
@@ -59,6 +65,7 @@ import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
+import * as Predicate from "effect/Predicate";
 import * as Schema from "effect/Schema";
 import * as SecureRandom from "effect/crypto/SecureRandom";
 import * as SqlClient from "effect/sql/SqlClient";
@@ -220,7 +227,6 @@ interface CachedTasteProfile {
 
 export interface AppliedMutationResult {
   readonly receipt: MutationReceipt;
-  readonly favoriteTrackIds?: ReadonlyArray<TrackId> | undefined;
   readonly favoriteDelta?:
     | {
         readonly trackId: TrackId;
@@ -231,6 +237,13 @@ export interface AppliedMutationResult {
   readonly queue?: PlaybackQueueState | undefined;
   readonly queueStatePatch?: PlaybackQueueStatePatch | undefined;
   readonly historyEntry?: ListeningHistoryEntry | undefined;
+}
+
+interface FavoriteToggleResult {
+  readonly trackId: TrackId;
+  readonly favorite: boolean;
+  readonly updatedAtMs: number;
+  readonly cursor: SyncCursor;
 }
 
 export interface BatchTrackUpsertItem {
@@ -565,7 +578,7 @@ export class LibraryStore extends Context.Service<
       userId: UserId,
       trackId: TrackId,
       favorite: boolean,
-    ) => Effect.Effect<ReadonlyArray<TrackId>, LibraryStoreError>;
+    ) => Effect.Effect<FavoriteToggleResult, LibraryStoreError>;
     readonly createApiToken: (
       input: CreateApiTokenInput,
     ) => Effect.Effect<ApiTokenSummary, LibraryStoreError>;
@@ -639,7 +652,11 @@ export class LibraryStore extends Context.Service<
       input: RecordPlayInput,
       options?: RecordPlayOptions,
     ) => Effect.Effect<
-      { readonly entry: ListeningHistoryEntry; readonly cursor: SyncCursor },
+      {
+        readonly entry: ListeningHistoryEntry;
+        readonly cursor: SyncCursor;
+        readonly deduped?: boolean;
+      },
       LibraryStoreError
     >;
     readonly recordPlayBatch: (
@@ -689,6 +706,7 @@ export class LibraryStore extends Context.Service<
       userId: UserId,
       fromCursor: number,
       limit?: number,
+      options?: { readonly favoriteEvents?: "snapshot" | "delta" | undefined },
     ) => Effect.Effect<SyncEventsResponse, LibraryStoreError>;
     readonly getUserSyncCursor: (userId: UserId) => Effect.Effect<SyncCursor, LibraryStoreError>;
     readonly stats: () => Effect.Effect<LibraryStats, LibraryStoreError>;
@@ -720,25 +738,13 @@ const TrackRow = Schema.Struct({
   audio_updated_at_ms: Schema.NullOr(Schema.Int),
 });
 type TrackRow = typeof TrackRow.Type;
-const isRecord = (value: unknown): value is Record<string, unknown> =>
-  typeof value === "object" && value !== null && !Array.isArray(value);
-const isNonEmptyString = (value: unknown): value is string =>
-  typeof value === "string" && value.length > 0;
 const isNonEmptyStringArray = (value: unknown): value is Array<string> =>
   Array.isArray(value) && value.every(isNonEmptyString);
-const isNullOrString = (value: unknown): value is string | null =>
-  value === null || typeof value === "string";
-const isNullOrSafeInt = (value: unknown): value is number | null =>
-  value === null || Number.isSafeInteger(value);
-const isNullOrFinite = (value: unknown): value is number | null =>
-  value === null || Number.isFinite(value);
-const isNonNegativeSafeInt = (value: unknown): value is number =>
-  typeof value === "number" && Number.isSafeInteger(value) && value >= 0;
 
 const AUDIO_CODEC_SET: ReadonlySet<string> = new Set(AudioCodec.literals);
 const LYRICS_FORMAT_SET: ReadonlySet<string> = new Set(LyricsFormat.literals);
 const PLAY_EVENT_SOURCE_SET: ReadonlySet<string> = new Set(PlayEventSource.literals);
-const MEMORY_SOURCE_SET: ReadonlySet<string> = new Set(["listen", "playback"]);
+const MEMORY_SOURCE_SET: ReadonlySet<string> = new Set(MemorySource.literals);
 
 const makeBulkRowDecoder =
   <T>(name: string, isValidRow: (row: unknown) => row is T) =>
@@ -788,7 +794,8 @@ const isTrackRowFields = (row: Record<string, unknown>): boolean =>
   Number.isSafeInteger(row.updated_at_ms) &&
   isNullOrSafeInt(row.audio_updated_at_ms);
 
-const isTrackRow = (row: unknown): row is TrackRow => isRecord(row) && isTrackRowFields(row);
+const isTrackRow = (row: unknown): row is TrackRow =>
+  Predicate.isObject(row) && isTrackRowFields(row);
 export const decodeTrackRows = makeBulkRowDecoder("TrackRow", isTrackRow);
 
 const TrackFileRow = TrackRow.pipe(
@@ -798,14 +805,14 @@ const TrackFileRow = TrackRow.pipe(
   }),
 );
 const isTrackFileRow = (row: unknown): row is typeof TrackFileRow.Type =>
-  isRecord(row) &&
+  Predicate.isObject(row) &&
   isTrackRowFields(row) &&
   typeof row.file_path === "string" &&
   Number.isSafeInteger(row.mtime_ms);
 export const decodeTrackFileRows = makeBulkRowDecoder("TrackFileRow", isTrackFileRow);
 
 const TrackIndexRow = Schema.Struct({
-  id: Schema.String,
+  id: Schema.NonEmptyString,
   file_path: Schema.String,
   mtime_ms: Schema.Int,
   size_bytes: Schema.Int,
@@ -813,7 +820,7 @@ const TrackIndexRow = Schema.Struct({
   audio_updated_at_ms: Schema.NullOr(Schema.Int),
 });
 const isTrackIndexRow = (row: unknown): row is typeof TrackIndexRow.Type =>
-  isRecord(row) &&
+  Predicate.isObject(row) &&
   typeof row.id === "string" &&
   row.id.length > 0 &&
   typeof row.file_path === "string" &&
@@ -986,6 +993,13 @@ const encodePlaylists = Schema.encodeEffect(PlaylistsJson);
 const TrackIdArrayJson = Schema.fromJsonString(Schema.Array(TrackId));
 const decodeTrackIdsJson = Schema.decodeUnknownEffect(TrackIdArrayJson);
 const encodeTrackIdsJson = Schema.encodeEffect(TrackIdArrayJson);
+const FavoriteToggledPayload = Schema.Struct({
+  favorite: Schema.Boolean,
+  updatedAtMs: Schema.Int,
+});
+const encodeFavoriteToggledPayload = Schema.encodeEffect(
+  Schema.fromJsonString(FavoriteToggledPayload),
+);
 const encodeStringArrayJson = Schema.encodeSync(Schema.fromJsonString(Schema.Array(Schema.String)));
 
 const CoverRow = Schema.Struct({
@@ -1011,7 +1025,7 @@ const SyncEventRow = Schema.Struct({
   entity_id: Schema.String,
 });
 const isSyncEventRow = (row: unknown): row is typeof SyncEventRow.Type =>
-  isRecord(row) &&
+  Predicate.isObject(row) &&
   Number.isSafeInteger(row.cursor) &&
   typeof row.event_tag === "string" &&
   typeof row.entity_id === "string";
@@ -1163,11 +1177,11 @@ const MemoryRow = Schema.Struct({
   heard_at_ms: Schema.Int,
   place_label: Schema.NullOr(Schema.String),
   note: Schema.NullOr(Schema.String),
-  source: Schema.Literals(["listen", "playback"]),
+  source: MemorySource,
 });
 type MemoryRow = typeof MemoryRow.Type;
 const isMemoryRow = (row: unknown): row is MemoryRow =>
-  isRecord(row) &&
+  Predicate.isObject(row) &&
   isNonEmptyString(row.id) &&
   isNonEmptyString(row.user_id) &&
   (row.track_id === null || isNonEmptyString(row.track_id)) &&
@@ -1271,7 +1285,7 @@ const PlayStatsScanRow = Schema.Struct({
   duration_ms: Schema.Int,
 });
 const isPlayStatsScanRow = (row: unknown): row is typeof PlayStatsScanRow.Type =>
-  isRecord(row) &&
+  Predicate.isObject(row) &&
   isNullOrString(row.track_id) &&
   typeof row.title === "string" &&
   typeof row.artist === "string" &&
@@ -1290,7 +1304,7 @@ const PlayStatsEventRow = Schema.Struct({
   source: PlayEventSource,
 });
 const isPlayStatsEventRow = (row: unknown): row is typeof PlayStatsEventRow.Type =>
-  isRecord(row) &&
+  Predicate.isObject(row) &&
   Number.isSafeInteger(row.id) &&
   isNullOrString(row.track_id) &&
   typeof row.title === "string" &&
@@ -1310,7 +1324,7 @@ const TrackStatsMetaRow = Schema.Struct({
   cover_hash: Schema.NullOr(Schema.String),
 });
 const isTrackStatsMetaRow = (row: unknown): row is typeof TrackStatsMetaRow.Type =>
-  isRecord(row) &&
+  Predicate.isObject(row) &&
   typeof row.id === "string" &&
   typeof row.title === "string" &&
   typeof row.artist === "string" &&
@@ -1326,7 +1340,7 @@ const ArtistCoverRow = Schema.Struct({
   cover_hash: Schema.NullOr(Schema.String),
 });
 const isArtistCoverRow = (row: unknown): row is typeof ArtistCoverRow.Type =>
-  isRecord(row) && typeof row.artist === "string" && isNullOrString(row.cover_hash);
+  Predicate.isObject(row) && typeof row.artist === "string" && isNullOrString(row.cover_hash);
 export const decodeArtistCoverRows = makeBulkRowDecoder("ArtistCoverRow", isArtistCoverRow);
 
 const AlbumCoverRow = Schema.Struct({
@@ -1335,7 +1349,7 @@ const AlbumCoverRow = Schema.Struct({
   cover_hash: Schema.NullOr(Schema.String),
 });
 const isAlbumCoverRow = (row: unknown): row is typeof AlbumCoverRow.Type =>
-  isRecord(row) &&
+  Predicate.isObject(row) &&
   typeof row.artist === "string" &&
   typeof row.album === "string" &&
   isNullOrString(row.cover_hash);
@@ -1402,17 +1416,17 @@ export const topK = <T>(
 
 const PlayEventRow = Schema.Struct({
   id: Schema.Int,
-  track_id: Schema.NullOr(Schema.String),
+  track_id: Schema.NullOr(Schema.NonEmptyString),
   title: Schema.String,
   artist: Schema.String,
   album: Schema.String,
   cover_hash: Schema.NullOr(Schema.String),
   played_at_ms: Schema.Int,
-  duration_ms: Schema.Int,
+  duration_ms: Schema.Int.pipe(Schema.check(Schema.isGreaterThanOrEqualTo(0))),
   source: PlayEventSource,
 });
 const isPlayEventRow = (row: unknown): row is typeof PlayEventRow.Type =>
-  isRecord(row) &&
+  Predicate.isObject(row) &&
   Number.isSafeInteger(row.id) &&
   (row.track_id === null || (typeof row.track_id === "string" && row.track_id.length > 0)) &&
   typeof row.title === "string" &&
@@ -1455,7 +1469,7 @@ const FullSyncEventRow = Schema.Struct({
   payload_json: Schema.NullOr(Schema.String),
 });
 const isFullSyncEventRow = (row: unknown): row is typeof FullSyncEventRow.Type =>
-  isRecord(row) &&
+  Predicate.isObject(row) &&
   Number.isSafeInteger(row.cursor) &&
   typeof row.event_tag === "string" &&
   typeof row.entity_id === "string" &&
@@ -1483,7 +1497,7 @@ const tryDecodePayload = <T>(
 
 const parsePlaybackQueueStatePayload = (payload: string): PlaybackQueueState => {
   const parsed = parseJsonPayload(payload, "QueueChanged");
-  if (!isRecord(parsed)) {
+  if (!Predicate.isObject(parsed)) {
     throw new TypeError("Invalid QueueChanged payload: expected an object.");
   }
   const {
@@ -1534,7 +1548,7 @@ const parsePlaybackQueueStatePayload = (payload: string): PlaybackQueueState => 
 
 const parsePlaybackQueueStatePatchPayload = (payload: string): PlaybackQueueStatePatch => {
   const parsed = parseJsonPayload(payload, "QueueStateChanged");
-  if (!isRecord(parsed)) {
+  if (!Predicate.isObject(parsed)) {
     throw new TypeError("Invalid QueueStateChanged payload: expected an object.");
   }
   const { userId, currentIndex, positionMs, isPlaying, revision, membershipRevision, updatedAtMs } =
@@ -1572,7 +1586,7 @@ const parsePlaybackQueueStatePatchPayload = (payload: string): PlaybackQueueStat
 
 const parseListeningHistoryEntryPayload = (payload: string): ListeningHistoryEntry => {
   const parsed = parseJsonPayload(payload, "HistoryChanged");
-  if (!isRecord(parsed)) {
+  if (!Predicate.isObject(parsed)) {
     throw new TypeError("Invalid HistoryChanged payload: expected an object.");
   }
   const { trackId, lastPlayedAtMs, lastPositionMs, playCount } = parsed;
@@ -1605,7 +1619,7 @@ const parseLibraryPlaylistsPayload = (payload: string): ReadonlyArray<LibraryPla
   const playlists: Array<LibraryPlaylist> = [];
   for (let i = 0; i < parsed.length; i += 1) {
     const item = parsed[i];
-    if (!isRecord(item)) {
+    if (!Predicate.isObject(item)) {
       throw new TypeError(`Invalid PlaylistsChanged payload at index ${i}.`);
     }
     const { name, trackIds, description, createdAtMs, copyOf } = item;
@@ -1638,6 +1652,24 @@ const parseTrackIdArrayPayload = (payload: string): ReadonlyArray<TrackId> => {
   return parsed as Array<TrackId>;
 };
 
+const parseFavoriteToggledPayload = (
+  payload: string,
+): { readonly favorite: boolean; readonly updatedAtMs: number } => {
+  const parsed = parseJsonPayload(payload, "FavoriteToggled");
+  if (!Predicate.isObject(parsed)) {
+    throw new TypeError("Invalid FavoriteToggled payload: expected an object.");
+  }
+  const { favorite, updatedAtMs } = parsed;
+  if (
+    typeof favorite !== "boolean" ||
+    typeof updatedAtMs !== "number" ||
+    !Number.isSafeInteger(updatedAtMs)
+  ) {
+    throw new TypeError("Invalid FavoriteToggled payload.");
+  }
+  return { favorite, updatedAtMs };
+};
+
 const decodeQueuePayload = (payload: string) =>
   tryDecodePayload("QueueChangedPayload", payload, parsePlaybackQueueStatePayload);
 const decodeQueueStatePatchPayload = (payload: string) =>
@@ -1648,6 +1680,8 @@ const decodePlaylistsPayload = (payload: string) =>
   tryDecodePayload("PlaylistsChangedPayload", payload, parseLibraryPlaylistsPayload);
 const decodeTrackIdsPayload = (payload: string) =>
   tryDecodePayload("TrackIdsPayload", payload, parseTrackIdArrayPayload);
+const decodeFavoriteToggledPayload = (payload: string) =>
+  tryDecodePayload("FavoriteToggledPayload", payload, parseFavoriteToggledPayload);
 
 const encodeQueueJson = Schema.encodeEffect(Schema.fromJsonString(PlaybackQueueState));
 const encodeQueueStatePatchJson = Schema.encodeEffect(
@@ -1729,6 +1763,7 @@ const rowToTrack = (row: TrackRow): Track => {
 };
 
 export const SEARCH_RESULT_CACHE_MAX_ENTRIES = 128;
+export const FAVORITE_TOGGLE_COMPACTION_THRESHOLD = 64;
 
 const freezeSearchTracks = (tracks: Array<Track>): ReadonlyArray<Track> => {
   for (const track of tracks) {
@@ -2539,7 +2574,7 @@ const make = Effect.gen(function* () {
     `;
   });
 
-  // Untraced helper: called inside favorite mutation writer transactions.
+  // Untraced helper: called inside bulk favorite snapshots (import/transfer).
   const writeFavoritesChangedEvent = Effect.fnUntraced(function* (
     userId: UserId,
     trackIds: ReadonlyArray<TrackId>,
@@ -2549,7 +2584,7 @@ const make = Effect.gen(function* () {
     yield* writer`
       DELETE FROM sync_events
       WHERE user_id = ${userId}
-        AND event_tag = 'FavoritesChanged'
+        AND event_tag IN ('FavoritesChanged', 'FavoriteToggled')
     `;
     const cursorRows = yield* writer`
       INSERT INTO sync_events (event_tag, entity_id, user_id, payload_json, created_at_ms)
@@ -2557,6 +2592,43 @@ const make = Effect.gen(function* () {
       RETURNING cursor
     `.pipe(Effect.flatMap(decodeCursorRows));
     return cursorRows[0]?.cursor ?? 0;
+  });
+
+  // Untraced helper: called inside single-track favorite toggle writer transactions.
+  const writeFavoriteToggledEvent = Effect.fnUntraced(function* (
+    userId: UserId,
+    trackId: TrackId,
+    favorite: boolean,
+    updatedAtMs: number,
+    now: number,
+  ) {
+    const payload = yield* encodeFavoriteToggledPayload({ favorite, updatedAtMs });
+    yield* writer`
+      DELETE FROM sync_events
+      WHERE user_id = ${userId}
+        AND event_tag = 'FavoriteToggled'
+        AND entity_id = ${trackId}
+    `;
+    const cursorRows = yield* writer`
+      INSERT INTO sync_events (event_tag, entity_id, user_id, payload_json, created_at_ms)
+      VALUES ('FavoriteToggled', ${trackId}, ${userId}, ${payload}, ${now})
+      RETURNING cursor
+    `.pipe(Effect.flatMap(decodeCursorRows));
+    const insertedCursor = cursorRows[0]?.cursor ?? 0;
+    // Count compact rows through idx_sync_events_user_tag_entity so toggles stay O(1)
+    // and only pay one snapshot rewrite per threshold of distinct toggled tracks.
+    const compactRows = yield* writer<{ readonly cnt: number }>`
+      SELECT COUNT(*) AS cnt
+      FROM sync_events
+      WHERE user_id = ${userId}
+        AND event_tag = 'FavoriteToggled'
+    `;
+    if (Number(compactRows[0]?.cnt ?? 0) < FAVORITE_TOGGLE_COMPACTION_THRESHOLD) {
+      return insertedCursor;
+    }
+    const favoriteRows = yield* readFavoriteRows(userId);
+    const trackIds = favoriteRows.map((row) => TrackId.make(row.track_id));
+    return yield* writeFavoritesChangedEvent(userId, trackIds, now);
   });
 
   // Untraced helper: called inside setFavorite and applyMutation writer transactions.
@@ -2567,17 +2639,20 @@ const make = Effect.gen(function* () {
     now: number,
   ) {
     if (favorite) {
-      yield* writer`
+      const inserted = yield* writer<{ readonly created_at_ms: number }>`
         INSERT INTO favorite_tracks (user_id, track_id, created_at_ms)
         VALUES (${userId}, ${trackId}, ${now})
-        ON CONFLICT(user_id, track_id) DO NOTHING
+        ON CONFLICT(user_id, track_id) DO UPDATE SET created_at_ms = favorite_tracks.created_at_ms
+        RETURNING created_at_ms
       `;
-    } else {
-      yield* writer`
-        DELETE FROM favorite_tracks
-        WHERE user_id = ${userId} AND track_id = ${trackId}
-      `;
+      const createdAtMs = Number(inserted[0]?.created_at_ms);
+      return Number.isFinite(createdAtMs) ? createdAtMs : now;
     }
+    yield* writer`
+      DELETE FROM favorite_tracks
+      WHERE user_id = ${userId} AND track_id = ${trackId}
+    `;
+    return now;
   });
 
   // Untraced helper: startup repair for lyrics rows written without lyrics_text.
@@ -4996,17 +5071,27 @@ const make = Effect.gen(function* () {
     favorite: boolean,
   ) {
     const now = yield* Clock.currentTimeMillis;
-    const trackIds = yield* writer.withTransaction(
+    const result = yield* writer.withTransaction(
       Effect.gen(function* () {
-        yield* setFavoriteTrackTx(userId, trackId, favorite, now);
-        const ids = (yield* readFavoriteRows(userId)).map((row) => TrackId.make(row.track_id));
-        yield* writeFavoritesChangedEvent(userId, ids, now);
-        return ids;
+        const updatedAtMs = yield* setFavoriteTrackTx(userId, trackId, favorite, now);
+        const cursor = yield* writeFavoriteToggledEvent(
+          userId,
+          trackId,
+          favorite,
+          updatedAtMs,
+          now,
+        );
+        return {
+          trackId,
+          favorite,
+          updatedAtMs,
+          cursor: SyncCursor.make(cursor),
+        } satisfies FavoriteToggleResult;
       }),
     );
     invalidateTasteProfiles();
     favoritesGeneration += 1;
-    return trackIds;
+    return result;
   }, storeError("LibraryStore.setFavorite"));
 
   const transferFavoritesAndRemoveTrack = Effect.fn("LibraryStore.transferFavoritesAndRemoveTrack")(
@@ -5506,7 +5591,35 @@ const make = Effect.gen(function* () {
     source: PlayEventSource,
     preservePosition: boolean,
     now: number,
+    dedupeKey?: string,
   ) {
+    if (dedupeKey !== undefined) {
+      const existing = yield* writer`
+        SELECT result_cursor
+        FROM applied_mutations
+        WHERE mutation_id = ${dedupeKey} AND user_id = ${userId}
+        LIMIT 1
+      `.pipe(Effect.flatMap(decodeAppliedMutationRows));
+      if (existing[0] !== undefined) {
+        const historyRows = yield* writer`
+          SELECT track_id, last_played_at_ms, last_position_ms, play_count
+          FROM listening_history
+          WHERE user_id = ${userId} AND track_id = ${trackId}
+          LIMIT 1
+        `.pipe(Effect.flatMap(decodeHistoryRows));
+        const row = historyRows[0];
+        return {
+          entry: ListeningHistoryEntry.make({
+            trackId: TrackId.make(row?.track_id ?? trackId),
+            lastPlayedAtMs: row?.last_played_at_ms ?? playedAtMs,
+            lastPositionMs: row?.last_position_ms ?? positionMs,
+            playCount: row?.play_count ?? 1,
+          }),
+          cursor: SyncCursor.make(existing[0].result_cursor),
+          deduped: true,
+        };
+      }
+    }
     const rows = yield* writer`
       INSERT INTO listening_history (
         user_id, track_id, last_played_at_ms, last_position_ms, play_count
@@ -5547,9 +5660,17 @@ const make = Effect.gen(function* () {
       VALUES ('HistoryChanged', ${entry.trackId}, ${userId}, ${payload}, ${now})
       RETURNING cursor
     `.pipe(Effect.flatMap(decodeCursorRows));
+    const cursor = SyncCursor.make(cursorRows[0]?.cursor ?? 0);
+    if (dedupeKey !== undefined) {
+      yield* writer`
+        INSERT INTO applied_mutations (mutation_id, user_id, result_cursor, created_at_ms)
+        VALUES (${dedupeKey}, ${userId}, ${cursor}, ${now})
+      `;
+    }
     return {
       entry,
-      cursor: SyncCursor.make(cursorRows[0]?.cursor ?? 0),
+      cursor,
+      deduped: false,
     };
   });
 
@@ -5559,6 +5680,8 @@ const make = Effect.gen(function* () {
     options?: RecordPlayOptions,
   ) {
     const now = yield* Clock.currentTimeMillis;
+    const dedupeKey =
+      input.clientPlayId !== undefined ? `play:${userId}:${input.clientPlayId}` : undefined;
     const result = yield* writer.withTransaction(
       recordPlayTx(
         userId,
@@ -5568,6 +5691,7 @@ const make = Effect.gen(function* () {
         options?.source ?? "grace",
         options?.preservePosition === true,
         now,
+        dedupeKey,
       ),
     );
     invalidatePlayStats();
@@ -7328,10 +7452,14 @@ const make = Effect.gen(function* () {
 
         if (envelope.mutation._tag === "Favorite") {
           const { trackId, favorite } = envelope.mutation.mutation;
-          yield* setFavoriteTrackTx(userId, trackId, favorite, now);
-          const favRows = yield* readFavoriteRows(userId);
-          const trackIds = favRows.map((row) => TrackId.make(row.track_id));
-          const cursorValue = yield* writeFavoritesChangedEvent(userId, trackIds, now);
+          const updatedAtMs = yield* setFavoriteTrackTx(userId, trackId, favorite, now);
+          const cursorValue = yield* writeFavoriteToggledEvent(
+            userId,
+            trackId,
+            favorite,
+            updatedAtMs,
+            now,
+          );
           const cursor = SyncCursor.make(cursorValue);
           yield* writer`
             INSERT INTO applied_mutations (mutation_id, user_id, result_cursor, created_at_ms)
@@ -7343,11 +7471,10 @@ const make = Effect.gen(function* () {
               applied: true,
               cursor,
             }),
-            favoriteTrackIds: trackIds,
             favoriteDelta: {
               trackId,
               favorite,
-              updatedAtMs: now,
+              updatedAtMs,
             },
           } satisfies AppliedMutationResult;
         }
@@ -7435,9 +7562,11 @@ const make = Effect.gen(function* () {
     userId: UserId,
     fromCursor: number,
     limit = 100,
+    options?: { readonly favoriteEvents?: "snapshot" | "delta" | undefined },
   ) {
     const safeFrom = clampOffset(fromCursor);
-    const clampedLimit = clampLimit(limit, 200);
+    const clampedLimit = clampLimit(limit, 2000);
+    const favoriteEventsMode = options?.favoriteEvents ?? "snapshot";
     const serverMaxCursor = SyncCursor.make(yield* readMaxSyncCursor(reader, userId));
     const rows = yield* reader`
       SELECT cursor, event_tag, entity_id, user_id, payload_json
@@ -7491,7 +7620,15 @@ const make = Effect.gen(function* () {
         }
     >();
     const queueEventByCursor = new Map<number, SyncEvent>();
-    const latestFavoritesCursorByUser = new Map<string, number>();
+    const latestFavoriteEventByUser = new Map<
+      string,
+      {
+        readonly cursor: number;
+        readonly tag: "FavoritesChanged" | "FavoriteToggled";
+        readonly payloadJson: string | null;
+      }
+    >();
+    const latestFavoriteCursorByUser = new Map<string, number>();
     const latestHistoryCursorByUserTrack = new Map<string, number>();
     for (const row of page) {
       cursor = row.cursor;
@@ -7548,8 +7685,12 @@ const make = Effect.gen(function* () {
             state,
           });
         }
-      } else if (row.event_tag === "FavoritesChanged") {
-        latestFavoritesCursorByUser.set(row.user_id ?? userId, row.cursor);
+      } else if (row.event_tag === "FavoritesChanged" || row.event_tag === "FavoriteToggled") {
+        latestFavoriteEventByUser.set(row.user_id ?? userId, {
+          cursor: row.cursor,
+          tag: row.event_tag,
+          payloadJson: row.payload_json,
+        });
       } else if (row.event_tag === "HistoryChanged" && row.payload_json !== null) {
         const eventUserId = row.user_id ?? userId;
         latestHistoryCursorByUserTrack.set(`${eventUserId}\0${row.entity_id}`, row.cursor);
@@ -7655,15 +7796,74 @@ const make = Effect.gen(function* () {
           userId,
           playlists: yield* decodePlaylistsPayload(row.payload_json),
         });
-      } else if (row.event_tag === "FavoritesChanged" && row.payload_json !== null) {
+      } else if (row.event_tag === "FavoritesChanged" || row.event_tag === "FavoriteToggled") {
         const eventUserId = row.user_id ?? userId;
-        if (latestFavoritesCursorByUser.get(eventUserId) === row.cursor) {
-          const trackIds = yield* decodeTrackIdsPayload(row.payload_json);
+        if (favoriteEventsMode === "snapshot") {
+          const latest = latestFavoriteEventByUser.get(eventUserId);
+          if (latest?.cursor === row.cursor) {
+            let latestFavoriteCursor = latestFavoriteCursorByUser.get(eventUserId);
+            if (latestFavoriteCursor === undefined) {
+              const latestRows = yield* reader<{ readonly cursor: number }>`
+                SELECT COALESCE(MAX(cursor), 0) AS cursor
+                FROM sync_events
+                WHERE user_id = ${eventUserId}
+                  AND event_tag IN ('FavoritesChanged', 'FavoriteToggled')
+              `.pipe(Effect.flatMap(decodeCursorRows));
+              latestFavoriteCursor = latestRows[0]?.cursor ?? 0;
+              latestFavoriteCursorByUser.set(eventUserId, latestFavoriteCursor);
+            }
+            if (latestFavoriteCursor === row.cursor) {
+              if (latest.tag === "FavoritesChanged") {
+                if (latest.payloadJson !== null) {
+                  const trackIds = yield* decodeTrackIdsPayload(latest.payloadJson);
+                  events.push({
+                    _tag: "FavoritesChanged",
+                    cursor: evCursor,
+                    userId: eventUserId as UserId,
+                    trackIds,
+                  });
+                }
+              } else {
+                const favoriteRows = yield* reader<{ readonly track_id: string }>`
+                  SELECT track_id
+                  FROM favorite_tracks
+                  WHERE user_id = ${eventUserId}
+                  ORDER BY created_at_ms DESC
+                `;
+                events.push({
+                  _tag: "FavoritesChanged",
+                  cursor: evCursor,
+                  userId: eventUserId as UserId,
+                  trackIds: favoriteRows.map((favoriteRow) => TrackId.make(favoriteRow.track_id)),
+                });
+              }
+            }
+          }
+        } else if (row.event_tag === "FavoritesChanged") {
+          if (row.payload_json !== null) {
+            const trackIds = yield* decodeTrackIdsPayload(row.payload_json);
+            events.push({
+              _tag: "FavoritesChanged",
+              cursor: evCursor,
+              userId: eventUserId as UserId,
+              trackIds,
+            });
+          }
+        } else {
+          if (row.entity_id.length === 0 || row.payload_json === null) {
+            return yield* new LibraryStoreError({
+              operation: "decodeFavoriteToggledPayload",
+              cause: new TypeError("Invalid FavoriteToggled payload."),
+            });
+          }
+          const payload = yield* decodeFavoriteToggledPayload(row.payload_json);
           events.push({
-            _tag: "FavoritesChanged",
+            _tag: "FavoriteToggled",
             cursor: evCursor,
             userId: eventUserId as UserId,
-            trackIds,
+            trackId: row.entity_id as TrackId,
+            favorite: payload.favorite,
+            updatedAtMs: payload.updatedAtMs,
           });
         }
       } else if (row.event_tag === "QueueChanged" || row.event_tag === "QueueStateChanged") {

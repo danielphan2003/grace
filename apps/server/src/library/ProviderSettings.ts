@@ -20,6 +20,7 @@ import {
 } from "@grace/providers";
 import * as Effect from "effect/Effect";
 import * as Option from "effect/Option";
+import * as Predicate from "effect/Predicate";
 import * as Schema from "effect/Schema";
 
 import type * as ServerConfig from "../config/ServerConfig.ts";
@@ -259,9 +260,6 @@ const unreachableRemoteStatus = (): RemoteProviderStatus => ({
   fpcalc: false,
 });
 
-const isRecord = (value: unknown): value is Record<string, unknown> =>
-  typeof value === "object" && value !== null;
-
 const fetchRemoteProviderStatus = (acquisitionUrl: string | undefined) =>
   Effect.tryPromise({
     try: async (): Promise<RemoteProviderStatus> => {
@@ -279,20 +277,22 @@ const fetchRemoteProviderStatus = (acquisitionUrl: string | undefined) =>
       }
       const payload: unknown = await response.json();
       const providers =
-        isRecord(payload) && Array.isArray(payload.providers) ? payload.providers : [];
+        Predicate.isObject(payload) && Array.isArray(payload.providers) ? payload.providers : [];
       const healthById = new Map<string, string>();
       for (const entry of providers) {
         if (
-          isRecord(entry) &&
+          Predicate.isObject(entry) &&
           typeof entry.id === "string" &&
-          isRecord(entry.health) &&
+          Predicate.isObject(entry.health) &&
           typeof entry.health.state === "string"
         ) {
           healthById.set(entry.id, entry.health.state);
         }
       }
       const toolsAvailable =
-        isRecord(payload) && isRecord(payload.toolsAvailable) ? payload.toolsAvailable : {};
+        Predicate.isObject(payload) && Predicate.isObject(payload.toolsAvailable)
+          ? payload.toolsAvailable
+          : {};
       const shazamReady = healthById.get("shazam") === "ready";
       const songrec =
         typeof toolsAvailable.songrec === "boolean" ? toolsAvailable.songrec : shazamReady;

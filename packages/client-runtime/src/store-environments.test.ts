@@ -246,7 +246,7 @@ describe("GraceClientStore environments", () => {
     expect(
       authCalls.some(
         (c) =>
-          c.url === "https://b.example.com/api/tracks/trk_1/favorite" &&
+          c.url === "https://b.example.com/api/tracks/trk_1/favorite?delta=1" &&
           c.auth === "Bearer tok_b" &&
           c.method === "PUT",
       ),

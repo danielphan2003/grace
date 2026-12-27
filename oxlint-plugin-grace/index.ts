@@ -1,6 +1,8 @@
 import { definePlugin } from "@oxlint/plugins";
 
 import namespaceNodeImports from "./rules/namespace-node-imports.ts";
+import noAdHocErrors from "./rules/no-ad-hoc-errors.ts";
+import noDuplicateTypeGuards from "./rules/no-duplicate-type-guards.ts";
 import noEmDashCopy from "./rules/no-em-dash-copy.ts";
 import noGlobalProcessRuntime from "./rules/no-global-process-runtime.ts";
 import noHermesUnsupportedApis from "./rules/no-hermes-unsupported-apis.ts";
@@ -26,6 +28,8 @@ export default definePlugin({
   },
   rules: {
     "namespace-node-imports": namespaceNodeImports,
+    "no-ad-hoc-errors": noAdHocErrors,
+    "no-duplicate-type-guards": noDuplicateTypeGuards,
     "no-em-dash-copy": noEmDashCopy,
     "no-global-process-runtime": noGlobalProcessRuntime,
     "no-hermes-unsupported-apis": noHermesUnsupportedApis,

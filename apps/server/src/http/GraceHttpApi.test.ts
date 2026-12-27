@@ -1,9 +1,13 @@
 // @effect-diagnostics effectFnOpportunity:off -- HTTP route tests issue concrete requests against the wired GraceHttpApi routes.
 import {
+  FavoriteMutationResponse,
+  FavoritesResponse,
   decodeLyricsDocument,
   decodeMusicMemory,
   decodePlaybackQueueState,
   decodeScanSummary,
+  decodeSyncDeltaResponse,
+  decodeSyncEventsResponse,
   decodeTrackSearchResponse,
   decodeUserIdentity,
 } from "@grace/contracts";
@@ -49,6 +53,15 @@ const responseJson = (response: Response): Effect.Effect<unknown> =>
   Effect.promise(() => response.json());
 
 const decodeObjectRecord = Schema.decodeUnknownEffect(Schema.Record(Schema.String, Schema.Unknown));
+const decodeFavoriteMutation = Schema.decodeUnknownEffect(FavoriteMutationResponse);
+const decodeFavoritesResponse = Schema.decodeUnknownEffect(FavoritesResponse);
+const decodeFavoritesResponseOption = Schema.decodeUnknownOption(FavoritesResponse);
+const LegacyFavoriteSyncEvent = Schema.TaggedStruct("FavoritesChanged", {
+  cursor: Schema.Int,
+  userId: Schema.NonEmptyString,
+  trackIds: Schema.Array(Schema.NonEmptyString),
+});
+const decodeLegacyFavoriteSyncEventOption = Schema.decodeUnknownOption(LegacyFavoriteSyncEvent);
 
 const responseRecord = (response: Response) =>
   Effect.flatMap(responseJson(response), decodeObjectRecord);
@@ -197,7 +210,259 @@ describe("GraceHttpApi routes", () => {
         "/api/discovery/youtube/match?title=Note",
       );
       expect(sanitize("/api/discovery/lyrics")).toBe("/api/discovery/lyrics?artist=&title=");
+      expect(sanitize("/api/sync/events?cursor=bad&favorites=delta")).toBe(
+        "/api/sync/events?favorites=delta",
+      );
+      expect(sanitize("/api/sync/events?cursor=1&favorites=delta&foo=1")).toBeUndefined();
+      expect(sanitize("/api/tracks/trk_1/favorite?delta=1&foo=2")).toBeUndefined();
     }),
+  );
+
+  it.effect(
+    "keeps legacy full favorite responses and serves opt-in compact toggle and sync event deltas",
+    () =>
+      Effect.acquireUseRelease(
+        Effect.sync(() => HttpRouter.toWebHandler(makeTestHttpLayer())),
+        (webHandler) =>
+          Effect.gen(function* () {
+            const scanRes = yield* webRequest(webHandler, "/api/scan", { method: "POST" });
+            expect(scanRes.status).toBe(200);
+            yield* decodeScanSummary(yield* responseJson(scanRes));
+            const searchRes = yield* webRequest(webHandler, "/api/tracks?q=Grace");
+            const search = yield* decodeTrackSearchResponse(yield* responseJson(searchRes));
+            const trackId = search.tracks[0]?.id;
+            expect(trackId).toBeDefined();
+            if (trackId === undefined) return;
+
+            const legacyPut = yield* webRequest(webHandler, `/api/tracks/${trackId}/favorite`, {
+              method: "PUT",
+            });
+            expect(legacyPut.status).toBe(200);
+            const legacyBody = yield* decodeFavoriteMutation(yield* responseJson(legacyPut));
+            expect("trackIds" in legacyBody && legacyBody.trackIds).toContain(trackId);
+
+            const deltaDelete = yield* webRequest(
+              webHandler,
+              `/api/tracks/${trackId}/favorite?delta=1`,
+              { method: "DELETE" },
+            );
+            expect(deltaDelete.status).toBe(200);
+            const deltaBytes = (yield* Effect.promise(() => deltaDelete.clone().text())).length;
+            expect(deltaBytes).toBeLessThan(160);
+            const deltaBody = yield* decodeFavoriteMutation(yield* responseJson(deltaDelete));
+            expect("trackId" in deltaBody && deltaBody.trackId).toBe(trackId);
+            expect("favorite" in deltaBody && deltaBody.favorite).toBe(false);
+            expect("trackIds" in deltaBody).toBe(false);
+
+            const deltaPut = yield* webRequest(
+              webHandler,
+              `/api/tracks/${trackId}/favorite?delta=1`,
+              { method: "PUT" },
+            );
+            expect(deltaPut.status).toBe(200);
+            const deltaPutBody = yield* decodeFavoriteMutation(yield* responseJson(deltaPut));
+            expect("favorite" in deltaPutBody && deltaPutBody.favorite).toBe(true);
+
+            const favoritesRes = yield* webRequest(webHandler, "/api/favorites");
+            expect(favoritesRes.status).toBe(200);
+            const favorites = yield* decodeFavoritesResponse(yield* responseJson(favoritesRes));
+            expect(favorites.trackIds).toContain(trackId);
+            expect(favorites.favoritedAtMs[trackId]).toBeGreaterThan(0);
+
+            const deltaEventsRes = yield* webRequest(
+              webHandler,
+              "/api/sync/events?cursor=0&favorites=delta",
+            );
+            expect(deltaEventsRes.status).toBe(200);
+            const deltaEvents = yield* decodeSyncEventsResponse(
+              yield* responseJson(deltaEventsRes),
+            );
+            const toggleEvents = deltaEvents.events.filter(
+              (event) => event._tag === "FavoriteToggled",
+            );
+            expect(toggleEvents.length).toBeGreaterThan(0);
+            expect(deltaEvents.events.some((event) => event._tag === "FavoritesChanged")).toBe(
+              false,
+            );
+
+            const legacyEventsRes = yield* webRequest(webHandler, "/api/sync/events?cursor=0");
+            expect(legacyEventsRes.status).toBe(200);
+            const legacyEvents = yield* decodeSyncEventsResponse(
+              yield* responseJson(legacyEventsRes),
+            );
+            expect(legacyEvents.events.some((event) => event._tag === "FavoritesChanged")).toBe(
+              true,
+            );
+            expect(legacyEvents.events.some((event) => event._tag === "FavoriteToggled")).toBe(
+              false,
+            );
+
+            const missingDelta = yield* webRequest(
+              webHandler,
+              "/api/tracks/trk_missing/favorite?delta=1",
+              { method: "PUT" },
+            );
+            expect(missingDelta.status).toBe(404);
+            expect(yield* responseJson(missingDelta)).toEqual({ error: "track not found" });
+          }),
+        (webHandler) => Effect.promise(() => webHandler.dispose()),
+      ),
+  );
+
+  it.effect(
+    "keeps legacy favorite routes and default sync snapshots compatible while isolating delta caches",
+    () =>
+      Effect.acquireUseRelease(
+        Effect.sync(() => HttpRouter.toWebHandler(makeTestHttpLayer())),
+        (webHandler) =>
+          Effect.gen(function* () {
+            const scanRes = yield* webRequest(webHandler, "/api/scan", { method: "POST" });
+            expect(scanRes.status).toBe(200);
+            const searchRes = yield* webRequest(webHandler, "/api/tracks?q=Grace");
+            const search = yield* decodeTrackSearchResponse(yield* responseJson(searchRes));
+            const trackId = search.tracks[0]?.id;
+            expect(trackId).toBeDefined();
+            if (trackId === undefined) return;
+
+            const scanDeltaRes = yield* webRequest(webHandler, "/api/sync?cursor=0&limit=2000");
+            const scanDelta = yield* decodeSyncDeltaResponse(yield* responseJson(scanDeltaRes));
+            const startCursor = scanDelta.serverMaxCursor ?? scanDelta.cursor;
+
+            const legacyPut = yield* webRequest(webHandler, `/api/tracks/${trackId}/favorite`, {
+              method: "PUT",
+            });
+            expect(legacyPut.status).toBe(200);
+            const legacyPutText = yield* Effect.promise(() => legacyPut.clone().text());
+            const legacyPutBody = yield* decodeFavoritesResponse(yield* responseJson(legacyPut));
+            expect(Object.keys(legacyPutBody).sort()).toEqual(["favoritedAtMs", "trackIds"]);
+            expect(legacyPutBody.trackIds).toContain(trackId);
+
+            const favoritesRes = yield* webRequest(webHandler, "/api/favorites");
+            const favoritesText = yield* Effect.promise(() => favoritesRes.clone().text());
+            const favoritesBody = yield* decodeFavoritesResponse(yield* responseJson(favoritesRes));
+            expect(legacyPutBody).toEqual(favoritesBody);
+            expect(legacyPutText).toBe(favoritesText);
+
+            const legacyDelete = yield* webRequest(
+              webHandler,
+              `/api/tracks/${trackId}/favorite?delta=0`,
+              { method: "DELETE" },
+            );
+            expect(legacyDelete.status).toBe(200);
+            const legacyDeleteBody = yield* decodeFavoritesResponse(
+              yield* responseJson(legacyDelete),
+            );
+            expect(legacyDeleteBody.trackIds).not.toContain(trackId);
+
+            const compactPut = yield* webRequest(
+              webHandler,
+              `/api/tracks/${trackId}/favorite?delta=1`,
+              { method: "PUT" },
+            );
+            expect(compactPut.status).toBe(200);
+            const compactBody = yield* decodeFavoriteMutation(yield* responseJson(compactPut));
+            expect(compactBody).toMatchObject({ trackId, favorite: true });
+            expect("trackIds" in compactBody).toBe(false);
+            expect(Option.isNone(decodeFavoritesResponseOption(compactBody))).toBe(true);
+
+            const snapshotRes = yield* webRequest(
+              webHandler,
+              `/api/sync/events?cursor=${startCursor}&limit=200`,
+            );
+            expect(snapshotRes.status).toBe(200);
+            const snapshotText = yield* Effect.promise(() => snapshotRes.clone().text());
+            const snapshotEtag = snapshotRes.headers.get("etag") ?? "";
+            expect(snapshotEtag.length).toBeGreaterThan(0);
+            const snapshotFeed = yield* decodeSyncEventsResponse(yield* responseJson(snapshotRes));
+            expect(snapshotFeed.events.map((event) => event._tag)).toEqual(["FavoritesChanged"]);
+            const snapshotFavoriteEvent = snapshotFeed.events[0];
+            if (snapshotFavoriteEvent?._tag === "FavoritesChanged") {
+              expect(snapshotFavoriteEvent.trackIds).toContain(trackId);
+              expect(
+                Option.isSome(decodeLegacyFavoriteSyncEventOption(snapshotFavoriteEvent)),
+              ).toBe(true);
+            }
+
+            const explicitSnapshotRes = yield* webRequest(
+              webHandler,
+              `/api/sync/events?cursor=${startCursor}&limit=200&favorites=snapshot`,
+            );
+            expect(explicitSnapshotRes.headers.get("etag")).toBe(snapshotEtag);
+            expect(yield* Effect.promise(() => explicitSnapshotRes.clone().text())).toBe(
+              snapshotText,
+            );
+            const unknownModeRes = yield* webRequest(
+              webHandler,
+              `/api/sync/events?cursor=${startCursor}&limit=200&favorites=other`,
+            );
+            expect(unknownModeRes.headers.get("etag")).toBe(snapshotEtag);
+
+            const deltaFeedRes = yield* webRequest(
+              webHandler,
+              `/api/sync/events?cursor=${startCursor}&limit=200&favorites=delta`,
+            );
+            expect(deltaFeedRes.status).toBe(200);
+            const deltaFeedEtag = deltaFeedRes.headers.get("etag") ?? "";
+            expect(deltaFeedEtag.length).toBeGreaterThan(0);
+            expect(deltaFeedEtag).not.toBe(snapshotEtag);
+            const deltaFeedText = yield* Effect.promise(() => deltaFeedRes.clone().text());
+            const deltaFeed = yield* decodeSyncEventsResponse(yield* responseJson(deltaFeedRes));
+            expect(deltaFeed.events.map((event) => event._tag)).toEqual(["FavoriteToggled"]);
+
+            const snapshotWarm = yield* webRequest(
+              webHandler,
+              `/api/sync/events?cursor=${startCursor}&limit=200`,
+              { headers: { "if-none-match": snapshotEtag } },
+            );
+            expect(snapshotWarm.status).toBe(304);
+            const deltaWithSnapshotEtag = yield* webRequest(
+              webHandler,
+              `/api/sync/events?cursor=${startCursor}&limit=200&favorites=delta`,
+              { headers: { "if-none-match": snapshotEtag } },
+            );
+            expect(deltaWithSnapshotEtag.status).toBe(200);
+            expect(yield* Effect.promise(() => deltaWithSnapshotEtag.clone().text())).toBe(
+              deltaFeedText,
+            );
+            const snapshotWithDeltaEtag = yield* webRequest(
+              webHandler,
+              `/api/sync/events?cursor=${startCursor}&limit=200`,
+              { headers: { "if-none-match": deltaFeedEtag } },
+            );
+            expect(snapshotWithDeltaEtag.status).toBe(200);
+            expect(yield* Effect.promise(() => snapshotWithDeltaEtag.clone().text())).toBe(
+              snapshotText,
+            );
+            const deltaWarm = yield* webRequest(
+              webHandler,
+              `/api/sync/events?cursor=${startCursor}&limit=200&favorites=delta`,
+              { headers: { "if-none-match": deltaFeedEtag } },
+            );
+            expect(deltaWarm.status).toBe(304);
+
+            const secondDeltaPut = yield* webRequest(
+              webHandler,
+              `/api/tracks/${trackId}/favorite?delta=1`,
+              { method: "PUT" },
+            );
+            expect(secondDeltaPut.status).toBe(200);
+            const snapshotAfterToggle = yield* webRequest(
+              webHandler,
+              `/api/sync/events?cursor=${startCursor}&limit=200`,
+              { headers: { "if-none-match": snapshotEtag } },
+            );
+            expect(snapshotAfterToggle.status).toBe(200);
+            expect(snapshotAfterToggle.headers.get("etag")).not.toBe(snapshotEtag);
+            const deltaAfterToggle = yield* webRequest(
+              webHandler,
+              `/api/sync/events?cursor=${startCursor}&limit=200&favorites=delta`,
+              { headers: { "if-none-match": deltaFeedEtag } },
+            );
+            expect(deltaAfterToggle.status).toBe(200);
+            expect(deltaAfterToggle.headers.get("etag")).not.toBe(deltaFeedEtag);
+          }),
+        (webHandler) => Effect.promise(() => webHandler.dispose()),
+      ),
   );
 
   it.effect("maps GraceHttp* errors without tagged-error leakage", () =>

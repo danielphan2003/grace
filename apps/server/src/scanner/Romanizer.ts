@@ -2,6 +2,7 @@
 // Fallback lyric romanizer for Korean (Revised Romanization),
 // Japanese Kana/Kanji (Hepburn + optional MeCab IPADIC), and Chinese Hanzi (ICU Mandarin Pinyin).
 import * as NodeChildProcess from "node:child_process";
+import { isKStopTail, isPStopTail, isTStopTail } from "@grace/lyrics-alignment";
 
 const HANGUL_RE = /[\uac00-\ud7a3]/u;
 const KANA_RE = /[\u3040-\u30ff]/u;
@@ -128,11 +129,6 @@ const ASPIRATE_FROM_H = new Map<number, number>([
   [7, 17],
   [12, 14],
 ]);
-
-const isKStopTail = (t: number): boolean => t === 1 || t === 2 || t === 3 || t === 9 || t === 24;
-const isTStopTail = (t: number): boolean =>
-  t === 7 || t === 19 || t === 20 || t === 22 || t === 23 || t === 25 || t === 27;
-const isPStopTail = (t: number): boolean => t === 14 || t === 17 || t === 18 || t === 26;
 
 interface HangulSyllable {
   lead: number;

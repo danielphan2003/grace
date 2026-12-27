@@ -45,6 +45,7 @@ import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as Path from "effect/Path";
+import * as Predicate from "effect/Predicate";
 import * as Schema from "effect/Schema";
 import * as Socket from "effect/socket/Socket";
 import * as Stream from "effect/Stream";
@@ -162,9 +163,7 @@ const isApiRequestPath = (rawUrl: string): boolean => {
 const json = (body: unknown, status = 200) => HttpServerResponse.jsonUnsafe(body, { status });
 
 const asRecord = (value: unknown): Record<string, unknown> | undefined =>
-  typeof value === "object" && value !== null && !Array.isArray(value)
-    ? (value as Record<string, unknown>)
-    : undefined;
+  Predicate.isObject(value) ? value : undefined;
 
 const trimString = (value: unknown): string => (typeof value === "string" ? value.trim() : "");
 
@@ -1260,7 +1259,8 @@ const apiRoutes = Effect.gen(function* () {
     const rawLimit = Number.parseInt(url.searchParams.get("limit") ?? "100", 10);
     const cursor = Number.isFinite(rawCursor) ? rawCursor : 0;
     const limit = Number.isFinite(rawLimit) ? rawLimit : 100;
-    const cacheKey = `${user.id}\0${cursor}\0${limit}`;
+    const favoriteEvents = url.searchParams.get("favorites") === "delta" ? "delta" : "snapshot";
+    const cacheKey = `${user.id}\0${cursor}\0${limit}\0${favoriteEvents}`;
     const globalMaxBefore = yield* store.getGlobalSyncCursor();
     const cached = syncEventsEtagCache.get(cacheKey);
     if (
@@ -1277,10 +1277,12 @@ const apiRoutes = Effect.gen(function* () {
         cached.vary,
       );
     }
-    const feed = yield* store.listSyncEvents(user.id, cursor, limit);
+    const feed = yield* store.listSyncEvents(user.id, cursor, limit, {
+      favoriteEvents,
+    });
     const jsonPayload = buildConditionalJsonPayload(
       feed,
-      `events-${user.id}-${feed.fromCursor}-${feed.cursor}-${feed.serverMaxCursor}`,
+      `events-${user.id}-${feed.fromCursor}-${feed.cursor}-${feed.serverMaxCursor}-${favoriteEvents}`,
     );
     syncEventsEtagCache.set(cacheKey, {
       etag: jsonPayload.etag,
@@ -2073,11 +2075,10 @@ const apiRoutes = Effect.gen(function* () {
       const params = yield* HttpRouter.params;
       const rawId = routeParamOrError(params.id, "missing track id");
       if (typeof rawId !== "string") return rawId;
-      const response = yield* GraceOperations.setTrackFavorite(
-        user.id,
-        TrackId.make(rawId),
-        favorite,
-      );
+      const delta = requestUrl(request).searchParams.get("delta") === "1";
+      const response = yield* delta
+        ? GraceOperations.setTrackFavoriteDelta(user.id, TrackId.make(rawId), favorite)
+        : GraceOperations.setTrackFavorite(user.id, TrackId.make(rawId), favorite);
       return yield* HttpConditional.jsonResponse(request, response);
     },
     catchHttpFailures({
@@ -2570,20 +2571,19 @@ const apiRoutes = Effect.gen(function* () {
     Effect.provideService(HttpServerRequest.MaxBodySize, ByteSize.mebibytes(7)),
     Effect.catchTags({
       ...memoryErrors,
-      RecognitionError: ({ status, retryAfterSec }) => {
-        if (status === 429) {
-          return Effect.succeed(httpTooManyRequests("recognition rate limited", retryAfterSec));
+      RecognitionError: ({ reason, retryAfterSec }) => {
+        switch (reason) {
+          case "rate_limited":
+            return Effect.succeed(httpTooManyRequests("recognition rate limited", retryAfterSec));
+          case "unavailable":
+            return Effect.succeed(httpUnavailable("recognition unavailable"));
+          case "clip_too_large":
+            return Effect.succeed(httpPayloadTooLarge("invalid audio clip"));
+          case "unsupported_media_type":
+            return Effect.succeed(httpUnsupportedMediaType("invalid audio clip"));
+          case "invalid_audio":
+            return Effect.succeed(httpBadRequest("invalid audio clip"));
         }
-        if (status === 503) {
-          return Effect.succeed(httpUnavailable("recognition unavailable"));
-        }
-        if (status === 413) {
-          return Effect.succeed(httpPayloadTooLarge("invalid audio clip"));
-        }
-        if (status === 415) {
-          return Effect.succeed(httpUnsupportedMediaType("invalid audio clip"));
-        }
-        return Effect.succeed(httpBadRequest("invalid audio clip"));
       },
     }),
   );

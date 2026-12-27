@@ -591,6 +591,58 @@ describe("@grace/client-runtime", () => {
     ).toThrow("Invalid lyrics document");
   });
 
+  it("requests sync events at the server page limit by default and forwards playedAtMs", async () => {
+    const requests: Array<{ url: string; body: unknown }> = [];
+    const api = new GraceApiClient({
+      getConnection: () => ({ serverUrl: "https://music.example.test", token: "tok_test" }),
+      fetch: async (url, init) => {
+        requests.push({
+          url,
+          body: init?.body ? JSON.parse(String(init.body)) : undefined,
+        });
+        if (url.includes("/api/sync/events")) {
+          const body = {
+            fromCursor: 5,
+            cursor: 5,
+            serverMaxCursor: 5,
+            hasMore: false,
+            events: [],
+          };
+          return {
+            ok: true,
+            status: 200,
+            json: async () => body,
+            text: async () => JSON.stringify(body),
+          };
+        }
+        const body = {
+          trackId: "trk_01",
+          lastPlayedAtMs: 123_456,
+          lastPositionMs: 1000,
+          playCount: 1,
+        };
+        return {
+          ok: true,
+          status: 200,
+          json: async () => body,
+          text: async () => JSON.stringify(body),
+        };
+      },
+    });
+    const events = await api.syncEvents(5);
+    expect(events.events).toEqual([]);
+    await api.recordPlay(TrackId.make("trk_01"), 1000, 123_456);
+    expect(requests.map((request) => request.url)).toEqual([
+      "https://music.example.test/api/sync/events?cursor=5&limit=2000",
+      "https://music.example.test/api/history/play",
+    ]);
+    expect(requests[1]?.body).toEqual({
+      trackId: "trk_01",
+      positionMs: 1000,
+      playedAtMs: 123_456,
+    });
+  });
+
   it("parses artist detail and album metadata responses and degrades cleanly on errors", async () => {
     const artistPayload = {
       name: "Nadia Vance",

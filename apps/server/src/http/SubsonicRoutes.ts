@@ -1,6 +1,7 @@
 import { type LyricsDocument, type Track, TrackId } from "@grace/contracts";
 import * as Effect from "effect/Effect";
 import * as Option from "effect/Option";
+import * as Predicate from "effect/Predicate";
 import * as Schema from "effect/Schema";
 import * as HttpRouter from "effect/http/HttpRouter";
 import * as HttpServerRequest from "effect/http/HttpServerRequest";
@@ -33,9 +34,6 @@ export const escapeXml = (raw: string): string => {
     .replaceAll("'", "&apos;");
 };
 
-const isPlainObject = (value: unknown): value is Record<string, unknown> =>
-  typeof value === "object" && value !== null && !Array.isArray(value);
-
 const isXmlPrimitive = (value: unknown): value is string | number | boolean =>
   typeof value === "string" || typeof value === "number" || typeof value === "boolean";
 
@@ -47,7 +45,7 @@ const serializeXmlEntry = (tagName: string, value: unknown): string => {
   if (isXmlPrimitive(value)) {
     return `<${tagName}>${escapeXml(String(value))}</${tagName}>`;
   }
-  if (!isPlainObject(value)) {
+  if (!Predicate.isObject(value)) {
     return "";
   }
 

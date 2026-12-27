@@ -41,6 +41,7 @@ import {
 import * as Clock from "effect/Clock";
 import * as Effect from "effect/Effect";
 import * as Option from "effect/Option";
+import * as Predicate from "effect/Predicate";
 import * as Schema from "effect/Schema";
 
 import * as CoverUpgrader from "../acquisition/CoverUpgrader.ts";
@@ -117,6 +118,7 @@ export class OperationBadGatewayError extends Schema.TaggedError<OperationBadGat
 export class OperationUpstreamResponseError extends Schema.TaggedError<OperationUpstreamResponseError>()(
   "GraceOperationUpstreamResponseError",
   {
+    // oxlint-disable-next-line grace/no-ad-hoc-errors -- Carries upstream acquisition HTTP status and payload to transport boundaries.
     status: Schema.Int,
     payload: Schema.Unknown,
   },
@@ -125,6 +127,13 @@ export class OperationUpstreamResponseError extends Schema.TaggedError<Operation
     return "Provider request failed.";
   }
 }
+
+export const isOperationBadRequestError = Schema.is(OperationBadRequestError);
+export const isOperationNotFoundError = Schema.is(OperationNotFoundError);
+export const isOperationUnprocessableError = Schema.is(OperationUnprocessableError);
+export const isOperationUnavailableError = Schema.is(OperationUnavailableError);
+export const isOperationBadGatewayError = Schema.is(OperationBadGatewayError);
+export const isOperationUpstreamResponseError = Schema.is(OperationUpstreamResponseError);
 
 export interface AcquisitionJsonResult {
   readonly status: number;
@@ -138,9 +147,6 @@ export interface AcquisitionFetchOptions {
   readonly body?: string | undefined;
   readonly timeoutMs?: number | undefined;
 }
-
-const isRecord = (value: unknown): value is Record<string, unknown> =>
-  typeof value === "object" && value !== null && !Array.isArray(value);
 
 const readRecordString = (record: Record<string, unknown>, key: string): string | undefined => {
   const value = record[key];
@@ -226,7 +232,7 @@ export const scanLibrary = Effect.fn("GraceOperations.scanLibrary")(function* (u
   return summary;
 });
 
-export const setTrackFavorite = Effect.fn("GraceOperations.setTrackFavorite")(function* (
+const applyTrackFavorite = Effect.fn("GraceOperations.applyTrackFavorite")(function* (
   userId: UserId,
   trackId: TrackId,
   favorite: boolean,
@@ -239,12 +245,34 @@ export const setTrackFavorite = Effect.fn("GraceOperations.setTrackFavorite")(fu
       return yield* new OperationNotFoundError({ error: "track not found" });
     }
   }
-  const now = yield* Clock.currentTimeMillis;
-  const trackIds = yield* store.setFavorite(userId, trackId, favorite);
+  const result = yield* store.setFavorite(userId, trackId, favorite);
+  yield* hub.publishFavoriteToggled(userId, trackId, favorite, result.updatedAtMs);
+  return result;
+});
+
+export const setTrackFavoriteDelta = Effect.fn("GraceOperations.setTrackFavoriteDelta")(function* (
+  userId: UserId,
+  trackId: TrackId,
+  favorite: boolean,
+) {
+  const result = yield* applyTrackFavorite(userId, trackId, favorite);
+  return {
+    trackId: result.trackId,
+    favorite: result.favorite,
+    updatedAtMs: result.updatedAtMs,
+  };
+});
+
+export const setTrackFavorite = Effect.fn("GraceOperations.setTrackFavorite")(function* (
+  userId: UserId,
+  trackId: TrackId,
+  favorite: boolean,
+) {
+  const store = yield* LibraryStore.LibraryStore;
+  yield* applyTrackFavorite(userId, trackId, favorite);
   const entries = yield* store.listFavoriteEntries(userId);
   const favoritedAtMs = buildFavoritedAtMs(entries);
-  yield* hub.publishFavoriteToggled(userId, trackId, favorite, now);
-  return { trackIds, favoritedAtMs };
+  return { trackIds: entries.map((entry) => entry.trackId), favoritedAtMs };
 });
 
 export const postMutation = Effect.fn("GraceOperations.postMutation")(function* (
@@ -262,8 +290,6 @@ export const postMutation = Effect.fn("GraceOperations.postMutation")(function* 
         result.favoriteDelta.favorite,
         result.favoriteDelta.updatedAtMs,
       );
-    } else if (result.favoriteTrackIds !== undefined) {
-      yield* hub.publishFavorites(userId, result.favoriteTrackIds);
     }
     if (result.queueStatePatch !== undefined) {
       yield* hub.publishQueueState(result.queueStatePatch);
@@ -315,7 +341,9 @@ export const recordPlay = Effect.fn("GraceOperations.recordPlay")(function* (
   const store = yield* LibraryStore.LibraryStore;
   const hub = yield* SyncHub.SyncHub;
   const recorded = yield* store.recordPlay(userId, input);
-  yield* hub.publishHistory(userId, recorded.entry);
+  if (recorded.deduped !== true) {
+    yield* hub.publishHistory(userId, recorded.entry);
+  }
   return recorded.entry satisfies ListeningHistoryEntry;
 });
 
@@ -458,7 +486,7 @@ export const trackLyricsCandidates = Effect.fn("GraceOperations.trackLyricsCandi
       payload: payload.value,
     });
   }
-  const record = isRecord(payload.value) ? payload.value : {};
+  const record = Predicate.isObject(payload.value) ? payload.value : {};
   const effectiveQuery =
     typeof record.query === "string"
       ? record.query
@@ -519,7 +547,7 @@ export const applyTrackLyrics = Effect.fn("GraceOperations.applyTrackLyrics")(fu
       try: async (): Promise<unknown> => upstream.value.json(),
       catch: () => "acquisition_invalid_response" as const,
     }).pipe(Effect.option);
-    if (Option.isNone(payload) || !isRecord(payload.value)) {
+    if (Option.isNone(payload) || !Predicate.isObject(payload.value)) {
       return yield* new OperationBadGatewayError({ error: "invalid lyrics candidate" });
     }
     const content = readRecordString(payload.value, "content");
@@ -663,7 +691,7 @@ export const trackMetadataCandidates = Effect.fn("GraceOperations.trackMetadataC
         payload: payload.value,
       });
     }
-    const record = isRecord(payload.value) ? payload.value : {};
+    const record = Predicate.isObject(payload.value) ? payload.value : {};
     const effectiveQuery =
       typeof record.query === "string"
         ? record.query
@@ -871,7 +899,7 @@ export const discoveryLyrics = Effect.fn("GraceOperations.discoveryLyrics")(func
     try: async (): Promise<unknown> => upstream.value.json(),
     catch: () => "acquisition_invalid_response" as const,
   }).pipe(Effect.option);
-  if (Option.isNone(payload) || !isRecord(payload.value)) {
+  if (Option.isNone(payload) || !Predicate.isObject(payload.value)) {
     return yield* new OperationBadGatewayError({ error: "lyrics unavailable" });
   }
   const content = readRecordString(payload.value, "content");
@@ -976,8 +1004,9 @@ export const saveOnDemandTrack = Effect.fn("GraceOperations.saveOnDemandTrack")(
   yield* losslessUpgrader.enqueueSavedTrack(track);
 
   if (favorite) {
-    const trackIds = yield* store.setFavorite(userId, trackId, true);
-    yield* hub.publishFavoriteToggled(userId, trackId, true, now);
+    const result = yield* store.setFavorite(userId, trackId, true);
+    yield* hub.publishFavoriteToggled(userId, trackId, true, result.updatedAtMs);
+    const trackIds = yield* store.listFavorites(userId);
     return { track, trackIds } satisfies SaveOnDemandResponse;
   }
   return { track } satisfies SaveOnDemandResponse;

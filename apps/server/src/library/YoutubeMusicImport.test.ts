@@ -183,6 +183,11 @@ describe("YouTube Music import", () => {
           "FavoritesChanged",
           "PlaylistsChanged",
         ]);
+        expect(
+          (yield* store.listSyncEvents(user.id, before, 200, {
+            favoriteEvents: "delta",
+          })).events.map((e) => e._tag),
+        ).toEqual(["FavoritesChanged", "PlaylistsChanged"]);
         expect((yield* store.listSyncEvents(other.id, before)).events).toEqual([]);
         expect(yield* store.listPlaylists(other.id)).toEqual([]);
         expect(yield* store.listFavorites(other.id)).toEqual([]);

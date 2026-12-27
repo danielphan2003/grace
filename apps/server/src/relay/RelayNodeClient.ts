@@ -15,6 +15,7 @@ import * as Clock from "effect/Clock";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
+import * as Predicate from "effect/Predicate";
 import type * as Scope from "effect/Scope";
 import * as Schema from "effect/Schema";
 import * as Stream from "effect/Stream";
@@ -22,6 +23,7 @@ import * as HttpEffect from "effect/http/HttpEffect";
 import * as HttpRouter from "effect/http/HttpRouter";
 import type * as HttpServerRequest from "effect/http/HttpServerRequest";
 
+import * as HttpConditional from "../http/HttpConditional.ts";
 import {
   base64ToBytes,
   base64UrlToBytes,
@@ -94,24 +96,9 @@ const INITIAL_RECONNECT_DELAY_MS = 1_000;
 const MAX_RECONNECT_DELAY_MS = 30_000;
 const KEEPALIVE_INTERVAL_MS = 25_000;
 
-const isCompressibleContentType = (contentType: string | undefined): boolean => {
-  if (contentType === undefined) return false;
-  const lower = contentType.toLowerCase();
-  return (
-    lower.startsWith("application/json") ||
-    lower.startsWith("text/") ||
-    lower.startsWith("application/javascript") ||
-    lower.startsWith("application/xml") ||
-    lower.startsWith("image/svg+xml")
-  );
-};
-
 const decodeWsClientMessageJson = Schema.decodeUnknownEffect(
   Schema.fromJsonString(WsClientMessage),
 );
-
-const isRecord = (value: unknown): value is Record<string, unknown> =>
-  typeof value === "object" && value !== null && !Array.isArray(value);
 
 const slugifyNodeId = (raw: string): string => {
   const cleaned = raw
@@ -141,7 +128,7 @@ export function loadOrCreateRelayIdentity(
     const rawText = NodeFS.readFileSync(keyPath, "utf8");
     const parsed = JSON.parse(rawText) as unknown;
     if (
-      isRecord(parsed) &&
+      Predicate.isObject(parsed) &&
       typeof parsed.nodeId === "string" &&
       parsed.nodeId.trim().length > 0 &&
       typeof parsed.e2eeKey === "string"
@@ -264,7 +251,7 @@ const SKIPPED_RESPONSE_HEADERS = new Set(["connection", "transfer-encoding"]);
 function parseRequestEnvelope(plainBytes: Uint8Array): RelayHttpRequestEnvelope {
   const parsed = JSON.parse(utf8Decode(plainBytes)) as unknown;
   if (
-    !isRecord(parsed) ||
+    !Predicate.isObject(parsed) ||
     typeof parsed.method !== "string" ||
     typeof parsed.path !== "string" ||
     !parsed.path.startsWith("/")
@@ -272,7 +259,7 @@ function parseRequestEnvelope(plainBytes: Uint8Array): RelayHttpRequestEnvelope 
     throw new Error("Invalid relay HTTP request envelope");
   }
   const headers: Record<string, string> = {};
-  if (isRecord(parsed.headers)) {
+  if (Predicate.isObject(parsed.headers)) {
     for (const [key, val] of Object.entries(parsed.headers)) {
       if (typeof val === "string" && !SKIPPED_REQUEST_HEADERS.has(key.toLowerCase())) {
         headers[key] = val;
@@ -445,7 +432,8 @@ function startRelayNodeClient(options: RelayNodeClientOptions): RelayNodeHandle 
         envelope.method !== "HEAD" &&
         envelope.acceptTunnelEncoding === "gzip" &&
         !alreadyEncoded &&
-        isCompressibleContentType(contentType);
+        contentType !== undefined &&
+        HttpConditional.isCompressibleContentType(contentType);
 
       let bufferedBody: Uint8Array | undefined;
       let tunnelEncoding: "gzip" | undefined;
@@ -657,7 +645,7 @@ function startRelayNodeClient(options: RelayNodeClientOptions): RelayNodeHandle 
             return;
           }
           if (
-            !isRecord(authPayload) ||
+            !Predicate.isObject(authPayload) ||
             authPayload.type !== "auth" ||
             typeof authPayload.ticket !== "string"
           ) {
@@ -790,7 +778,7 @@ function startRelayNodeClient(options: RelayNodeClientOptions): RelayNodeHandle 
       } catch {
         return;
       }
-      if (!isRecord(msg) || typeof msg.type !== "string") return;
+      if (!Predicate.isObject(msg) || typeof msg.type !== "string") return;
 
       switch (msg.type) {
         case "pong":

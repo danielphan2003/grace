@@ -734,6 +734,8 @@ export const RecordPlayInput = Schema.Struct({
   trackId: TrackId,
   positionMs: Schema.Int.pipe(Schema.check(Schema.isGreaterThanOrEqualTo(0))),
   playedAtMs: Schema.optionalKey(Schema.Int),
+  /** Optional client-generated idempotency key for offline outbox replay. */
+  clientPlayId: Schema.optionalKey(Schema.NonEmptyString),
 });
 export interface RecordPlayInput extends Schema.Schema.Type<typeof RecordPlayInput> {}
 
@@ -1095,6 +1097,13 @@ export const SyncEvent = Schema.TaggedUnion({
     cursor: SyncCursor,
     userId: UserId,
     trackIds: Schema.Array(TrackId),
+  },
+  FavoriteToggled: {
+    cursor: SyncCursor,
+    userId: UserId,
+    trackId: TrackId,
+    favorite: Schema.Boolean,
+    updatedAtMs: Schema.Int,
   },
   QueueChanged: {
     cursor: SyncCursor,

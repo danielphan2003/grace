@@ -344,7 +344,7 @@ export function getAcousticProfile(id: string): AcousticProfile {
   return profile;
 }
 
-function isExecutableFile(filePath: string): boolean {
+export function isExecutableFile(filePath: string): boolean {
   try {
     const stat = NodeFS.statSync(filePath);
     if (!stat.isFile()) return false;

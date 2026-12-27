@@ -1,7 +1,8 @@
 // @effect-diagnostics preferSchemaOverJson:off -- decodes raw error bodies and HTTP response bytes before schema decoding.
 import * as HttpApiClient from "effect/http-api/HttpApiClient";
 import * as HttpApi from "effect/http-api/HttpApi";
-import { GraceHttpApi, GraceHttpCommonError } from "@grace/contracts/httpApi";
+import { isJsWhitespace } from "@grace/contracts";
+import { GraceHttpApi, isGraceHttpCommonError } from "@grace/contracts/httpApi";
 import * as Context from "effect/Context";
 import * as Cookies from "effect/http/Cookies";
 import * as Effect from "effect/Effect";
@@ -14,6 +15,7 @@ import * as Inspectable from "effect/Inspectable";
 import * as HttpIncomingMessage from "effect/http/HttpIncomingMessage";
 import * as Option from "effect/Option";
 import * as Pipeable from "effect/Pipeable";
+import * as Predicate from "effect/Predicate";
 import * as Schema from "effect/Schema";
 import * as Stream from "effect/Stream";
 
@@ -56,6 +58,7 @@ if (typeof globalScope.FormData === "undefined") {
   globalScope.FormData = GraceFormDataShim;
 }
 
+// oxlint-disable-next-line grace/no-ad-hoc-errors -- HTTP client response boundary error carries wire status.
 export class GraceHttpError extends Error {
   readonly status: number;
 
@@ -185,26 +188,9 @@ const buildRequestHeaders = (
   return out;
 };
 
-const isTrimStartWhitespace = (code: number): boolean =>
-  code === 0x09 ||
-  code === 0x0a ||
-  code === 0x0b ||
-  code === 0x0c ||
-  code === 0x0d ||
-  code === 0x20 ||
-  code === 0xa0 ||
-  code === 0x1680 ||
-  (code >= 0x2000 && code <= 0x200a) ||
-  code === 0x2028 ||
-  code === 0x2029 ||
-  code === 0x202f ||
-  code === 0x205f ||
-  code === 0x3000 ||
-  code === 0xfeff;
-
 const looksLikeHtml = (body: string): boolean => {
   let index = 0;
-  while (index < body.length && isTrimStartWhitespace(body.charCodeAt(index))) {
+  while (index < body.length && isJsWhitespace(body.charCodeAt(index))) {
     index += 1;
   }
   return index < body.length && body.charCodeAt(index) === 0x3c;
@@ -578,13 +564,12 @@ const extractErrorMessage = (body: string, fallback: string): string => {
   }
   try {
     const parsed = JSON.parse(trimmed) as unknown;
-    if (typeof parsed === "object" && parsed !== null && !Array.isArray(parsed)) {
-      const record = parsed as Record<string, unknown>;
+    if (Predicate.isObject(parsed)) {
       const msg =
-        typeof record.error === "string" && record.error.length > 0
-          ? record.error
-          : typeof record.message === "string" && record.message.length > 0
-            ? record.message
+        typeof parsed.error === "string" && parsed.error.length > 0
+          ? parsed.error
+          : typeof parsed.message === "string" && parsed.message.length > 0
+            ? parsed.message
             : null;
       if (msg !== null) return capitalizeFirst(msg);
     }
@@ -593,8 +578,6 @@ const extractErrorMessage = (body: string, fallback: string): string => {
   }
   return trimmed;
 };
-
-const isGraceHttpCommonError = Schema.is(GraceHttpCommonError);
 
 const httpStatusFromTag = (tag: string): number => {
   switch (tag) {
@@ -632,6 +615,7 @@ const httpStatusFromTag = (tag: string): number => {
 export interface GraceApiErrorContext {
   readonly label?: string;
   readonly invalidMessage?: string;
+  readonly invalidError?: () => Error;
 }
 
 const readResponseText = async (
@@ -714,13 +698,19 @@ const mapGraceThrownError = async (
       if (valueLooksLikeHtml(cause) || schemaErrorHasHtmlInput(cause)) {
         return new Error(HTML_SIGN_IN_MESSAGE);
       }
-      return new Error(context?.invalidMessage ?? context?.label ?? "Invalid server response");
+      return (
+        context?.invalidError?.() ??
+        new Error(context?.invalidMessage ?? context?.label ?? "Invalid server response")
+      );
     }
     return new Error(context?.label ?? error.message);
   }
   if (Schema.isSchemaError(error)) {
     if (schemaErrorHasHtmlInput(error)) return new Error(HTML_SIGN_IN_MESSAGE);
-    return new Error(context?.invalidMessage ?? context?.label ?? "Invalid server response");
+    return (
+      context?.invalidError?.() ??
+      new Error(context?.invalidMessage ?? context?.label ?? "Invalid server response")
+    );
   }
   if (error instanceof Error) return error;
   return new Error(context?.label ?? String(error));

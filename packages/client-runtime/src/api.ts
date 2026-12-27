@@ -62,11 +62,13 @@ import {
   type GraceHttpApiClients,
 } from "./httpClient.ts";
 import {
+  type FavoriteMutationResult,
   type FavoritesResponse,
   InvalidCapabilitiesError,
   type OnDemandCatalogSong,
   type OnDemandUpgradeStatus,
   type OnDemandYoutubeCandidate,
+  parseFavoriteMutationResponse,
   parseHistoryMlPriorsResponse,
 } from "./parsers.ts";
 import {
@@ -533,17 +535,10 @@ export class GraceApiClient {
 
   async getCapabilities(signal?: GraceAbortSignal): Promise<EnvironmentCapabilities> {
     const { system } = this.clients();
-    try {
-      return await this.runWithSignal(system.capabilities(), signal, {
-        label: "Could not load server capabilities",
-        invalidMessage: "Invalid capabilities payload",
-      });
-    } catch (error) {
-      if (error instanceof Error && error.message === "Invalid capabilities payload") {
-        throw new InvalidCapabilitiesError();
-      }
-      throw error;
-    }
+    return this.runWithSignal(system.capabilities(), signal, {
+      label: "Could not load server capabilities",
+      invalidError: () => new InvalidCapabilitiesError(),
+    });
   }
 
   async getStats(): Promise<LibraryStats> {
@@ -607,13 +602,21 @@ export class GraceApiClient {
 
   async syncEvents(
     cursor: number,
-    limit = 200,
+    limit = 2000,
     signal?: GraceAbortSignal,
   ): Promise<SyncEventsResponse> {
     const { sync } = this.clients();
-    return this.runWithSignal(sync.events({ query: { cursor, limit } }), signal, {
-      label: "Sync events failed",
-    });
+    const safeCursor = Number.isFinite(cursor) ? Math.max(0, Math.floor(cursor)) : 0;
+    const safeLimit = Number.isFinite(limit)
+      ? Math.max(1, Math.min(Math.floor(limit), 2000))
+      : 2000;
+    return this.runWithSignal(
+      sync.events({ query: { cursor: safeCursor, limit: safeLimit } }),
+      signal,
+      {
+        label: "Sync events failed",
+      },
+    );
   }
 
   async getQueue(signal?: GraceAbortSignal): Promise<PlaybackQueueState> {
@@ -681,21 +684,37 @@ export class GraceApiClient {
     });
   }
 
-  async setFavorite(trackId: TrackId, favorite: boolean): Promise<void> {
-    await this.rpcFirst(
-      (client) => client["library.setFavorite"]({ trackId, favorite }),
+  async setFavorite(trackId: TrackId, favorite: boolean): Promise<FavoriteMutationResult | null> {
+    const raw = await this.rpcFirst<unknown, unknown>(
+      (client) => client["library.setFavorite"]({ trackId, favorite, delta: true }),
       async () => {
         const { library } = this.clients();
         const effect = favorite
-          ? library.setFavorite({ params: { id: trackId }, responseMode: "response-only" })
-          : library.unsetFavorite({ params: { id: trackId }, responseMode: "response-only" });
-        await this.requireOkResponse(
-          this.run(effect, { label: "Favorite update failed" }),
-          "Favorite update failed",
-        );
-        return undefined;
+          ? library.setFavorite({
+              params: { id: trackId },
+              query: { delta: "1" },
+              responseMode: "response-only",
+            })
+          : library.unsetFavorite({
+              params: { id: trackId },
+              query: { delta: "1" },
+              responseMode: "response-only",
+            });
+        const response = await this.run(effect, { label: "Favorite update failed" });
+        await this.requireOkResponse(Promise.resolve(response), "Favorite update failed");
+        try {
+          return await this.run(response.json, { label: "Favorite update failed" });
+        } catch {
+          return null;
+        }
       },
     );
+    if (raw === null) return null;
+    try {
+      return parseFavoriteMutationResponse(raw);
+    } catch {
+      return null;
+    }
   }
 
   async getHistory(limit = 24, signal?: GraceAbortSignal): Promise<ListeningHistoryResponse> {
@@ -753,8 +772,18 @@ export class GraceApiClient {
     return result.value;
   }
 
-  async recordPlay(trackId: TrackId, positionMs: number): Promise<void> {
-    const payload = { trackId, positionMs: Math.max(0, Math.round(positionMs)) };
+  async recordPlay(
+    trackId: TrackId,
+    positionMs: number,
+    playedAtMs?: number,
+    clientPlayId?: string,
+  ): Promise<void> {
+    const payload = {
+      trackId,
+      positionMs: Math.max(0, Math.round(positionMs)),
+      ...(playedAtMs !== undefined ? { playedAtMs: Math.max(0, Math.round(playedAtMs)) } : {}),
+      ...(clientPlayId !== undefined && clientPlayId.length > 0 ? { clientPlayId } : {}),
+    };
     await this.rpcFirst(
       (client) => client["playback.recordPlay"](payload),
       async () => {

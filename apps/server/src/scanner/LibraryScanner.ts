@@ -19,6 +19,7 @@ import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as Path from "effect/Path";
+import * as Predicate from "effect/Predicate";
 import * as Schema from "effect/Schema";
 import * as Semaphore from "effect/Semaphore";
 
@@ -118,9 +119,6 @@ interface ProbedTrackMetadata {
   readonly picture: FlacParser.EmbeddedPicture | undefined;
 }
 
-const isRecord = (value: unknown): value is Record<string, unknown> =>
-  typeof value === "object" && value !== null && !Array.isArray(value);
-
 const asNonEmptyString = (value: unknown): string | undefined => {
   if (typeof value === "string") {
     const trimmed = value.trim();
@@ -201,7 +199,7 @@ const makeProbedMetadata = (input: {
 const collectNormalizedTags = (sources: ReadonlyArray<unknown>): Map<string, string> => {
   const tags = new Map<string, string>();
   for (const source of sources) {
-    if (!isRecord(source)) continue;
+    if (!Predicate.isObject(source)) continue;
     for (const [key, value] of Object.entries(source)) {
       const normalizedKey = key.trim().toUpperCase();
       const str = asNonEmptyString(value);
@@ -250,19 +248,20 @@ const parseFfprobeJson = (
 ):
   | { readonly meta: ProbedTrackMetadata; readonly attachedPic: AttachedPictureRef | undefined }
   | undefined => {
-  if (!isRecord(raw)) return undefined;
-  const format = isRecord(raw.format) ? raw.format : undefined;
+  if (!Predicate.isObject(raw)) return undefined;
+  const format = Predicate.isObject(raw.format) ? raw.format : undefined;
   const streams = Array.isArray(raw.streams) ? raw.streams : [];
   const audioStream = streams.find(
-    (entry): entry is Record<string, unknown> => isRecord(entry) && entry.codec_type === "audio",
+    (entry): entry is Record<string, unknown> =>
+      Predicate.isObject(entry) && entry.codec_type === "audio",
   );
   if (format === undefined && audioStream === undefined) {
     return undefined;
   }
 
   const pictureStream = streams.find((entry): entry is Record<string, unknown> => {
-    if (!isRecord(entry) || entry.codec_type !== "video") return false;
-    const disp = isRecord(entry.disposition) ? entry.disposition : undefined;
+    if (!Predicate.isObject(entry) || entry.codec_type !== "video") return false;
+    const disp = Predicate.isObject(entry.disposition) ? entry.disposition : undefined;
     return disp?.attached_pic === 1 || disp?.attached_pic === "1";
   });
   const picStreamIndex =
@@ -428,7 +427,7 @@ const collectMediabunnyRawTags = (raw: Mediabunny.MetadataTags["raw"]): Map<stri
   };
   for (const [key, value] of Object.entries(raw)) {
     if (value === null || value === undefined || value instanceof Uint8Array) continue;
-    if (isRecord(value) && !(value instanceof Mediabunny.RichImageData)) {
+    if (Predicate.isObject(value) && !(value instanceof Mediabunny.RichImageData)) {
       for (const [subKey, subVal] of Object.entries(value)) {
         recordEntry(subKey, subVal);
       }

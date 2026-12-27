@@ -28,6 +28,7 @@ export const makeStorage = (
     removeItem: (key) => {
       data.delete(key);
     },
+    listKeys: () => [...data.keys()],
     data,
   };
 };

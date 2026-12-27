@@ -1,4 +1,5 @@
 // @effect-diagnostics globalFetch:off -- relay transport wraps platform/Web fetch and WebSocket hosts for E2EE tunneling.
+import * as Predicate from "effect/Predicate";
 import type { GraceFetchFn, GraceHttpRequestInit, GraceHttpResponse } from "./host.ts";
 import {
   base64UrlToBytes,
@@ -162,9 +163,6 @@ async function decompressGzipBytes(
   return new Uint8Array(buf);
 }
 
-const isRecord = (value: unknown): value is Record<string, unknown> =>
-  typeof value === "object" && value !== null && !Array.isArray(value);
-
 const trimTrailingSlashes = (url: string): string => {
   const trimmed = url.trim();
   let end = trimmed.length;
@@ -182,7 +180,7 @@ const toWsBaseUrl = (httpUrl: string): string => {
 };
 
 export function normalizeRelayConfig(raw: unknown): RelayConfig | undefined {
-  if (!isRecord(raw)) return undefined;
+  if (!Predicate.isObject(raw)) return undefined;
   if (
     typeof raw.relayUrl !== "string" ||
     typeof raw.nodeId !== "string" ||
@@ -294,11 +292,15 @@ function extractRelayRequestPath(input: string, expectedNodeId: string): string 
 
 function parseResponseHead(plainBytes: Uint8Array): RelayHttpResponseHead {
   const parsed = JSON.parse(utf8Decode(plainBytes)) as unknown;
-  if (!isRecord(parsed) || typeof parsed.status !== "number" || !Number.isInteger(parsed.status)) {
+  if (
+    !Predicate.isObject(parsed) ||
+    typeof parsed.status !== "number" ||
+    !Number.isInteger(parsed.status)
+  ) {
     throw new Error("Invalid relay response head");
   }
   const headers: Record<string, string> = {};
-  if (isRecord(parsed.headers)) {
+  if (Predicate.isObject(parsed.headers)) {
     for (const [k, v] of Object.entries(parsed.headers)) {
       if (typeof v === "string") {
         headers[k] = v;
@@ -480,10 +482,10 @@ export function createRelayGraceFetch(
 }
 
 const isWebHeadersLike = (value: unknown): value is WebHeadersLike =>
-  isRecord(value) && typeof value.forEach === "function";
+  Predicate.isObject(value) && typeof value.forEach === "function";
 
 const isWebRequestLike = (value: unknown): value is WebRequestLike => {
-  if (!isRecord(value) || typeof value.url !== "string") return false;
+  if (!Predicate.isObject(value) || typeof value.url !== "string") return false;
   const WebRequestCtor = (globalThis as unknown as WebRuntimeGlobals).Request;
   return WebRequestCtor !== undefined
     ? value instanceof WebRequestCtor
@@ -516,7 +518,7 @@ function collectWebHeaders(input: unknown, initHeaders: unknown): Record<string,
       }
       return;
     }
-    if (isRecord(source)) {
+    if (Predicate.isObject(source)) {
       for (const [key, value] of Object.entries(source)) {
         if (typeof value === "string") {
           out[key] = value;
@@ -591,9 +593,9 @@ export function createRelayWebFetch<
     const urlStr =
       typeof input === "string"
         ? input
-        : isRecord(input) && typeof input.href === "string"
+        : Predicate.isObject(input) && typeof input.href === "string"
           ? input.href
-          : isRecord(input) && typeof input.url === "string"
+          : Predicate.isObject(input) && typeof input.url === "string"
             ? input.url
             : String(input);
     const path = extractRelayRequestPath(urlStr, relay.nodeId);

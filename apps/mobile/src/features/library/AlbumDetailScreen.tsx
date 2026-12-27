@@ -1,4 +1,5 @@
 import { useEffect, useMemo, useState } from "react";
+import { compareCollationText } from "@grace/client-runtime";
 import type { AlbumMetadataResponse, Track } from "@grace/contracts";
 import { SharedElement } from "nitro-ui-navigation";
 import { Image, Text, View } from "nitro-ui-renderer";
@@ -105,7 +106,7 @@ export function AlbumDetailScreen(props: {
         (a, b) =>
           (a.discNumber ?? 1) - (b.discNumber ?? 1) ||
           (a.trackNumber ?? 999) - (b.trackNumber ?? 999) ||
-          a.title.localeCompare(b.title),
+          compareCollationText(a.title, b.title),
       ),
     [detailTracks.albumTracks],
   );

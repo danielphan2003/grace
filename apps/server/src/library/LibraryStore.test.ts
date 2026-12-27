@@ -173,6 +173,44 @@ describe("@grace/server/library/LibraryStore performance paths", () => {
   );
 
   it.effect(
+    "listSyncEvents clamps page size to 2000 and advances cursors across capped pages",
+    () =>
+      Effect.gen(function* () {
+        const store = yield* LibraryStore.LibraryStore;
+        const sql = yield* SqlClient.SqlClient;
+        const user = yield* store.upsertUser({
+          username: "sync-cap-user",
+          displayName: "Sync Cap User",
+          role: "member",
+        });
+        const track = makeTrack("trk_sync_cap", { title: "Cap Track" });
+        yield* store.upsertTrack({ track, filePath: "sync-cap.flac" });
+        const start = yield* store.getGlobalSyncCursor();
+        yield* sql`
+          WITH RECURSIVE seq(i) AS (
+            SELECT 1
+            UNION ALL
+            SELECT i + 1 FROM seq WHERE i < 2001
+          )
+          INSERT INTO sync_events (event_tag, entity_id, user_id, created_at_ms)
+          SELECT 'TrackUpserted', ${track.id}, NULL, 1_796_880_000_000 + i FROM seq
+        `;
+
+        const firstPage = yield* store.listSyncEvents(user.id, start, 5000);
+        expect(firstPage.hasMore).toBe(true);
+        expect(firstPage.cursor).toBe(start + 2000);
+        expect(firstPage.events).toHaveLength(1);
+        expect(firstPage.events[0]?.cursor).toBe(start + 2000);
+
+        const secondPage = yield* store.listSyncEvents(user.id, firstPage.cursor, 5000);
+        expect(secondPage.hasMore).toBe(false);
+        expect(secondPage.cursor).toBe(start + 2001);
+        expect(secondPage.events).toHaveLength(1);
+        expect(secondPage.events[0]?.cursor).toBe(start + 2001);
+      }).pipe(Effect.provide(testServicesLayer)),
+  );
+
+  it.effect(
     "sync_events cursor queries use the user/cursor index without MULTI-INDEX OR or table scans",
     () =>
       Effect.gen(function* () {

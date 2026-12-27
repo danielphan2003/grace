@@ -7,6 +7,7 @@ import type {
 } from "@grace/contracts";
 import {
   encodeTrackRef,
+  isRemoteEnvUnavailable,
   LOCAL_ENVIRONMENT_ID,
   parseTrackRef,
   type EnvironmentConnectionStatus,
@@ -91,9 +92,6 @@ const normalizedTrackKey = (track: Track): string => {
   });
   return key;
 };
-
-const isRemoteStatusUnavailable = (status: EnvironmentConnectionStatus): boolean =>
-  status === "offline" || status === "auth-required" || status === "error";
 
 export function scopedTrackIdForEnvironment(
   envId: EnvironmentId,
@@ -211,7 +209,7 @@ export function mergeEnvironmentLibraries(
   for (const slice of slices) {
     const envId = slice.environmentId;
     const isRemote = envId !== LOCAL_ENVIRONMENT_ID;
-    const envUnavailable = isRemote && isRemoteStatusUnavailable(slice.status);
+    const envUnavailable = isRemote && isRemoteEnvUnavailable(slice.status);
 
     for (const track of slice.tracks) {
       const rawTrackId = track.id;

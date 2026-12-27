@@ -309,6 +309,32 @@ const fetchTarget = (
   return fetchFn(target.url, init);
 };
 
+const throwIfAborted = (signal: AbortSignal | undefined): void => {
+  if (signal?.aborted) throw new DOMException("Aborted", "AbortError");
+};
+
+const waitForAbortable = async <T>(
+  promise: Promise<T>,
+  signal: AbortSignal | undefined,
+): Promise<T> => {
+  if (signal === undefined) return promise;
+  throwIfAborted(signal);
+  return new Promise<T>((resolve, reject) => {
+    const onAbort = () => reject(new DOMException("Aborted", "AbortError"));
+    signal.addEventListener("abort", onAbort, { once: true });
+    promise.then(
+      (value) => {
+        signal.removeEventListener("abort", onAbort);
+        resolve(value);
+      },
+      (error: unknown) => {
+        signal.removeEventListener("abort", onAbort);
+        reject(error);
+      },
+    );
+  });
+};
+
 const buildCacheMetaEntry = (
   base: {
     readonly cacheKey: string;
@@ -339,6 +365,7 @@ export class OpfsAudioCache {
   private coverRefIndex: CoverRefIndex | null = null;
   private coverRefIndexPromise: Promise<CoverRefIndex> | null = null;
   private coverRefGeneration = 0;
+  private readonly inflightCoverFetches = new Map<string, Promise<void>>();
   private pinMetaChannel: BroadcastChannel | null = null;
   private readonly maxCacheBytes: number;
   private dirPromise: Promise<FileSystemDirectoryHandle | null> | null = null;
@@ -1007,8 +1034,10 @@ export class OpfsAudioCache {
     metaStorage: Cache,
     track: Track,
     envContext?: TrackPinEnvContext,
+    signal?: AbortSignal,
   ): Promise<void> {
     const { environmentId, rawTrackId } = resolvePinTarget(track.id, envContext);
+    throwIfAborted(signal);
     await metaStorage.put(
       pinMetaKey(track.id),
       Response.json({
@@ -1023,13 +1052,15 @@ export class OpfsAudioCache {
     if (track.hasLyrics) {
       const existingLyrics = await metaStorage.match(pinLyricsKey(track.id));
       if (!existingLyrics) {
+        throwIfAborted(signal);
         const target = resolveEnvFetchTarget(
           `/api/tracks/${encodeURIComponent(rawTrackId)}/lyrics`,
           environmentId,
         );
-        const lyricsRes = await fetchTarget(target);
+        const lyricsRes = await fetchTarget(target, signal ? { signal } : undefined);
         if (lyricsRes.ok && !lyricsRes.redirected) {
           const lyricsJson = await lyricsRes.text();
+          throwIfAborted(signal);
           await metaStorage.put(
             pinLyricsKey(track.id),
             new Response(lyricsJson, { headers: { "content-type": "application/json" } }),
@@ -1038,24 +1069,48 @@ export class OpfsAudioCache {
       }
     }
     if (track.coverHash) {
-      const coverPath = pinCoverKey(track.coverHash);
-      const existingCover = await metaStorage.match(coverPath);
-      if (!existingCover) {
-        const target = resolveEnvFetchTarget(coverPath, environmentId);
-        const coverRes = await fetchTarget(target);
-        if (coverRes.ok && !coverRes.redirected) {
-          const coverBlob = await coverRes.blob();
-          if (coverBlob.size > 0) {
-            await metaStorage.put(
-              coverPath,
-              new Response(coverBlob, {
-                headers: { "content-type": coverRes.headers.get("content-type") ?? "image/png" },
-              }),
-            );
-          }
-        }
-      }
+      await this.ensurePinnedCover(
+        metaStorage,
+        pinCoverKey(track.coverHash),
+        environmentId,
+        signal,
+      );
     }
+  }
+
+  private async ensurePinnedCover(
+    metaStorage: Cache,
+    coverPath: string,
+    environmentId: EnvironmentId | undefined,
+    signal: AbortSignal | undefined,
+  ): Promise<void> {
+    const pendingFetch = this.inflightCoverFetches.get(coverPath);
+    if (pendingFetch !== undefined) {
+      await waitForAbortable(pendingFetch, signal);
+      return;
+    }
+    let fetchJob: Promise<void>;
+    fetchJob = (async () => {
+      const existingCover = await metaStorage.match(coverPath);
+      if (existingCover) return;
+      const target = resolveEnvFetchTarget(coverPath, environmentId);
+      const coverRes = await fetchTarget(target);
+      if (!coverRes.ok || coverRes.redirected) return;
+      const coverBlob = await coverRes.blob();
+      if (coverBlob.size === 0) return;
+      await metaStorage.put(
+        coverPath,
+        new Response(coverBlob, {
+          headers: { "content-type": coverRes.headers.get("content-type") ?? "image/png" },
+        }),
+      );
+    })().finally(() => {
+      if (this.inflightCoverFetches.get(coverPath) === fetchJob) {
+        this.inflightCoverFetches.delete(coverPath);
+      }
+    });
+    this.inflightCoverFetches.set(coverPath, fetchJob);
+    await waitForAbortable(fetchJob, signal);
   }
 
   async evictStaleForTracks(tracks: ReadonlyArray<Track>): Promise<ReadonlySet<TrackId>> {
@@ -1094,7 +1149,14 @@ export class OpfsAudioCache {
     return evictedTrackIds;
   }
 
-  async setPinned(track: Track, pinned: boolean, envContext?: TrackPinEnvContext) {
+  async setPinned(
+    track: Track,
+    pinned: boolean,
+    envContext?: TrackPinEnvContext,
+    options?: { readonly signal?: AbortSignal },
+  ) {
+    const signal = options?.signal;
+    throwIfAborted(signal);
     const storage = await caches.open(pinStore);
     const key = pinKey(track.id);
     if (!pinned) {
@@ -1144,6 +1206,7 @@ export class OpfsAudioCache {
         // Ignore cleanup errors on minimal Cache mocks.
       }
     }
+    throwIfAborted(signal);
     const existing = await this.read(track.id);
     const matchesLosslessSize =
       existing !== null && (track.sizeBytes <= 0 || existing.byteLength === track.sizeBytes);
@@ -1151,22 +1214,48 @@ export class OpfsAudioCache {
       `/api/tracks/${encodeURIComponent(rawTrackId)}/stream`,
       environmentId,
     );
-    const response = matchesLosslessSize ? new Response(existing) : await fetchTarget(streamTarget);
+    const response = matchesLosslessSize
+      ? new Response(existing)
+      : await fetchTarget(streamTarget, signal ? { signal } : undefined);
     if (response.status !== 200 || response.redirected) throw new Error("Stream unavailable");
     const blob = await response.blob();
+    throwIfAborted(signal);
     if (!blob.size || (track.sizeBytes > 0 && blob.size !== track.sizeBytes))
       throw new Error("Incomplete stream");
     await storage.put(key, new Response(blob));
+    if (signal?.aborted) {
+      try {
+        await storage.delete(key);
+      } catch {
+        // Abort cleanup is best-effort when Cache Storage omits delete.
+      }
+      this.pinnedTrackIds?.delete(track.id);
+      throw new DOMException("Aborted", "AbortError");
+    }
     this.pinnedTrackIds?.add(track.id);
     try {
       const metaStorage = await caches.open(pinMetaStore);
-      await this.syncPinnedMetaAssets(metaStorage, track, {
-        ...(environmentId === undefined ? {} : { environmentId }),
-        rawTrackId,
-      });
+      await this.syncPinnedMetaAssets(
+        metaStorage,
+        track,
+        {
+          ...(environmentId === undefined ? {} : { environmentId }),
+          rawTrackId,
+        },
+        signal,
+      );
     } catch {
       this.invalidateCoverRefIndex();
       // Optional lyrics/artwork failures must not roll back pinned audio.
+    }
+    if (signal?.aborted) {
+      try {
+        await storage.delete(key);
+      } catch {
+        // Abort cleanup is best-effort when Cache Storage omits delete.
+      }
+      this.pinnedTrackIds?.delete(track.id);
+      throw new DOMException("Aborted", "AbortError");
     }
   }
 

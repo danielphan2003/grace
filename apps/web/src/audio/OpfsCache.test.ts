@@ -680,3 +680,85 @@ describe("OpfsAudioCache trim", () => {
     }
   });
 });
+
+describe("OpfsAudioCache concurrent pin downloads", () => {
+  it("coalesces shared cover fetches while pinning tracks concurrently", async () => {
+    installFakeBroadcastChannel();
+    const env = createMockCaches();
+    const coverStarted = createDeferred<void>();
+    const coverGate = createDeferred<Response>();
+    let coverFetchCount = 0;
+    const fetchMock = vi.fn(async (url: string) => {
+      if (url.startsWith("/api/covers/")) {
+        coverFetchCount += 1;
+        coverStarted.resolve();
+        return coverGate.promise;
+      }
+      return new Response(new Uint8Array([1, 2, 3, 4]));
+    });
+    vi.stubGlobal("caches", env.caches);
+    vi.stubGlobal("fetch", fetchMock);
+
+    const t1 = makeTrack("trk_conc_1", "cover-concurrent");
+    const t2 = makeTrack("trk_conc_2", "cover-concurrent");
+    const cache = new OpfsAudioCache(1024);
+    try {
+      const pinOne = cache.setPinned(t1, true);
+      const pinTwo = cache.setPinned(t2, true);
+      await coverStarted.promise;
+      for (let tick = 0; tick < 20; tick += 1) await Promise.resolve();
+      expect(coverFetchCount).toBe(1);
+
+      coverGate.resolve(
+        new Response(new Uint8Array([9, 8, 7]), {
+          headers: { "content-type": "image/png" },
+        }),
+      );
+      await Promise.all([pinOne, pinTwo]);
+
+      expect(coverFetchCount).toBe(1);
+      expect(env.pinAudio.has(pinAudioPath(t1.id))).toBe(true);
+      expect(env.pinAudio.has(pinAudioPath(t2.id))).toBe(true);
+      expect(env.hasCover("cover-concurrent")).toBe(true);
+      expect(await cache.listPins()).toEqual(new Set([t1.id, t2.id]));
+    } finally {
+      cache.dispose();
+    }
+  });
+
+  it("aborts an in-flight pinned audio fetch without storing the track", async () => {
+    const env = createMockCaches();
+    const audioStarted = createDeferred<void>();
+    const audioGate = createDeferred<Response>();
+    const fetchMock = vi.fn(async (url: string, init?: RequestInit) => {
+      if (url.includes("/stream")) {
+        audioStarted.resolve();
+        return new Promise<Response>((resolve, reject) => {
+          init?.signal?.addEventListener(
+            "abort",
+            () => reject(new DOMException("Aborted", "AbortError")),
+            { once: true },
+          );
+          audioGate.promise.then(resolve, reject);
+        });
+      }
+      return env.fetchMock(url);
+    });
+    vi.stubGlobal("caches", env.caches);
+    vi.stubGlobal("fetch", fetchMock);
+
+    const t = makeTrack("trk_abort_pin", "cover-abort");
+    const cache = new OpfsAudioCache(1024);
+    const controller = new AbortController();
+    try {
+      const pin = cache.setPinned(t, true, undefined, { signal: controller.signal });
+      await audioStarted.promise;
+      controller.abort();
+      await expect(pin).rejects.toThrow("Aborted");
+      expect(env.pinAudio.has(pinAudioPath(t.id))).toBe(false);
+      expect(env.hasCover("cover-abort")).toBe(false);
+    } finally {
+      cache.dispose();
+    }
+  });
+});

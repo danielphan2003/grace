@@ -11,7 +11,7 @@ class LocalLibraryScanTest {
   private class FakeCacheStore : LocalScanCacheStore {
     var meta: LocalScanCacheMeta? = null
     var records: List<ScannedLocalTrackRecord>? = null
-    var cacheBytes: Long = -1L
+    var cacheBytes: ByteArray? = null
     var cacheValid: Boolean = true
     var writeRecordsCalls = 0
     var writeMetaCalls = 0
@@ -19,24 +19,38 @@ class LocalLibraryScanTest {
 
     override fun readMeta(): LocalScanCacheMeta? = meta
 
-    override fun isCacheValid(meta: LocalScanCacheMeta): Boolean =
-      cacheValid && cacheBytes >= 0L && meta.cacheBytes == cacheBytes
+    override fun isCacheValid(meta: LocalScanCacheMeta): Boolean {
+      val bytes = cacheBytes ?: return false
+      if (!cacheValid) return false
+      if (meta.schemaVersion != LocalScanRevision.SCHEMA_VERSION) return false
+      if (meta.checksum.isEmpty()) return false
+      return meta.cacheBytes == bytes.size.toLong() &&
+        meta.checksum == LocalScanChecksum.crc32Hex(bytes)
+    }
 
     override fun readRecords(): List<ScannedLocalTrackRecord>? {
       readRecordsCalls += 1
       return records
     }
 
-    override fun writeRecords(records: List<ScannedLocalTrackRecord>): Long {
+    override fun writeRecords(records: List<ScannedLocalTrackRecord>): LocalScanCacheWrite? {
       writeRecordsCalls += 1
       this.records = records
-      cacheBytes = 2L + records.size.toLong() * 200L
-      return cacheBytes
+      val payload = records.joinToString("|") { record ->
+        "${record.id}\u0001${record.title}\u0001${record.audioUri}\u0001${record.updatedAtMs}"
+      }.toByteArray(Charsets.UTF_8)
+      cacheBytes = payload
+      return LocalScanCacheWrite(payload.size.toLong(), LocalScanChecksum.crc32Hex(payload))
     }
 
     override fun writeMeta(meta: LocalScanCacheMeta) {
       writeMetaCalls += 1
       this.meta = meta
+    }
+
+    fun corruptCacheSameLength() {
+      val bytes = cacheBytes ?: return
+      bytes[0] = (bytes[0].toInt() xor 0x01).toByte()
     }
   }
 
@@ -134,7 +148,8 @@ class LocalLibraryScanTest {
     assertEquals(LocalScanRevision.SCHEMA_VERSION, meta?.schemaVersion)
     assertEquals(first.revision, meta?.revision)
     assertEquals(2, meta?.count)
-    assertEquals(h.cache.cacheBytes, meta?.cacheBytes)
+    assertEquals(h.cache.cacheBytes?.size?.toLong(), meta?.cacheBytes)
+    assertEquals(LocalScanChecksum.crc32Hex(h.cache.cacheBytes!!), meta?.checksum)
 
     val second = h.scan()
     assertTrue(second.unchanged)
@@ -367,8 +382,9 @@ class LocalLibraryScanTest {
       revision = "stale-revision",
       count = 1,
       cacheBytes = 10L,
+      checksum = "00000000",
     )
-    h.cache.cacheBytes = 10L
+    h.cache.cacheBytes = ByteArray(10)
     h.cache.records = null
 
     val result = h.scan()
@@ -390,6 +406,157 @@ class LocalLibraryScanTest {
     val afterRevisionMismatch = h.scan()
     assertFalse(afterRevisionMismatch.unchanged)
     assertEquals(3, h.cache.writeRecordsCalls)
+  }
+
+  @Test
+  fun sameLengthCacheCorruptionForcesFullRebuild() {
+    val doc = makeDoc(
+      id = "local_crc",
+      audioUri = "content://tree/folder/crc.flac",
+      displayName = "crc.flac",
+    )
+    val h = Harness(listOf(doc))
+    val first = h.scan()
+    assertFalse(first.unchanged)
+    assertTrue(h.scan().unchanged)
+    assertEquals(1, h.extractedIds.size)
+
+    h.cache.corruptCacheSameLength()
+    val rebuilt = h.scan()
+    assertFalse(rebuilt.unchanged)
+    assertNotNull(rebuilt.records)
+    assertEquals(2, h.cache.writeRecordsCalls)
+    assertEquals(2, h.cache.writeMetaCalls)
+    assertEquals(2, h.extractedIds.size)
+    assertTrue(h.scan().unchanged)
+  }
+
+  @Test
+  fun missingOrEmptyChecksumInvalidatesUnchangedCache() {
+    val doc = makeDoc(
+      id = "local_nocrc",
+      audioUri = "content://tree/folder/nocrc.flac",
+      displayName = "nocrc.flac",
+    )
+    val h = Harness(listOf(doc))
+    val first = h.scan()
+    val meta = h.cache.meta!!
+    h.cache.meta = meta.copy(checksum = "")
+    val rebuilt = h.scan()
+    assertFalse(rebuilt.unchanged)
+    assertEquals(2, h.cache.writeRecordsCalls)
+    assertEquals(2, h.extractedIds.size)
+    assertTrue(h.cache.meta!!.checksum.isNotEmpty())
+  }
+
+  @Test
+  fun checksumMatchesCrc32AndFullEnvelopeCarriesRevision() {
+    assertEquals("cbf43926", LocalScanChecksum.crc32Hex("123456789".toByteArray()))
+    assertEquals("00000000", LocalScanChecksum.format(0L))
+    val envelope = localScanFullEnvelopeJson("abcdef0123456789", "[{\"id\":\"x\"}]")
+    assertEquals("{\"revision\":\"abcdef0123456789\",\"records\":[{\"id\":\"x\"}]}", envelope)
+  }
+
+  @Test
+  fun shuffledProviderOrderAndDuplicatesKeepSameFingerprintAndRecords() {
+    val folder = "content://tree/folder"
+    val docA = makeDoc(id = "local_a", audioUri = "$folder/a.flac", displayName = "a.flac")
+    val docB = makeDoc(id = "local_b", audioUri = "$folder/b.flac", displayName = "b.flac")
+    val docC = makeDoc(id = "local_c", audioUri = "$folder/c.flac", displayName = "c.flac")
+    val duplicateA = makeDoc(
+      id = "local_a",
+      audioUri = "$folder/duplicate-a.flac",
+      displayName = "duplicate-a.flac",
+    )
+    val h = Harness(listOf(docA, docB, docC, duplicateA))
+    val first = h.scan()
+    assertFalse(first.unchanged)
+    assertEquals(listOf("local_a", "local_b", "local_c"), first.records?.map { it.id })
+    assertEquals(folder + "/a.flac", first.records?.first()?.audioUri)
+    assertEquals(3, h.extractedIds.size)
+
+    h.docs.clear()
+    h.docs.addAll(listOf(duplicateA, docC, docB, docA))
+    val shuffled = h.scan()
+    assertTrue(shuffled.unchanged)
+    assertNull(shuffled.records)
+    assertEquals(first.revision, shuffled.revision)
+    assertEquals(3, h.extractedIds.size)
+
+    val onlyDuplicates = Harness(listOf(duplicateA, docA.copy(), docA.copy()))
+    val deduped = onlyDuplicates.scan()
+    assertEquals(1, deduped.count)
+    assertEquals(folder + "/a.flac", deduped.records?.first()?.audioUri)
+    assertEquals(1, onlyDuplicates.extractedIds.size)
+
+    val moved = docB.copy(
+      id = "local_b",
+      audioUri = "$folder/moved/b.flac",
+      displayName = "b.flac",
+    )
+    h.docs.removeAll { it.id == "local_b" }
+    h.docs.add(moved)
+    val afterMove = h.scan()
+    assertFalse(afterMove.unchanged)
+    assertTrue(first.revision != afterMove.revision)
+    assertEquals("$folder/moved/b.flac", afterMove.records?.first { it.id == "local_b" }?.audioUri)
+    assertEquals(listOf("local_b"), h.extractedIds.drop(3))
+  }
+
+  @Test
+  fun shuffledProviderOrderWithMissingMtimeStillForcesFullScan() {
+    val docWithMtime = makeDoc(
+      id = "local_ok",
+      audioUri = "content://tree/folder/ok.flac",
+      displayName = "ok.flac",
+    )
+    val docZeroMtime = makeDoc(
+      id = "local_zero",
+      audioUri = "content://tree/folder/zero.flac",
+      displayName = "zero.flac",
+      lastModified = 0L,
+    )
+    val h = Harness(listOf(docWithMtime, docZeroMtime))
+    val first = h.scan()
+    assertFalse(first.unchanged)
+    assertEquals(listOf("local_ok", "local_zero"), first.records?.map { it.id })
+    h.docs.reverse()
+    val second = h.scan()
+    assertFalse(second.unchanged)
+    assertEquals(first.revision, second.revision)
+    assertEquals(2, h.cache.writeRecordsCalls)
+  }
+
+  @Test
+  fun forceFullKillSwitchBypassesSentinel() {
+    val doc = makeDoc(
+      id = "local_kill",
+      audioUri = "content://tree/folder/kill.flac",
+      displayName = "kill.flac",
+    )
+    val cache = FakeCacheStore()
+    val extracted = ArrayList<String>()
+    val engine = LocalLibraryScanEngine(
+      cache = cache,
+      loadCoverState = { { false } },
+      extractMetadata = {
+        extracted.add(it.id)
+        LocalScanExtractedMetadata("Kill", "Artist", "Album", 1L, 1, null)
+      },
+      isCoverUriValid = { false },
+      nowMs = { 1_000L },
+      forceFullKillSwitch = { true },
+    )
+    val folders = listOf("content://tree/folder")
+    val first = engine.scan(folders, listOf(doc))
+    assertFalse(first.unchanged)
+    assertNotNull(first.records)
+    val second = engine.scan(folders, listOf(doc))
+    assertFalse(second.unchanged)
+    assertNotNull(second.records)
+    assertNull(second.sentinelJson())
+    assertEquals(2, cache.writeRecordsCalls)
+    assertEquals(first.revision, second.revision)
   }
 
   @Test

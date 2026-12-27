@@ -1652,7 +1652,7 @@ const parseFavoriteToggledPayload = (
   payload: string,
 ): { readonly favorite: boolean; readonly updatedAtMs: number } => {
   const parsed = parseJsonPayload(payload, "FavoriteToggled");
-  if (!isRecord(parsed)) {
+  if (!Predicate.isObject(parsed)) {
     throw new TypeError("Invalid FavoriteToggled payload: expected an object.");
   }
   const { favorite, updatedAtMs } = parsed;

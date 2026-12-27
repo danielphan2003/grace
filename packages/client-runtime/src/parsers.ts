@@ -1128,12 +1128,12 @@ export type FavoriteMutationResult =
     };
 
 export const parseFavoriteMutationResponse = (raw: unknown): FavoriteMutationResult => {
-  if (isRecord(raw) && Array.isArray(raw.trackIds)) {
+  if (Predicate.isObject(raw) && Array.isArray(raw.trackIds)) {
     const snapshot = parseFavoritesWithTimestamps(raw);
     return { kind: "snapshot", ...snapshot };
   }
   if (
-    isRecord(raw) &&
+    Predicate.isObject(raw) &&
     isNonEmptyString(raw.trackId) &&
     typeof raw.favorite === "boolean" &&
     isSafeInt(raw.updatedAtMs)

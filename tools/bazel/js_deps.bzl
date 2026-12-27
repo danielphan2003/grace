@@ -20,6 +20,64 @@ def _stage_manifests(rctx):
         pairs.append((str(src), rel))
     return pairs
 
+def _shell_quote(value):
+    return "'" + value.replace("'", "'\"'\"'") + "'"
+
+def _manifest_stage_lines(pairs):
+    """Return POSIX sh lines that stage manifests by batching shared source roots."""
+    parent_dirs = ["work/.home", "work/.store"]
+    seen_dirs = {
+        "work/.home": True,
+        "work/.store": True,
+    }
+    root_groups = {}
+    root_order = []
+    unmatched = []
+
+    for src, rel in pairs:
+        if "/" in rel:
+            parent = "work/" + rel.rsplit("/", 1)[0]
+            if parent not in seen_dirs:
+                seen_dirs[parent] = True
+                parent_dirs.append(parent)
+        suffix = "/" + rel
+        if rel and not rel.startswith("/") and ".." not in rel.split("/") and src.endswith(suffix):
+            root = src[:-len(suffix)] or "/"
+            if root not in root_groups:
+                root_groups[root] = []
+                root_order.append(root)
+            root_groups[root].append(rel)
+        else:
+            unmatched.append((src, rel))
+
+    lines = [
+        "set -eu",
+        "mkdir -p -- " + " ".join([_shell_quote(d) for d in parent_dirs]),
+    ]
+
+    batched = []
+    fallbacks = []
+    for root in root_order:
+        rels = root_groups[root]
+        if len(rels) >= 2:
+            batched.append((root, rels))
+        else:
+            rel = rels[0]
+            src = ("" if root == "/" else root) + "/" + rel
+            fallbacks.append((src, rel))
+    fallbacks.extend(unmatched)
+
+    if batched:
+        lines.append('work_dir="$PWD/work"')
+        for root, rels in batched:
+            quoted_rels = " ".join([_shell_quote(r) for r in rels])
+            lines.append('(cd -- %s && cp --parents -t "$work_dir" -- %s)' % (_shell_quote(root), quoted_rels))
+
+    for src, rel in fallbacks:
+        lines.append("cp -- %s %s" % (_shell_quote(src), _shell_quote("work/" + rel)))
+
+    return lines
+
 def _js_deps_impl(rctx):
     manager = rctx.attr.manager
     libstdcpp = rctx.os.environ.get("FACTORY_LIBSTDCPP_DIR", "")
@@ -32,12 +90,7 @@ def _js_deps_impl(rctx):
     else:
         fail("unsupported JS package manager: " + manager)
 
-    stage_lines = [
-        "set -eu",
-        "mkdir -p work/.home work/.store",
-    ]
-    for src, rel in _stage_manifests(rctx):
-        stage_lines.append('mkdir -p "work/$(dirname %r)" && cp %r "work/%s"' % (rel, src, rel))
+    stage_lines = _manifest_stage_lines(_stage_manifests(rctx))
 
     node_dir = node_bin.rsplit("/", 1)[0]
     env_exports = [

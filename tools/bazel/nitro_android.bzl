@@ -322,7 +322,10 @@ def _nitro_bundle_impl(ctx):
 
     tools = ctx.files._tools
     tools_dir = tools[0].dirname
-    srcs = ctx.files.srcs
+
+    # Exclude Kotlin sources: JS/Static Hermes bundling never reads .kt files,
+    # so Kotlin-only edits should not invalidate this action.
+    srcs = [f for f in ctx.files.srcs if not f.path.endswith(".kt")]
     nm_tar = ctx.file.node_modules
     prepared_tar = ctx.file.prepared
 
@@ -912,7 +915,10 @@ def _nitro_cmake_app_impl(ctx):
 
     tools = ctx.files._tools
     tools_dir = tools[0].dirname
-    srcs = ctx.files.srcs
+
+    # Exclude Kotlin sources: native CMake/NDK compilation never reads .kt files,
+    # so Kotlin-only edits should not invalidate this action.
+    srcs = [f for f in ctx.files.srcs if not f.path.endswith(".kt")]
     nm_input = ctx.file.node_modules
     prepared_tar = ctx.file.prepared
     fbjni_aar = ctx.file.fbjni_aar

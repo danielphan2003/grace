@@ -829,18 +829,168 @@ export function selectSearchScreenState(s: GraceClientSnapshot) {
     tracks: s.tracks,
     recentTrackIds: s.recentTrackIds,
     searchIndex: s.searchIndex,
-    favoriteIds: s.favoriteIds,
-    pinnedTrackIds: s.pinnedTrackIds,
-    pinningTrackIds: s.pinningTrackIds,
-    unavailableTrackIds: s.unavailableTrackIds,
     environments: s.environments,
-    activeTrackId: s.currentTrack?.id ?? null,
-    isPlaying: s.audio.isPlaying,
+    hasCurrentTrack: s.currentTrack !== null,
     canAcquisition: s.effectiveCapabilities.acquisition,
     onDemandQuery: s.onDemandQuery,
     onDemandSearching: s.onDemandSearching,
     onDemandResults: s.onDemandResults,
   };
+}
+
+export type SearchScreenState = ReturnType<typeof selectSearchScreenState>;
+
+export function selectTrackRowFlags(trackId: TrackId) {
+  return (s: GraceClientSnapshot): TrackRowFlags => trackRowFlags(s, trackId);
+}
+
+export type SearchRowTypes = {
+  readonly heading: {
+    readonly title: string;
+    readonly icon?: "public";
+    readonly loading?: boolean;
+    readonly themeKey: string;
+  };
+  readonly albumsStrip: {
+    readonly albums: ReadonlyArray<AlbumSummary>;
+    readonly themeKey: string;
+  };
+  readonly track: {
+    readonly track: Track;
+    readonly index: number;
+    readonly themeKey: string;
+  };
+  readonly onDemand: {
+    readonly result: GraceClientSnapshot["onDemandResults"][number];
+    readonly themeKey: string;
+  };
+  readonly empty: {
+    readonly message: string;
+    readonly themeKey: string;
+  };
+  readonly spacer: {
+    readonly height: number;
+  };
+};
+
+export interface SearchListItemsInput {
+  readonly trimmed: string;
+  readonly matchingTracks: ReadonlyArray<Track>;
+  readonly matchingAlbums: ReadonlyArray<AlbumSummary>;
+  readonly canAcquisition: boolean;
+  readonly onDemandQuery: string;
+  readonly onDemandSearching: boolean;
+  readonly onDemandResults: GraceClientSnapshot["onDemandResults"];
+  readonly bottomSpacerHeight: number;
+  readonly themeKey: string;
+}
+
+export function buildSearchListItems(
+  input: SearchListItemsInput,
+): ReadonlyArray<ListItem<SearchRowTypes>> {
+  const rows: Array<ListItem<SearchRowTypes>> = [];
+  const trackRow = (prefix: string, track: Track, index: number): ListItem<SearchRowTypes> => ({
+    key: `${prefix}:${track.id}`,
+    type: "track",
+    data: {
+      track,
+      index,
+      themeKey: input.themeKey,
+    },
+  });
+
+  if (input.trimmed.length === 0) {
+    rows.push({
+      key: "hdr-recent",
+      type: "heading",
+      data: { title: "Recently played", themeKey: input.themeKey },
+    });
+    if (input.matchingTracks.length === 0) {
+      rows.push({
+        key: "empty-recent",
+        type: "empty",
+        data: { message: "Recently played songs will appear here.", themeKey: input.themeKey },
+      });
+    } else {
+      for (const [idx, track] of input.matchingTracks.entries()) {
+        rows.push(trackRow("rec", track, idx));
+      }
+    }
+  } else {
+    if (input.matchingAlbums.length > 0) {
+      rows.push({
+        key: "hdr-albums",
+        type: "heading",
+        data: { title: "Albums", themeKey: input.themeKey },
+      });
+      rows.push({
+        key: `albums-strip:${input.trimmed}`,
+        type: "albumsStrip",
+        data: { albums: input.matchingAlbums, themeKey: input.themeKey },
+      });
+    }
+
+    rows.push({
+      key: "hdr-library",
+      type: "heading",
+      data: { title: "In Library", themeKey: input.themeKey },
+    });
+
+    if (input.matchingTracks.length === 0) {
+      rows.push({
+        key: "empty-library",
+        type: "empty",
+        data: {
+          message: "No library matches. Try another title, album, or artist.",
+          themeKey: input.themeKey,
+        },
+      });
+    } else {
+      for (const [idx, track] of input.matchingTracks.entries()) {
+        rows.push(trackRow("lib", track, idx));
+      }
+    }
+
+    if (input.trimmed.length >= 2 && input.canAcquisition) {
+      const isCurrentQuery =
+        input.onDemandQuery.trim().toLowerCase() === input.trimmed.toLowerCase();
+      const odLoading = input.onDemandSearching || !isCurrentQuery;
+      const odResults = isCurrentQuery && !odLoading ? input.onDemandResults : [];
+      rows.push({
+        key: "hdr-ondemand",
+        type: "heading",
+        data: {
+          title: "On Demand",
+          icon: "public",
+          loading: odLoading,
+          themeKey: input.themeKey,
+        },
+      });
+      if (!odLoading && odResults.length === 0) {
+        rows.push({
+          key: "empty-ondemand",
+          type: "empty",
+          data: { message: "No On Demand matches found.", themeKey: input.themeKey },
+        });
+      } else {
+        for (const result of odResults) {
+          rows.push({
+            key: `od:${result.id}`,
+            type: "onDemand",
+            data: { result, themeKey: input.themeKey },
+          });
+        }
+      }
+    }
+  }
+
+  rows.push({
+    key: "spacer",
+    type: "spacer",
+    data: { height: input.bottomSpacerHeight },
+  });
+
+  return rows;
 }
 
 export function buildTrackMenuActions(options: {

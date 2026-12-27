@@ -546,18 +546,26 @@ export async function reconcileOfflinePolicy(
       }
 
       let unpinFailures = 0;
-      for (const unpinId of plan.unpinIds) {
-        if (epoch !== reconcileEpoch) return;
-        try {
-          await store.unpinTrack(unpinId);
-          managed.delete(unpinId);
-          failedPinCooldownUntil.delete(unpinId);
+      if (plan.unpinIds.length > 0) {
+        const result = await store.unpinTracks(plan.unpinIds, () => epoch === reconcileEpoch);
+        unpinFailures = result.failedIds.length;
+        for (const id of result.unpinnedIds) {
+          managed.delete(id);
+          failedPinCooldownUntil.delete(id);
           managedChanged = true;
-        } catch {
-          unpinFailures += 1;
+        }
+        for (const id of result.skippedIds) {
+          managed.delete(id);
+          failedPinCooldownUntil.delete(id);
+          managedChanged = true;
+        }
+        if (result.cancelled || epoch !== reconcileEpoch) {
+          if (managedChanged) {
+            writePolicyManagedPins(managed);
+          }
+          return;
         }
       }
-      if (epoch !== reconcileEpoch) return;
       if (managedChanged) {
         writePolicyManagedPins(managed);
       }

@@ -398,10 +398,10 @@ test_suite(
     name = "unit_tests",
     tests = [
         ":artwork_hue_extractor_test",
-        ":local_library_scan_test",
         ":queue_diff_planner_test",
         ":recognize_audio_engine_test",
         ":track_index_cache_test",
+        ":local_library_scan_test",
         ":volume_hold_skip_machine_test",
     ],
 )

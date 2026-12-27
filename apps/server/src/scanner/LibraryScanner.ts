@@ -25,6 +25,7 @@ import * as Semaphore from "effect/Semaphore";
 import * as ServerConfig from "../config/ServerConfig.ts";
 import * as AudioMuseClient from "../library/AudioMuseClient.ts";
 import * as CoverVariants from "../library/CoverVariants.ts";
+import * as CoverStorage from "../library/CoverStorage.ts";
 import * as LibraryStore from "../library/LibraryStore.ts";
 import * as DrainableWorker from "../util/DrainableWorker.ts";
 import { audioEncoding, audioFormats } from "./AudioQuality.ts";
@@ -844,7 +845,7 @@ const make = Effect.gen(function* () {
     const folderCoverStatCache = new Map<string, Option.Option<FolderCoverStat>>();
     const folderCoverHashCache = new Map<string, string | null>();
     const folderFingerprintCache = new Map<string, string>();
-    const knownCoverHashes = new Set<string>();
+    const knownCoverHashes = new Map<string, string>();
     const trackIdsByPath = new Map<string, TrackId>();
 
     const getFolderCoverStat = (dirPath: string) => {
@@ -856,38 +857,30 @@ const make = Effect.gen(function* () {
     };
 
     const coverSemaphore = yield* Semaphore.make(4);
-    const coverJobs = new Map<string, Deferred.Deferred<void, LibraryStore.LibraryStoreError>>();
+    const coverJobs = new Map<string, Deferred.Deferred<string, LibraryStore.LibraryStoreError>>();
     // Per-row helper already covered by the enclosing LibraryScanner.scanNow span.
     const storeCover = Effect.fnUntraced(function* (
-      hash: string,
+      sourceHash: string,
       data: Uint8Array,
       mimeType: string,
     ) {
-      if (knownCoverHashes.has(hash)) return;
-      const inFlight = coverJobs.get(hash);
+      const known = knownCoverHashes.get(sourceHash);
+      if (known !== undefined) return known;
+      const inFlight = coverJobs.get(sourceHash);
       if (inFlight !== undefined) {
-        yield* Deferred.await(inFlight);
-        return;
+        return yield* Deferred.await(inFlight);
       }
-      const job = Deferred.makeUnsafe<void, LibraryStore.LibraryStoreError>();
-      coverJobs.set(hash, job);
+      const job = Deferred.makeUnsafe<string, LibraryStore.LibraryStoreError>();
+      coverJobs.set(sourceHash, job);
       const work = Effect.gen(function* () {
-        const existingCover = yield* store.getCoverMeta(hash);
-        if (Option.isNone(existingCover)) {
-          const optimized = yield* coverSemaphore.withPermits(1)(
-            Effect.promise(() => CoverVariants.optimizeCanonicalCover(data, mimeType)),
-          );
-          yield* store.upsertCover({
-            hash,
-            mimeType: optimized.mimeType,
-            data: optimized.data,
-            sizeBytes: optimized.data.byteLength,
-            optimizeAttempted: optimized.attempted,
-          });
-        }
-        knownCoverHashes.add(hash);
+        const effectiveHash = yield* coverSemaphore.withPermits(1)(
+          CoverStorage.storeCanonicalCoverFromSource(store, data, mimeType),
+        );
+        knownCoverHashes.set(sourceHash, effectiveHash);
+        return effectiveHash;
       });
       yield* work.pipe(Effect.onExit((exit) => Deferred.done(job, exit).pipe(Effect.asVoid)));
+      return yield* Deferred.await(job);
     });
 
     let indexedTracks = 0;
@@ -977,9 +970,8 @@ const make = Effect.gen(function* () {
           let hasEmbeddedPicture = false;
           if (meta?.picture !== undefined) {
             const picture = meta.picture;
-            const hash = sha256Hex(picture.data).slice(0, 24);
-            yield* storeCover(hash, picture.data, picture.mimeType);
-            coverHash = hash;
+            const sourceHash = sha256Hex(picture.data).slice(0, 24);
+            coverHash = yield* storeCover(sourceHash, picture.data, picture.mimeType);
             hasEmbeddedPicture = true;
             coversExtracted += 1;
             meta = { ...meta, picture: undefined };
@@ -1016,9 +1008,8 @@ const make = Effect.gen(function* () {
             if (Option.isSome(folderStat)) {
               const folderData = yield* fs.readFile(folderStat.value.path);
               if (folderData.length > 0) {
-                const hash = sha256Hex(folderData).slice(0, 24);
-                yield* storeCover(hash, folderData, folderStat.value.mimeType);
-                cached = hash;
+                const sourceHash = sha256Hex(folderData).slice(0, 24);
+                cached = yield* storeCover(sourceHash, folderData, folderStat.value.mimeType);
                 coversExtracted += 1;
               } else {
                 cached = null;

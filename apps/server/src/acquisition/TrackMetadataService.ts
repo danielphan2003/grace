@@ -1,5 +1,4 @@
 // @effect-diagnostics nodeBuiltinImport:off globalFetch:off globalFetchInEffect:off preferSchemaOverJson:off -- Orchestrates metadata candidate lookup, atomic retagging via grace-library-importer, and LibraryStore rescan/cache busting.
-import * as NodeCrypto from "node:crypto";
 
 import type {
   ApplyTrackMetadataRequest,
@@ -14,6 +13,7 @@ import * as Effect from "effect/Effect";
 import * as Option from "effect/Option";
 
 import * as CoverVariants from "../library/CoverVariants.ts";
+import * as CoverStorage from "../library/CoverStorage.ts";
 import type * as LibraryStore from "../library/LibraryStore.ts";
 import type * as LibraryScanner from "../scanner/LibraryScanner.ts";
 import { cleanArtistString, detectCompilation, stripReleaseSuffix } from "./MetadataResolver.ts";
@@ -236,24 +236,11 @@ export const applyTrackMetadataToLibrary = Effect.fn(
 
   let coverHash: string | undefined = scannedCoverHash;
   if (fetchedCover !== null && coverHash === undefined) {
-    const hash = NodeCrypto.createHash("sha256")
-      .update(fetchedCover.data)
-      .digest("hex")
-      .slice(0, 24);
-    const existingCover = yield* store.getCoverMeta(hash);
-    if (Option.isNone(existingCover)) {
-      const optimized = yield* Effect.promise(() =>
-        CoverVariants.optimizeCanonicalCover(fetchedCover.data, fetchedCover.mimeType),
-      );
-      yield* store.upsertCover({
-        hash,
-        mimeType: optimized.mimeType,
-        data: optimized.data,
-        sizeBytes: optimized.data.byteLength,
-        optimizeAttempted: optimized.attempted,
-      });
-    }
-    coverHash = hash;
+    coverHash = yield* CoverStorage.storeCanonicalCoverFromSource(
+      store,
+      fetchedCover.data,
+      fetchedCover.mimeType,
+    );
   }
 
   const updatedOpt = yield* store.applyTrackMetadataUpdate({

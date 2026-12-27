@@ -57,7 +57,7 @@ import {
 import * as AuthService from "../auth/AuthService.ts";
 import * as ServerConfig from "../config/ServerConfig.ts";
 import * as AudioMuseClient from "../library/AudioMuseClient.ts";
-import * as CoverVariants from "../library/CoverVariants.ts";
+import * as CoverStorage from "../library/CoverStorage.ts";
 import * as LibraryStore from "../library/LibraryStore.ts";
 import * as ProviderSettings from "../library/ProviderSettings.ts";
 import * as LibraryScanner from "../scanner/LibraryScanner.ts";
@@ -944,21 +944,11 @@ export const saveOnDemandTrack = Effect.fn("GraceOperations.saveOnDemandTrack")(
       return fetchYoutubeThumbnailCover(acquisitionBaseUrl, youtubeVideoId);
     });
     if (fetched !== null) {
-      const hash = HttpConditional.sha256Prefix(fetched.data);
-      const existingCover = yield* store.getCoverMeta(hash);
-      if (Option.isNone(existingCover)) {
-        const optimized = yield* Effect.promise(() =>
-          CoverVariants.optimizeCanonicalCover(fetched.data, fetched.mimeType),
-        );
-        yield* store.upsertCover({
-          hash,
-          mimeType: optimized.mimeType,
-          data: optimized.data,
-          sizeBytes: optimized.data.byteLength,
-          optimizeAttempted: optimized.attempted,
-        });
-      }
-      coverHash = hash;
+      coverHash = yield* CoverStorage.storeCanonicalCoverFromSource(
+        store,
+        fetched.data,
+        fetched.mimeType,
+      );
     }
   }
 

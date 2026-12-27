@@ -14,14 +14,14 @@ import * as Option from "effect/Option";
 
 import * as HttpConditional from "../http/HttpConditional.ts";
 
-const ALLOWED_COVER_WIDTHS = [128, 256, 512, 1024] as const;
+const ALLOWED_COVER_WIDTHS = [128, 256, 512, 1024, 2048, 3000] as const;
 export type CoverWidth = (typeof ALLOWED_COVER_WIDTHS)[number];
 export type CoverFormat = "avif" | "webp" | "jpeg";
 export const COVER_VARIANT_CACHE_MAX_BYTES = 64 * 1024 * 1024;
 export const COVER_VARIANT_MEMORY_CACHE_MAX_BYTES = 64 * 1024 * 1024;
 const COVER_VARIANT_TOUCH_THROTTLE_MS = 5 * 60 * 1_000;
 export const CANONICAL_COVER_OPTIMIZE_MIN_BYTES = 16 * 1024;
-export const CANONICAL_COVER_MAX_WIDTH = 1024 as const;
+export const CANONICAL_COVER_MAX_WIDTH = 3000 as const;
 export { LOW_RES_COVER_MIN_PX };
 
 export interface CoverDimensions {
@@ -364,7 +364,21 @@ export const parseCoverWidth = (raw: string | null | undefined): CoverWidth | un
   if (parsed <= 128) return 128;
   if (parsed <= 256) return 256;
   if (parsed <= 512) return 512;
-  return 1024;
+  if (parsed <= 1024) return 1024;
+  if (parsed <= 2048) return 2048;
+  return 3000;
+};
+
+export const shouldReplaceCanonicalCover = (
+  existing: { readonly width?: number; readonly height?: number } | undefined,
+  sourceBytes: Uint8Array,
+): boolean => {
+  if (existing === undefined) return false;
+  const existingMin = Math.min(existing.width ?? 0, existing.height ?? 0);
+  if (existingMin <= 0) return false;
+  const source = readCoverDimensions(sourceBytes);
+  if (source === undefined) return false;
+  return Math.min(source.width, source.height) > existingMin;
 };
 
 /**
@@ -976,7 +990,7 @@ const runCoverTranscode = async (
   const tmpPath = `${destPath}.tmp-${NodeCrypto.randomBytes(6).toString("hex")}`;
 
   try {
-    const crf = width >= 1024 ? 24 : 26;
+    const crf = width >= 2048 ? 26 : width >= 1024 ? 24 : 26;
     const bytes = await encodeCoverToTmp(sourceBytes, width, format, tmpPath, crf, sourceMimeType);
     if (bytes === null) {
       return null;
@@ -1099,8 +1113,8 @@ export const getOrCreateVariant = Effect.fn("CoverVariants.getOrCreateVariant")(
       if (Option.isNone(original)) {
         return Exit.succeed(Option.none<CoverVariantResult>());
       }
-      // Canonical covers in SQLite are already <= CANONICAL_COVER_MAX_WIDTH (1024px) WebP or AVIF;
-      // pass them through directly for matching 1024px requests to avoid double-lossy re-encoding.
+      // Canonical covers are capped at CANONICAL_COVER_MAX_WIDTH WebP or AVIF; pass them
+      // through directly for matching requests to avoid double-lossy re-encoding.
       const originalMime = original.value.mimeType.trim().toLowerCase();
       if (
         options.width === CANONICAL_COVER_MAX_WIDTH &&

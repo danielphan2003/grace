@@ -1,5 +1,4 @@
 // @effect-diagnostics nodeBuiltinImport:off globalFetchInEffect:off preferSchemaOverJson:off -- Periodic and on-demand background low-res cover art upgrade service.
-import * as NodeCrypto from "node:crypto";
 
 import { CoverUpgradeStatus, type MetadataCandidate, TrackId } from "@grace/contracts";
 import * as Clock from "effect/Clock";
@@ -17,6 +16,7 @@ import {
   LOW_QUALITY_COVER_MIN_BYTES,
 } from "../library/artworkQuality.ts";
 import * as CoverVariants from "../library/CoverVariants.ts";
+import * as CoverStorage from "../library/CoverStorage.ts";
 import * as LibraryStore from "../library/LibraryStore.ts";
 import * as LibraryScanner from "../scanner/LibraryScanner.ts";
 import * as SyncHub from "../sync/SyncHub.ts";
@@ -327,20 +327,14 @@ export const layer = Layer.effect(
       }
 
       // Virtual YouTube track: store canonical cover and update only cover_hash.
-      const hash = NodeCrypto.createHash("sha256").update(fetched.data).digest("hex").slice(0, 24);
-      const existingCover = yield* store.getCoverMeta(hash).pipe(Effect.orElseSucceed(Option.none));
-      if (Option.isNone(existingCover)) {
-        const optimized = yield* Effect.promise(() =>
-          CoverVariants.optimizeCanonicalCover(fetched.data, fetched.mimeType),
-        );
-        yield* store
-          .upsertCover({
-            hash,
-            mimeType: optimized.mimeType,
-            data: optimized.data,
-            sizeBytes: optimized.data.byteLength,
-          })
-          .pipe(Effect.orElseSucceed(() => undefined));
+      const hash = yield* CoverStorage.storeCanonicalCoverFromSource(
+        store,
+        fetched.data,
+        fetched.mimeType,
+      ).pipe(Effect.orElseSucceed(() => undefined));
+      if (hash === undefined) {
+        yield* recordState(candidate.id, "failed", now);
+        return false;
       }
       const cursorOpt = yield* store
         .updateTrackCover(TrackId.make(candidate.id), hash, now)

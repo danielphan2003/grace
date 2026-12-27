@@ -1209,6 +1209,29 @@ const isPlayStatsScanRow = (row: unknown): row is typeof PlayStatsScanRow.Type =
   Number.isSafeInteger(row.duration_ms);
 export const decodePlayStatsScanRows = makeBulkRowDecoder("PlayStatsScanRow", isPlayStatsScanRow);
 
+const PlayStatsEventRow = Schema.Struct({
+  id: Schema.Int,
+  track_id: Schema.NullOr(Schema.String),
+  title: Schema.String,
+  artist: Schema.String,
+  album: Schema.String,
+  duration_ms: Schema.Int,
+  played_at_ms: Schema.Int,
+  source: PlayEventSource,
+});
+const isPlayStatsEventRow = (row: unknown): row is typeof PlayStatsEventRow.Type =>
+  isRecord(row) &&
+  Number.isSafeInteger(row.id) &&
+  isNullOrString(row.track_id) &&
+  typeof row.title === "string" &&
+  typeof row.artist === "string" &&
+  typeof row.album === "string" &&
+  Number.isSafeInteger(row.duration_ms) &&
+  Number.isSafeInteger(row.played_at_ms) &&
+  typeof row.source === "string" &&
+  PLAY_EVENT_SOURCE_SET.has(row.source);
+const decodePlayStatsEventRows = makeBulkRowDecoder("PlayStatsEventRow", isPlayStatsEventRow);
+
 const TrackStatsMetaRow = Schema.Struct({
   id: Schema.String,
   title: Schema.String,
@@ -1556,6 +1579,8 @@ const MAX_TOKEN_TOUCH_CACHE = 4096;
 const COVER_META_CACHE_MAX_ENTRIES = 4096;
 const COVER_BYTES_CACHE_MAX_BYTES = 32 * 1024 * 1024;
 const MAX_STATS_CACHE_ENTRIES = 64;
+const MAX_STATS_ACCUMULATOR_ENTRIES = 16;
+const STATS_TOP_K = 10;
 const MAX_TASTE_PROFILE_CACHE_ENTRIES = 16;
 
 const make = Effect.gen(function* () {
@@ -1602,6 +1627,105 @@ const make = Effect.gen(function* () {
   let coverBytesTotalBytes = 0;
   let statsGeneration = 0;
   const cachedListeningStats = new Map<string, ListeningStatsResponse>();
+  interface StatsTrackVariantAgg {
+    readonly artist: string;
+    readonly album: string;
+    playCount: number;
+    durationMs: number;
+  }
+  interface StatsTrackAgg {
+    readonly trackId: string;
+    title: string;
+    artist: string;
+    album: string;
+    primaryPlayedAtMs: number;
+    primaryId: number;
+    playCount: number;
+    durationMs: number;
+    variants: Map<string, StatsTrackVariantAgg> | null;
+  }
+  interface StatsNullTrackAgg {
+    readonly key: string;
+    readonly title: string;
+    readonly artist: string;
+    album: string;
+    primaryPlayedAtMs: number;
+    primaryId: number;
+    playCount: number;
+    durationMs: number;
+    albumVariants: Map<string, { playCount: number; durationMs: number }> | null;
+  }
+  interface StatsArtistAgg {
+    readonly artist: string;
+    playCount: number;
+    durationMs: number;
+    readonly uniqueTrackKeys: Set<string>;
+  }
+  interface StatsAlbumAgg {
+    readonly artist: string;
+    readonly album: string;
+    playCount: number;
+    durationMs: number;
+  }
+  interface StatsArtistContribution {
+    readonly artist: string;
+    readonly playCount: number;
+    readonly durationMs: number;
+    readonly uniqueTrackKey: string;
+  }
+  interface StatsAlbumContribution {
+    readonly artist: string;
+    readonly album: string;
+    readonly playCount: number;
+    readonly durationMs: number;
+  }
+  interface StatsResolvedTrack {
+    readonly key: string;
+    readonly trackId: string | null;
+    readonly tieKey: string;
+    readonly title: string;
+    readonly artist: string;
+    readonly album: string;
+    readonly coverHash: string | null;
+    readonly playCount: number;
+    readonly durationMs: number;
+    readonly artistContribs: ReadonlyArray<StatsArtistContribution>;
+    readonly albumContribs: ReadonlyArray<StatsAlbumContribution>;
+  }
+  interface StatsRecentEvent {
+    readonly id: number;
+    readonly trackId: string | null;
+    readonly title: string;
+    readonly artist: string;
+    readonly album: string;
+    readonly durationMs: number;
+    readonly playedAtMs: number;
+    readonly source: PlayEventSource;
+  }
+  interface ListeningStatsAccumulator {
+    readonly userId: string;
+    readonly range: ListeningStatsRange;
+    readonly tzOffsetMin: number;
+    sinceMs: number;
+    lastProcessedId: number;
+    dirty: boolean;
+    minPlayedAtMs: number | null;
+    totalPlays: number;
+    totalDurationMs: number;
+    readonly uniqueArtistKeys: Set<string>;
+    readonly byTrackId: Map<string, StatsTrackAgg>;
+    readonly nullTracks: Map<string, StatsNullTrackAgg>;
+    readonly trackMetaById: Map<string, typeof TrackStatsMetaRow.Type | null>;
+    readonly resolvedTracks: Map<string, StatsResolvedTrack>;
+    readonly artistAggMap: Map<string, StatsArtistAgg>;
+    readonly albumAggMap: Map<string, StatsAlbumAgg>;
+    readonly recentTail: Array<StatsRecentEvent>;
+    topTracks: Array<StatsResolvedTrack>;
+    topArtists: Array<StatsArtistAgg>;
+    topAlbums: Array<StatsAlbumAgg>;
+    needsTopKRecompute: boolean;
+  }
+  const cachedListeningStatsAccumulators = new Map<string, ListeningStatsAccumulator>();
   const MAX_HISTORY_ML_PRIOR_CACHE_ENTRIES = 16;
   interface HistoryMlTrackAcc {
     plays: number;
@@ -1657,6 +1781,19 @@ const make = Effect.gen(function* () {
   const invalidateStats = () => {
     statsGeneration += 1;
     cachedListeningStats.clear();
+    cachedListeningStatsAccumulators.clear();
+    for (const entry of cachedHistoryMlPriors.values()) {
+      entry.dirty = true;
+    }
+    invalidateTasteProfiles();
+  };
+
+  const invalidatePlayStats = () => {
+    statsGeneration += 1;
+    cachedListeningStats.clear();
+    for (const accumulator of cachedListeningStatsAccumulators.values()) {
+      accumulator.dirty = true;
+    }
     for (const entry of cachedHistoryMlPriors.values()) {
       entry.dirty = true;
     }
@@ -4482,7 +4619,7 @@ const make = Effect.gen(function* () {
       invalidateCatalogCounts();
     } else {
       if ((result.report.playHistory?.inserted ?? 0) > 0) {
-        invalidateStats();
+        invalidatePlayStats();
       }
       if (result.favorites !== undefined) {
         invalidateTasteProfiles();
@@ -5051,7 +5188,7 @@ const make = Effect.gen(function* () {
         now,
       ),
     );
-    invalidateStats();
+    invalidatePlayStats();
     return result;
   }, storeError("LibraryStore.recordPlay"));
 
@@ -5253,7 +5390,7 @@ const make = Effect.gen(function* () {
         return { entries, cursor: SyncCursor.make(latest) };
       }),
     );
-    invalidateStats();
+    invalidatePlayStats();
     return result;
   }, storeError("LibraryStore.recordPlayBatch"));
 
@@ -5276,392 +5413,685 @@ const make = Effect.gen(function* () {
     );
   }, storeError("LibraryStore.listHistory"));
 
-  const getListeningStats = Effect.fn("LibraryStore.getListeningStats")(function* (
-    userId: UserId,
-    range: ListeningStatsRange = "30d",
-    tzOffsetMin = 0,
-  ) {
-    const now = yield* Clock.currentTimeMillis;
-    const dayMs = 86_400_000;
-    const clampedTzMin = Math.max(-840, Math.min(840, Math.trunc(tzOffsetMin)));
-    const tzOffsetMs = clampedTzMin * 60_000;
-    const todayBucket = Math.floor((now + tzOffsetMs) / dayMs);
-    const timeBucket = range === "all" ? todayBucket : Math.floor(now / 60_000);
-    const cacheKey = `${userId}\0${range}\0${clampedTzMin}\0${timeBucket}`;
-    const cached = readCacheEntry(cachedListeningStats, cacheKey);
-    if (cached !== undefined) {
-      return cached;
-    }
-    const generation = statsGeneration;
-    const sinceMs =
-      range === "7d"
-        ? now - 7 * dayMs
-        : range === "30d"
-          ? now - 30 * dayMs
-          : range === "90d"
-            ? now - 90 * dayMs
-            : range === "365d"
-              ? now - 365 * dayMs
-              : 0;
+  const statsTrackCompare = (a: StatsResolvedTrack, b: StatsResolvedTrack): number =>
+    b.playCount - a.playCount ||
+    b.durationMs - a.durationMs ||
+    compareBinary(a.title, b.title) ||
+    compareBinary(a.artist, b.artist) ||
+    compareBinary(a.album, b.album) ||
+    compareBinary(a.tieKey, b.tieKey);
 
-    // Single pass over play_events in range, then two-stage rollup:
-    // distinct tracks -> artist/album rollups -> cover lookup for top 10 winners only.
-    const eventRows = yield* reader`
-      SELECT track_id, title, artist, album, duration_ms
-      FROM play_events
-      WHERE user_id = ${userId} AND played_at_ms >= ${sinceMs}
-    `.pipe(Effect.flatMap(decodePlayStatsScanRows));
+  const statsArtistCompare = (a: StatsArtistAgg, b: StatsArtistAgg): number =>
+    b.playCount - a.playCount || b.durationMs - a.durationMs || compareBinary(a.artist, b.artist);
 
-    interface TrackVariantAgg {
-      readonly artist: string;
-      readonly album: string;
-      playCount: number;
-      durationMs: number;
-    }
-    interface TrackAgg {
-      readonly trackId: string;
-      readonly title: string;
-      readonly artist: string;
-      readonly album: string;
-      playCount: number;
-      durationMs: number;
-      // Populated only if a second distinct (artist, album) snapshot is seen for this track_id.
-      // Preserves exact SQL artist/album rollups when a deleted (orphan) track spanned a retag.
-      variants: Map<string, TrackVariantAgg> | null;
-    }
-    interface NullTrackAgg {
-      readonly title: string;
-      readonly artist: string;
-      readonly album: string;
-      playCount: number;
-      durationMs: number;
-      // Populated only if a second distinct album is seen for the same (artist, title).
-      albumVariants: Map<string, { playCount: number; durationMs: number }> | null;
-    }
+  const statsAlbumCompare = (a: StatsAlbumAgg, b: StatsAlbumAgg): number =>
+    b.playCount - a.playCount ||
+    b.durationMs - a.durationMs ||
+    compareBinary(a.album, b.album) ||
+    compareBinary(a.artist, b.artist);
 
-    let totalPlays = 0;
-    let totalDurationMs = 0;
-    const uniqueArtistKeys = new Set<string>();
-    const byTrackId = new Map<string, TrackAgg>();
-    const nullTracks = new Map<string, NullTrackAgg>();
+  const removeStatsTopK = <T>(list: Array<T>, predicate: (entry: T) => boolean): boolean => {
+    const index = list.findIndex(predicate);
+    if (index === -1) return false;
+    list.splice(index, 1);
+    return true;
+  };
 
-    for (const row of eventRows) {
-      totalPlays += 1;
-      totalDurationMs += row.duration_ms;
-
-      const trimmedArtist = sqliteTrim(row.artist);
-      if (trimmedArtist !== "") {
-        uniqueArtistKeys.add(sqliteAsciiLower(trimmedArtist));
+  const insertStatsTopK = <T>(list: Array<T>, entry: T, compare: (a: T, b: T) => number): void => {
+    if (list.length >= STATS_TOP_K) {
+      if (compare(entry, list[STATS_TOP_K - 1]!) >= 0) return;
+      list[STATS_TOP_K - 1] = entry;
+      let pos = STATS_TOP_K - 1;
+      while (pos > 0 && compare(entry, list[pos - 1]!) < 0) {
+        list[pos] = list[pos - 1]!;
+        pos -= 1;
       }
+      list[pos] = entry;
+      return;
+    }
+    list.push(entry);
+    let pos = list.length - 1;
+    while (pos > 0 && compare(entry, list[pos - 1]!) < 0) {
+      list[pos] = list[pos - 1]!;
+      pos -= 1;
+    }
+    list[pos] = entry;
+  };
 
-      if (row.track_id !== null) {
-        const existing = byTrackId.get(row.track_id);
-        if (existing === undefined) {
-          byTrackId.set(row.track_id, {
-            trackId: row.track_id,
-            title: row.title,
-            artist: row.artist,
-            album: row.album,
-            playCount: 1,
-            durationMs: row.duration_ms,
-            variants: null,
-          });
-        } else {
-          if (
-            existing.variants === null &&
-            (row.artist !== existing.artist || row.album !== existing.album)
-          ) {
-            const firstKey = `${existing.artist}\0${existing.album}`;
-            existing.variants = new Map([
-              [
-                firstKey,
-                {
-                  artist: existing.artist,
-                  album: existing.album,
-                  playCount: existing.playCount,
-                  durationMs: existing.durationMs,
-                },
-              ],
-            ]);
-          }
-          existing.playCount += 1;
-          existing.durationMs += row.duration_ms;
-          if (existing.variants !== null) {
-            const variantKey = `${row.artist}\0${row.album}`;
-            const variant = existing.variants.get(variantKey);
-            if (variant === undefined) {
-              existing.variants.set(variantKey, {
-                artist: row.artist,
-                album: row.album,
-                playCount: 1,
-                durationMs: row.duration_ms,
-              });
-            } else {
-              variant.playCount += 1;
-              variant.durationMs += row.duration_ms;
-            }
-          }
-        }
+  const compareStatsRecent = (a: StatsRecentEvent, b: StatsRecentEvent): number =>
+    b.playedAtMs - a.playedAtMs || b.id - a.id;
+
+  const shouldInsertStatsRecent = (
+    tail: ReadonlyArray<StatsRecentEvent>,
+    playedAtMs: number,
+    id: number,
+  ): boolean => {
+    if (tail.length < 25) return true;
+    const worst = tail[24]!;
+    return playedAtMs > worst.playedAtMs || (playedAtMs === worst.playedAtMs && id > worst.id);
+  };
+
+  const insertStatsRecent = (tail: Array<StatsRecentEvent>, event: StatsRecentEvent): void => {
+    if (tail.length >= 25) {
+      tail[24] = event;
+    } else {
+      tail.push(event);
+    }
+    let pos = tail.length - 1;
+    while (pos > 0 && compareStatsRecent(tail[pos]!, tail[pos - 1]!) < 0) {
+      const prev = tail[pos - 1]!;
+      tail[pos - 1] = tail[pos]!;
+      tail[pos] = prev;
+      pos -= 1;
+    }
+  };
+
+  const createListeningStatsAccumulator = (
+    userId: string,
+    range: ListeningStatsRange,
+    tzOffsetMin: number,
+    sinceMs: number,
+  ): ListeningStatsAccumulator => ({
+    userId,
+    range,
+    tzOffsetMin,
+    sinceMs,
+    lastProcessedId: 0,
+    dirty: false,
+    minPlayedAtMs: null,
+    totalPlays: 0,
+    totalDurationMs: 0,
+    uniqueArtistKeys: new Set(),
+    byTrackId: new Map(),
+    nullTracks: new Map(),
+    trackMetaById: new Map(),
+    resolvedTracks: new Map(),
+    artistAggMap: new Map(),
+    albumAggMap: new Map(),
+    recentTail: [],
+    topTracks: [],
+    topArtists: [],
+    topAlbums: [],
+    needsTopKRecompute: false,
+  });
+
+  const foldListeningStatsRawEvent = (
+    acc: ListeningStatsAccumulator,
+    row: typeof PlayStatsEventRow.Type,
+  ): void => {
+    acc.totalPlays += 1;
+    acc.totalDurationMs += row.duration_ms;
+    if (acc.minPlayedAtMs === null || row.played_at_ms < acc.minPlayedAtMs) {
+      acc.minPlayedAtMs = row.played_at_ms;
+    }
+    const trimmedArtist = sqliteTrim(row.artist);
+    if (trimmedArtist !== "") {
+      acc.uniqueArtistKeys.add(sqliteAsciiLower(trimmedArtist));
+    }
+    if (row.track_id !== null) {
+      let agg = acc.byTrackId.get(row.track_id);
+      if (agg === undefined) {
+        agg = {
+          trackId: row.track_id,
+          title: row.title,
+          artist: row.artist,
+          album: row.album,
+          primaryPlayedAtMs: row.played_at_ms,
+          primaryId: row.id,
+          playCount: 1,
+          durationMs: row.duration_ms,
+          variants: null,
+        };
+        acc.byTrackId.set(row.track_id, agg);
       } else {
-        const nullKey = `${row.artist}\0${row.title}`;
-        const existing = nullTracks.get(nullKey);
-        if (existing === undefined) {
-          nullTracks.set(nullKey, {
-            title: row.title,
-            artist: row.artist,
-            album: row.album,
-            playCount: 1,
-            durationMs: row.duration_ms,
-            albumVariants: null,
-          });
-        } else {
-          if (existing.albumVariants === null && row.album !== existing.album) {
-            existing.albumVariants = new Map([
-              [existing.album, { playCount: existing.playCount, durationMs: existing.durationMs }],
-            ]);
-          }
-          existing.playCount += 1;
-          existing.durationMs += row.duration_ms;
-          if (existing.albumVariants !== null) {
-            const variant = existing.albumVariants.get(row.album);
-            if (variant === undefined) {
-              existing.albumVariants.set(row.album, {
-                playCount: 1,
-                durationMs: row.duration_ms,
-              });
-            } else {
-              variant.playCount += 1;
-              variant.durationMs += row.duration_ms;
-            }
+        if (agg.variants === null && (row.artist !== agg.artist || row.album !== agg.album)) {
+          agg.variants = new Map([
+            [
+              `${agg.artist}\0${agg.album}`,
+              {
+                artist: agg.artist,
+                album: agg.album,
+                playCount: agg.playCount,
+                durationMs: agg.durationMs,
+              },
+            ],
+          ]);
+        }
+        if (
+          row.played_at_ms > agg.primaryPlayedAtMs ||
+          (row.played_at_ms === agg.primaryPlayedAtMs && row.id < agg.primaryId)
+        ) {
+          agg.title = row.title;
+          agg.artist = row.artist;
+          agg.album = row.album;
+          agg.primaryPlayedAtMs = row.played_at_ms;
+          agg.primaryId = row.id;
+        }
+        agg.playCount += 1;
+        agg.durationMs += row.duration_ms;
+        if (agg.variants !== null) {
+          const variantKey = `${row.artist}\0${row.album}`;
+          const variant = agg.variants.get(variantKey);
+          if (variant === undefined) {
+            agg.variants.set(variantKey, {
+              artist: row.artist,
+              album: row.album,
+              playCount: 1,
+              durationMs: row.duration_ms,
+            });
+          } else {
+            variant.playCount += 1;
+            variant.durationMs += row.duration_ms;
           }
         }
       }
-    }
-
-    let uniqueTracks = byTrackId.size;
-    for (const nullKey of nullTracks.keys()) {
-      if (!byTrackId.has(nullKey)) uniqueTracks += 1;
-    }
-
-    const trackMetaById = new Map<string, typeof TrackStatsMetaRow.Type>();
-    if (byTrackId.size > 0) {
-      if (byTrackId.size < STATS_FULL_TRACK_SCAN_THRESHOLD) {
-        const trackIds = Array.from(byTrackId.keys());
-        for (const chunk of chunked(trackIds, ID_QUERY_CHUNK)) {
-          const placeholders = chunk.map(() => "?").join(", ");
-          const metaRows = yield* reader
-            .unsafe(
-              `SELECT id, title, artist, album, cover_hash FROM tracks WHERE id IN (${placeholders})`,
-              chunk,
-            )
-            .pipe(Effect.flatMap(decodeTrackStatsMetaRows));
-          for (const meta of metaRows) {
-            trackMetaById.set(meta.id, meta);
-          }
-        }
+    } else {
+      const nullKey = `${row.artist}\0${row.title}`;
+      let agg = acc.nullTracks.get(nullKey);
+      if (agg === undefined) {
+        agg = {
+          key: nullKey,
+          title: row.title,
+          artist: row.artist,
+          album: row.album,
+          primaryPlayedAtMs: row.played_at_ms,
+          primaryId: row.id,
+          playCount: 1,
+          durationMs: row.duration_ms,
+          albumVariants: null,
+        };
+        acc.nullTracks.set(nullKey, agg);
       } else {
-        const metaRows = yield* reader`
-          SELECT id, title, artist, album, cover_hash FROM tracks
-        `.pipe(Effect.flatMap(decodeTrackStatsMetaRows));
-        for (const meta of metaRows) {
-          if (byTrackId.has(meta.id)) {
-            trackMetaById.set(meta.id, meta);
+        if (agg.albumVariants === null && row.album !== agg.album) {
+          agg.albumVariants = new Map([
+            [agg.album, { playCount: agg.playCount, durationMs: agg.durationMs }],
+          ]);
+        }
+        if (
+          row.played_at_ms > agg.primaryPlayedAtMs ||
+          (row.played_at_ms === agg.primaryPlayedAtMs && row.id < agg.primaryId)
+        ) {
+          agg.album = row.album;
+          agg.primaryPlayedAtMs = row.played_at_ms;
+          agg.primaryId = row.id;
+        }
+        agg.playCount += 1;
+        agg.durationMs += row.duration_ms;
+        if (agg.albumVariants !== null) {
+          const albumVariant = agg.albumVariants.get(row.album);
+          if (albumVariant === undefined) {
+            agg.albumVariants.set(row.album, { playCount: 1, durationMs: row.duration_ms });
+          } else {
+            albumVariant.playCount += 1;
+            albumVariant.durationMs += row.duration_ms;
           }
         }
       }
     }
-
-    interface ResolvedTrack {
-      readonly trackId: string | null;
-      readonly title: string;
-      readonly artist: string;
-      readonly album: string;
-      readonly coverHash: string | null;
-      readonly playCount: number;
-      readonly durationMs: number;
+    if (shouldInsertStatsRecent(acc.recentTail, row.played_at_ms, row.id)) {
+      insertStatsRecent(acc.recentTail, {
+        id: row.id,
+        trackId: row.track_id,
+        title: row.title,
+        artist: row.artist,
+        album: row.album,
+        durationMs: row.duration_ms,
+        playedAtMs: row.played_at_ms,
+        source: row.source,
+      });
     }
-    interface ArtistAgg {
-      readonly artist: string;
-      playCount: number;
-      durationMs: number;
-      readonly uniqueTrackKeys: Set<string>;
-    }
-    interface AlbumAgg {
-      readonly artist: string;
-      readonly album: string;
-      playCount: number;
-      durationMs: number;
-    }
+  };
 
-    const resolvedTracks: Array<ResolvedTrack> = [];
-    const artistAggMap = new Map<string, ArtistAgg>();
-    const albumAggMap = new Map<string, AlbumAgg>();
-
-    const addArtistAndAlbum = (
-      artist: string,
-      album: string,
-      playCount: number,
-      durationMs: number,
-      uniqueTrackKey: string,
-    ): void => {
-      if (sqliteTrim(artist) !== "") {
-        let artistAgg = artistAggMap.get(artist);
-        if (artistAgg === undefined) {
-          artistAgg = {
-            artist,
-            playCount: 0,
-            durationMs: 0,
-            uniqueTrackKeys: new Set<string>(),
-          };
-          artistAggMap.set(artist, artistAgg);
-        }
-        artistAgg.playCount += playCount;
-        artistAgg.durationMs += durationMs;
-        artistAgg.uniqueTrackKeys.add(uniqueTrackKey);
+  const resolveStatsTrack = (
+    acc: ListeningStatsAccumulator,
+    agg: StatsTrackAgg,
+  ): StatsResolvedTrack => {
+    const meta = acc.trackMetaById.get(agg.trackId) ?? null;
+    if (meta !== null) {
+      const artistContribs: Array<StatsArtistContribution> = [];
+      const albumContribs: Array<StatsAlbumContribution> = [];
+      if (sqliteTrim(meta.artist) !== "") {
+        artistContribs.push({
+          artist: meta.artist,
+          playCount: agg.playCount,
+          durationMs: agg.durationMs,
+          uniqueTrackKey: agg.trackId,
+        });
       }
-
-      if (sqliteTrim(album) !== "") {
-        const albumKey = `${artist}\0${album}`;
-        let albumAgg = albumAggMap.get(albumKey);
-        if (albumAgg === undefined) {
-          albumAgg = { artist, album, playCount: 0, durationMs: 0 };
-          albumAggMap.set(albumKey, albumAgg);
-        }
-        albumAgg.playCount += playCount;
-        albumAgg.durationMs += durationMs;
-      }
-    };
-
-    for (const track of byTrackId.values()) {
-      const meta = trackMetaById.get(track.trackId);
-      if (meta !== undefined) {
-        resolvedTracks.push({
-          trackId: track.trackId,
-          title: meta.title,
+      if (sqliteTrim(meta.album) !== "") {
+        albumContribs.push({
           artist: meta.artist,
           album: meta.album,
-          coverHash: meta.cover_hash,
-          playCount: track.playCount,
-          durationMs: track.durationMs,
+          playCount: agg.playCount,
+          durationMs: agg.durationMs,
         });
-        addArtistAndAlbum(
-          meta.artist,
-          meta.album,
-          track.playCount,
-          track.durationMs,
-          track.trackId,
-        );
-      } else {
-        resolvedTracks.push({
-          trackId: track.trackId,
-          title: track.title,
-          artist: track.artist,
-          album: track.album,
-          coverHash: null,
-          playCount: track.playCount,
-          durationMs: track.durationMs,
+      }
+      return {
+        key: `t:${agg.trackId}`,
+        trackId: agg.trackId,
+        tieKey: `0:${agg.trackId}`,
+        title: meta.title,
+        artist: meta.artist,
+        album: meta.album,
+        coverHash: meta.cover_hash,
+        playCount: agg.playCount,
+        durationMs: agg.durationMs,
+        artistContribs,
+        albumContribs,
+      };
+    }
+    const artistContribs: Array<StatsArtistContribution> = [];
+    const albumContribs: Array<StatsAlbumContribution> = [];
+    if (agg.variants === null) {
+      if (sqliteTrim(agg.artist) !== "") {
+        artistContribs.push({
+          artist: agg.artist,
+          playCount: agg.playCount,
+          durationMs: agg.durationMs,
+          uniqueTrackKey: agg.trackId,
         });
-        if (track.variants === null) {
-          addArtistAndAlbum(
-            track.artist,
-            track.album,
-            track.playCount,
-            track.durationMs,
-            track.trackId,
-          );
-        } else {
-          for (const variant of track.variants.values()) {
-            addArtistAndAlbum(
-              variant.artist,
-              variant.album,
-              variant.playCount,
-              variant.durationMs,
-              track.trackId,
-            );
-          }
+      }
+      if (sqliteTrim(agg.album) !== "") {
+        albumContribs.push({
+          artist: agg.artist,
+          album: agg.album,
+          playCount: agg.playCount,
+          durationMs: agg.durationMs,
+        });
+      }
+    } else {
+      for (const variant of agg.variants.values()) {
+        if (sqliteTrim(variant.artist) !== "") {
+          artistContribs.push({
+            artist: variant.artist,
+            playCount: variant.playCount,
+            durationMs: variant.durationMs,
+            uniqueTrackKey: agg.trackId,
+          });
+        }
+        if (sqliteTrim(variant.album) !== "") {
+          albumContribs.push({
+            artist: variant.artist,
+            album: variant.album,
+            playCount: variant.playCount,
+            durationMs: variant.durationMs,
+          });
         }
       }
     }
+    return {
+      key: `t:${agg.trackId}`,
+      trackId: agg.trackId,
+      tieKey: `0:${agg.trackId}`,
+      title: agg.title,
+      artist: agg.artist,
+      album: agg.album,
+      coverHash: null,
+      playCount: agg.playCount,
+      durationMs: agg.durationMs,
+      artistContribs,
+      albumContribs,
+    };
+  };
 
-    for (const nullTrack of nullTracks.values()) {
-      resolvedTracks.push({
-        trackId: null,
-        title: nullTrack.title,
-        artist: nullTrack.artist,
-        album: nullTrack.album,
-        coverHash: null,
-        playCount: nullTrack.playCount,
-        durationMs: nullTrack.durationMs,
+  const resolveStatsNullTrack = (agg: StatsNullTrackAgg): StatsResolvedTrack => {
+    const artistContribs: Array<StatsArtistContribution> = [];
+    const albumContribs: Array<StatsAlbumContribution> = [];
+    if (sqliteTrim(agg.artist) !== "") {
+      artistContribs.push({
+        artist: agg.artist,
+        playCount: agg.playCount,
+        durationMs: agg.durationMs,
+        uniqueTrackKey: agg.title,
       });
-      if (nullTrack.albumVariants === null) {
-        addArtistAndAlbum(
-          nullTrack.artist,
-          nullTrack.album,
-          nullTrack.playCount,
-          nullTrack.durationMs,
-          nullTrack.title,
-        );
-      } else {
-        if (sqliteTrim(nullTrack.artist) !== "") {
-          let artistAgg = artistAggMap.get(nullTrack.artist);
-          if (artistAgg === undefined) {
-            artistAgg = {
-              artist: nullTrack.artist,
-              playCount: 0,
-              durationMs: 0,
-              uniqueTrackKeys: new Set<string>(),
-            };
-            artistAggMap.set(nullTrack.artist, artistAgg);
-          }
-          artistAgg.playCount += nullTrack.playCount;
-          artistAgg.durationMs += nullTrack.durationMs;
-          artistAgg.uniqueTrackKeys.add(nullTrack.title);
-        }
-        for (const [album, variant] of nullTrack.albumVariants) {
-          if (sqliteTrim(album) !== "") {
-            const albumKey = `${nullTrack.artist}\0${album}`;
-            let albumAgg = albumAggMap.get(albumKey);
-            if (albumAgg === undefined) {
-              albumAgg = {
-                artist: nullTrack.artist,
-                album,
-                playCount: 0,
-                durationMs: 0,
-              };
-              albumAggMap.set(albumKey, albumAgg);
-            }
-            albumAgg.playCount += variant.playCount;
-            albumAgg.durationMs += variant.durationMs;
-          }
+    }
+    if (agg.albumVariants === null) {
+      if (sqliteTrim(agg.album) !== "") {
+        albumContribs.push({
+          artist: agg.artist,
+          album: agg.album,
+          playCount: agg.playCount,
+          durationMs: agg.durationMs,
+        });
+      }
+    } else {
+      for (const [album, variant] of agg.albumVariants) {
+        if (sqliteTrim(album) !== "") {
+          albumContribs.push({
+            artist: agg.artist,
+            album,
+            playCount: variant.playCount,
+            durationMs: variant.durationMs,
+          });
         }
       }
     }
+    return {
+      key: `n:${agg.key}`,
+      trackId: null,
+      tieKey: `1:${agg.key}`,
+      title: agg.title,
+      artist: agg.artist,
+      album: agg.album,
+      coverHash: null,
+      playCount: agg.playCount,
+      durationMs: agg.durationMs,
+      artistContribs,
+      albumContribs,
+    };
+  };
 
-    const topTracksResolved = topK(
-      resolvedTracks,
-      10,
-      (a, b) =>
-        b.playCount - a.playCount || b.durationMs - a.durationMs || compareBinary(a.title, b.title),
-    );
+  const rebuildResolvedAndAggregates = (acc: ListeningStatsAccumulator): void => {
+    acc.resolvedTracks.clear();
+    acc.artistAggMap.clear();
+    acc.albumAggMap.clear();
+    const addResolved = (resolved: StatsResolvedTrack): void => {
+      acc.resolvedTracks.set(resolved.key, resolved);
+      for (const c of resolved.artistContribs) {
+        let agg = acc.artistAggMap.get(c.artist);
+        if (agg === undefined) {
+          agg = { artist: c.artist, playCount: 0, durationMs: 0, uniqueTrackKeys: new Set() };
+          acc.artistAggMap.set(c.artist, agg);
+        }
+        agg.playCount += c.playCount;
+        agg.durationMs += c.durationMs;
+        agg.uniqueTrackKeys.add(c.uniqueTrackKey);
+      }
+      for (const c of resolved.albumContribs) {
+        const key = `${c.artist}\0${c.album}`;
+        let agg = acc.albumAggMap.get(key);
+        if (agg === undefined) {
+          agg = { artist: c.artist, album: c.album, playCount: 0, durationMs: 0 };
+          acc.albumAggMap.set(key, agg);
+        }
+        agg.playCount += c.playCount;
+        agg.durationMs += c.durationMs;
+      }
+    };
+    for (const track of acc.byTrackId.values()) {
+      addResolved(resolveStatsTrack(acc, track));
+    }
+    for (const nullTrack of acc.nullTracks.values()) {
+      addResolved(resolveStatsNullTrack(nullTrack));
+    }
+    acc.topTracks = topK(acc.resolvedTracks.values(), STATS_TOP_K, statsTrackCompare);
+    acc.topArtists = topK(acc.artistAggMap.values(), STATS_TOP_K, statsArtistCompare);
+    acc.topAlbums = topK(acc.albumAggMap.values(), STATS_TOP_K, statsAlbumCompare);
+    acc.needsTopKRecompute = false;
+  };
 
-    const topArtistsResolved = topK(
-      artistAggMap.values(),
-      10,
-      (a, b) =>
-        b.playCount - a.playCount ||
-        b.durationMs - a.durationMs ||
-        compareBinary(a.artist, b.artist),
-    );
+  const replaceResolvedTrack = (
+    acc: ListeningStatsAccumulator,
+    resolvedKey: string,
+    newResolved: StatsResolvedTrack,
+    changedArtistKeys: Set<string>,
+    changedAlbumKeys: Set<string>,
+  ): void => {
+    const old = acc.resolvedTracks.get(resolvedKey);
+    const netArtist = new Map<string, { playCount: number; durationMs: number }>();
+    const netAlbum = new Map<string, { playCount: number; durationMs: number }>();
+    const addNet = (
+      target: Map<string, { playCount: number; durationMs: number }>,
+      key: string,
+      playCount: number,
+      durationMs: number,
+    ): void => {
+      const current = target.get(key);
+      if (current === undefined) {
+        target.set(key, { playCount, durationMs });
+      } else {
+        current.playCount += playCount;
+        current.durationMs += durationMs;
+      }
+    };
+    if (old !== undefined) {
+      removeStatsTopK(acc.topTracks, (entry) => entry.key === old.key);
+      for (const c of old.artistContribs) {
+        changedArtistKeys.add(c.artist);
+        addNet(netArtist, c.artist, -c.playCount, -c.durationMs);
+        const agg = acc.artistAggMap.get(c.artist);
+        if (agg !== undefined) {
+          agg.playCount -= c.playCount;
+          agg.durationMs -= c.durationMs;
+          agg.uniqueTrackKeys.delete(c.uniqueTrackKey);
+        }
+      }
+      for (const c of old.albumContribs) {
+        const key = `${c.artist}\0${c.album}`;
+        changedAlbumKeys.add(key);
+        addNet(netAlbum, key, -c.playCount, -c.durationMs);
+        const agg = acc.albumAggMap.get(key);
+        if (agg !== undefined) {
+          agg.playCount -= c.playCount;
+          agg.durationMs -= c.durationMs;
+        }
+      }
+      if (
+        old.title !== newResolved.title ||
+        old.artist !== newResolved.artist ||
+        old.album !== newResolved.album ||
+        old.trackId !== newResolved.trackId ||
+        newResolved.playCount < old.playCount ||
+        newResolved.durationMs < old.durationMs
+      ) {
+        acc.needsTopKRecompute = true;
+      }
+    }
+    acc.resolvedTracks.set(resolvedKey, newResolved);
+    for (const c of newResolved.artistContribs) {
+      changedArtistKeys.add(c.artist);
+      addNet(netArtist, c.artist, c.playCount, c.durationMs);
+      let agg = acc.artistAggMap.get(c.artist);
+      if (agg === undefined) {
+        agg = { artist: c.artist, playCount: 0, durationMs: 0, uniqueTrackKeys: new Set() };
+        acc.artistAggMap.set(c.artist, agg);
+      }
+      agg.playCount += c.playCount;
+      agg.durationMs += c.durationMs;
+      agg.uniqueTrackKeys.add(c.uniqueTrackKey);
+    }
+    for (const c of newResolved.albumContribs) {
+      const key = `${c.artist}\0${c.album}`;
+      changedAlbumKeys.add(key);
+      addNet(netAlbum, key, c.playCount, c.durationMs);
+      let agg = acc.albumAggMap.get(key);
+      if (agg === undefined) {
+        agg = { artist: c.artist, album: c.album, playCount: 0, durationMs: 0 };
+        acc.albumAggMap.set(key, agg);
+      }
+      agg.playCount += c.playCount;
+      agg.durationMs += c.durationMs;
+    }
+    for (const [key, delta] of netArtist) {
+      if (delta.playCount < 0 || delta.durationMs < 0) {
+        acc.needsTopKRecompute = true;
+      }
+      const agg = acc.artistAggMap.get(key);
+      if (
+        agg !== undefined &&
+        agg.playCount === 0 &&
+        agg.durationMs === 0 &&
+        agg.uniqueTrackKeys.size === 0
+      ) {
+        acc.artistAggMap.delete(key);
+        acc.needsTopKRecompute = true;
+      }
+    }
+    for (const [key, delta] of netAlbum) {
+      if (delta.playCount < 0 || delta.durationMs < 0) {
+        acc.needsTopKRecompute = true;
+      }
+      const agg = acc.albumAggMap.get(key);
+      if (agg !== undefined && agg.playCount === 0 && agg.durationMs === 0) {
+        acc.albumAggMap.delete(key);
+        acc.needsTopKRecompute = true;
+      }
+    }
+    if (!acc.needsTopKRecompute) {
+      insertStatsTopK(acc.topTracks, newResolved, statsTrackCompare);
+    }
+  };
 
-    const topAlbumsResolved = topK(
-      albumAggMap.values(),
-      10,
-      (a, b) =>
-        b.playCount - a.playCount ||
-        b.durationMs - a.durationMs ||
-        compareBinary(a.album, b.album) ||
-        compareBinary(a.artist, b.artist),
-    );
+  const refreshTopKAfterDelta = (
+    acc: ListeningStatsAccumulator,
+    changedArtistKeys: ReadonlySet<string>,
+    changedAlbumKeys: ReadonlySet<string>,
+  ): void => {
+    if (acc.needsTopKRecompute) {
+      acc.topTracks = topK(acc.resolvedTracks.values(), STATS_TOP_K, statsTrackCompare);
+      acc.topArtists = topK(acc.artistAggMap.values(), STATS_TOP_K, statsArtistCompare);
+      acc.topAlbums = topK(acc.albumAggMap.values(), STATS_TOP_K, statsAlbumCompare);
+      acc.needsTopKRecompute = false;
+      return;
+    }
+    for (const key of changedArtistKeys) {
+      removeStatsTopK(acc.topArtists, (entry) => entry.artist === key);
+      const agg = acc.artistAggMap.get(key);
+      if (agg !== undefined) {
+        insertStatsTopK(acc.topArtists, agg, statsArtistCompare);
+      }
+    }
+    for (const key of changedAlbumKeys) {
+      removeStatsTopK(acc.topAlbums, (entry) => `${entry.artist}\0${entry.album}` === key);
+      const agg = acc.albumAggMap.get(key);
+      if (agg !== undefined) {
+        insertStatsTopK(acc.topAlbums, agg, statsAlbumCompare);
+      }
+    }
+  };
+
+  const applyListeningStatsDelta = (
+    acc: ListeningStatsAccumulator,
+    rows: ReadonlyArray<typeof PlayStatsEventRow.Type>,
+    newSinceMs: number,
+    metaUpdates: ReadonlyMap<string, typeof TrackStatsMetaRow.Type | null>,
+    newLastProcessedId: number,
+  ): void => {
+    for (const [id, meta] of metaUpdates) {
+      acc.trackMetaById.set(id, meta);
+    }
+    const affectedTracks = new Set<string>();
+    const affectedNullTracks = new Set<string>();
+    for (const row of rows) {
+      if (row.played_at_ms < newSinceMs) continue;
+      foldListeningStatsRawEvent(acc, row);
+      if (row.track_id !== null) {
+        affectedTracks.add(row.track_id);
+      } else {
+        affectedNullTracks.add(`${row.artist}\0${row.title}`);
+      }
+    }
+    acc.lastProcessedId = Math.max(acc.lastProcessedId, newLastProcessedId);
+    acc.sinceMs = newSinceMs;
+    if (affectedTracks.size === 0 && affectedNullTracks.size === 0) {
+      return;
+    }
+    const changedArtistKeys = new Set<string>();
+    const changedAlbumKeys = new Set<string>();
+    for (const trackId of affectedTracks) {
+      const agg = acc.byTrackId.get(trackId);
+      if (agg === undefined) continue;
+      replaceResolvedTrack(
+        acc,
+        `t:${trackId}`,
+        resolveStatsTrack(acc, agg),
+        changedArtistKeys,
+        changedAlbumKeys,
+      );
+    }
+    for (const nullKey of affectedNullTracks) {
+      const agg = acc.nullTracks.get(nullKey);
+      if (agg === undefined) continue;
+      replaceResolvedTrack(
+        acc,
+        `n:${nullKey}`,
+        resolveStatsNullTrack(agg),
+        changedArtistKeys,
+        changedAlbumKeys,
+      );
+    }
+    refreshTopKAfterDelta(acc, changedArtistKeys, changedAlbumKeys);
+  };
+
+  // Untraced helper: called inside getListeningStats while its span is active.
+  const loadStatsTrackMetas = Effect.fnUntraced(function* (ids: ReadonlyArray<string>) {
+    const result = new Map<string, typeof TrackStatsMetaRow.Type | null>();
+    if (ids.length === 0) return result;
+    if (ids.length < STATS_FULL_TRACK_SCAN_THRESHOLD) {
+      for (const chunk of chunked(ids, ID_QUERY_CHUNK)) {
+        const placeholders = chunk.map(() => "?").join(", ");
+        const metaRows = yield* reader
+          .unsafe(
+            `SELECT id, title, artist, album, cover_hash FROM tracks WHERE id IN (${placeholders})`,
+            chunk,
+          )
+          .pipe(Effect.flatMap(decodeTrackStatsMetaRows));
+        for (const meta of metaRows) {
+          result.set(meta.id, meta);
+        }
+      }
+      for (const id of ids) {
+        if (!result.has(id)) result.set(id, null);
+      }
+    } else {
+      const idSet = new Set(ids);
+      for (const id of ids) {
+        result.set(id, null);
+      }
+      const metaRows = yield* reader`
+        SELECT id, title, artist, album, cover_hash FROM tracks
+      `.pipe(Effect.flatMap(decodeTrackStatsMetaRows));
+      for (const meta of metaRows) {
+        if (idSet.has(meta.id)) {
+          result.set(meta.id, meta);
+        }
+      }
+    }
+    return result;
+  });
+
+  // Untraced helper: called inside getListeningStats while its span is active.
+  const buildListeningStatsResponse = Effect.fnUntraced(function* (
+    acc: ListeningStatsAccumulator,
+    range: ListeningStatsRange,
+    tzOffsetMs: number,
+    todayBucket: number,
+    dayMs: number,
+  ) {
+    const totalPlays = acc.totalPlays;
+    const totalDurationMs = acc.totalDurationMs;
+    let uniqueTracks = acc.byTrackId.size;
+    for (const nullKey of acc.nullTracks.keys()) {
+      if (!acc.byTrackId.has(nullKey)) uniqueTracks += 1;
+    }
+    const uniqueArtists = acc.uniqueArtistKeys.size;
+    const topTracksResolved = acc.topTracks.slice();
+    const topArtistsResolved = acc.topArtists.map((row) => ({
+      artist: row.artist,
+      playCount: row.playCount,
+      durationMs: row.durationMs,
+      uniqueTracks: row.uniqueTrackKeys.size,
+    }));
+    const topAlbumsResolved = acc.topAlbums.map((row) => ({
+      artist: row.artist,
+      album: row.album,
+      playCount: row.playCount,
+      durationMs: row.durationMs,
+    }));
+    const recentPlays = acc.recentTail.map((event) => {
+      const meta = event.trackId !== null ? (acc.trackMetaById.get(event.trackId) ?? null) : null;
+      return rowToPlayEventEntry({
+        id: event.id,
+        track_id: event.trackId,
+        title: meta !== null ? meta.title : event.title,
+        artist: meta !== null ? meta.artist : event.artist,
+        album: meta !== null ? meta.album : event.album,
+        cover_hash: meta !== null ? meta.cover_hash : null,
+        played_at_ms: event.playedAtMs,
+        duration_ms: event.durationMs,
+        source: event.source,
+      });
+    });
 
     const artistCoverByName = new Map<string, string | null>();
     if (topArtistsResolved.length > 0) {
@@ -5691,18 +6121,6 @@ const make = Effect.gen(function* () {
         albumCoverByKey.set(`${row.artist}\0${row.album}`, row.cover_hash);
       }
     }
-
-    const recentRows = yield* reader
-      .unsafe(
-        `SELECT ${PLAY_EVENT_SELECT}
-      FROM play_events p
-      LEFT JOIN tracks t ON t.id = p.track_id
-      WHERE p.user_id = ? AND p.played_at_ms >= ?
-      ORDER BY p.played_at_ms DESC, p.id DESC
-      LIMIT 25`,
-        [userId, sinceMs],
-      )
-      .pipe(Effect.flatMap(decodePlayEventRows));
 
     const dayRows = yield* reader
       .unsafe(
@@ -5736,9 +6154,9 @@ const make = Effect.gen(function* () {
         [
           tzOffsetMs,
           dayMs,
-          userId,
+          acc.userId,
           todayBucket - 1,
-          userId,
+          acc.userId,
           dayMs,
           tzOffsetMs,
           dayMs,
@@ -5751,12 +6169,12 @@ const make = Effect.gen(function* () {
 
     const streakDays = dayRows[0]?.day_bucket ?? 0;
 
-    const response = ListeningStatsResponse.make({
+    return ListeningStatsResponse.make({
       range,
       totalPlays,
       totalDurationMs,
       uniqueTracks,
-      uniqueArtists: uniqueArtistKeys.size,
+      uniqueArtists,
       streakDays,
       topTracks: topTracksResolved.map((row) =>
         TopTrackStat.make({
@@ -5776,7 +6194,7 @@ const make = Effect.gen(function* () {
           ...(coverHash !== null ? { coverHash } : {}),
           playCount: row.playCount,
           durationMs: row.durationMs,
-          uniqueTracks: row.uniqueTrackKeys.size,
+          uniqueTracks: row.uniqueTracks,
         });
       }),
       topAlbums: topAlbumsResolved.map((row) => {
@@ -5789,12 +6207,159 @@ const make = Effect.gen(function* () {
           durationMs: row.durationMs,
         });
       }),
-      recentPlays: recentRows.map(rowToPlayEventEntry),
+      recentPlays,
     });
-    if (generation === statsGeneration) {
-      writeCacheEntry(cachedListeningStats, cacheKey, response, MAX_STATS_CACHE_ENTRIES);
+  });
+
+  const getListeningStats = Effect.fn("LibraryStore.getListeningStats")(function* (
+    userId: UserId,
+    range: ListeningStatsRange = "30d",
+    tzOffsetMin = 0,
+  ) {
+    const dayMs = 86_400_000;
+    const clampedTzMin = Math.max(-840, Math.min(840, Math.trunc(tzOffsetMin)));
+    const tzOffsetMs = clampedTzMin * 60_000;
+    const accumulatorKey = `${userId}\0${range}\0${clampedTzMin}`;
+    let attempt = 0;
+    while (true) {
+      const now = yield* Clock.currentTimeMillis;
+      const todayBucket = Math.floor((now + tzOffsetMs) / dayMs);
+      const timeBucket = range === "all" ? todayBucket : Math.floor(now / 60_000);
+      const cacheKey = `${userId}\0${range}\0${clampedTzMin}\0${timeBucket}`;
+      const cached = readCacheEntry(cachedListeningStats, cacheKey);
+      if (cached !== undefined) {
+        return cached;
+      }
+      const sinceMs =
+        range === "7d"
+          ? now - 7 * dayMs
+          : range === "30d"
+            ? now - 30 * dayMs
+            : range === "90d"
+              ? now - 90 * dayMs
+              : range === "365d"
+                ? now - 365 * dayMs
+                : 0;
+
+      const existing = cachedListeningStatsAccumulators.get(accumulatorKey);
+      let canUseAccumulator = existing !== undefined;
+      if (existing !== undefined) {
+        if (sinceMs < existing.sinceMs) {
+          canUseAccumulator = false;
+        } else if (
+          sinceMs > existing.sinceMs &&
+          existing.minPlayedAtMs !== null &&
+          existing.minPlayedAtMs < sinceMs
+        ) {
+          canUseAccumulator = false;
+        }
+      }
+
+      if (canUseAccumulator && existing !== undefined) {
+        readCacheEntry(cachedListeningStatsAccumulators, accumulatorKey);
+        if (!existing.dirty) {
+          const generation = statsGeneration;
+          if (sinceMs > existing.sinceMs) {
+            existing.sinceMs = sinceMs;
+          }
+          const response = yield* buildListeningStatsResponse(
+            existing,
+            range,
+            tzOffsetMs,
+            todayBucket,
+            dayMs,
+          );
+          if (generation === statsGeneration) {
+            writeCacheEntry(cachedListeningStats, cacheKey, response, MAX_STATS_CACHE_ENTRIES);
+          }
+          return response;
+        }
+
+        const generation = statsGeneration;
+        const startLastId = existing.lastProcessedId;
+        const deltaRows = yield* reader<typeof PlayStatsEventRow.Type>`
+          SELECT p.id, p.track_id, p.title, p.artist, p.album, p.duration_ms, p.played_at_ms, p.source
+          FROM play_events p NOT INDEXED
+          WHERE p.user_id = ${userId} AND p.id > ${startLastId}
+          ORDER BY p.id ASC
+        `.pipe(Effect.flatMap(decodePlayStatsEventRows));
+        const maxDeltaId = deltaRows.length > 0 ? deltaRows[deltaRows.length - 1]!.id : startLastId;
+        const unknownTrackIds = new Set<string>();
+        for (const row of deltaRows) {
+          if (
+            row.played_at_ms >= sinceMs &&
+            row.track_id !== null &&
+            !existing.trackMetaById.has(row.track_id)
+          ) {
+            unknownTrackIds.add(row.track_id);
+          }
+        }
+        const loadedMeta = yield* loadStatsTrackMetas([...unknownTrackIds]);
+        if (
+          generation !== statsGeneration ||
+          cachedListeningStatsAccumulators.get(accumulatorKey) !== existing ||
+          existing.lastProcessedId !== startLastId
+        ) {
+          attempt += 1;
+          if (attempt < 3) continue;
+        } else {
+          applyListeningStatsDelta(existing, deltaRows, sinceMs, loadedMeta, maxDeltaId);
+          existing.dirty = false;
+          const response = yield* buildListeningStatsResponse(
+            existing,
+            range,
+            tzOffsetMs,
+            todayBucket,
+            dayMs,
+          );
+          if (generation === statsGeneration) {
+            writeCacheEntry(cachedListeningStats, cacheKey, response, MAX_STATS_CACHE_ENTRIES);
+          }
+          return response;
+        }
+      }
+
+      const generation = statsGeneration;
+      const acc = createListeningStatsAccumulator(userId, range, clampedTzMin, sinceMs);
+      const eventRows = yield* reader<typeof PlayStatsEventRow.Type>`
+        SELECT p.id, p.track_id, p.title, p.artist, p.album, p.duration_ms, p.played_at_ms, p.source
+        FROM play_events p
+        WHERE p.user_id = ${userId} AND p.played_at_ms >= ${sinceMs}
+      `.pipe(Effect.flatMap(decodePlayStatsEventRows));
+      for (const row of eventRows) {
+        foldListeningStatsRawEvent(acc, row);
+      }
+      const loadedMeta = yield* loadStatsTrackMetas([...acc.byTrackId.keys()]);
+      for (const [id, meta] of loadedMeta) {
+        acc.trackMetaById.set(id, meta);
+      }
+      const maxIdRows = yield* reader<{ readonly max_id: number }>`
+        SELECT COALESCE(MAX(id), 0) AS max_id FROM play_events WHERE user_id = ${userId}
+      `;
+      let maxId = maxIdRows[0]?.max_id ?? 0;
+      for (const row of eventRows) {
+        if (row.id > maxId) maxId = row.id;
+      }
+      acc.lastProcessedId = maxId;
+      rebuildResolvedAndAggregates(acc);
+      const response = yield* buildListeningStatsResponse(
+        acc,
+        range,
+        tzOffsetMs,
+        todayBucket,
+        dayMs,
+      );
+      if (generation === statsGeneration) {
+        writeCacheEntry(
+          cachedListeningStatsAccumulators,
+          accumulatorKey,
+          acc,
+          MAX_STATS_ACCUMULATOR_ENTRIES,
+        );
+        writeCacheEntry(cachedListeningStats, cacheKey, response, MAX_STATS_CACHE_ENTRIES);
+      }
+      return response;
     }
-    return response;
   }, storeError("LibraryStore.getListeningStats"));
 
   const decodeStoredFederatedModel = Effect.fn("LibraryStore.decodeStoredFederatedModel")(
@@ -6469,7 +7034,7 @@ const make = Effect.gen(function* () {
     );
     if (applied.receipt.applied) {
       if (applied.historyEntry !== undefined) {
-        invalidateStats();
+        invalidatePlayStats();
       } else if (envelope.mutation._tag === "Favorite") {
         invalidateTasteProfiles();
       }

@@ -153,6 +153,7 @@ type CachedAudio = {
   readonly data: Buffer;
   readonly contentType: string;
   readonly codec: string;
+  readonly itag?: string;
   readonly expiresAt: number;
 };
 
@@ -161,6 +162,7 @@ type CachedDiskAudio = {
   readonly size: number;
   readonly contentType: string;
   readonly codec: string;
+  readonly itag?: string;
 };
 
 type CachedCover = {
@@ -173,6 +175,17 @@ const YT_SEARCH_CACHE_TTL_MS = 10 * 60_000;
 
 const youtubeAudioCache = new Map<string, CachedAudio>();
 const youtubeAudioInflight = new Map<string, Promise<CachedAudio>>();
+const youtubeAudioInflightKey = (id: string, formatId?: string): string =>
+  formatId === undefined ? id : `${id}:${formatId}`;
+const findYoutubeAudioInflight = (id: string): Promise<CachedAudio> | undefined => {
+  const exact = youtubeAudioInflight.get(id);
+  if (exact !== undefined) return exact;
+  const prefix = `${id}:`;
+  for (const [key, promise] of youtubeAudioInflight) {
+    if (key.startsWith(prefix)) return promise;
+  }
+  return undefined;
+};
 let youtubeAudioCacheBytes = 0;
 
 const artistMetadataInflight = new Map<string, Promise<ExternalArtistMetadata>>();
@@ -1741,7 +1754,12 @@ export const proxyDirectYoutubeStream = async (
             if (clientAbort.signal.aborted || response.destroyed || response.writableEnded) {
               return true;
             }
-            if (local.data.byteLength !== total) {
+            if (
+              (resolved.itag !== undefined &&
+                local.itag !== undefined &&
+                local.itag !== resolved.itag) ||
+              local.data.byteLength !== total
+            ) {
               if (!response.writableEnded) response.destroy();
               return true;
             }
@@ -1971,6 +1989,7 @@ export const statDiskYoutubeAudio = async (
         : undefined;
     const metaCodec =
       typeof meta.codec === "string" && meta.codec.length > 0 ? meta.codec : undefined;
+    const metaItag = typeof meta.itag === "string" && meta.itag.length > 0 ? meta.itag : undefined;
     let detected: { readonly contentType: string; readonly codec: string } | undefined;
     if (metaContentType === undefined || metaCodec === undefined) {
       const header = await readAudioFormatHeader(paths.audio);
@@ -1982,6 +2001,7 @@ export const statDiskYoutubeAudio = async (
       size: stat.size,
       contentType: metaContentType ?? detected?.contentType ?? "application/octet-stream",
       codec: metaCodec ?? detected?.codec ?? "unknown",
+      ...(metaItag !== undefined ? { itag: metaItag } : {}),
     };
   } catch {
     return null;
@@ -2001,6 +2021,7 @@ const readDiskYoutubeAudio = async (
       data,
       contentType: disk.contentType,
       codec: disk.codec,
+      ...(disk.itag !== undefined ? { itag: disk.itag } : {}),
       expiresAt: Date.now() + AUDIO_CACHE_TTL_MS,
     };
     cacheYoutubeAudio(id, entry);
@@ -2019,13 +2040,37 @@ const writeDiskYoutubeAudio = async (
   try {
     await NodeFSP.mkdir(cacheDir, { recursive: true, mode: 0o700 });
     const paths = diskYoutubeCachePaths(id, cacheDir);
+    if (entry.itag !== undefined) {
+      const existingRaw = await NodeFSP.readFile(paths.meta, "utf8").catch(() => "");
+      if (existingRaw.length > 0) {
+        try {
+          const existing: unknown = JSON.parse(existingRaw);
+          if (
+            typeof existing === "object" &&
+            existing !== null &&
+            !Array.isArray(existing) &&
+            typeof (existing as Record<string, unknown>).itag === "string" &&
+            (existing as Record<string, unknown>).itag !== entry.itag
+          ) {
+            return;
+          }
+        } catch {
+          // Replace corrupt metadata with the newly downloaded format.
+        }
+      }
+    }
     const suffix = `${process.pid}.${Date.now()}.part`;
     const tmpAudio = `${paths.audio}.${suffix}`;
     const tmpMeta = `${paths.meta}.${suffix}`;
     await NodeFSP.writeFile(tmpAudio, entry.data, { mode: 0o600 });
     await NodeFSP.writeFile(
       tmpMeta,
-      JSON.stringify({ contentType: entry.contentType, codec: entry.codec, cachedAt: Date.now() }),
+      JSON.stringify({
+        contentType: entry.contentType,
+        codec: entry.codec,
+        ...(entry.itag !== undefined ? { itag: entry.itag } : {}),
+        cachedAt: Date.now(),
+      }),
       { mode: 0o600 },
     );
     await NodeFSP.rename(tmpAudio, paths.audio);
@@ -2062,15 +2107,18 @@ const downloadYoutubeAudio = async (
 ): Promise<CachedAudio> => {
   if (!YOUTUBE_ID.test(id)) throw new Error("invalid video id");
   const now = Date.now();
+  const formatMatches = (entry: { readonly itag?: string }): boolean =>
+    formatId === undefined || entry.itag === formatId;
   const cached = youtubeAudioCache.get(id);
-  if (cached !== undefined && cached.expiresAt > now) {
+  if (cached !== undefined && cached.expiresAt > now && formatMatches(cached)) {
     youtubeAudioCache.delete(id);
     youtubeAudioCache.set(id, cached);
     return cached;
   }
   const fromDisk = await readDiskYoutubeAudio(id, cacheDir);
-  if (fromDisk !== null) return fromDisk;
-  const inflight = youtubeAudioInflight.get(id);
+  if (fromDisk !== null && formatMatches(fromDisk)) return fromDisk;
+  const inflightKey = youtubeAudioInflightKey(id, formatId);
+  const inflight = youtubeAudioInflight.get(inflightKey);
   if (inflight !== undefined) return inflight;
 
   const job = (async (): Promise<CachedAudio> => {
@@ -2110,18 +2158,22 @@ const downloadYoutubeAudio = async (
       data,
       contentType: detected.contentType,
       codec: detected.codec,
+      ...(formatId !== undefined ? { itag: formatId } : {}),
       expiresAt: Date.now() + AUDIO_CACHE_TTL_MS,
     };
-    cacheYoutubeAudio(id, entry);
+    const existingCached = youtubeAudioCache.get(id);
+    if (formatMatches(existingCached ?? {})) {
+      cacheYoutubeAudio(id, entry);
+    }
     await writeDiskYoutubeAudio(id, entry, cacheDir);
     return entry;
   })();
 
-  youtubeAudioInflight.set(id, job);
+  youtubeAudioInflight.set(inflightKey, job);
   try {
     return await job;
   } finally {
-    youtubeAudioInflight.delete(id);
+    youtubeAudioInflight.delete(inflightKey);
   }
 };
 
@@ -2613,8 +2665,9 @@ const handleAcquisitionRequest = async (
         await serveDiskYoutubeAudio(request, response, diskAudio);
         return;
       }
-      if (youtubeAudioInflight.has(videoId)) {
-        const audio = await downloadYoutubeAudio(videoId, cacheDir);
+      const inflightAudio = findYoutubeAudioInflight(videoId);
+      if (inflightAudio !== undefined) {
+        const audio = await inflightAudio;
         serveBufferedYoutubeAudio(request, response, audio);
         return;
       }
@@ -2624,7 +2677,10 @@ const handleAcquisitionRequest = async (
         ...(ytDlpAvailable ? { download: downloadYoutubeAudio } : {}),
       });
       if (streamed) {
-        prefetchYoutubeAudio(videoId, cacheDir);
+        // Direct streaming already starts a format-matched background download when
+        // yt-dlp is available. A generic prefetch here can race a partial prewarm range
+        // with a different codec/container and poison the fallback cache.
+        if (!ytDlpAvailable) prefetchYoutubeAudio(videoId, cacheDir);
         return;
       }
       const audio = await downloadYoutubeAudio(videoId, cacheDir);

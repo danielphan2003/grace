@@ -666,6 +666,69 @@ describe("@grace/server/acquisition/AcquisitionServer proxyDirectYoutubeStream",
     expect(body).toEqual(payload);
   });
 
+  it("does not splice a different-itag background download into a direct stream", async () => {
+    const payload = makePayload(TOTAL_SIZE);
+    const mockFetch: (
+      input: string | URL | Request,
+      init?: RequestInit,
+    ) => Promise<Response> = async (_input, init) => {
+      const range = new Headers(init?.headers).get("range") ?? "";
+      if (range === `bytes=0-${FIRST_CHUNK - 1}`) {
+        return new Response(makeTrackedBody(payload.slice(0, FIRST_CHUNK)), {
+          status: 206,
+          headers: { "content-range": `bytes 0-${FIRST_CHUNK - 1}/${TOTAL_SIZE}` },
+        });
+      }
+      return new Response("forbidden", { status: 403 });
+    };
+    const server = NodeHttp.createServer((request, response) => {
+      void proxyDirectYoutubeStream(VIDEO_ID, request, response, {
+        getYoutube: async () =>
+          makeMockProvider([
+            {
+              url: "https://rr1.googlevideo.com/aac-direct",
+              contentLength: TOTAL_SIZE,
+              contentType: "audio/mp4",
+              codec: "aac",
+              itag: "140",
+              clientName: "ANDROID_VR",
+              userAgent: "test-agent",
+              expiresAt: EXPIRES_AT,
+            },
+          ]),
+        fetch: mockFetch,
+        download: async () => ({
+          data: Buffer.from(makePayload(TOTAL_SIZE)),
+          contentType: "audio/webm",
+          codec: "opus",
+          itag: "251",
+          expiresAt: EXPIRES_AT,
+        }),
+      });
+    });
+    const url = await listenLoopbackServer(server);
+    try {
+      const outcome = await new Promise<{ aborted: boolean; bytes: number }>((resolve, reject) => {
+        const req = NodeHttp.get(url, (response) => {
+          let bytes = 0;
+          response.on("data", (chunk: Buffer) => {
+            bytes += chunk.byteLength;
+          });
+          response.on("aborted", () => resolve({ aborted: true, bytes }));
+          response.on("end", () => resolve({ aborted: false, bytes }));
+          response.on("error", () => resolve({ aborted: true, bytes }));
+        });
+        req.on("error", reject);
+      });
+      expect(outcome.aborted).toBe(true);
+      expect(outcome.bytes).toBeLessThan(TOTAL_SIZE);
+    } finally {
+      const closed = closeLoopbackServer(server);
+      server.closeAllConnections();
+      await closed;
+    }
+  });
+
   it("cancels and aborts in-flight first chunk when probe fails and falls back to next client", async () => {
     const payload = makePayload(TOTAL_SIZE);
     let firstBodyCancelled = false;

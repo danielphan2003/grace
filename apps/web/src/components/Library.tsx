@@ -467,11 +467,12 @@ export interface SuggestionsSource {
 export interface SuggestionsResult extends SuggestionsSource {
   readonly picks: ReadonlyArray<TrackSuggestion<Track>>;
 }
+const SUGGESTION_LIMIT = 6;
 const SUGGESTION_IDLE_TIMEOUT_MS = 200;
-export function sameSuggestionsSource<T extends SuggestionsSource>(
-  result: T | null,
+export function sameSuggestionsSource(
+  result: SuggestionsSource | null,
   source: SuggestionsSource,
-): result is T {
+): boolean {
   return (
     result !== null &&
     result.tracks === source.tracks &&
@@ -482,17 +483,59 @@ export function sameSuggestionsSource<T extends SuggestionsSource>(
     result.currentTrackId === source.currentTrackId
   );
 }
+const FAVORITE_SUGGESTION_TAGS = new Set(["Fresh favorite", "Favorite pick"]);
+export function validateStaleSuggestionPicks(
+  picks: ReadonlyArray<TrackSuggestion<Track>>,
+  source: SuggestionsSource,
+): ReadonlyArray<TrackSuggestion<Track>> {
+  if (picks.length === 0 || source.tracks.length === 0) return [];
+  const byId = trackMapFor(source.tracks);
+  const valid: TrackSuggestion<Track>[] = [];
+  const seen = new Set<TrackId>();
+  for (const pick of picks) {
+    if (valid.length >= SUGGESTION_LIMIT) break;
+    const current = byId.get(pick.track.id);
+    if (current === undefined || current.id === source.currentTrackId || seen.has(current.id)) {
+      continue;
+    }
+    if (FAVORITE_SUGGESTION_TAGS.has(pick.tag) && !source.favoriteIds.has(current.id)) {
+      continue;
+    }
+    seen.add(current.id);
+    valid.push(pick.track === current ? pick : { ...pick, track: current });
+  }
+  return valid;
+}
+export function resolveSuggestionPicks(
+  result: SuggestionsResult | null,
+  source: SuggestionsSource,
+  enabled: boolean,
+): ReadonlyArray<TrackSuggestion<Track>> | null {
+  if (!enabled || result === null) return null;
+  if (sameSuggestionsSource(result, source)) {
+    return result.picks.length > 0 ? result.picks : null;
+  }
+  const valid = validateStaleSuggestionPicks(result.picks, source);
+  return valid.length > 0 ? valid : null;
+}
 export function scheduleDeferredSuggestions(
   enabled: boolean,
   source: SuggestionsSource,
   compute: () => ReadonlyArray<TrackSuggestion<Track>>,
   onResult: (result: SuggestionsResult) => void,
+  onError?: (error: unknown) => void,
 ): () => void {
   if (!enabled) return () => {};
   let cancelled = false;
   const run = () => {
     if (cancelled) return;
-    const picks = compute();
+    let picks: ReadonlyArray<TrackSuggestion<Track>>;
+    try {
+      picks = compute();
+    } catch (error) {
+      if (!cancelled) onError?.(error);
+      return;
+    }
     if (cancelled) return;
     onResult({ ...source, picks });
   };
@@ -713,8 +756,9 @@ export function Library(props: Props) {
       scheduleDeferredSuggestions(
         suggestionsEnabled,
         suggestionSource,
-        () => player.getSuggestions(6),
+        () => player.getSuggestions(SUGGESTION_LIMIT),
         setSuggestionResult,
+        () => setSuggestionResult(null),
       ),
     [
       suggestionsEnabled,
@@ -726,10 +770,11 @@ export function Library(props: Props) {
       state.currentTrack?.id,
     ],
   );
-  const suggestionPicks =
-    suggestionsEnabled && sameSuggestionsSource(suggestionResult, suggestionSource)
-      ? suggestionResult.picks
-      : null;
+  const suggestionPicks = resolveSuggestionPicks(
+    suggestionResult,
+    suggestionSource,
+    suggestionsEnabled,
+  );
   const recognition = state.effectiveCapabilities.recognition
     ? player.getRecognitionTarget()
     : null;
@@ -1146,10 +1191,7 @@ export function Library(props: Props) {
                     shuffle={() => shuffle(false)}
                     shuffleIgnoreTiering={() => shuffle(true)}
                   />
-                  {tab === "Songs" &&
-                    state.mlSettings.smartSuggestions &&
-                    list.length >= 3 &&
-                    suggestionPicks !== null &&
+                  {suggestionPicks !== null &&
                     suggestionPicks.length > 0 &&
                     (() => {
                       const top = suggestionPicks[0]!;

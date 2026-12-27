@@ -7,8 +7,10 @@ import type { GracePlayerState } from "../audio/GracePlayerStore.ts";
 import { gracePlayerStore as player } from "../audio/GracePlayerStore.ts";
 import {
   Library,
+  resolveSuggestionPicks,
   sameSuggestionsSource,
   scheduleDeferredSuggestions,
+  validateStaleSuggestionPicks,
   type Props,
   type SuggestionsResult,
   type SuggestionsSource,
@@ -40,6 +42,17 @@ const suggestion = (id: string, title: string): TrackSuggestion<Track> => ({
   skipProbability: 0,
   confidence: 1,
   tag: "Now",
+  reasons: [],
+});
+
+const pickFor = (candidate: Track, tag = "Now"): TrackSuggestion<Track> => ({
+  track: candidate,
+  score: 1,
+  suggestionScore: 1,
+  shuffleScore: 1,
+  skipProbability: 0,
+  confidence: 1,
+  tag,
   reasons: [],
 });
 
@@ -119,6 +132,23 @@ describe("deferred Library suggestions", () => {
     cleanup();
   });
 
+  it("prefers the idle callback without also scheduling a fallback timer", () => {
+    const { callbacks, requestIdleCallback, cancelIdleCallback } = stubIdleCallback();
+    const timerSpy = vi.spyOn(globalThis, "setTimeout");
+    const source = makeSource();
+    const compute = vi.fn(() => [suggestion("a", "First")]);
+    const cleanup = scheduleDeferredSuggestions(true, source, compute, vi.fn());
+
+    expect(requestIdleCallback).toHaveBeenCalledTimes(1);
+    expect(timerSpy).not.toHaveBeenCalled();
+    const [handle, callback] = [...callbacks.entries()][0]!;
+    cleanup();
+
+    expect(cancelIdleCallback).toHaveBeenCalledWith(handle);
+    callback();
+    expect(compute).not.toHaveBeenCalled();
+  });
+
   it("cancels pending work on cleanup and never computes after unmount", () => {
     const { callbacks, cancelIdleCallback } = stubIdleCallback();
     const source = makeSource();
@@ -135,19 +165,38 @@ describe("deferred Library suggestions", () => {
     expect(onResult).not.toHaveBeenCalled();
   });
 
-  it("skips scheduling when suggestions are ineligible", () => {
+  it("cancels the fallback timer on cleanup and never computes after unmount", () => {
     vi.useFakeTimers();
     vi.stubGlobal("requestIdleCallback", undefined);
     vi.stubGlobal("cancelIdleCallback", undefined);
+    const compute = vi.fn(() => [suggestion("a", "First")]);
+    const onResult = vi.fn();
+    const cleanup = scheduleDeferredSuggestions(true, makeSource(), compute, onResult);
+
+    expect(vi.getTimerCount()).toBe(1);
+    cleanup();
+    expect(vi.getTimerCount()).toBe(0);
+    vi.advanceTimersByTime(0);
+    expect(compute).not.toHaveBeenCalled();
+    expect(onResult).not.toHaveBeenCalled();
+  });
+
+  it("skips scheduling when suggestions are ineligible", () => {
+    vi.useFakeTimers();
+    const { requestIdleCallback, cancelIdleCallback } = stubIdleCallback();
+    const timerSpy = vi.spyOn(globalThis, "setTimeout");
     const source = makeSource();
     const compute = vi.fn(() => [suggestion("a", "First")]);
     const onResult = vi.fn();
     const cleanup = scheduleDeferredSuggestions(false, source, compute, onResult);
 
+    expect(requestIdleCallback).not.toHaveBeenCalled();
+    expect(timerSpy).not.toHaveBeenCalled();
     vi.advanceTimersByTime(0);
     expect(compute).not.toHaveBeenCalled();
     expect(onResult).not.toHaveBeenCalled();
     cleanup();
+    expect(cancelIdleCallback).not.toHaveBeenCalled();
   });
 
   it("recomputes when dependencies change and marks the previous result stale", () => {
@@ -184,6 +233,68 @@ describe("deferred Library suggestions", () => {
     cleanupSecond();
   });
 
+  it("cancels idle callbacks across rapid dependency toggles and emits only the latest result", () => {
+    const { callbacks, cancelIdleCallback } = stubIdleCallback();
+    const sourceA = makeSource({ telemetryRevision: 1 });
+    const sourceB = makeSource({ favoriteIds: new Set<TrackId>([tid("a")]), telemetryRevision: 2 });
+    const sourceC = makeSource({ telemetryRevision: 3 });
+    const picksC = [suggestion("c", "Latest")];
+    const compute = vi.fn(() => picksC);
+    const onResult = vi.fn();
+
+    const cleanupA = scheduleDeferredSuggestions(true, sourceA, compute, onResult);
+    const [handleA, callbackA] = [...callbacks.entries()][0]!;
+    cleanupA();
+    const cleanupB = scheduleDeferredSuggestions(false, sourceB, compute, onResult);
+    cleanupB();
+    const cleanupC = scheduleDeferredSuggestions(true, sourceC, compute, onResult);
+
+    expect(cancelIdleCallback).toHaveBeenCalledWith(handleA);
+    expect(compute).not.toHaveBeenCalled();
+    callbackA();
+    expect(compute).not.toHaveBeenCalled();
+
+    const callbackC = [...callbacks.values()][0]!;
+    callbackC();
+    expect(compute).toHaveBeenCalledTimes(1);
+    expect(onResult).toHaveBeenCalledTimes(1);
+    expect(onResult).toHaveBeenCalledWith({ ...sourceC, picks: picksC });
+    cleanupC();
+  });
+
+  it("swallows scoring failures, reports them, and never emits a result", () => {
+    const { callbacks } = stubIdleCallback();
+    const failure = new Error("scoring failed");
+    const compute = vi.fn(() => {
+      throw failure;
+    });
+    const onResult = vi.fn();
+    const onError = vi.fn();
+    const cleanup = scheduleDeferredSuggestions(true, makeSource(), compute, onResult, onError);
+    const callback = [...callbacks.values()][0]!;
+
+    expect(() => callback()).not.toThrow();
+    expect(onError).toHaveBeenCalledTimes(1);
+    expect(onError).toHaveBeenCalledWith(failure);
+    expect(onResult).not.toHaveBeenCalled();
+    cleanup();
+  });
+
+  it("swallows fallback timer scoring failures without an error callback", () => {
+    vi.useFakeTimers();
+    vi.stubGlobal("requestIdleCallback", undefined);
+    vi.stubGlobal("cancelIdleCallback", undefined);
+    const compute = vi.fn(() => {
+      throw new Error("scoring failed");
+    });
+    const onResult = vi.fn();
+    const cleanup = scheduleDeferredSuggestions(true, makeSource(), compute, onResult);
+
+    expect(() => vi.advanceTimersByTime(0)).not.toThrow();
+    expect(onResult).not.toHaveBeenCalled();
+    cleanup();
+  });
+
   it("matches every suggestion input by reference or value", () => {
     const base = makeSource();
     expect(sameSuggestionsSource(null, base)).toBe(false);
@@ -201,60 +312,112 @@ describe("deferred Library suggestions", () => {
     }
   });
 
+  it("renders fresh picks and hides empty or disabled results", () => {
+    const tracks = [track("a", "First"), track("b", "Second"), track("c", "Third")];
+    const source = makeSource({ tracks });
+    const picks = [pickFor(tracks[0]!), pickFor(tracks[1]!)];
+    const result: SuggestionsResult = { ...source, picks };
+
+    expect(resolveSuggestionPicks(result, source, true)).toBe(picks);
+    expect(resolveSuggestionPicks(result, source, false)).toBeNull();
+    expect(resolveSuggestionPicks(null, source, true)).toBeNull();
+    expect(resolveSuggestionPicks({ ...source, picks: [] }, source, true)).toBeNull();
+  });
+
+  it("keeps validated stale picks visible while favorites and telemetry recalculate", () => {
+    const tracks = [track("a", "First"), track("b", "Second"), track("c", "Third")];
+    const staleResult: SuggestionsResult = {
+      ...makeSource({ tracks, telemetryRevision: 1 }),
+      picks: [
+        pickFor(tracks[0]!, "Fresh favorite"),
+        pickFor(tracks[1]!, "Favorite pick"),
+        pickFor(tracks[2]!, "Matches vibe"),
+      ],
+    };
+    const currentSource = makeSource({
+      tracks,
+      favoriteIds: new Set<TrackId>([tid("b")]),
+      favoriteAddedAtMs: new Map<TrackId, number>([[tid("b"), 2]]),
+      telemetryRevision: 2,
+    });
+
+    expect(sameSuggestionsSource(staleResult, currentSource)).toBe(false);
+    const picks = resolveSuggestionPicks(staleResult, currentSource, true);
+    expect(picks?.map((pick) => pick.track.id)).toEqual([tid("b"), tid("c")]);
+    expect(picks?.[0]?.track).toBe(tracks[1]);
+    expect(picks?.[0]?.tag).toBe("Favorite pick");
+    expect(picks?.[1]?.track).toBe(tracks[2]);
+  });
+
+  it("validates stale picks against current tracks, remaps identities, and drops the current track", () => {
+    const oldTracks = [track("a", "First"), track("b", "Second"), track("c", "Third")];
+    const currentTracks = [
+      { ...oldTracks[1]!, title: "Second (updated)" },
+      { ...oldTracks[2]!, title: "Third (updated)" },
+    ];
+    const staleResult: SuggestionsResult = {
+      ...makeSource({ tracks: oldTracks, telemetryRevision: 1 }),
+      picks: [pickFor(oldTracks[0]!), pickFor(oldTracks[1]!), pickFor(oldTracks[2]!)],
+    };
+    const currentSource = makeSource({
+      tracks: currentTracks,
+      currentTrackId: tid("c"),
+      telemetryRevision: 2,
+    });
+
+    const picks = resolveSuggestionPicks(staleResult, currentSource, true);
+    expect(picks).toHaveLength(1);
+    expect(picks?.[0]?.track).toBe(currentTracks[0]);
+    expect(picks?.[0]?.track.title).toBe("Second (updated)");
+  });
+
+  it("deduplicates stale picks and caps them at the suggestion limit", () => {
+    const tracks = Array.from({ length: 8 }, (_, index) => track(`t${index}`, `Track ${index}`));
+    const staleSource = makeSource({ tracks: [...tracks] });
+    const staleResult: SuggestionsResult = {
+      ...staleSource,
+      picks: [
+        pickFor(tracks[0]!),
+        pickFor(tracks[0]!),
+        ...tracks.slice(1).map((candidate) => pickFor(candidate)),
+      ],
+    };
+    const currentSource = makeSource({ tracks });
+
+    const picks = validateStaleSuggestionPicks(staleResult.picks, currentSource);
+    expect(picks.map((pick) => pick.track.id)).toEqual([
+      tid("t0"),
+      tid("t1"),
+      tid("t2"),
+      tid("t3"),
+      tid("t4"),
+      tid("t5"),
+    ]);
+  });
+
+  it("hides stale picks when none intersect the current catalog or suggestions are disabled", () => {
+    const oldTracks = [track("a", "First"), track("b", "Second"), track("c", "Third")];
+    const currentTracks = [track("x", "Other")];
+    const staleResult: SuggestionsResult = {
+      ...makeSource({ tracks: oldTracks, telemetryRevision: 1 }),
+      picks: [pickFor(oldTracks[0]!), pickFor(oldTracks[1]!)],
+    };
+    const currentSource = makeSource({ tracks: currentTracks, telemetryRevision: 2 });
+
+    expect(resolveSuggestionPicks(staleResult, currentSource, true)).toBeNull();
+    expect(resolveSuggestionPicks(staleResult, makeSource({ tracks: [] }), true)).toBeNull();
+    expect(
+      resolveSuggestionPicks(
+        { ...makeSource({ tracks: currentTracks }), picks: [pickFor(currentTracks[0]!)] },
+        makeSource({ tracks: currentTracks }),
+        false,
+      ),
+    ).toBeNull();
+  });
+
   it("renders the Songs view without scoring during initial boot render", () => {
     const tracks = [track("a", "First"), track("b", "Second"), track("c", "Third")];
-    const state = {
-      tracks,
-      favoriteIds: new Set<TrackId>(),
-      favoriteAddedAtMs: new Map<TrackId, number>(),
-      pinned: new Set<TrackId>(),
-      pinning: new Set<TrackId>(),
-      recentTrackIds: [],
-      searchIndex: new Map<TrackId, string>(),
-      environmentFilter: "all",
-      trackEnvironments: new Map(),
-      memories: [],
-      environments: [],
-      effectiveCapabilities: { recognition: false },
-      unavailableTrackIds: new Set<TrackId>(),
-      offlinePolicy: "custom",
-      offlineProgress: { active: false, total: 0, completed: 0, failed: 0 },
-      mlSettings: { smartSuggestions: true },
-      telemetryRevision: 1,
-      currentTrack: null,
-      audio: { isPlaying: false },
-      remoteCapabilities: {},
-      remoteStatus: "unlinked",
-      isScanning: false,
-      shuffle: false,
-    } as unknown as GracePlayerState;
-    const props = {
-      state,
-      mobile: false,
-      hidden: false,
-      tab: "Songs",
-      sort: "Newest",
-      group: null,
-      search: false,
-      query: "",
-      lyricMatches: [],
-      selection: [],
-      positions: new Map(),
-      input: { current: null },
-      settingsButton: { current: null },
-      back: () => {},
-      onSearch: () => {},
-      onFilter: () => {},
-      onQuery: () => {},
-      onAlbum: () => {},
-      toggle: () => {},
-      onSettings: () => {},
-      onConnectServer: () => {},
-      onOfflinePolicy: () => {},
-      onSort: () => {},
-      onSong: () => {},
-      onMemory: () => {},
-    } satisfies Props;
+    const props = makeProps({ tracks });
     const suggestSpy = vi.spyOn(player, "getSuggestions");
 
     const html = renderToStaticMarkup(createElement(Library, props));
@@ -263,4 +426,84 @@ describe("deferred Library suggestions", () => {
     expect(html).not.toContain("Suggested for now");
     expect(html).toContain("First");
   });
+
+  it("does not score during SSR when suggestions are disabled or the library is empty", () => {
+    const suggestSpy = vi.spyOn(player, "getSuggestions");
+
+    const disabledHtml = renderToStaticMarkup(
+      createElement(
+        Library,
+        makeProps({
+          tracks: [track("a", "First"), track("b", "Second"), track("c", "Third")],
+          mlSettings: { smartSuggestions: false } as GracePlayerState["mlSettings"],
+        }),
+      ),
+    );
+    const emptyHtml = renderToStaticMarkup(createElement(Library, makeProps({ tracks: [] })));
+
+    expect(suggestSpy).not.toHaveBeenCalled();
+    expect(disabledHtml).not.toContain("Suggested for now");
+    expect(emptyHtml).not.toContain("Suggested for now");
+  });
 });
+
+interface MakePropsState {
+  readonly tracks: ReadonlyArray<Track>;
+  readonly mlSettings?: GracePlayerState["mlSettings"];
+}
+
+function makeProps(overrides: MakePropsState): Props {
+  const tracks = overrides.tracks;
+  const state = {
+    tracks,
+    favoriteIds: new Set<TrackId>(),
+    favoriteAddedAtMs: new Map<TrackId, number>(),
+    pinned: new Set<TrackId>(),
+    pinning: new Set<TrackId>(),
+    recentTrackIds: [],
+    searchIndex: new Map<TrackId, string>(),
+    environmentFilter: "all",
+    trackEnvironments: new Map(),
+    memories: [],
+    environments: [],
+    effectiveCapabilities: { recognition: false },
+    unavailableTrackIds: new Set<TrackId>(),
+    offlinePolicy: "custom",
+    offlineProgress: { active: false, total: 0, completed: 0, failed: 0 },
+    mlSettings: overrides.mlSettings ?? { smartSuggestions: true },
+    telemetryRevision: 1,
+    currentTrack: null,
+    audio: { isPlaying: false },
+    remoteCapabilities: {},
+    remoteStatus: "unlinked",
+    isScanning: false,
+    shuffle: false,
+  } as unknown as GracePlayerState;
+  return {
+    state,
+    mobile: false,
+    hidden: false,
+    tab: "Songs",
+    sort: "Newest",
+    group: null,
+    search: false,
+    query: "",
+    lyricMatches: [],
+    selection: [],
+    positions: new Map(),
+    input: { current: null },
+    settingsButton: { current: null },
+    back: () => {},
+    onSearch: () => {},
+    onFilter: () => {},
+    onQuery: () => {},
+    onAlbum: () => {},
+    toggle: () => {},
+    onSettings: () => {},
+    onConnectServer: () => {},
+    onOfflinePolicy: () => {},
+    onSort: () => {},
+    onSong: () => {},
+    onMemory: () => {},
+  } satisfies Props;
+}

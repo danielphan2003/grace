@@ -1341,13 +1341,13 @@ describe("GraceClientStore sync", () => {
     }> = [];
     const serverFavorites = new Set<string>();
     const fetch: GraceFetchFn = async (url, init) => {
-      if (url.endsWith("/favorite")) {
+      const favoriteMatch = /\/api\/tracks\/([^/?]+)\/favorite(?:\?|$)/u.exec(url);
+      if (favoriteMatch) {
         inFlight += 1;
         maxInFlight = Math.max(maxInFlight, inFlight);
         await new Promise<void>((resolve) => releases.push(resolve));
         inFlight -= 1;
-        const match = /\/api\/tracks\/([^/]+)\/favorite$/u.exec(url);
-        const id = decodeURIComponent(match?.[1] ?? "");
+        const id = decodeURIComponent(favoriteMatch[1] ?? "");
         const favorite = init?.method === "PUT";
         if (favorite) serverFavorites.add(id);
         else serverFavorites.delete(id);
@@ -1447,9 +1447,9 @@ describe("GraceClientStore sync", () => {
       readonly playedAtMs: number;
     }> = [];
     const fetch: GraceFetchFn = async (url, init) => {
-      if (url.endsWith("/favorite")) {
-        const match = /\/api\/tracks\/([^/]+)\/favorite$/u.exec(url);
-        const id = decodeURIComponent(match?.[1] ?? "");
+      const favoriteMatch = /\/api\/tracks\/([^/?]+)\/favorite(?:\?|$)/u.exec(url);
+      if (favoriteMatch) {
+        const id = decodeURIComponent(favoriteMatch[1] ?? "");
         if (id === failFavoriteId) return jsonResponse({ error: "failed" }, 503);
         favoriteRequests.push(`${init?.method ?? ""}:${id}`);
         return jsonResponse({ ok: true });
@@ -1545,9 +1545,9 @@ describe("GraceClientStore sync", () => {
     const favoriteRequests: Array<string> = [];
     const playRequests: Array<{ readonly trackId: string; readonly playedAtMs?: number }> = [];
     const fetch: GraceFetchFn = async (url, init) => {
-      if (url.endsWith("/favorite")) {
-        const match = /\/api\/tracks\/([^/]+)\/favorite$/u.exec(url);
-        const id = decodeURIComponent(match?.[1] ?? "");
+      const favoriteMatch = /\/api\/tracks\/([^/?]+)\/favorite(?:\?|$)/u.exec(url);
+      if (favoriteMatch) {
+        const id = decodeURIComponent(favoriteMatch[1] ?? "");
         favoriteRequests.push(`${init?.method ?? ""}:${id}`);
         return jsonResponse({ ok: true });
       }

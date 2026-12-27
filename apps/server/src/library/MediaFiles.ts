@@ -838,7 +838,7 @@ const openLiveTranscode = async (input: {
     }
     releaseWaiter();
 
-    const needed = input.start + 1;
+    const needed = input.end === undefined ? input.start + 1 : input.end + 1;
     await job.waitUntil(() => job.bytesWritten >= needed || job.isTerminal());
     if (job.isTerminal() && job.bytesWritten <= input.start) {
       job.cancelSubscriber(attached.subscriber);
@@ -846,6 +846,12 @@ const openLiveTranscode = async (input: {
         await checkCachedTranscode(input.cacheFilePath, input.nowMs);
         return { kind: "cached" };
       }
+      return { kind: "failed" };
+    }
+    if (job.isTerminal() && !job.isCommitted() && input.end !== undefined) {
+      // Bounded ranges have not sent headers yet; fall back to the source
+      // file instead of advertising a range the failed transcode cannot fill.
+      job.cancelSubscriber(attached.subscriber);
       return { kind: "failed" };
     }
 
@@ -878,6 +884,8 @@ const openLiveTranscode = async (input: {
     }
 
     if (input.end === undefined) {
+      // Open-ended live ranges only need the first requested byte; a later
+      // ffmpeg failure ends the stream without a promised Content-Length.
       return {
         kind: "stream",
         readable: attached.readable,
@@ -886,10 +894,8 @@ const openLiveTranscode = async (input: {
       };
     }
 
-    // Live bounded headers are sent once the first requested byte exists. If
-    // ffmpeg fails mid-stream or the committed output is shorter than the
-    // requested end, the subscriber stream errors after partial bytes and the
-    // job cleanup path removes the temp output.
+    // Bounded live ranges wait until every requested byte exists or the job
+    // terminates, so headers never advertise bytes the transcode cannot produce.
     return {
       kind: "stream",
       readable: attached.readable,
@@ -940,6 +946,43 @@ export const parseLiveRange = (header: string | undefined): LiveRange | undefine
   if (!Number.isSafeInteger(start) || start < 0) return undefined;
   if (end !== undefined && (!Number.isSafeInteger(end) || end < start)) return undefined;
   return { start, end };
+};
+
+type RangePlan =
+  | { readonly kind: "live"; readonly start: number; readonly end: number | undefined }
+  | { readonly kind: "ignore" }
+  | { readonly kind: "fallback" };
+
+const classifyRangeHeader = (header: string | undefined): RangePlan => {
+  const live = parseLiveRange(header);
+  if (live !== undefined) return { kind: "live", start: live.start, end: live.end };
+  if (header === undefined) return { kind: "fallback" };
+  const trimmed = header.trim();
+  if (!/^bytes=/iu.test(trimmed)) return { kind: "fallback" };
+  const parts = trimmed.slice(6).split(",");
+  if (parts.length < 2) return { kind: "fallback" };
+  let guaranteedSatisfiable = false;
+  for (const part of parts) {
+    const trimmedPart = part.trim();
+    const match = /^(\d*)-(\d*)$/u.exec(trimmedPart);
+    if (match === null || trimmedPart === "-") return { kind: "fallback" };
+    const rawStart = match[1] ?? "";
+    const rawEnd = match[2] ?? "";
+    if (rawStart.length === 0) {
+      const suffixLength = Number.parseInt(rawEnd, 10);
+      if (Number.isFinite(suffixLength) && suffixLength > 0) guaranteedSatisfiable = true;
+      continue;
+    }
+    const start = Number.parseInt(rawStart, 10);
+    if (!Number.isFinite(start) || start < 0 || start !== 0) continue;
+    if (rawEnd.length === 0) {
+      guaranteedSatisfiable = true;
+    } else {
+      const end = Number.parseInt(rawEnd, 10);
+      if (Number.isFinite(end) && end >= 0) guaranteedSatisfiable = true;
+    }
+  }
+  return guaranteedSatisfiable ? { kind: "ignore" } : { kind: "fallback" };
 };
 
 export class MediaFiles extends Context.Service<
@@ -1227,16 +1270,22 @@ const make = Effect.gen(function* () {
         return yield* serveCached();
       }
 
-      const liveRange = parseLiveRange(input.rangeHeader);
-      if (liveRange !== undefined) {
+      const effectiveRangeHeader = HttpConditional.matchesIfRange(
+        input.ifRangeHeader,
+        transcodeEtag,
+      )
+        ? input.rangeHeader
+        : undefined;
+      const rangePlan = classifyRangeHeader(effectiveRangeHeader);
+      if (rangePlan.kind !== "fallback") {
         const live = yield* Effect.promise(() =>
           openLiveTranscode({
             sourcePath: resolved,
             cacheFilePath,
             options: input.transcode!,
             nowMs,
-            start: liveRange.start,
-            end: liveRange.end,
+            start: rangePlan.kind === "live" ? rangePlan.start : 0,
+            end: rangePlan.kind === "live" ? rangePlan.end : undefined,
             owner: jobOwner,
           }),
         );

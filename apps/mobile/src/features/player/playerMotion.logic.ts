@@ -586,6 +586,49 @@ export function computeLyricSettingsTargetHeight(subBodyHeight: number): number 
   return Math.max(240, Math.min(420, Math.round(safe * 0.5)));
 }
 
+export interface LyricSettingsFrame {
+  readonly height: number;
+  readonly cardOpacity: number;
+  readonly cardTranslateY: number;
+  readonly marginBottom: number;
+  readonly navOpacity: number;
+  readonly navTranslateY: number;
+  readonly navHidden: boolean;
+}
+
+/**
+ * Computes synchronized visual values for the inline Lyrics settings sheet and the floating
+ * now-playing nav bar. As the sheet opens, the nav bar and its bottom scrim fade and slide out
+ * early so the sheet only reserves system safe-area space and never clips lyrics behind the bar.
+ */
+export function computeLyricSettingsFrame(
+  height: number,
+  targetHeight: number,
+  bottomMargin: number,
+): LyricSettingsFrame {
+  const safeTarget = Math.max(1, Number.isFinite(targetHeight) ? targetHeight : 240);
+  const clamped = Math.max(0, Math.round(Number.isFinite(height) ? height : 0));
+  const cardFadeDenom = Math.max(1, Math.min(96, safeTarget));
+  const cardOpacity = clampUnit(clamped / cardFadeDenom);
+  const cardTranslateY = Math.max(0, safeTarget - clamped) * 0.14;
+  const marginDenom = Math.max(1, Math.min(48, safeTarget));
+  const marginBottom =
+    clamped > 0 ? Math.round(Math.max(0, bottomMargin) * clampUnit(clamped / marginDenom)) : 0;
+  const reveal = clampUnit(clamped / safeTarget);
+  const navOpacity = clampUnit(1 - reveal * 2.2);
+  const navTranslateY = (1 - navOpacity) * 20;
+  const navHidden = navOpacity <= 0.001;
+  return {
+    height: clamped,
+    cardOpacity,
+    cardTranslateY,
+    marginBottom,
+    navOpacity,
+    navTranslateY,
+    navHidden,
+  };
+}
+
 export interface DeferredArtworkStyleDecision {
   readonly nextDisplayedStyle: EffectiveArtworkStyle;
   readonly shouldMorph: boolean;

@@ -10,6 +10,7 @@ import {
   computeHeroArtworkFrame,
   computeDetailHeroFadeStops,
   computeImmersiveFadeStops,
+  computeLyricSettingsFrame,
   computeLyricSettingsTargetHeight,
   computeMiniExpandProgress,
   computePredictiveCollapseProgress,
@@ -552,6 +553,37 @@ describe("playerMotion.logic", () => {
     expect(computeLyricSettingsTargetHeight(640)).toBe(320);
     expect(computeLyricSettingsTargetHeight(1000)).toBe(420);
     expect(computeLyricSettingsTargetHeight(0)).toBe(240);
+  });
+
+  it("hides the floating nav bar and ramps bottom margin as lyric settings opens", () => {
+    const closed = computeLyricSettingsFrame(0, 320, 32);
+    expect(closed).toEqual({
+      height: 0,
+      cardOpacity: 0,
+      cardTranslateY: 320 * 0.14,
+      marginBottom: 0,
+      navOpacity: 1,
+      navTranslateY: 0,
+      navHidden: false,
+    });
+
+    const partial = computeLyricSettingsFrame(24, 320, 32);
+    expect(partial.marginBottom).toBe(16);
+    expect(partial.cardOpacity).toBeCloseTo(0.25, 3);
+    expect(partial.navOpacity).toBeGreaterThan(0);
+    expect(partial.navOpacity).toBeLessThan(1);
+    expect(partial.navHidden).toBe(false);
+
+    const open = computeLyricSettingsFrame(320, 320, 32);
+    expect(open).toEqual({
+      height: 320,
+      cardOpacity: 1,
+      cardTranslateY: 0,
+      marginBottom: 32,
+      navOpacity: 0,
+      navTranslateY: 20,
+      navHidden: true,
+    });
   });
 
   it("defers normal/immersive artwork style switches while horizontal swipe is in flight", () => {

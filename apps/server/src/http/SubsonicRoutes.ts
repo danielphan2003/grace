@@ -664,12 +664,7 @@ const subsonicRoutes = Effect.gen(function* () {
           store,
         },
       );
-      if (
-        meta.value.optimizeAttempted === false &&
-        CoverVariants.isCanonicalCoverOptimizable(meta.value.mimeType, meta.value.sizeBytes)
-      ) {
-        yield* coverOptimizer.requestOptimize(meta.value.hash);
-      }
+      yield* Routes.maybeRequestCanonicalCoverOptimization(coverOptimizer, meta.value);
       return response;
     }),
   );

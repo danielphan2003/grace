@@ -3,6 +3,9 @@ import * as NodeFS from "node:fs";
 import * as NodeOS from "node:os";
 import * as NodePath from "node:path";
 
+import * as ConfigProvider from "effect/ConfigProvider";
+import * as Effect from "effect/Effect";
+import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 
 import * as ServerConfig from "./ServerConfig.ts";
@@ -50,4 +53,39 @@ describe("ServerConfig.resolveBundledWebDistDir", () => {
       expect(ServerConfig.resolveBundledWebDistDir(execPath)).toEqual(Option.none());
     });
   });
+});
+
+describe("ServerConfig GRACE_DEFER_COVER_OPTIMIZATION", () => {
+  const loadConfig = (env: Record<string, string | undefined>) =>
+    Effect.service(ServerConfig.ServerConfig).pipe(
+      Effect.provide(
+        ServerConfig.layer.pipe(
+          Layer.provide(ConfigProvider.layer(ConfigProvider.fromEnvRecord(env))),
+        ),
+      ),
+    );
+
+  it.effect("defaults deferral to true and accepts explicit true/false values", () =>
+    Effect.gen(function* () {
+      const defaults = yield* loadConfig({});
+      expect(defaults.deferCoverOptimization).toBe(true);
+      const enabled = yield* loadConfig({ GRACE_DEFER_COVER_OPTIMIZATION: "true" });
+      expect(enabled.deferCoverOptimization).toBe(true);
+      const disabled = yield* loadConfig({ GRACE_DEFER_COVER_OPTIMIZATION: "false" });
+      expect(disabled.deferCoverOptimization).toBe(false);
+    }),
+  );
+
+  it.effect("rejects invalid GRACE_DEFER_COVER_OPTIMIZATION values at startup", () =>
+    Effect.gen(function* () {
+      const invalidValues = ["sometimes", "TRUE", "2"];
+      for (const value of invalidValues) {
+        const exit = yield* Effect.exit(loadConfig({ GRACE_DEFER_COVER_OPTIMIZATION: value }));
+        expect(exit._tag).toBe("Failure");
+        if (exit._tag === "Failure") {
+          expect(String(exit.cause)).toContain("GRACE_DEFER_COVER_OPTIMIZATION");
+        }
+      }
+    }),
+  );
 });

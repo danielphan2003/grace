@@ -68,6 +68,7 @@ import * as Option from "effect/Option";
 import * as Predicate from "effect/Predicate";
 import * as Schema from "effect/Schema";
 import * as SecureRandom from "effect/crypto/SecureRandom";
+import * as Semaphore from "effect/Semaphore";
 import * as SqlClient from "effect/sql/SqlClient";
 
 import * as ServerConfig from "../config/ServerConfig.ts";
@@ -157,6 +158,13 @@ export interface CoverOptimizationCandidate {
   readonly mimeType: string;
   readonly sizeBytes: number;
   readonly optimizeAttempts: number;
+  readonly version: number;
+}
+
+export interface CoverOptimizationGuard {
+  readonly expectedVersion: number;
+  readonly expectedMimeType: string;
+  readonly expectedSizeBytes: number;
 }
 
 export interface CompactStorageSummary {
@@ -461,7 +469,10 @@ export class LibraryStore extends Context.Service<
       LibraryStoreError
     >;
     readonly upsertCover: (cover: CoverAsset) => Effect.Effect<void, LibraryStoreError>;
-    readonly replaceCover: (cover: CoverAsset) => Effect.Effect<void, LibraryStoreError>;
+    readonly replaceCover: (
+      cover: CoverAsset,
+      guard?: CoverOptimizationGuard,
+    ) => Effect.Effect<boolean, LibraryStoreError>;
     readonly setCoverDimensions: (
       hash: string,
       width: number,
@@ -478,13 +489,17 @@ export class LibraryStore extends Context.Service<
       hash: string,
       maxBytes?: number,
     ) => Effect.Effect<Option.Option<Uint8Array>, LibraryStoreError>;
-    readonly markCoverOptimizeAttempted: (hash: string) => Effect.Effect<void, LibraryStoreError>;
+    readonly markCoverOptimizeAttempted: (
+      hash: string,
+      expectedVersion?: number,
+    ) => Effect.Effect<boolean, LibraryStoreError>;
     readonly recordCoverOptimizeFailure: (
       hash: string,
       nowMs: number,
       maxAttempts: number,
       backoffMs: number,
-    ) => Effect.Effect<void, LibraryStoreError>;
+      expectedVersion?: number,
+    ) => Effect.Effect<boolean, LibraryStoreError>;
     readonly listOptimizableCoverHashes: (
       minBytes: number,
       limit?: number,
@@ -901,12 +916,28 @@ const safeCoverHash = (hash: string): string => hash.replace(/[^a-zA-Z0-9_-]/g, 
 const coverFilePath = (dir: string, hash: string, mimeType: string): string =>
   NodePath.join(dir, `${safeCoverHash(hash)}${coverFileExt(mimeType)}`);
 
+const pruneAlternateCoverFiles = (dir: string, hash: string, mimeType: string): void => {
+  const safe = safeCoverHash(hash);
+  if (safe.length === 0) return;
+  const ext = coverFileExt(mimeType);
+  for (const candidateExt of KNOWN_COVER_EXTS) {
+    if (candidateExt === ext) continue;
+    const stale = NodePath.join(dir, `${safe}${candidateExt}`);
+    try {
+      NodeFS.unlinkSync(stale);
+    } catch {
+      // Ignore missing alternate-extension files.
+    }
+  }
+};
+
 const writeCoverFile = (
   dir: string,
   hash: string,
   mimeType: string,
   data: Uint8Array,
   overwrite: boolean,
+  pruneAlternates = overwrite,
 ): void => {
   const safe = safeCoverHash(hash);
   if (safe.length === 0) return;
@@ -916,19 +947,19 @@ const writeCoverFile = (
     return;
   }
   const tmp = `${target}.${process.pid}.${SecureRandom.uuidV4Unsafe()}.tmp`;
-  NodeFS.writeFileSync(tmp, data);
-  NodeFS.renameSync(tmp, target);
-  if (overwrite) {
-    const ext = coverFileExt(mimeType);
-    for (const candidateExt of KNOWN_COVER_EXTS) {
-      if (candidateExt === ext) continue;
-      const stale = NodePath.join(dir, `${safe}${candidateExt}`);
-      try {
-        NodeFS.unlinkSync(stale);
-      } catch {
-        // Ignore missing alternate-extension files.
-      }
+  try {
+    NodeFS.writeFileSync(tmp, data);
+    NodeFS.renameSync(tmp, target);
+  } catch (error) {
+    try {
+      NodeFS.unlinkSync(tmp);
+    } catch {
+      // Ignore cleanup failures for a temp file that was never renamed.
     }
+    throw error;
+  }
+  if (pruneAlternates) {
+    pruneAlternateCoverFiles(dir, safe, mimeType);
   }
 };
 
@@ -1053,6 +1084,7 @@ const CoverOptimizationCandidateRow = Schema.Struct({
   mime_type: Schema.String,
   size_bytes: Schema.Int,
   optimize_attempts: Schema.Int,
+  content_version: Schema.Int,
 });
 const decodeCoverOptimizationCandidateRows = Schema.decodeUnknownEffect(
   Schema.Array(CoverOptimizationCandidateRow),
@@ -1930,6 +1962,7 @@ const make = Effect.gen(function* () {
     dbPath !== undefined && dbPath !== ":memory:" && !dbPath.startsWith("file::memory:")
       ? NodePath.join(NodePath.dirname(dbPath), "covers")
       : undefined;
+  const coverWriteSemaphore = yield* Semaphore.make(1);
   const envMetaRows = yield* reader<{ readonly value: string }>`
     SELECT value FROM server_meta WHERE key = 'environment_id'
   `;
@@ -3581,53 +3614,176 @@ const make = Effect.gen(function* () {
   }, storeError("LibraryStore.getLyricsEntry"));
 
   const upsertCover = Effect.fn("LibraryStore.upsertCover")(function* (cover: CoverAsset) {
-    const optimizeAttempted = cover.optimizeAttempted ? 1 : 0;
-    const dims = CoverVariants.readCoverDimensions(cover.data);
-    const width = dims?.width ?? null;
-    const height = dims?.height ?? null;
-    if (coversDir !== undefined) {
-      yield* Effect.try(() =>
-        writeCoverFile(coversDir, cover.hash, cover.mimeType, cover.data, false),
-      );
-      yield* writer`
-        INSERT INTO covers (hash, mime_type, data, size_bytes, optimize_attempted, width, height)
-        VALUES (${cover.hash}, ${cover.mimeType}, ${EMPTY_BLOB}, ${cover.sizeBytes}, ${optimizeAttempted}, ${width}, ${height})
-        ON CONFLICT(hash) DO NOTHING
-      `;
-      yield* invalidateCoverCaches(cover.hash);
-      return;
-    }
-    yield* writer`
-        INSERT INTO covers (hash, mime_type, data, size_bytes, optimize_attempted, width, height)
-        VALUES (${cover.hash}, ${cover.mimeType}, ${cover.data}, ${cover.sizeBytes}, ${optimizeAttempted}, ${width}, ${height})
-        ON CONFLICT(hash) DO NOTHING
-      `;
-    yield* invalidateCoverCaches(cover.hash);
+    yield* coverWriteSemaphore.withPermits(1)(
+      Effect.gen(function* () {
+        const optimizeAttempted = cover.optimizeAttempted ? 1 : 0;
+        const dims = CoverVariants.readCoverDimensions(cover.data);
+        const width = dims?.width ?? null;
+        const height = dims?.height ?? null;
+        if (coversDir !== undefined) {
+          yield* Effect.try(() =>
+            writeCoverFile(coversDir, cover.hash, cover.mimeType, cover.data, false),
+          );
+          yield* writer`
+            INSERT INTO covers (hash, mime_type, data, size_bytes, optimize_attempted, width, height)
+            VALUES (${cover.hash}, ${cover.mimeType}, ${EMPTY_BLOB}, ${cover.sizeBytes}, ${optimizeAttempted}, ${width}, ${height})
+            ON CONFLICT(hash) DO NOTHING
+          `;
+          yield* invalidateCoverCaches(cover.hash);
+          return;
+        }
+        yield* writer`
+            INSERT INTO covers (hash, mime_type, data, size_bytes, optimize_attempted, width, height)
+            VALUES (${cover.hash}, ${cover.mimeType}, ${cover.data}, ${cover.sizeBytes}, ${optimizeAttempted}, ${width}, ${height})
+            ON CONFLICT(hash) DO NOTHING
+          `;
+        yield* invalidateCoverCaches(cover.hash);
+      }),
+    );
   }, storeError("LibraryStore.upsertCover"));
 
-  const replaceCover = Effect.fn("LibraryStore.replaceCover")(function* (cover: CoverAsset) {
-    const optimizeAttempted = cover.optimizeAttempted ? 1 : 0;
-    const dims = CoverVariants.readCoverDimensions(cover.data);
-    const width = dims?.width ?? null;
-    const height = dims?.height ?? null;
-    if (coversDir !== undefined) {
-      yield* Effect.try(() =>
-        writeCoverFile(coversDir, cover.hash, cover.mimeType, cover.data, true),
-      );
-      yield* writer`
-        UPDATE covers
-        SET mime_type = ${cover.mimeType}, data = ${EMPTY_BLOB}, size_bytes = ${cover.sizeBytes}, optimize_attempted = ${optimizeAttempted}, optimize_attempts = 0, optimize_next_attempt_at = 0, content_version = content_version + 1, width = ${width}, height = ${height}
-        WHERE hash = ${cover.hash}
-      `;
-      yield* invalidateCoverCaches(cover.hash);
-      return;
-    }
-    yield* writer`
-        UPDATE covers
-        SET mime_type = ${cover.mimeType}, data = ${cover.data}, size_bytes = ${cover.sizeBytes}, optimize_attempted = ${optimizeAttempted}, optimize_attempts = 0, optimize_next_attempt_at = 0, content_version = content_version + 1, width = ${width}, height = ${height}
-        WHERE hash = ${cover.hash}
-      `;
-    yield* invalidateCoverCaches(cover.hash);
+  const replaceCover = Effect.fn("LibraryStore.replaceCover")(function* (
+    cover: CoverAsset,
+    guard?: CoverOptimizationGuard,
+  ) {
+    return yield* coverWriteSemaphore.withPermits(1)(
+      Effect.gen(function* () {
+        const optimizeAttempted = cover.optimizeAttempted ? 1 : 0;
+        const dims = CoverVariants.readCoverDimensions(cover.data);
+        const width = dims?.width ?? null;
+        const height = dims?.height ?? null;
+        const existingRows = yield* writer<{
+          readonly hash: string;
+          readonly mime_type: string;
+          readonly content_version: number;
+          readonly optimize_attempted: number;
+          readonly size_bytes: number;
+        }>`
+          SELECT
+            hash,
+            mime_type,
+            CAST(COALESCE(content_version, 0) AS INTEGER) AS content_version,
+            CAST(COALESCE(optimize_attempted, 0) AS INTEGER) AS optimize_attempted,
+            CAST(COALESCE(size_bytes, 0) AS INTEGER) AS size_bytes
+          FROM covers
+          WHERE hash = ${cover.hash}
+          LIMIT 1
+        `;
+        const existing = existingRows[0];
+        if (existing === undefined) return false;
+        if (
+          guard !== undefined &&
+          (existing.content_version !== guard.expectedVersion ||
+            existing.mime_type !== guard.expectedMimeType ||
+            existing.size_bytes !== guard.expectedSizeBytes ||
+            existing.optimize_attempted !== 0)
+        ) {
+          return false;
+        }
+        const storedData = coversDir !== undefined ? EMPTY_BLOB : cover.data;
+        const runUpdate = () =>
+          guard === undefined
+            ? writer<{ readonly hash: string }>`
+                UPDATE covers
+                SET mime_type = ${cover.mimeType},
+                    data = ${storedData},
+                    size_bytes = ${cover.sizeBytes},
+                    optimize_attempted = ${optimizeAttempted},
+                    optimize_attempts = 0,
+                    optimize_next_attempt_at = 0,
+                    content_version = CAST(COALESCE(content_version, 0) AS INTEGER) + 1,
+                    width = ${width},
+                    height = ${height}
+                WHERE hash = ${cover.hash}
+                RETURNING hash
+              `
+            : writer<{ readonly hash: string }>`
+                UPDATE covers
+                SET mime_type = ${cover.mimeType},
+                    data = ${storedData},
+                    size_bytes = ${cover.sizeBytes},
+                    optimize_attempted = ${optimizeAttempted},
+                    optimize_attempts = 0,
+                    optimize_next_attempt_at = 0,
+                    content_version = CAST(COALESCE(content_version, 0) AS INTEGER) + 1,
+                    width = ${width},
+                    height = ${height}
+                WHERE hash = ${cover.hash}
+                  AND CAST(COALESCE(content_version, 0) AS INTEGER) = ${guard.expectedVersion}
+                  AND mime_type = ${guard.expectedMimeType}
+                  AND CAST(COALESCE(size_bytes, 0) AS INTEGER) = ${guard.expectedSizeBytes}
+                  AND optimize_attempted = 0
+                RETURNING hash
+              `;
+
+        if (coversDir !== undefined) {
+          const dir = coversDir;
+          const safe = safeCoverHash(cover.hash);
+          if (safe.length === 0) return false;
+          const target = coverFilePath(dir, cover.hash, cover.mimeType);
+          const backup = `${target}.${process.pid}.${SecureRandom.uuidV4Unsafe()}.bak`;
+          let backedUp = false;
+          yield* Effect.try(() => {
+            NodeFS.mkdirSync(dir, { recursive: true });
+            if (NodeFS.existsSync(target)) {
+              NodeFS.renameSync(target, backup);
+              backedUp = true;
+            }
+            try {
+              writeCoverFile(dir, cover.hash, cover.mimeType, cover.data, true, false);
+            } catch (error) {
+              if (backedUp) {
+                try {
+                  NodeFS.renameSync(backup, target);
+                } catch {
+                  // Keep the original write error if restoring the backup fails.
+                }
+              }
+              throw error;
+            }
+          });
+          const rollbackFile = () => {
+            try {
+              NodeFS.unlinkSync(target);
+            } catch {
+              // Ignore a missing replacement file during rollback.
+            }
+            if (backedUp) {
+              try {
+                NodeFS.renameSync(backup, target);
+              } catch {
+                // Preserve the original failure when rollback cannot restore the file.
+              }
+            }
+          };
+          const updatedRows = yield* runUpdate().pipe(
+            Effect.catchCause((cause) =>
+              Effect.sync(rollbackFile).pipe(Effect.andThen(Effect.failCause(cause))),
+            ),
+          );
+          if (updatedRows.length === 0) {
+            yield* Effect.sync(rollbackFile);
+            return false;
+          }
+          yield* Effect.sync(() => {
+            if (backedUp) {
+              try {
+                NodeFS.unlinkSync(backup);
+              } catch {
+                // Ignore backup cleanup failures after the database commit.
+              }
+            }
+            pruneAlternateCoverFiles(dir, cover.hash, cover.mimeType);
+          });
+          yield* invalidateCoverCaches(cover.hash);
+          return true;
+        }
+        const updatedRows = yield* runUpdate();
+        if (updatedRows.length === 0) return false;
+        yield* invalidateCoverCaches(cover.hash);
+        return true;
+      }),
+    );
   }, storeError("LibraryStore.replaceCover"));
 
   const setCoverDimensions = Effect.fn("LibraryStore.setCoverDimensions")(function* (
@@ -3701,34 +3857,72 @@ const make = Effect.gen(function* () {
   }, storeError("LibraryStore.readCoverHeader"));
 
   const markCoverOptimizeAttempted = Effect.fn("LibraryStore.markCoverOptimizeAttempted")(
-    function* (hash: string) {
-      yield* writer`
-        UPDATE covers
-        SET optimize_attempted = 1
-        WHERE hash = ${hash}
-      `;
+    function* (hash: string, expectedVersion?: number) {
+      const rows =
+        expectedVersion === undefined
+          ? yield* writer<{ readonly hash: string }>`
+              UPDATE covers
+              SET optimize_attempted = 1
+              WHERE hash = ${hash} AND optimize_attempted = 0
+              RETURNING hash
+            `
+          : yield* writer<{ readonly hash: string }>`
+              UPDATE covers
+              SET optimize_attempted = 1
+              WHERE hash = ${hash}
+                AND optimize_attempted = 0
+                AND CAST(COALESCE(content_version, 0) AS INTEGER) = ${expectedVersion}
+              RETURNING hash
+            `;
       coverMetaCache.delete(hash);
+      return rows.length > 0;
     },
     storeError("LibraryStore.markCoverOptimizeAttempted"),
   );
 
   const recordCoverOptimizeFailure = Effect.fn("LibraryStore.recordCoverOptimizeFailure")(
-    function* (hash: string, nowMs: number, maxAttempts: number, backoffMs: number) {
+    function* (
+      hash: string,
+      nowMs: number,
+      maxAttempts: number,
+      backoffMs: number,
+      expectedVersion?: number,
+    ) {
       const nextAttemptAt = nowMs + Math.max(0, backoffMs);
-      yield* writer`
-        UPDATE covers
-        SET optimize_attempts = optimize_attempts + 1,
-            optimize_next_attempt_at = CASE
-              WHEN optimize_attempts + 1 >= ${maxAttempts} THEN 0
-              ELSE ${nextAttemptAt}
-            END,
-            optimize_attempted = CASE
-              WHEN optimize_attempts + 1 >= ${maxAttempts} THEN 1
-              ELSE optimize_attempted
-            END
-        WHERE hash = ${hash} AND optimize_attempted = 0
-      `;
+      const rows =
+        expectedVersion === undefined
+          ? yield* writer<{ readonly hash: string }>`
+              UPDATE covers
+              SET optimize_attempts = MAX(0, COALESCE(optimize_attempts, 0)) + 1,
+                  optimize_next_attempt_at = CASE
+                    WHEN MAX(0, COALESCE(optimize_attempts, 0)) + 1 >= ${maxAttempts} THEN 0
+                    ELSE ${nextAttemptAt}
+                  END,
+                  optimize_attempted = CASE
+                    WHEN MAX(0, COALESCE(optimize_attempts, 0)) + 1 >= ${maxAttempts} THEN 1
+                    ELSE COALESCE(optimize_attempted, 0)
+                  END
+              WHERE hash = ${hash} AND optimize_attempted = 0
+              RETURNING hash
+            `
+          : yield* writer<{ readonly hash: string }>`
+              UPDATE covers
+              SET optimize_attempts = MAX(0, COALESCE(optimize_attempts, 0)) + 1,
+                  optimize_next_attempt_at = CASE
+                    WHEN MAX(0, COALESCE(optimize_attempts, 0)) + 1 >= ${maxAttempts} THEN 0
+                    ELSE ${nextAttemptAt}
+                  END,
+                  optimize_attempted = CASE
+                    WHEN MAX(0, COALESCE(optimize_attempts, 0)) + 1 >= ${maxAttempts} THEN 1
+                    ELSE COALESCE(optimize_attempted, 0)
+                  END
+              WHERE hash = ${hash}
+                AND optimize_attempted = 0
+                AND CAST(COALESCE(content_version, 0) AS INTEGER) = ${expectedVersion}
+              RETURNING hash
+            `;
       coverMetaCache.delete(hash);
+      return rows.length > 0;
     },
     storeError("LibraryStore.recordCoverOptimizeFailure"),
   );
@@ -3752,12 +3946,18 @@ const make = Effect.gen(function* () {
   const getPendingCoverOptimization = Effect.fn("LibraryStore.getPendingCoverOptimization")(
     function* (hash: string, minBytes: number, nowMs: number, maxAttempts: number) {
       const rows = yield* reader`
-          SELECT hash, mime_type, size_bytes, optimize_attempts
+          SELECT
+            hash,
+            mime_type,
+            CAST(COALESCE(size_bytes, 0) AS INTEGER) AS size_bytes,
+            CAST(COALESCE(optimize_attempts, 0) AS INTEGER) AS optimize_attempts,
+            CAST(COALESCE(content_version, 0) AS INTEGER) AS content_version
           FROM covers
           WHERE hash = ${hash}
-            AND mime_type NOT IN ('image/webp', 'image/avif')
+            AND LOWER(TRIM(mime_type)) NOT IN ('image/webp', 'image/avif')
             AND size_bytes > ${minBytes}
             AND optimize_attempted = 0
+            AND optimize_attempts >= 0
             AND optimize_attempts < ${maxAttempts}
             AND optimize_next_attempt_at <= ${nowMs}
           LIMIT 1
@@ -3769,6 +3969,7 @@ const make = Effect.gen(function* () {
         mimeType: row.mime_type,
         sizeBytes: row.size_bytes,
         optimizeAttempts: row.optimize_attempts,
+        version: row.content_version,
       });
     },
     storeError("LibraryStore.getPendingCoverOptimization"),
@@ -3778,11 +3979,17 @@ const make = Effect.gen(function* () {
     function* (minBytes: number, limit: number, nowMs: number, maxAttempts: number) {
       const safeLimit = clampLimit(limit, 2000);
       const rows = yield* reader`
-          SELECT hash, mime_type, size_bytes, optimize_attempts
+          SELECT
+            hash,
+            mime_type,
+            CAST(COALESCE(size_bytes, 0) AS INTEGER) AS size_bytes,
+            CAST(COALESCE(optimize_attempts, 0) AS INTEGER) AS optimize_attempts,
+            CAST(COALESCE(content_version, 0) AS INTEGER) AS content_version
           FROM covers
-          WHERE mime_type NOT IN ('image/webp', 'image/avif')
+          WHERE LOWER(TRIM(mime_type)) NOT IN ('image/webp', 'image/avif')
             AND size_bytes > ${minBytes}
             AND optimize_attempted = 0
+            AND optimize_attempts >= 0
             AND optimize_attempts < ${maxAttempts}
             AND optimize_next_attempt_at <= ${nowMs}
           ORDER BY size_bytes DESC, hash ASC
@@ -3793,31 +4000,36 @@ const make = Effect.gen(function* () {
         mimeType: row.mime_type,
         sizeBytes: row.size_bytes,
         optimizeAttempts: row.optimize_attempts,
+        version: row.content_version,
       }));
     },
     storeError("LibraryStore.listPendingCoverOptimizations"),
   );
 
   const deleteOrphanedCovers = Effect.fn("LibraryStore.deleteOrphanedCovers")(function* () {
-    const orphans = yield* writer<{ readonly hash: string }>`
-      DELETE FROM covers
-      WHERE NOT EXISTS (
-        SELECT 1 FROM tracks t WHERE t.cover_hash = covers.hash
-      )
-      RETURNING hash
-    `;
-    if (orphans.length === 0) return 0;
-    if (coversDir !== undefined) {
-      yield* Effect.sync(() => {
-        for (const orphan of orphans) {
-          deleteCoverFiles(coversDir, orphan.hash);
+    return yield* coverWriteSemaphore.withPermits(1)(
+      Effect.gen(function* () {
+        const orphans = yield* writer<{ readonly hash: string }>`
+          DELETE FROM covers
+          WHERE NOT EXISTS (
+            SELECT 1 FROM tracks t WHERE t.cover_hash = covers.hash
+          )
+          RETURNING hash
+        `;
+        if (orphans.length === 0) return 0;
+        if (coversDir !== undefined) {
+          yield* Effect.sync(() => {
+            for (const orphan of orphans) {
+              deleteCoverFiles(coversDir, orphan.hash);
+            }
+          });
         }
-      });
-    }
-    yield* Effect.forEach(orphans, (orphan) => invalidateCoverCaches(orphan.hash), {
-      discard: true,
-    });
-    return orphans.length;
+        yield* Effect.forEach(orphans, (orphan) => invalidateCoverCaches(orphan.hash), {
+          discard: true,
+        });
+        return orphans.length;
+      }),
+    );
   }, storeError("LibraryStore.deleteOrphanedCovers"));
 
   const propagateAlbumCovers = Effect.fn("LibraryStore.propagateAlbumCovers")(function* () {
@@ -4006,9 +4218,13 @@ const make = Effect.gen(function* () {
         SELECT
           hash,
           mime_type,
-          CASE WHEN size_bytes > 0 THEN size_bytes ELSE length(data) END AS size_bytes,
-          optimize_attempted,
-          content_version,
+          CASE
+            WHEN CAST(COALESCE(size_bytes, 0) AS INTEGER) > 0
+              THEN CAST(COALESCE(size_bytes, 0) AS INTEGER)
+            ELSE length(data)
+          END AS size_bytes,
+          CAST(COALESCE(optimize_attempted, 0) AS INTEGER) AS optimize_attempted,
+          CAST(COALESCE(content_version, 0) AS INTEGER) AS content_version,
           width,
           height
         FROM covers

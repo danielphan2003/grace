@@ -346,6 +346,20 @@ export const buildStreamTrackInput = (
   ),
 });
 
+export const maybeRequestCanonicalCoverOptimization = (
+  coverOptimizer: CoverOptimizer.CoverOptimizer["Service"],
+  meta: {
+    readonly hash: string;
+    readonly mimeType: string;
+    readonly sizeBytes: number;
+    readonly optimizeAttempted: boolean;
+  },
+) =>
+  meta.optimizeAttempted === false &&
+  CoverVariants.isCanonicalCoverOptimizable(meta.mimeType, meta.sizeBytes)
+    ? coverOptimizer.requestOptimize(meta.hash)
+    : Effect.succeed(false);
+
 export const coverAssetResponse = Effect.fn("Routes.coverAssetResponse")(function* (
   request: HttpServerRequest.HttpServerRequest,
   dbPath: string,
@@ -1881,12 +1895,7 @@ const apiRoutes = Effect.gen(function* () {
       notFound: () => Effect.succeed(httpNotFound("cover not found")),
       store,
     });
-    if (
-      meta.value.optimizeAttempted === false &&
-      CoverVariants.isCanonicalCoverOptimizable(meta.value.mimeType, meta.value.sizeBytes)
-    ) {
-      yield* coverOptimizer.requestOptimize(meta.value.hash);
-    }
+    yield* maybeRequestCanonicalCoverOptimization(coverOptimizer, meta.value);
     return response;
   }).pipe(
     Effect.catchTags({

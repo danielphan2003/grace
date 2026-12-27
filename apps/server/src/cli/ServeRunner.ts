@@ -158,7 +158,7 @@ const backgroundScanLayer = Layer.effectDiscard(
               yield* losslessUpgrader.reconcileSavedOnDemandMatches();
               Queue.offerUnsafe(enrichTriggers, undefined);
             }
-            yield* Effect.forkDetach(
+            yield* Effect.forkScoped(
               coverOptimizer
                 .processPending(CoverOptimizer.COVER_OPTIMIZE_BACKGROUND_BATCH_LIMIT)
                 .pipe(logBackgroundFailure("Background cover optimization failed")),

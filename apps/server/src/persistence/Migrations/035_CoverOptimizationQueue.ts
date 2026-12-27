@@ -17,6 +17,6 @@ export default Effect.gen(function* () {
   yield* sql`
     CREATE INDEX IF NOT EXISTS idx_covers_optimize_pending
     ON covers (optimize_next_attempt_at, size_bytes DESC, hash)
-    WHERE mime_type NOT IN ('image/webp', 'image/avif') AND optimize_attempted = 0
+    WHERE LOWER(TRIM(mime_type)) NOT IN ('image/webp', 'image/avif') AND optimize_attempted = 0
   `;
 });

@@ -5,8 +5,11 @@ import * as NodeFS from "node:fs";
 
 import * as BunHttpServer from "@effect/platform-bun/BunHttpServer";
 import * as BunServices from "@effect/platform-bun/BunServices";
+import { Track, TrackId } from "@grace/contracts";
 import * as Clock from "effect/Clock";
+import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
+import * as Fiber from "effect/Fiber";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
@@ -120,7 +123,7 @@ interface FakeBunImageController {
 
 const installFakeBunImage = (
   initialMode: "shrink" | "fail" = "shrink",
-  options?: { readonly gateOptimize?: boolean },
+  options?: { readonly gateOptimize?: boolean; readonly onOptimizeGate?: () => void },
 ): FakeBunImageController => {
   CoverVariants.clearCoverVariantMemoryCache();
   const bunGlobal = (globalThis as { Bun?: { Image?: unknown } }).Bun;
@@ -132,6 +135,7 @@ const installFakeBunImage = (
   }> = [];
   let mode = initialMode;
   let gateOpen = options?.gateOptimize !== true;
+  let gateNotified = false;
   let releaseGate!: () => void;
   const optimizeGate = new Promise<void>((resolve) => {
     releaseGate = resolve;
@@ -168,6 +172,10 @@ const installFakeBunImage = (
         inputLength: this.input.byteLength,
       });
       if (!gateOpen && this.width >= CoverVariants.CANONICAL_COVER_MAX_WIDTH) {
+        if (!gateNotified) {
+          gateNotified = true;
+          options?.onOptimizeGate?.();
+        }
         await optimizeGate;
       }
       if (mode === "fail") throw new Error("fake encoder failure");
@@ -219,7 +227,7 @@ const installFakeBunImage = (
 
 const withFakeBunImage = <A, E, R>(
   initialMode: "shrink" | "fail",
-  options: { readonly gateOptimize?: boolean } | undefined,
+  options: { readonly gateOptimize?: boolean; readonly onOptimizeGate?: () => void } | undefined,
   use: (fake: FakeBunImageController) => Effect.Effect<A, E, R>,
 ): Effect.Effect<A, E, R> =>
   Effect.acquireUseRelease(
@@ -410,6 +418,9 @@ describe("@grace/server/library/CoverOptimization", () => {
             expect(firstRow[0]?.optimize_next_attempt_at).toBe(
               baseNow + CoverOptimizer.CANONICAL_COVER_OPTIMIZE_BACKOFF_MS[0],
             );
+            const rawAfterFailure = Option.getOrThrow(yield* store.getCover(hash));
+            expect(rawAfterFailure.mimeType).toBe("image/png");
+            expect(Array.from(rawAfterFailure.data)).toEqual(Array.from(source));
             const immediatePending = yield* store.listPendingCoverOptimizations(
               CoverVariants.CANONICAL_COVER_OPTIMIZE_MIN_BYTES,
               10,
@@ -449,6 +460,10 @@ describe("@grace/server/library/CoverOptimization", () => {
             const meta = Option.getOrThrow(yield* store.getCoverMeta(hash));
             expect(meta.optimizeAttempted).toBe(true);
             expect(meta.version).toBe(0);
+            expect(meta.mimeType).toBe("image/png");
+            const rawAfterExhaustion = Option.getOrThrow(yield* store.getCover(hash));
+            expect(rawAfterExhaustion.mimeType).toBe("image/png");
+            expect(Array.from(rawAfterExhaustion.data)).toEqual(Array.from(source));
             const pendingAfterExhaustion = yield* store.listPendingCoverOptimizations(
               CoverVariants.CANONICAL_COVER_OPTIMIZE_MIN_BYTES,
               10,
@@ -508,6 +523,14 @@ describe("@grace/server/library/CoverOptimization", () => {
           expect(rawMeta.version).toBe(0);
           expect(rawMeta.optimizeAttempted).toBe(false);
 
+          const subsonicVariantBefore = yield* request(`/rest/getCoverArt?id=${hash}&size=128`, {
+            accept: "image/webp",
+          });
+          expect(subsonicVariantBefore.response.status).toBe(200);
+          expect(subsonicVariantBefore.response.headers.get("content-type")).toBe("image/webp");
+          expect(subsonicVariantBefore.response.headers.get("etag")).toBe(`"${hash}-w128-webp"`);
+          expect(CoverVariants.isValidWebpPayload(subsonicVariantBefore.bytes)).toBe(true);
+
           const canonicalBefore = yield* request(`/api/covers/${hash}`);
           expect(canonicalBefore.response.status).toBe(200);
           expect(canonicalBefore.response.headers.get("content-type")).toBe("image/png");
@@ -521,6 +544,7 @@ describe("@grace/server/library/CoverOptimization", () => {
           expect(variantBefore.response.headers.get("content-type")).toBe("image/webp");
           expect(variantBefore.response.headers.get("etag")).toBe(`"${hash}-w128-webp"`);
           expect(CoverVariants.isValidWebpPayload(variantBefore.bytes)).toBe(true);
+          expect(Array.from(variantBefore.bytes)).toEqual(Array.from(subsonicVariantBefore.bytes));
 
           fake.releaseOptimizeGate();
           yield* optimizer.drain;
@@ -572,6 +596,25 @@ describe("@grace/server/library/CoverOptimization", () => {
             "if-none-match": `"${hash}-v1-w128-webp"`,
           });
           expect(currentVariant.response.status).toBe(304);
+
+          const subsonicVariantAfter = yield* request(`/rest/getCoverArt?id=${hash}&size=128`, {
+            accept: "image/webp",
+          });
+          expect(subsonicVariantAfter.response.status).toBe(200);
+          expect(subsonicVariantAfter.response.headers.get("content-type")).toBe("image/webp");
+          expect(subsonicVariantAfter.response.headers.get("etag")).toBe(`"${hash}-v1-w128-webp"`);
+          expect(Array.from(subsonicVariantAfter.bytes)).toEqual(Array.from(variantAfter.bytes));
+          expect(Array.from(subsonicVariantAfter.bytes)).not.toEqual(
+            Array.from(subsonicVariantBefore.bytes),
+          );
+
+          const subsonicCanonicalAfter = yield* request(`/rest/getCoverArt?id=${hash}`, {
+            accept: "image/webp",
+          });
+          expect(subsonicCanonicalAfter.response.status).toBe(200);
+          expect(subsonicCanonicalAfter.response.headers.get("content-type")).toBe("image/webp");
+          expect(subsonicCanonicalAfter.response.headers.get("etag")).toBe(`"${hash}-v1"`);
+          expect(Array.from(subsonicCanonicalAfter.bytes)).toEqual(Array.from(optimizedCover.data));
         }),
       ).pipe(Effect.provide(BunServices.layer)),
   );
@@ -673,5 +716,573 @@ describe("@grace/server/library/CoverOptimization", () => {
       );
       expect(NodeFS.existsSync(dbPath)).toBe(true);
     }).pipe(Effect.provide(BunServices.layer)),
+  );
+
+  it.effect(
+    "guards in-flight optimization against concurrent replaceCover and commits newer bytes",
+    () =>
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const tempDir = yield* fs.makeTempDirectoryScoped({ prefix: "grace-cover-race-replace-" });
+        const dbPath = path.join(tempDir, "grace.sqlite");
+        const coversDir = path.join(tempDir, "covers");
+        const raw = makeLargePng(1024, 1024, 22_000, 0x71);
+        const newer = makeLargePng(1024, 1024, 23_000, 0x72);
+        const started = yield* Deferred.make<void>();
+        yield* withFakeBunImage(
+          "shrink",
+          { gateOptimize: true, onOptimizeGate: () => Deferred.doneUnsafe(started, Effect.void) },
+          (fake) =>
+            Effect.gen(function* () {
+              const store = yield* LibraryStore.LibraryStore;
+              const optimizer = yield* CoverOptimizer.CoverOptimizer;
+              const hash = yield* CoverStorage.storeCanonicalCoverFromSource(
+                store,
+                raw,
+                "image/png",
+              );
+              expect(NodeFS.existsSync(path.join(coversDir, `${hash}.png`))).toBe(true);
+              const fiber = yield* Effect.forkChild(optimizer.processPending(1));
+              yield* Deferred.await(started);
+
+              const replaced = yield* store.replaceCover({
+                hash,
+                mimeType: "image/png",
+                data: newer,
+                sizeBytes: newer.byteLength,
+              });
+              expect(replaced).toBe(true);
+              const staleGuard = yield* store.replaceCover(
+                {
+                  hash,
+                  mimeType: "image/webp",
+                  data: makeWebp(500, 0x11),
+                  sizeBytes: 500,
+                },
+                {
+                  expectedVersion: 0,
+                  expectedMimeType: "image/png",
+                  expectedSizeBytes: raw.byteLength,
+                },
+              );
+              expect(staleGuard).toBe(false);
+              expect(NodeFS.existsSync(path.join(coversDir, `${hash}.webp`))).toBe(false);
+              const afterReplace = Option.getOrThrow(yield* store.getCoverMeta(hash));
+              expect(afterReplace.mimeType).toBe("image/png");
+              expect(afterReplace.version).toBe(1);
+              expect(afterReplace.optimizeAttempted).toBe(false);
+              expect(afterReplace.sizeBytes).toBe(newer.byteLength);
+              expect(Array.from(Option.getOrThrow(yield* store.getCover(hash)).data)).toEqual(
+                Array.from(newer),
+              );
+
+              fake.releaseOptimizeGate();
+              const staleBatch = yield* Fiber.join(fiber);
+              expect(staleBatch).toEqual({
+                checked: 1,
+                optimized: 0,
+                attempted: 0,
+                failed: 0,
+                skipped: 1,
+              });
+              const afterStale = Option.getOrThrow(yield* store.getCoverMeta(hash));
+              expect(afterStale.mimeType).toBe("image/png");
+              expect(afterStale.version).toBe(1);
+              expect(Array.from(Option.getOrThrow(yield* store.getCover(hash)).data)).toEqual(
+                Array.from(newer),
+              );
+              expect(NodeFS.existsSync(path.join(coversDir, `${hash}.webp`))).toBe(false);
+              expect(NodeFS.existsSync(path.join(coversDir, `${hash}.png`))).toBe(true);
+
+              const nextBatch = yield* optimizer.processPending(1);
+              expect(nextBatch).toEqual({
+                checked: 1,
+                optimized: 1,
+                attempted: 0,
+                failed: 0,
+                skipped: 0,
+              });
+              const finalMeta = Option.getOrThrow(yield* store.getCoverMeta(hash));
+              expect(finalMeta.mimeType).toBe("image/webp");
+              expect(finalMeta.version).toBe(2);
+              expect(finalMeta.optimizeAttempted).toBe(true);
+              const finalCover = Option.getOrThrow(yield* store.getCover(hash));
+              expect(CoverVariants.isValidWebpPayload(finalCover.data)).toBe(true);
+              expect(NodeFS.readdirSync(coversDir).sort()).toEqual([`${hash}.webp`]);
+              expect(
+                fake.encodeCalls.filter(
+                  (call) => call.width === CoverVariants.CANONICAL_COVER_MAX_WIDTH,
+                ),
+              ).toHaveLength(2);
+            }).pipe(Effect.provide(makeFileServicesLayer(dbPath, tempDir))),
+        );
+      }).pipe(Effect.provide(BunServices.layer)),
+  );
+
+  it.effect(
+    "does not resurrect or leak cover files when a cover is deleted while optimization is in flight",
+    () =>
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const tempDir = yield* fs.makeTempDirectoryScoped({ prefix: "grace-cover-race-delete-" });
+        const dbPath = path.join(tempDir, "grace.sqlite");
+        const coversDir = path.join(tempDir, "covers");
+        const raw = makeLargePng(1024, 1024, 22_500, 0x73);
+        const started = yield* Deferred.make<void>();
+        yield* withFakeBunImage(
+          "shrink",
+          { gateOptimize: true, onOptimizeGate: () => Deferred.doneUnsafe(started, Effect.void) },
+          (fake) =>
+            Effect.gen(function* () {
+              const store = yield* LibraryStore.LibraryStore;
+              const optimizer = yield* CoverOptimizer.CoverOptimizer;
+              const hash = yield* CoverStorage.storeCanonicalCoverFromSource(
+                store,
+                raw,
+                "image/png",
+              );
+              const fiber = yield* Effect.forkChild(optimizer.processPending(1));
+              yield* Deferred.await(started);
+              expect(yield* store.deleteOrphanedCovers()).toBe(1);
+              expect(Option.isNone(yield* store.getCoverMeta(hash))).toBe(true);
+              expect(NodeFS.existsSync(path.join(coversDir, `${hash}.png`))).toBe(false);
+
+              fake.releaseOptimizeGate();
+              const staleBatch = yield* Fiber.join(fiber);
+              expect(staleBatch).toEqual({
+                checked: 1,
+                optimized: 0,
+                attempted: 0,
+                failed: 0,
+                skipped: 1,
+              });
+              expect(Option.isNone(yield* store.getCoverMeta(hash))).toBe(true);
+              expect(Option.isNone(yield* store.getCover(hash))).toBe(true);
+              expect(NodeFS.readdirSync(coversDir)).toEqual([]);
+              expect(
+                yield* store.listPendingCoverOptimizations(
+                  CoverVariants.CANONICAL_COVER_OPTIMIZE_MIN_BYTES,
+                  10,
+                  yield* Clock.currentTimeMillis,
+                  CoverOptimizer.CANONICAL_COVER_OPTIMIZE_MAX_ATTEMPTS,
+                ),
+              ).toHaveLength(0);
+            }).pipe(Effect.provide(makeFileServicesLayer(dbPath, tempDir))),
+        );
+      }).pipe(Effect.provide(BunServices.layer)),
+  );
+
+  it.effect("bounds missing raw cover retries with backoff", () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const tempDir = yield* fs.makeTempDirectoryScoped({ prefix: "grace-cover-missing-raw-" });
+      const dbPath = path.join(tempDir, "grace.sqlite");
+      const coversDir = path.join(tempDir, "covers");
+      const raw = makeLargePng(1024, 1024, 20_500, 0x74);
+      const baseNow = 2_000_000;
+      yield* withFakeBunImage("shrink", undefined, (fake) =>
+        Effect.gen(function* () {
+          const store = yield* LibraryStore.LibraryStore;
+          const optimizer = yield* CoverOptimizer.CoverOptimizer;
+          const sql = yield* SqlClient.SqlClient;
+          yield* TestClock.setTime(baseNow);
+          const hash = yield* CoverStorage.storeCanonicalCoverFromSource(store, raw, "image/png");
+          NodeFS.unlinkSync(path.join(coversDir, `${hash}.png`));
+          expect(Option.isSome(yield* store.getCoverMeta(hash))).toBe(true);
+          expect(Option.isNone(yield* store.getCover(hash))).toBe(true);
+
+          expect(yield* optimizer.optimizeHash(hash)).toBe("failed");
+          expect(fake.encodeCalls).toHaveLength(0);
+          const firstRow = yield* sql<{
+            readonly optimize_attempts: number;
+            readonly optimize_attempted: number;
+            readonly optimize_next_attempt_at: number;
+          }>`SELECT optimize_attempts, optimize_attempted, optimize_next_attempt_at FROM covers WHERE hash = ${hash}`;
+          expect(firstRow[0]?.optimize_attempts).toBe(1);
+          expect(firstRow[0]?.optimize_attempted).toBe(0);
+          expect(firstRow[0]?.optimize_next_attempt_at).toBe(
+            baseNow + CoverOptimizer.CANONICAL_COVER_OPTIMIZE_BACKOFF_MS[0],
+          );
+          expect(yield* optimizer.optimizeHash(hash)).toBe("skipped");
+          yield* TestClock.adjust(
+            `${CoverOptimizer.CANONICAL_COVER_OPTIMIZE_BACKOFF_MS[0]} millis`,
+          );
+          expect(yield* optimizer.optimizeHash(hash)).toBe("failed");
+          yield* TestClock.adjust(
+            `${CoverOptimizer.CANONICAL_COVER_OPTIMIZE_BACKOFF_MS[1]} millis`,
+          );
+          expect(yield* optimizer.optimizeHash(hash)).toBe("failed");
+          const exhaustedRow = yield* sql<{
+            readonly optimize_attempts: number;
+            readonly optimize_attempted: number;
+          }>`SELECT optimize_attempts, optimize_attempted FROM covers WHERE hash = ${hash}`;
+          expect(exhaustedRow[0]?.optimize_attempts).toBe(3);
+          expect(exhaustedRow[0]?.optimize_attempted).toBe(1);
+          expect(yield* optimizer.optimizeHash(hash)).toBe("skipped");
+          expect(fake.encodeCalls).toHaveLength(0);
+          const meta = Option.getOrThrow(yield* store.getCoverMeta(hash));
+          expect(meta.optimizeAttempted).toBe(true);
+          expect(meta.mimeType).toBe("image/png");
+        }).pipe(Effect.provide(makeFileServicesLayer(dbPath, tempDir))),
+      );
+    }).pipe(Effect.provide(BunServices.layer)),
+  );
+
+  it.effect("excludes corrupt queue rows and still optimizes case-normalized pending covers", () =>
+    withFakeBunImage("shrink", undefined, (fake) =>
+      Effect.gen(function* () {
+        const store = yield* LibraryStore.LibraryStore;
+        const optimizer = yield* CoverOptimizer.CoverOptimizer;
+        const sql = yield* SqlClient.SqlClient;
+        const source = makeLargePng(1024, 1024, 21_000, 0x75);
+        yield* sql`
+          INSERT INTO covers (hash, mime_type, data, size_bytes, optimize_attempted, optimize_attempts, optimize_next_attempt_at, content_version)
+          VALUES
+            ('corruptnegative000000001', 'image/png', ${source}, ${source.byteLength}, 0, -5, 0, 0),
+            ('corruptuppercasewebp0001', ' IMAGE/WEBP ', ${source}, ${source.byteLength}, 0, 0, 0, 0),
+            ('corrupttextattempts00001', 'image/png', ${source}, ${source.byteLength}, 0, 0, 0, 0),
+            ('pendingmixedcasemime0001', ' Image/PNG ', ${source}, ${source.byteLength}, 0, 0, 0, 0)
+        `;
+        yield* sql`
+          UPDATE covers SET optimize_attempts = CAST('garbage' AS TEXT)
+          WHERE hash = 'corrupttextattempts00001'
+        `;
+        const now = yield* Clock.currentTimeMillis;
+        const pending = yield* store.listPendingCoverOptimizations(
+          CoverVariants.CANONICAL_COVER_OPTIMIZE_MIN_BYTES,
+          10,
+          now,
+          CoverOptimizer.CANONICAL_COVER_OPTIMIZE_MAX_ATTEMPTS,
+        );
+        expect(pending.map((candidate) => candidate.hash)).toEqual(["pendingmixedcasemime0001"]);
+        const batch = yield* optimizer.processPending(10);
+        expect(batch).toEqual({ checked: 1, optimized: 1, attempted: 0, failed: 0, skipped: 0 });
+        expect(fake.encodeCalls).toHaveLength(1);
+        const meta = Option.getOrThrow(yield* store.getCoverMeta("pendingmixedcasemime0001"));
+        expect(meta.mimeType).toBe("image/webp");
+        expect(meta.version).toBe(1);
+        expect(meta.optimizeAttempted).toBe(true);
+        const stillExcluded = yield* store.listPendingCoverOptimizations(
+          CoverVariants.CANONICAL_COVER_OPTIMIZE_MIN_BYTES,
+          10,
+          now,
+          CoverOptimizer.CANONICAL_COVER_OPTIMIZE_MAX_ATTEMPTS,
+        );
+        expect(stillExcluded).toHaveLength(0);
+      }).pipe(Effect.provide(makeTestServicesLayer())),
+    ).pipe(Effect.provide(BunServices.layer)),
+  );
+
+  it.effect(
+    "coalesces duplicate lazy optimization requests and drains queued and in-flight work",
+    () =>
+      withFakeBunImage(
+        "shrink",
+        {
+          gateOptimize: true,
+          onOptimizeGate: () => {
+            // The first queued hash is signaled before it blocks on the fake encoder gate.
+          },
+        },
+        (fake) =>
+          Effect.gen(function* () {
+            const store = yield* LibraryStore.LibraryStore;
+            const optimizer = yield* CoverOptimizer.CoverOptimizer;
+            const rawA = makeLargePng(1024, 1024, 22_100, 0x76);
+            const rawB = makeLargePng(1024, 1024, 21_100, 0x77);
+            const hashA = yield* CoverStorage.storeCanonicalCoverFromSource(
+              store,
+              rawA,
+              "image/png",
+            );
+            const hashB = yield* CoverStorage.storeCanonicalCoverFromSource(
+              store,
+              rawB,
+              "image/png",
+            );
+            expect(yield* optimizer.requestOptimize("")).toBe(false);
+            expect(yield* optimizer.requestOptimize(hashA)).toBe(true);
+            expect(yield* optimizer.requestOptimize(hashA)).toBe(false);
+            expect(yield* optimizer.requestOptimize(hashB)).toBe(true);
+            expect(yield* optimizer.requestOptimize(hashA)).toBe(false);
+            yield* Effect.yieldNow;
+            expect(yield* optimizer.requestOptimize(hashA)).toBe(false);
+            fake.releaseOptimizeGate();
+            yield* optimizer.drain;
+            const optimizeCalls = fake.encodeCalls.filter(
+              (call) => call.width === CoverVariants.CANONICAL_COVER_MAX_WIDTH,
+            );
+            expect(optimizeCalls).toHaveLength(2);
+            expect(Option.getOrThrow(yield* store.getCoverMeta(hashA)).mimeType).toBe("image/webp");
+            expect(Option.getOrThrow(yield* store.getCoverMeta(hashB)).mimeType).toBe("image/webp");
+            expect(yield* optimizer.requestOptimize(hashA)).toBe(true);
+            yield* optimizer.drain;
+            expect(
+              fake.encodeCalls.filter(
+                (call) => call.width === CoverVariants.CANONICAL_COVER_MAX_WIDTH,
+              ),
+            ).toHaveLength(2);
+          }).pipe(Effect.provide(makeTestServicesLayer())),
+      ).pipe(Effect.provide(BunServices.layer)),
+  );
+
+  it.effect("serializes overlapping processPending batches and forwards bounded batch limits", () =>
+    withFakeBunImage("shrink", { gateOptimize: true, onOptimizeGate: () => {} }, (fake) =>
+      Effect.gen(function* () {
+        const store = yield* LibraryStore.LibraryStore;
+        const optimizer = yield* CoverOptimizer.CoverOptimizer;
+        const rawA = makeLargePng(1024, 1024, 22_700, 0x78);
+        const rawB = makeLargePng(1024, 1024, 21_700, 0x79);
+        const hashA = yield* CoverStorage.storeCanonicalCoverFromSource(store, rawA, "image/png");
+        const hashB = yield* CoverStorage.storeCanonicalCoverFromSource(store, rawB, "image/png");
+        const firstBatch = yield* Effect.forkChild(optimizer.processPending(1));
+        yield* Effect.yieldNow;
+        const secondBatch = yield* Effect.forkChild(optimizer.processPending(1));
+        yield* Effect.yieldNow;
+        fake.releaseOptimizeGate();
+        const [first, second] = yield* Fiber.joinAll([firstBatch, secondBatch]);
+        expect(first).toEqual({ checked: 1, optimized: 1, attempted: 0, failed: 0, skipped: 0 });
+        expect(second).toEqual({ checked: 1, optimized: 1, attempted: 0, failed: 0, skipped: 0 });
+        expect(
+          fake.encodeCalls.filter((call) => call.width === CoverVariants.CANONICAL_COVER_MAX_WIDTH),
+        ).toHaveLength(2);
+        expect(Option.getOrThrow(yield* store.getCoverMeta(hashA)).mimeType).toBe("image/webp");
+        expect(Option.getOrThrow(yield* store.getCoverMeta(hashB)).mimeType).toBe("image/webp");
+        const normalized = yield* optimizer.processPending(Number.NaN);
+        expect(normalized).toEqual({
+          checked: 0,
+          optimized: 0,
+          attempted: 0,
+          failed: 0,
+          skipped: 0,
+        });
+      }).pipe(Effect.provide(makeTestServicesLayer())),
+    ).pipe(Effect.provide(BunServices.layer)),
+  );
+
+  it.effect(
+    "preserves readable raw covers and cleans partial writes when optimization disk writes fail",
+    () =>
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const tempDir = yield* fs.makeTempDirectoryScoped({ prefix: "grace-cover-write-fail-" });
+        const dbPath = path.join(tempDir, "grace.sqlite");
+        const coversDir = path.join(tempDir, "covers");
+        const raw = makeLargePng(1024, 1024, 20_800, 0x7a);
+        const baseNow = 3_000_000;
+        yield* withFakeBunImage("shrink", undefined, () =>
+          Effect.gen(function* () {
+            const store = yield* LibraryStore.LibraryStore;
+            const optimizer = yield* CoverOptimizer.CoverOptimizer;
+            const sql = yield* SqlClient.SqlClient;
+            yield* TestClock.setTime(baseNow);
+            const hash = yield* CoverStorage.storeCanonicalCoverFromSource(store, raw, "image/png");
+            const rawPath = path.join(coversDir, `${hash}.png`);
+            expect(NodeFS.existsSync(rawPath)).toBe(true);
+            const originalWriteFileSync = NodeFS.writeFileSync;
+            const writeSpy = spyOn(NodeFS, "writeFileSync").mockImplementation(((
+              ...args: Parameters<typeof NodeFS.writeFileSync>
+            ) => {
+              const [target, data] = args;
+              if (
+                typeof target === "string" &&
+                target.startsWith(coversDir) &&
+                target.includes(`${hash}.webp`)
+              ) {
+                if (typeof data === "string") originalWriteFileSync(target, data.slice(0, 4));
+                else
+                  originalWriteFileSync(target, new Uint8Array(data as Uint8Array).subarray(0, 4));
+                const error = new Error("ENOSPC: no space left on device") as NodeJS.ErrnoException;
+                error.code = "ENOSPC";
+                throw error;
+              }
+              return originalWriteFileSync(...args);
+            }) as typeof NodeFS.writeFileSync);
+
+            const first = yield* Effect.ensuring(
+              optimizer.optimizeHash(hash),
+              Effect.sync(() => writeSpy.mockRestore()),
+            );
+            expect(first).toBe("failed");
+            const firstRow = yield* sql<{
+              readonly optimize_attempts: number;
+              readonly optimize_attempted: number;
+              readonly optimize_next_attempt_at: number;
+            }>`SELECT optimize_attempts, optimize_attempted, optimize_next_attempt_at FROM covers WHERE hash = ${hash}`;
+            expect(firstRow[0]?.optimize_attempts).toBe(1);
+            expect(firstRow[0]?.optimize_attempted).toBe(0);
+            expect(firstRow[0]?.optimize_next_attempt_at).toBe(
+              baseNow + CoverOptimizer.CANONICAL_COVER_OPTIMIZE_BACKOFF_MS[0],
+            );
+            const meta = Option.getOrThrow(yield* store.getCoverMeta(hash));
+            expect(meta.mimeType).toBe("image/png");
+            expect(meta.version).toBe(0);
+            expect(meta.optimizeAttempted).toBe(false);
+            const readable = Option.getOrThrow(yield* store.getCover(hash));
+            expect(Array.from(readable.data)).toEqual(Array.from(raw));
+            expect(NodeFS.existsSync(rawPath)).toBe(true);
+            expect(NodeFS.readdirSync(coversDir).sort()).toEqual([`${hash}.png`]);
+
+            yield* TestClock.adjust(
+              `${CoverOptimizer.CANONICAL_COVER_OPTIMIZE_BACKOFF_MS[0]} millis`,
+            );
+            expect(yield* optimizer.optimizeHash(hash)).toBe("optimized");
+            const optimizedMeta = Option.getOrThrow(yield* store.getCoverMeta(hash));
+            expect(optimizedMeta.mimeType).toBe("image/webp");
+            expect(optimizedMeta.version).toBe(1);
+            expect(optimizedMeta.optimizeAttempted).toBe(true);
+            expect(NodeFS.readdirSync(coversDir).sort()).toEqual([`${hash}.webp`]);
+          }).pipe(Effect.provide(makeFileServicesLayer(dbPath, tempDir))),
+        );
+      }).pipe(Effect.provide(BunServices.layer)),
+  );
+
+  it.effect("fails raw cover storage cleanly on partial writes without rows or temp files", () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const tempDir = yield* fs.makeTempDirectoryScoped({ prefix: "grace-cover-raw-write-fail-" });
+      const dbPath = path.join(tempDir, "grace.sqlite");
+      const coversDir = path.join(tempDir, "covers");
+      const raw = makeLargePng(1024, 1024, 20_600, 0x7b);
+      yield* Effect.gen(function* () {
+        const store = yield* LibraryStore.LibraryStore;
+        const sql = yield* SqlClient.SqlClient;
+        const originalWriteFileSync = NodeFS.writeFileSync;
+        const writeSpy = spyOn(NodeFS, "writeFileSync").mockImplementation(((
+          ...args: Parameters<typeof NodeFS.writeFileSync>
+        ) => {
+          const [target, data] = args;
+          if (
+            typeof target === "string" &&
+            target.startsWith(coversDir) &&
+            target.includes(".png")
+          ) {
+            if (typeof data === "string") originalWriteFileSync(target, data.slice(0, 4));
+            else originalWriteFileSync(target, new Uint8Array(data as Uint8Array).subarray(0, 4));
+            const error = new Error("ENOSPC: no space left on device") as NodeJS.ErrnoException;
+            error.code = "ENOSPC";
+            throw error;
+          }
+          return originalWriteFileSync(...args);
+        }) as typeof NodeFS.writeFileSync);
+
+        const exit = yield* Effect.ensuring(
+          Effect.exit(CoverStorage.storeCanonicalCoverFromSource(store, raw, "image/png")),
+          Effect.sync(() => writeSpy.mockRestore()),
+        );
+        expect(exit._tag).toBe("Failure");
+        if (exit._tag === "Failure") {
+          expect(String(exit.cause)).toContain("LibraryStoreError");
+        }
+        const coverRows = yield* sql<{ readonly count: number }>`
+          SELECT COUNT(*) AS count FROM covers
+        `;
+        expect(coverRows[0]?.count).toBe(0);
+        const files = NodeFS.existsSync(coversDir) ? NodeFS.readdirSync(coversDir) : [];
+        expect(files).toEqual([]);
+      }).pipe(Effect.provide(makeFileServicesLayer(dbPath, tempDir)));
+    }).pipe(Effect.provide(BunServices.layer)),
+  );
+
+  it.effect(
+    "prunes old canonical cover hashes, files, and variant caches after a deferred upgrade",
+    () =>
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const tempDir = yield* fs.makeTempDirectoryScoped({
+          prefix: "grace-cover-upgrade-cleanup-",
+        });
+        const dbPath = path.join(tempDir, "grace.sqlite");
+        const coversDir = path.join(tempDir, "covers");
+        const raw = makeLargePng(1024, 1024, 20_900, 0x7c);
+        yield* withFakeBunImage("shrink", undefined, (fake) =>
+          Effect.gen(function* () {
+            const store = yield* LibraryStore.LibraryStore;
+            const optimizer = yield* CoverOptimizer.CoverOptimizer;
+            const oldHash = yield* CoverStorage.storeCanonicalCoverFromSource(
+              store,
+              raw,
+              "image/png",
+            );
+            const oldPath = path.join(coversDir, `${oldHash}.png`);
+            expect(NodeFS.existsSync(oldPath)).toBe(true);
+            yield* CoverVariants.getOrCreateVariant({
+              dbPath,
+              hash: oldHash,
+              width: 128,
+              format: "webp",
+              loadOriginal: store.getCover(oldHash),
+            });
+            const variantDir = path.join(CoverVariants.resolveCacheRoot(dbPath), "cover-variants");
+            expect(
+              NodeFS.readdirSync(variantDir).some((name) => name.startsWith(`${oldHash}-`)),
+            ).toBe(true);
+            yield* store.setCoverDimensions(oldHash, 512, 512);
+            const upgradedHash = yield* CoverStorage.storeCanonicalCoverFromSource(
+              store,
+              raw,
+              "image/png",
+            );
+            expect(upgradedHash).not.toBe(oldHash);
+            expect(NodeFS.existsSync(path.join(coversDir, `${upgradedHash}.png`))).toBe(true);
+            expect(NodeFS.existsSync(oldPath)).toBe(true);
+            yield* store.upsertTrack({
+              track: Track.make({
+                id: TrackId.make("trk_cover_upgrade_cleanup"),
+                title: "Upgrade Cleanup",
+                artist: "Artist",
+                album: "Album",
+                durationMs: 200_000,
+                sizeBytes: 1_000_000,
+                codec: "flac",
+                hasLyrics: false,
+                coverHash: upgradedHash,
+                updatedAtMs: 1_796_880_000_000,
+              }),
+              filePath: "upgrade-cleanup.flac",
+              mtimeMs: 1_796_880_000_000,
+            });
+            expect(yield* store.deleteOrphanedCovers()).toBe(1);
+            expect(Option.isNone(yield* store.getCoverMeta(oldHash))).toBe(true);
+            expect(Option.isNone(yield* store.getCover(oldHash))).toBe(true);
+            expect(NodeFS.existsSync(oldPath)).toBe(false);
+            expect(CoverVariants.getCoverVariantMemoryCacheStats().totalBytes).toBe(0);
+            expect(
+              NodeFS.readdirSync(variantDir).some((name) => name.startsWith(`${oldHash}-`)),
+            ).toBe(false);
+            const pending = yield* store.listPendingCoverOptimizations(
+              CoverVariants.CANONICAL_COVER_OPTIMIZE_MIN_BYTES,
+              10,
+              yield* Clock.currentTimeMillis,
+              CoverOptimizer.CANONICAL_COVER_OPTIMIZE_MAX_ATTEMPTS,
+            );
+            expect(pending.map((candidate) => candidate.hash)).toEqual([upgradedHash]);
+            const batch = yield* optimizer.processPending(1);
+            expect(batch).toEqual({
+              checked: 1,
+              optimized: 1,
+              attempted: 0,
+              failed: 0,
+              skipped: 0,
+            });
+            expect(
+              fake.encodeCalls.some(
+                (call) => call.width === CoverVariants.CANONICAL_COVER_MAX_WIDTH,
+              ),
+            ).toBe(true);
+            const optimizedMeta = Option.getOrThrow(yield* store.getCoverMeta(upgradedHash));
+            expect(optimizedMeta.mimeType).toBe("image/webp");
+            expect(optimizedMeta.version).toBe(1);
+            expect(NodeFS.existsSync(path.join(coversDir, `${upgradedHash}.webp`))).toBe(true);
+            expect(NodeFS.existsSync(path.join(coversDir, `${upgradedHash}.png`))).toBe(false);
+          }).pipe(Effect.provide(makeFileServicesLayer(dbPath, tempDir))),
+        );
+      }).pipe(Effect.provide(BunServices.layer)),
   );
 });

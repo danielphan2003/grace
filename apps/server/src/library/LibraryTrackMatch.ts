@@ -2,9 +2,9 @@ import * as SearchText from "./SearchText.ts";
 
 const normalize = SearchText.normalizeSongText;
 
-export const LOSSLESS_CODECS: ReadonlySet<string> = new Set(["flac", "wav", "alac"]);
+const LOSSLESS_CODECS: ReadonlySet<string> = new Set(["flac", "wav", "alac"]);
 
-export const isLosslessCodec = (codec: string | undefined): boolean =>
+const isLosslessCodec = (codec: string | undefined): boolean =>
   codec !== undefined && LOSSLESS_CODECS.has(codec.trim().toLowerCase());
 
 export const isVirtualFilePath = (filePath: string | undefined): boolean =>

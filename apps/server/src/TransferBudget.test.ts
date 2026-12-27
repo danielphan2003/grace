@@ -702,7 +702,7 @@ describe("@grace/server transfer budgets", () => {
         `;
         expect(trackEventRows[0]?.cnt).toBe(10);
 
-        // Toggle favorites 5 times -> sync_events keeps only 1 FavoritesChanged row per user.
+        // Toggle favorites 5 times -> sync_events keeps only 1 compact FavoriteToggled row.
         const trackId = TrackId.make("trk_0001");
         for (let i = 0; i < 5; i += 1) {
           yield* store.setFavorite(user.id, trackId, i % 2 === 0);
@@ -710,9 +710,21 @@ describe("@grace/server transfer budgets", () => {
         const favEventRows = yield* sql<{ readonly cnt: number }>`
           SELECT COUNT(*) AS cnt
           FROM sync_events
-          WHERE user_id = ${user.id} AND event_tag = 'FavoritesChanged'
+          WHERE user_id = ${user.id} AND event_tag = 'FavoriteToggled'
         `;
         expect(favEventRows[0]?.cnt).toBe(1);
+        const legacyFavRows = yield* sql<{ readonly cnt: number }>`
+          SELECT COUNT(*) AS cnt
+          FROM sync_events
+          WHERE user_id = ${user.id} AND event_tag = 'FavoritesChanged'
+        `;
+        expect(legacyFavRows[0]?.cnt).toBe(0);
+        const compactPayload = yield* sql<{ readonly payload_json: string | null }>`
+          SELECT payload_json
+          FROM sync_events
+          WHERE user_id = ${user.id} AND event_tag = 'FavoriteToggled'
+        `;
+        expect(compactPayload[0]?.payload_json?.length ?? 0).toBeLessThan(120);
 
         // Cold-start syncDelta honors limit=1000 cleanly in a single page.
         const delta = yield* store.syncDelta(0, 1000, user.id);

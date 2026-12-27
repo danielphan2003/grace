@@ -1,6 +1,8 @@
 import { describe, expect, it } from "vite-plus/test";
+import * as Predicate from "effect/Predicate";
 import * as Schema from "effect/Schema";
 import {
+  FavoriteMutationResponse as FavoriteMutationResponseSchema,
   FavoritesResponse as FavoritesResponseSchema,
   HistoryMlPriorsResponse as HistoryMlPriorsResponseSchema,
   ListeningHistoryEntry as ListeningHistoryEntrySchema,
@@ -14,6 +16,7 @@ import {
 } from "@grace/contracts";
 
 import {
+  parseFavoriteMutationResponse,
   parseFavoritesWithTimestamps,
   parseHistoryMlPriorsResponse,
   parseListeningHistoryEntry,
@@ -33,6 +36,7 @@ const decodeMusicMemorySchema = Schema.decodeUnknownSync(MusicMemorySchema);
 const decodeHistoryEntrySchema = Schema.decodeUnknownSync(ListeningHistoryEntrySchema);
 const decodeHistoryResponseSchema = Schema.decodeUnknownSync(ListeningHistoryResponseSchema);
 const decodeFavoritesSchema = Schema.decodeUnknownSync(FavoritesResponseSchema);
+const decodeFavoriteMutationSchema = Schema.decodeUnknownSync(FavoriteMutationResponseSchema);
 const decodePlaybackQueueStateSchema = Schema.decodeUnknownSync(PlaybackQueueStateSchema);
 const decodeLyricsDocumentSchema = Schema.decodeUnknownSync(LyricsDocumentSchema);
 const decodeSyncEventsResponseSchema = Schema.decodeUnknownSync(SyncEventsResponseSchema);
@@ -122,7 +126,7 @@ const baseMemory = {
 };
 
 const normalizeMemoryLikeOld = (raw: unknown): unknown => {
-  if (typeof raw !== "object" || raw === null || Array.isArray(raw)) return raw;
+  if (!Predicate.isObject(raw)) return raw;
   const out: Record<string, unknown> = {};
   for (const [key, value] of Object.entries(raw)) {
     if ((key === "trackId" || key === "placeLabel" || key === "note") && value === "") {
@@ -376,15 +380,12 @@ describe("parsers direct validator parity", () => {
       favoritedAtMs: { trk_1: 1234.6, trk_2: -5, "": 10, trk_3: Number.NaN },
     };
     const oldFavs = (raw: unknown) => {
-      const normalized =
-        typeof raw === "object" && raw !== null && !Array.isArray(raw)
-          ? {
-              trackIds: (raw as Record<string, unknown>).trackIds,
-              favoritedAtMs: sanitizeFavoriteTimestamps(
-                (raw as Record<string, unknown>).favoritedAtMs,
-              ),
-            }
-          : raw;
+      const normalized = Predicate.isObject(raw)
+        ? {
+            trackIds: raw.trackIds,
+            favoritedAtMs: sanitizeFavoriteTimestamps(raw.favoritedAtMs),
+          }
+        : raw;
       const decoded = decodeFavoritesSchema(normalized);
       return {
         trackIds: decoded.trackIds,
@@ -405,6 +406,44 @@ describe("parsers direct validator parity", () => {
         () => oldFavs(input),
         "Invalid favorites response",
       );
+    }
+  });
+
+  it("parses compact and legacy favorite mutation responses", () => {
+    const deltaRaw = { trackId: "trk_1", favorite: true, updatedAtMs: 1_760_000_000_000 };
+    expect(parseFavoriteMutationResponse(deltaRaw)).toEqual({
+      kind: "delta",
+      trackId: "trk_1",
+      favorite: true,
+      updatedAtMs: 1_760_000_000_000,
+    });
+    expect(parseFavoriteMutationResponse(deltaRaw)).toEqual(
+      decodeFavoriteMutationSchema(deltaRaw) && {
+        kind: "delta",
+        ...decodeFavoriteMutationSchema(deltaRaw),
+      },
+    );
+
+    const fullRaw = {
+      trackIds: ["trk_1", "trk_2"],
+      favoritedAtMs: { trk_1: 1_760_000_000_000 },
+    };
+    expect(parseFavoriteMutationResponse(fullRaw)).toEqual({
+      kind: "snapshot",
+      trackIds: ["trk_1", "trk_2"],
+      favoritedAtMs: { trk_1: 1_760_000_000_000 },
+    });
+
+    for (const invalid of [
+      null,
+      {},
+      { trackId: "", favorite: true, updatedAtMs: 1 },
+      { trackId: "trk_1", favorite: "yes", updatedAtMs: 1 },
+      { trackId: "trk_1", favorite: true, updatedAtMs: 1.5 },
+      { trackIds: [""] },
+    ]) {
+      expect(() => parseFavoriteMutationResponse(invalid)).toThrow();
+      expect(() => decodeFavoriteMutationSchema(invalid)).toThrow();
     }
   });
 
@@ -467,20 +506,18 @@ describe("parsers direct validator parity", () => {
 
   it("matches LyricsDocument normalization and schema for valid and invalid payloads", () => {
     const normalizeLyricsLikeOld = (raw: unknown): unknown => {
-      if (typeof raw !== "object" || raw === null || Array.isArray(raw)) return raw;
-      const obj = raw as Record<string, unknown>;
+      if (!Predicate.isObject(raw)) return raw;
+      const obj = raw;
       const lines = Array.isArray(obj.lines) ? obj.lines : [];
       const normalizedLines = lines.map((line, index) => {
-        if (typeof line !== "object" || line === null || Array.isArray(line)) return line;
-        const lineObj = line as Record<string, unknown>;
+        if (!Predicate.isObject(line)) return line;
+        const lineObj = line;
         const next = lines[index + 1];
         const nextStartMs =
-          typeof next === "object" &&
-          next !== null &&
-          !Array.isArray(next) &&
-          typeof (next as Record<string, unknown>).startMs === "number" &&
-          Number.isInteger((next as Record<string, unknown>).startMs)
-            ? ((next as Record<string, unknown>).startMs as number)
+          Predicate.isObject(next) &&
+          typeof next.startMs === "number" &&
+          Number.isInteger(next.startMs)
+            ? next.startMs
             : undefined;
         const startMs =
           typeof lineObj.startMs === "number" && Number.isInteger(lineObj.startMs)
@@ -633,8 +670,8 @@ describe("parsers direct validator parity", () => {
   it("matches SyncEventsResponse schema across all event tags, extra-key stripping, and invalid cases", () => {
     const validResponse = {
       fromCursor: 0,
-      cursor: 9,
-      serverMaxCursor: 9,
+      cursor: 10,
+      serverMaxCursor: 10,
       hasMore: false,
       extraTop: "stripped",
       events: [
@@ -662,6 +699,14 @@ describe("parsers direct validator parity", () => {
           ],
         },
         { _tag: "FavoritesChanged", cursor: 6, userId: "usr_1", trackIds: ["trk_001"] },
+        {
+          _tag: "FavoriteToggled",
+          cursor: 10,
+          userId: "usr_1",
+          trackId: "trk_001",
+          favorite: true,
+          updatedAtMs: 1_760_000_000_002,
+        },
         {
           _tag: "QueueChanged",
           cursor: 7,
@@ -756,6 +801,45 @@ describe("parsers direct validator parity", () => {
       {
         ...validResponse,
         events: [{ _tag: "FavoritesChanged", cursor: 1, userId: "usr_1", trackIds: [""] }],
+      },
+      {
+        ...validResponse,
+        events: [
+          {
+            _tag: "FavoriteToggled",
+            cursor: 1,
+            userId: "usr_1",
+            trackId: "",
+            favorite: true,
+            updatedAtMs: 1,
+          },
+        ],
+      },
+      {
+        ...validResponse,
+        events: [
+          {
+            _tag: "FavoriteToggled",
+            cursor: 1,
+            userId: "usr_1",
+            trackId: "trk_001",
+            favorite: "yes",
+            updatedAtMs: 1,
+          },
+        ],
+      },
+      {
+        ...validResponse,
+        events: [
+          {
+            _tag: "FavoriteToggled",
+            cursor: 1,
+            userId: "usr_1",
+            trackId: "trk_001",
+            favorite: true,
+            updatedAtMs: 1.5,
+          },
+        ],
       },
       {
         ...validResponse,

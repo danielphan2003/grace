@@ -7,7 +7,9 @@ import { describe, expect, it } from "@effect/vitest";
 
 import {
   findMissingDexDescriptors,
+  parseBazelBuildOutputPaths,
   resolveAndroidBazelBuildConfig,
+  resolveBazelOutputPath,
   verifyApkContents,
 } from "./build-android-apk.ts";
 
@@ -82,7 +84,10 @@ describe("scripts/build-android-apk Bazel build configuration", () => {
     expect(config.diskCache).toBe("/home/test/.cache/grace/bazel-disk-cache");
     expect(config.ninjaJobs).toBe(16);
     expect(config.startupFlags).toEqual(["--output_base=/home/test/.cache/grace/android-bazel"]);
-    expect(config.buildFlags).toEqual(["--disk_cache=/home/test/.cache/grace/bazel-disk-cache"]);
+    expect(config.buildFlags).toEqual([
+      "--disk_cache=/home/test/.cache/grace/bazel-disk-cache",
+      "--symlink_prefix=/home/test/.cache/grace/android-bazel/symlinks/",
+    ]);
   });
 
   it("honors explicit cache overrides and FACTORY_NINJA_JOBS", () => {
@@ -98,7 +103,73 @@ describe("scripts/build-android-apk Bazel build configuration", () => {
     expect(config.diskCache).toBe("/cache/disk");
     expect(config.ninjaJobs).toBe(24);
     expect(config.startupFlags).toEqual(["--output_base=/cache/out"]);
-    expect(config.buildFlags).toEqual(["--disk_cache=/cache/disk"]);
+    expect(config.buildFlags).toEqual([
+      "--disk_cache=/cache/disk",
+      "--symlink_prefix=/cache/out/symlinks/",
+    ]);
+  });
+});
+
+describe("scripts/build-android-apk Bazel build output parsing", () => {
+  it("parses absolute and relative output paths while ignoring other targets", () => {
+    const output = [
+      "INFO: Found 2 targets...",
+      "Target //projects/grace/apps/mobile/android:app up-to-date:",
+      "  /cache/out/symlinks/out/k8-opt-ST-abc/bin/projects/grace/apps/mobile/android/app_unsigned.apk",
+      "  /cache/out/symlinks/out/k8-opt-ST-abc/bin/projects/grace/apps/mobile/android/app.apk",
+      "Target //projects/grace/apps/mobile/android:nitro_jni_classes up-to-date:",
+      "  bazel-bin/projects/grace/apps/mobile/android/nitro_prepare_jni_classes.txt",
+      "INFO: Elapsed time: 1.0s",
+    ].join("\n");
+    expect(parseBazelBuildOutputPaths(output, "/repo")).toEqual({
+      apkPath:
+        "/cache/out/symlinks/out/k8-opt-ST-abc/bin/projects/grace/apps/mobile/android/app.apk",
+      jniClassesPath:
+        "/repo/bazel-bin/projects/grace/apps/mobile/android/nitro_prepare_jni_classes.txt",
+    });
+  });
+
+  it("handles ANSI color codes, CRLF, and missing paths", () => {
+    expect(
+      parseBazelBuildOutputPaths(
+        "\u001b[32m  /cache/out/symlinks/bin/projects/grace/apps/mobile/android/app.apk \u001b[0m\r\n" +
+          "  /cache/out/symlinks/bin/projects/grace/apps/mobile/android/nitro_prepare_jni_classes.txt\n",
+        "/repo",
+      ),
+    ).toEqual({
+      apkPath: "/cache/out/symlinks/bin/projects/grace/apps/mobile/android/app.apk",
+      jniClassesPath:
+        "/cache/out/symlinks/bin/projects/grace/apps/mobile/android/nitro_prepare_jni_classes.txt",
+    });
+    expect(parseBazelBuildOutputPaths("INFO: Build completed successfully\n", "/repo")).toEqual({
+      apkPath: undefined,
+      jniClassesPath: undefined,
+    });
+  });
+});
+
+describe("scripts/build-android-apk Bazel output path resolution", () => {
+  it("maps relative convenience symlink paths under the output base symlinks directory", () => {
+    const dir = NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "grace-bazel-output-"));
+    try {
+      const outputBase = NodePath.join(dir, "out");
+      const apk = NodePath.join(outputBase, "symlinks/out/k8-opt-ST-abc/bin/app.apk");
+      const classes = NodePath.join(outputBase, "symlinks/bin/nitro_prepare_jni_classes.txt");
+      NodeFS.mkdirSync(NodePath.dirname(apk), { recursive: true });
+      NodeFS.mkdirSync(NodePath.dirname(classes), { recursive: true });
+      NodeFS.writeFileSync(apk, "");
+      NodeFS.writeFileSync(classes, "");
+      expect(resolveBazelOutputPath("bazel-out/k8-opt-ST-abc/bin/app.apk", outputBase, dir)).toBe(
+        apk,
+      );
+      expect(
+        resolveBazelOutputPath("bazel-bin/nitro_prepare_jni_classes.txt", outputBase, dir),
+      ).toBe(classes);
+      expect(resolveBazelOutputPath(apk, outputBase, dir)).toBe(apk);
+      expect(resolveBazelOutputPath("bazel-out/missing/app.apk", outputBase, dir)).toBeUndefined();
+    } finally {
+      NodeFS.rmSync(dir, { recursive: true, force: true });
+    }
   });
 });
 

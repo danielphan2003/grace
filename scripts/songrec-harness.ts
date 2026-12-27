@@ -18,6 +18,7 @@ import {
   createSongRecProvider,
   formatScorecardTable,
   getAcousticProfile,
+  isExecutableFile,
   matchRecognizedSong,
   resolveFfmpegBinary,
   resolveSongRecBinary,
@@ -489,17 +490,6 @@ async function loadTrackManifest(manifestPath: string): Promise<ReadonlyArray<Tr
       artist,
     };
   });
-}
-
-function isExecutableFile(filePath: string): boolean {
-  try {
-    const stat = NodeFS.statSync(filePath);
-    if (!stat.isFile()) return false;
-    NodeFS.accessSync(filePath, NodeFS.constants.X_OK);
-    return true;
-  } catch {
-    return false;
-  }
 }
 
 function resolveYtDlpBinary(

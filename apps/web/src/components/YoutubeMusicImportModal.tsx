@@ -1,5 +1,6 @@
 // @effect-diagnostics globalDate:off -- browser UI month/year display and client Takeout bundle timestamp.
-import { isRecord, type GraceApiClient } from "@grace/client-runtime";
+import { type GraceApiClient } from "@grace/client-runtime";
+import * as Predicate from "effect/Predicate";
 import {
   parseYoutubeMusicExport,
   parseYoutubeWatchHistoryJson,
@@ -28,7 +29,7 @@ function tryParseSnippetExport(rawText: string): YoutubeMusicExport | undefined 
   } catch {
     return undefined;
   }
-  if (!isRecord(parsed) || parsed.source !== "ytmusic-snippet") return undefined;
+  if (!Predicate.isObject(parsed) || parsed.source !== "ytmusic-snippet") return undefined;
   return parseYoutubeMusicExport(parsed);
 }
 

@@ -481,6 +481,56 @@ describe("libraryRows differential equivalence", () => {
     }
   });
 
+  it("invalidates cached search when searchIndex mutates in place with same tracks, map, and size", () => {
+    const tracks = [
+      makeTrack({
+        id: "in1",
+        title: "Zeta Night",
+        artist: "Alpha",
+        album: "First",
+        updatedAtMs: 100,
+      }),
+      makeTrack({
+        id: "in2",
+        title: "Omega Dawn",
+        artist: "Beta",
+        album: "Second",
+        updatedAtMs: 200,
+      }),
+      makeTrack({
+        id: "in3",
+        title: "Tokyo Rain",
+        artist: "Gamma",
+        album: "Third",
+        updatedAtMs: 300,
+      }),
+    ];
+    const searchIndex = buildSearchIndex(tracks);
+    const state = makeState({ searchIndex }, tracks);
+    for (const sort of allSorts) {
+      const props = propsFor(state, { sort, query: "zeta", search: true });
+      expect(libraryRows(props, true)).toEqual(referenceLibraryRows(props, true));
+      expect(libraryRows(props, true)).toEqual(referenceLibraryRows(props, true));
+    }
+
+    searchIndex.set(tid("in1"), foldSearchText("omega 東京"));
+    searchIndex.set(tid("in2"), "");
+    for (const sort of allSorts) {
+      for (const query of ["zeta", "omega", "東京", "tokyo"]) {
+        expectEquivalent(propsFor(state, { sort, query, search: true }), true);
+      }
+    }
+
+    const swapped = searchIndex.get(tid("in3"));
+    searchIndex.delete(tid("in3"));
+    searchIndex.set(tid("ghost"), swapped ?? "");
+    for (const sort of allSorts) {
+      for (const query of ["tokyo", "rain gamma", "omega", "dawn", "東京"]) {
+        expectEquivalent(propsFor(state, { sort, query, search: true }), true);
+      }
+    }
+  });
+
   it("matches reference for lyricMatches deduplication, fallback and sorted placement", () => {
     const existing = sampleTracks.find((track) => track.id === tid("t02"))!;
     const duplicate = sampleTracks.find((track) => track.id === tid("t01"))!;
@@ -707,5 +757,173 @@ describe("libraryRows cache behavior", () => {
     });
     expect(libraryRows(reindexedProps, true)).toEqual(referenceLibraryRows(reindexedProps, true));
     expect(libraryRows(reindexedProps, true).some((track) => track.id === tid("t08"))).toBe(true);
+  });
+
+  it("matches reference across randomized catalogs, queries, and index mutations", () => {
+    let seed = 0x51ea5eed;
+    const random = () => {
+      seed = (Math.imul(seed, 1664525) + 1013904223) >>> 0;
+      return seed / 4294967296;
+    };
+    const alphabet = [
+      "a",
+      "b",
+      "c",
+      "d",
+      "e",
+      "g",
+      "h",
+      "i",
+      "m",
+      "n",
+      "r",
+      "t",
+      " ",
+      "\t",
+      "\n",
+      "é",
+      "\u0301",
+      "Đ",
+      "Ł",
+      "ß",
+      "İ",
+      "東",
+      "'",
+      "’",
+      "“",
+      "-",
+      ".",
+      ",",
+      "_",
+      ":",
+      "1",
+      "9",
+      "😀",
+    ];
+    const randomText = (maxLength: number) => {
+      const length = Math.floor(random() * (maxLength + 1));
+      let text = "";
+      for (let i = 0; i < length; i += 1) {
+        text += alphabet[Math.floor(random() * alphabet.length)]!;
+      }
+      return text;
+    };
+    let tracks: ReadonlyArray<Track> = Array.from({ length: 36 }, (_, index) =>
+      makeTrack({
+        id: `r${index}`,
+        title: randomText(14),
+        artist: randomText(10),
+        album: randomText(12),
+        updatedAtMs: Math.floor(random() * 5000),
+      }),
+    );
+    const buildRandomIndex = (catalog: ReadonlyArray<Track>) => {
+      const index = new Map<TrackId, string>();
+      for (let i = 0; i < catalog.length; i += 1) {
+        const track = catalog[i]!;
+        if (i % 9 === 0) continue;
+        if (i % 13 === 0) {
+          index.set(track.id, "");
+          continue;
+        }
+        index.set(
+          track.id,
+          foldSearchText(
+            i % 11 === 0
+              ? `${track.title} ${track.artist} ${track.album} café 東京`
+              : `${track.title} ${track.artist} ${track.album}`,
+          ),
+        );
+      }
+      return index;
+    };
+    let searchIndex = buildRandomIndex(tracks);
+    const queries = [
+      "",
+      "   ",
+      "\t\n",
+      "a",
+      "A",
+      "ab",
+      "a b",
+      "a  b",
+      "a\tb",
+      "a\n\nb",
+      "é",
+      "é\u0301",
+      "Đ",
+      "Ł",
+      "ß",
+      "İstanbul",
+      "東",
+      "😀",
+      "é 東",
+      "Don’t café",
+      "don't",
+      "--",
+      "a a a a",
+      "aa bb",
+      "zzz",
+      "missing query",
+      "a".repeat(40),
+      "a".repeat(120),
+      "東京 café",
+      ...Array.from({ length: 32 }, () => randomText(12)),
+    ];
+    const assertParity = () => {
+      for (const sort of allSorts) {
+        for (const query of queries) {
+          const state = makeState({ searchIndex }, tracks);
+          const props = propsFor(state, { sort, query, search: true });
+          const actual = libraryRows(props, true);
+          const expected = referenceLibraryRows(props, true);
+          expect(actual.map((track) => track.id)).toEqual(expected.map((track) => track.id));
+        }
+      }
+    };
+
+    assertParity();
+    searchIndex.set(tid("r1"), foldSearchText("cafe 東 night"));
+    assertParity();
+    searchIndex.set(tid("r1"), foldSearchText("zzz no match"));
+    assertParity();
+    const swappedValue = searchIndex.get(tid("r4"));
+    searchIndex.delete(tid("r1"));
+    searchIndex.set(tid("r0"), swappedValue ?? "");
+    assertParity();
+
+    tracks = tracks.map((track, index) =>
+      index % 4 === 0
+        ? makeTrack({
+            id: track.id,
+            title: `${track.title} night`,
+            artist: track.artist,
+            album: track.album,
+            updatedAtMs: track.updatedAtMs,
+          })
+        : track,
+    );
+    searchIndex = buildRandomIndex(tracks);
+    assertParity();
+
+    const mutableIndex = new Map(searchIndex);
+    mutableIndex.set(tid("r1"), foldSearchText("cafe 東"));
+    tracks = [...tracks];
+    searchIndex = mutableIndex;
+    assertParity();
+
+    searchIndex.set(tid("r1"), foldSearchText("café 東京"));
+    assertParity();
+
+    tracks = [
+      ...tracks,
+      makeTrack({ id: "r36", title: "Night Dream", artist: "Artist 1999", album: "Late" }),
+    ];
+    searchIndex = buildRandomIndex(tracks);
+    assertParity();
+
+    tracks = tracks.slice(0, 20);
+    searchIndex = buildRandomIndex(tracks);
+    assertParity();
   });
 });

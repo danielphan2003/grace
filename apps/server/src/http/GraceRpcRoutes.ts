@@ -55,6 +55,7 @@ import {
   scanLibrary,
   searchTracks,
   setTrackFavorite,
+  setTrackFavoriteDelta,
   similarTracks,
   startOnDemandUpgrade,
   trackLyrics,
@@ -209,11 +210,15 @@ const makeRpcHandlers = (
     "library.setFavorite": (payload: {
       readonly trackId: Parameters<typeof setTrackFavorite>[1];
       readonly favorite: boolean;
+      readonly delta?: boolean;
     }) =>
       provide(
-        setTrackFavorite(user.id, payload.trackId, payload.favorite).pipe(
-          Effect.mapError(toGraceRpcError),
-        ),
+        Effect.gen(function* () {
+          if (payload.delta === true) {
+            return yield* setTrackFavoriteDelta(user.id, payload.trackId, payload.favorite);
+          }
+          return yield* setTrackFavorite(user.id, payload.trackId, payload.favorite);
+        }).pipe(Effect.mapError(toGraceRpcError)),
       ),
 
     "library.postMutation": (payload: Parameters<typeof postMutation>[1]) =>

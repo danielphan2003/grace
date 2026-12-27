@@ -13,6 +13,7 @@
     "@grace/client-runtime": "workspace:*",
     "@grace/contracts": "workspace:*",
     "@grace/domain": "workspace:*",
+    "effect": "catalog:",
     "lucide-react": "catalog:",
     "react": "catalog:",
     "react-dom": "catalog:"

@@ -1,4 +1,5 @@
 // @effect-diagnostics globalTimers:off globalDate:off -- shared Grace reactive client store managing multi-environment sync, playback, On Demand, lyrics, and offline pins.
+import * as Predicate from "effect/Predicate";
 import type {
   AlbumMetadataResponse,
   ApplyTrackLyricsRequest,
@@ -42,6 +43,7 @@ import {
   type TrackSuggestion,
 } from "@grace/domain";
 import { GraceApiClient, GraceHttpError, type SimilarTracksResponse } from "./api.ts";
+import { CatalogPersistence } from "./catalogPersistence.ts";
 import { isYoutubeDurationMismatch } from "./youtubeDuration.ts";
 import { createGraceRpcClient, type GraceRpcClient } from "./rpcClient.ts";
 import { PlaybackClock, type PlaybackClockSnapshot } from "./clock.ts";
@@ -57,6 +59,7 @@ import {
   type TrackOrigin,
 } from "./environmentRegistry.ts";
 import {
+  isRemoteEnvUnavailable,
   LOCAL_ENVIRONMENT_CAPABILITIES,
   LOCAL_ENVIRONMENT_ID,
   mergeEnvironmentCapabilities,
@@ -89,9 +92,8 @@ declare function clearTimeout(handle: unknown): void;
 
 import {
   audioRevisionOf,
-  InvalidCapabilitiesError,
+  isInvalidCapabilitiesError,
   isOnDemandTrackId,
-  isRecord,
   type LyricsDisplayPrefs,
   type OnDemandCatalogSong,
   type OnDemandEntry,
@@ -113,6 +115,7 @@ import {
 } from "./prefs.ts";
 import { nextReconnectDelayMs } from "./reconnect.ts";
 import { foldSearchText } from "./search.ts";
+import { collationTrackSortKey } from "./sortKeys.ts";
 import {
   buildRelayVirtualServerUrl,
   createRelayGraceFetch,
@@ -150,12 +153,10 @@ import {
   indexTracks,
   isAuthError,
   isProvisionalEnvId,
-  isRemoteEnvUnavailable,
   makeVirtualTrack,
   normalizeGraceServerUrl,
   normalizeOnDemandId,
   onDemandUpgradeEntryFields,
-  parseCachedTracks,
   readFavoriteTimestampsByKey,
   readJson,
   sessionStorageKey,
@@ -179,6 +180,102 @@ const CATALOG_PERSIST_DEBOUNCE_MS = 250;
 const FAVORITES_PERSIST_DEBOUNCE_MS = 250;
 const PIN_REVISIONS_FLUSH_DEBOUNCE_MS = 500;
 const TRACK_DELTA_FULL_REBUILD_THRESHOLD = 1024;
+const DEFAULT_OFFLINE_REPLAY_CONCURRENCY = 16;
+const MAX_OFFLINE_REPLAY_CONCURRENCY = 16;
+
+const normalizeOfflineReplayConcurrency = (
+  concurrency: number | undefined,
+  mode: "concurrent" | "serial" | undefined,
+): number => {
+  if (mode === "serial") return 1;
+  if (concurrency === undefined || Number.isNaN(concurrency)) {
+    return DEFAULT_OFFLINE_REPLAY_CONCURRENCY;
+  }
+  if (!Number.isFinite(concurrency)) {
+    return concurrency > 0 ? MAX_OFFLINE_REPLAY_CONCURRENCY : 1;
+  }
+  return Math.max(1, Math.min(MAX_OFFLINE_REPLAY_CONCURRENCY, Math.floor(concurrency)));
+};
+
+let clientPlayIdSeq = 0;
+
+const randomClientPlaySuffix = (): string => {
+  try {
+    const maybeCrypto = (
+      globalThis as {
+        readonly crypto?: { readonly getRandomValues?: (arr: Uint32Array) => Uint32Array };
+      }
+    ).crypto;
+    if (typeof maybeCrypto?.getRandomValues === "function") {
+      const buf = new Uint32Array(1);
+      maybeCrypto.getRandomValues(buf);
+      return (buf[0]! ^ clientPlayIdSeq).toString(36);
+    }
+  } catch {
+    // Fall back to the monotonic sequence below.
+  }
+  return "";
+};
+
+const makeClientPlayId = (playedAtMs: number): string => {
+  clientPlayIdSeq += 1;
+  return `play_${playedAtMs.toString(36)}_${clientPlayIdSeq.toString(36)}_${randomClientPlaySuffix()}`;
+};
+
+const makeFallbackPlayId = (trackId: TrackId, playedAtMs: number, positionMs: number): string =>
+  `legacy_${trackId}_${playedAtMs.toString(36)}_${positionMs.toString(36)}`;
+
+const runWithConcurrency = async <T>(
+  items: ReadonlyArray<T>,
+  concurrency: number,
+  run: (item: T) => Promise<void>,
+  shouldCancel?: () => boolean,
+): Promise<void> => {
+  let next = 0;
+  const workerCount = Math.min(Math.max(1, concurrency), items.length);
+  const worker = async (): Promise<void> => {
+    while (true) {
+      if (shouldCancel?.()) return;
+      const index = next;
+      next += 1;
+      if (index >= items.length) return;
+      await run(items[index]!);
+    }
+  };
+  await Promise.all(Array.from({ length: workerCount }, () => worker()));
+};
+
+interface KeyedTrackSortEntry {
+  readonly track: Track;
+  readonly key: string | null;
+}
+
+const compareKeyedTracks = (
+  a: Track,
+  aKey: string | null,
+  b: Track,
+  bKey: string | null,
+): number => {
+  if (aKey !== null && bKey !== null) {
+    if (aKey !== bKey) return aKey < bKey ? -1 : 1;
+  } else {
+    const byTitle = compareTrackTitles(a, b);
+    if (byTitle !== 0) return byTitle;
+  }
+  return a.id < b.id ? -1 : a.id > b.id ? 1 : 0;
+};
+
+const sortTracksForCatalog = (tracks: ReadonlyArray<Track>): Array<Track> => {
+  const entries = new Array<KeyedTrackSortEntry>(tracks.length);
+  for (let i = 0; i < tracks.length; i += 1) {
+    const track = tracks[i]!;
+    entries[i] = { track, key: collationTrackSortKey(track) };
+  }
+  entries.sort((a, b) => compareKeyedTracks(a.track, a.key, b.track, b.key));
+  const sorted = new Array<Track>(entries.length);
+  for (let i = 0; i < entries.length; i += 1) sorted[i] = entries[i]!.track;
+  return sorted;
+};
 
 const compareTracksForSort = (a: Track, b: Track): number => {
   const byTitle = compareTrackTitles(a, b);
@@ -201,8 +298,16 @@ const findTrackInsertionIndex = (tracks: ReadonlyArray<Track>, track: Track): nu
 };
 
 const isTracksSorted = (tracks: ReadonlyArray<Track>): boolean => {
+  if (tracks.length < 2) return true;
+  let previous = tracks[0]!;
+  let previousKey = collationTrackSortKey(previous);
   for (let i = 1; i < tracks.length; i += 1) {
-    if (compareTracksForSort(tracks[i - 1]!, tracks[i]!) > 0) return false;
+    const current = tracks[i]!;
+    const currentKey = collationTrackSortKey(current);
+    const compared = compareKeyedTracks(previous, previousKey, current, currentKey);
+    if (compared > 0) return false;
+    previous = current;
+    previousKey = currentKey;
   }
   return true;
 };
@@ -301,6 +406,7 @@ export class GraceClientStore {
   private cachedPlaylistsPrimary: EnvironmentId | null = null;
   private cachedPlaylistsValue: readonly LibraryPlaylist[] | null = null;
   private pendingCatalogEnvIds = new Set<EnvironmentId>();
+  private catalogPersistences = new Map<EnvironmentId, CatalogPersistence>();
   private catalogFlushTimer: unknown = undefined;
   private pendingFavoritesPersistEnvIds = new Set<EnvironmentId>();
   private favoritesFlushTimer: unknown = undefined;
@@ -343,6 +449,10 @@ export class GraceClientStore {
   private pinRevisionsDirty = false;
   private pendingFavorites: Record<string, boolean> = {};
   private pendingPlays: Array<PendingPlayEvent> = [];
+  private readonly offlineReplayConcurrency: number;
+  private offlineReplayChain: Promise<void> = Promise.resolve();
+  private readonly favoriteMutationChains = new Map<string, Promise<void>>();
+  private readonly playMutationChains = new Map<string, Promise<void>>();
   private queueRevision = 0;
   private queueMembershipRevision = 0;
   private pushQueueTimer: unknown = undefined;
@@ -383,6 +493,10 @@ export class GraceClientStore {
       ? normalizeGraceServerUrl(options.defaultServerUrl)
       : DEFAULT_GRACE_SERVER_URL;
     this.liveHiddenGraceMs = options.liveHiddenGraceMs ?? 15_000;
+    this.offlineReplayConcurrency = normalizeOfflineReplayConcurrency(
+      options.offlineReplayConcurrency,
+      options.offlineReplayMode,
+    );
 
     const httpHost: GraceHttpHost = {
       getConnection: () => this.connection,
@@ -463,13 +577,13 @@ export class GraceClientStore {
     const cellularLossless = this.storage.getItem(STORAGE_CELLULAR_LOSSLESS) === "1";
 
     const savedPinRevs = readJson<unknown>(this.storage, STORAGE_PIN_REVISIONS);
-    if (isRecord(savedPinRevs)) {
+    if (Predicate.isObject(savedPinRevs)) {
       for (const [key, value] of Object.entries(savedPinRevs)) {
         if (typeof value === "string") this.pinRevisions[key] = value;
       }
     }
     const savedPendingFavs = readJson<unknown>(this.storage, STORAGE_PENDING_FAVORITES);
-    if (isRecord(savedPendingFavs)) {
+    if (Predicate.isObject(savedPendingFavs)) {
       for (const [key, value] of Object.entries(savedPendingFavs)) {
         if (typeof value === "boolean") this.pendingFavorites[key] = value;
       }
@@ -478,15 +592,23 @@ export class GraceClientStore {
     if (Array.isArray(savedPendingPlays)) {
       for (const item of savedPendingPlays) {
         if (
-          isRecord(item) &&
+          Predicate.isObject(item) &&
           typeof item.trackId === "string" &&
           item.trackId.length > 0 &&
           typeof item.positionMs === "number" &&
           Number.isFinite(item.positionMs)
         ) {
+          const playedAtMs =
+            typeof item.playedAtMs === "number" && Number.isFinite(item.playedAtMs)
+              ? Math.max(0, Math.round(item.playedAtMs))
+              : undefined;
+          const playId =
+            typeof item.playId === "string" && item.playId.length > 0 ? item.playId : undefined;
           this.pendingPlays.push({
             trackId: item.trackId as TrackId,
             positionMs: Math.max(0, Math.round(item.positionMs)),
+            ...(playedAtMs !== undefined ? { playedAtMs } : {}),
+            ...(playId !== undefined ? { playId } : {}),
           });
         }
       }
@@ -757,14 +879,15 @@ export class GraceClientStore {
     const cursorKey = sessionStorageKey(config.id, isPrimary, "cursor.v1");
     const favoritesKey = sessionStorageKey(config.id, isPrimary, "favorites.v1");
 
-    const savedTracks = parseCachedTracks(
-      readJson<ReadonlyArray<unknown>>(this.storage, catalogKey),
+    const restoredCatalog = CatalogPersistence.restore(
+      this.storage,
+      catalogKey,
+      cursorKey,
+      isPrimary,
     );
-    const savedCursor = readJson<number>(this.storage, cursorKey);
-    const syncCursor =
-      typeof savedCursor === "number" && Number.isInteger(savedCursor) && savedCursor >= 0
-        ? savedCursor
-        : 0;
+    const savedTracks = restoredCatalog.tracks;
+    const syncCursor = restoredCatalog.cursor;
+    this.catalogPersistences.set(config.id, restoredCatalog.persistence);
     const savedFavsRaw = readJson<unknown>(this.storage, favoritesKey);
     const savedFavIds: Array<TrackId> = Array.isArray(savedFavsRaw)
       ? savedFavsRaw.filter((id): id is TrackId => typeof id === "string" && id.length > 0)
@@ -863,15 +986,40 @@ export class GraceClientStore {
     envId: EnvironmentId,
     session: RemoteEnvSession,
     catalogChanged = true,
+    trackDelta?: TrackDeltaHint,
   ): void {
     const isPrimary = envId === this.primaryRemoteEnvId;
-    this.storage.setItem(
-      sessionStorageKey(envId, isPrimary, "cursor.v1"),
-      String(session.syncCursor),
-    );
-    if (catalogChanged) {
-      this.scheduleSessionCatalogPersist(envId);
+    let persistence = this.catalogPersistences.get(envId);
+    if (!persistence) {
+      persistence = CatalogPersistence.restore(
+        this.storage,
+        sessionStorageKey(envId, isPrimary, "catalog.v1"),
+        sessionStorageKey(envId, isPrimary, "cursor.v1"),
+        isPrimary,
+      ).persistence;
+      this.catalogPersistences.set(envId, persistence);
     }
+    if (!isPrimary) {
+      try {
+        this.storage.setItem(
+          sessionStorageKey(envId, false, "cursor.v1"),
+          String(session.syncCursor),
+        );
+      } catch {
+        // Ignore storage write failures in private browsing.
+      }
+      if (catalogChanged) {
+        persistence.markCatalogChanged(session.syncCursor);
+        this.scheduleSessionCatalogPersist(envId);
+      }
+      return;
+    }
+    if (catalogChanged) {
+      persistence.markCatalogChanged(session.syncCursor, trackDelta);
+      this.scheduleSessionCatalogPersist(envId);
+      return;
+    }
+    persistence.markCursorOnly(session.syncCursor);
   }
 
   private scheduleSessionCatalogPersist(envId: EnvironmentId): void {
@@ -888,17 +1036,17 @@ export class GraceClientStore {
       clearTimeout(this.catalogFlushTimer);
       this.catalogFlushTimer = undefined;
     }
-    if (this.pendingCatalogEnvIds.size === 0) return;
-    const envIds = [...this.pendingCatalogEnvIds];
+    const envIds = new Set(this.pendingCatalogEnvIds);
     this.pendingCatalogEnvIds.clear();
+    for (const [envId, persistence] of this.catalogPersistences) {
+      if (persistence.hasPendingCatalogChanges()) envIds.add(envId);
+    }
+    if (envIds.size === 0) return;
     for (const envId of envIds) {
       const session = this.remoteSessions.get(envId);
-      if (!session) continue;
-      const isPrimary = envId === this.primaryRemoteEnvId;
-      this.storage.setItem(
-        sessionStorageKey(envId, isPrimary, "catalog.v1"),
-        JSON.stringify(session.tracks),
-      );
+      const persistence = this.catalogPersistences.get(envId);
+      if (!session || !persistence) continue;
+      persistence.flush(session.tracks, session.syncCursor);
     }
   }
 
@@ -908,6 +1056,7 @@ export class GraceClientStore {
       this.catalogFlushTimer = undefined;
     }
     this.pendingCatalogEnvIds.clear();
+    for (const persistence of this.catalogPersistences.values()) persistence.clearPending();
   }
 
   private scheduleSessionFavoritesPersist(envId: EnvironmentId): void {
@@ -1059,7 +1208,7 @@ export class GraceClientStore {
   private ensureSessionTrackStateSorted(session: RemoteEnvSession): SessionTrackState {
     const state = this.getSessionTrackState(session);
     if (state.sorted) return state;
-    const sorted = [...state.tracks].sort(compareTracksForSort);
+    const sorted = sortTracksForCatalog(state.tracks);
     state.tracks = sorted;
     state.sorted = true;
     session.tracks = sorted;
@@ -1085,7 +1234,7 @@ export class GraceClientStore {
     if (changeCount > TRACK_DELTA_FULL_REBUILD_THRESHOLD) {
       for (const id of pendingRemovals) byId.delete(id);
       for (const [id, track] of pendingUpserts) byId.set(id, track);
-      nextTracks = [...byId.values()].sort(compareTracksForSort);
+      nextTracks = sortTracksForCatalog([...byId.values()]);
     } else {
       const skipIds = new Set<TrackId>();
       for (const id of pendingRemovals) {
@@ -1431,7 +1580,11 @@ export class GraceClientStore {
         primaryRemoteEnvId: this.primaryRemoteEnvId,
         pinnedTrackIds: EMPTY_TRACK_ID_SET,
       });
-      sortedTracks = [...mergedTracks.tracks].sort(compareTracksForSort);
+      if (isTracksSorted(mergedTracks.tracks)) {
+        sortedTracks = mergedTracks.tracks;
+      } else {
+        sortedTracks = sortTracksForCatalog(mergedTracks.tracks);
+      }
       const tracksById = new Map<TrackId, Track>();
       for (let i = 0; i < sortedTracks.length; i += 1) {
         const t = sortedTracks[i]!;
@@ -1648,6 +1801,19 @@ export class GraceClientStore {
           this.storage.removeItem(oldKey);
         }
       }
+    }
+
+    const oldPersistence = this.catalogPersistences.get(oldId);
+    if (oldPersistence) {
+      this.catalogPersistences.delete(oldId);
+      if (!wasPrimary) {
+        oldPersistence.retarget(
+          sessionStorageKey(realId, false, "catalog.v1"),
+          sessionStorageKey(realId, false, "cursor.v1"),
+          false,
+        );
+      }
+      this.catalogPersistences.set(realId, oldPersistence);
     }
 
     for (const [odId, envId] of this.onDemandOrigins) {
@@ -2137,7 +2303,7 @@ export class GraceClientStore {
             reachable: true,
           };
         } catch (error) {
-          if (!(error instanceof InvalidCapabilitiesError) && !(error instanceof SyntaxError)) {
+          if (!isInvalidCapabilitiesError(error) && !(error instanceof SyntaxError)) {
             throw error;
           }
           // Server returned non-standard capabilities payload; treat as legacy server.
@@ -2323,6 +2489,11 @@ export class GraceClientStore {
     }
     this.disconnectLiveForEnvironment(envId);
     this.remoteSessions.delete(envId);
+    const persistence = this.catalogPersistences.get(envId);
+    if (persistence) {
+      persistence.removePersistedData();
+      this.catalogPersistences.delete(envId);
+    }
     this.pendingCatalogEnvIds.delete(envId);
     this.pendingFavoritesPersistEnvIds.delete(envId);
     if (this.pendingCatalogEnvIds.size === 0 && this.catalogFlushTimer !== undefined) {
@@ -2346,6 +2517,15 @@ export class GraceClientStore {
       if (nextPrimary !== null) {
         const promoted = this.remoteSessions.get(nextPrimary);
         if (promoted) {
+          this.catalogPersistences.set(
+            nextPrimary,
+            CatalogPersistence.restore(
+              this.storage,
+              sessionStorageKey(nextPrimary, true, "catalog.v1"),
+              sessionStorageKey(nextPrimary, true, "cursor.v1"),
+              true,
+            ).persistence,
+          );
           this.persistSessionCatalogAndCursor(nextPrimary, promoted);
           this.flushPendingCatalogPersistence();
           this.persistSessionFavorites(nextPrimary, promoted);
@@ -2533,6 +2713,7 @@ export class GraceClientStore {
         void session.api.logout();
       }
       this.disconnectLiveForEnvironment(envId);
+      this.catalogPersistences.get(envId)?.removePersistedData();
       for (const suffix of SCOPED_REMOTE_STORAGE_SUFFIXES) {
         this.storage.removeItem(scopedStorageKey(envId, suffix));
       }
@@ -2549,6 +2730,7 @@ export class GraceClientStore {
     this.clearPendingCatalogPersistence();
     this.clearPendingFavoritesPersistence();
     this.remoteSessions.clear();
+    this.catalogPersistences.clear();
     this.syncingEnvIds.clear();
     this.onDemandOrigins.clear();
     this.primaryRemoteEnvId = null;
@@ -2825,19 +3007,25 @@ export class GraceClientStore {
     const scopedTrack: Track =
       scopedId === updatedRaw.id ? updatedRaw : { ...updatedRaw, id: scopedId };
 
-    const existingIdx = session.tracks.findIndex((t) => t.id === updatedRaw.id);
-    if (existingIdx >= 0) {
-      const nextTracks = [...session.tracks];
-      nextTracks[existingIdx] = updatedRaw;
-      nextTracks.sort(compareTracksForSort);
-      session.tracks = nextTracks;
-    } else {
-      session.tracks = [...session.tracks, updatedRaw].sort(compareTracksForSort);
+    const trackState = this.ensureSessionTrackStateSorted(session);
+    const nextTracks: Array<Track> = [];
+    for (let i = 0; i < trackState.tracks.length; i += 1) {
+      const track = trackState.tracks[i]!;
+      if (track.id !== updatedRaw.id) nextTracks.push(track);
     }
+    const insertAt = findTrackInsertionIndex(nextTracks, updatedRaw);
+    nextTracks.splice(insertAt, 0, updatedRaw);
+    trackState.tracks = nextTracks;
+    trackState.sorted = true;
+    trackState.byId.set(updatedRaw.id, updatedRaw);
+    session.tracks = nextTracks;
     if (response.cursor > session.syncCursor) {
       session.syncCursor = response.cursor;
     }
-    this.persistSessionCatalogAndCursor(origin.environmentId, session);
+    this.persistSessionCatalogAndCursor(origin.environmentId, session, true, {
+      upsertedTracks: new Map<TrackId, Track>([[updatedRaw.id, updatedRaw]]),
+      removedTrackIds: new Set<TrackId>(),
+    });
 
     if (this.offline && this.state.pinnedTrackIds.has(scopedTrack.id) && this.offline.pinCover) {
       const remoteCover = this.getRemoteCoverUrl(scopedTrack, 1024);
@@ -2864,10 +3052,16 @@ export class GraceClientStore {
     const nextCurrentTrack =
       this.state.currentTrack?.id === scopedTrack.id ? scopedTrack : this.state.currentTrack;
 
-    this.emitMergedState({
-      ...(queueChanged ? { queue: nextQueue } : {}),
-      ...(nextCurrentTrack !== this.state.currentTrack ? { currentTrack: nextCurrentTrack } : {}),
-    });
+    this.emitMergedState(
+      {
+        ...(queueChanged ? { queue: nextQueue } : {}),
+        ...(nextCurrentTrack !== this.state.currentTrack ? { currentTrack: nextCurrentTrack } : {}),
+      },
+      {
+        upsertedTracks: new Map<TrackId, Track>([[updatedRaw.id, updatedRaw]]),
+        removedTrackIds: new Set<TrackId>(),
+      },
+    );
 
     if (
       queueChanged &&
@@ -3129,16 +3323,38 @@ export class GraceClientStore {
     await this.recordPlayWithReplay(trackId, positionMs);
   }
 
+  private enqueueMutation(
+    key: string,
+    chains: Map<string, Promise<void>>,
+    run: () => Promise<void>,
+  ): Promise<void> {
+    const previous = chains.get(key) ?? Promise.resolve();
+    const next = previous.then(run, run);
+    const settled = next.then(
+      () => undefined,
+      () => undefined,
+    );
+    chains.set(key, settled);
+    void settled.then(() => {
+      if (chains.get(key) === settled) chains.delete(key);
+    });
+    return next;
+  }
+
   private async recordPlayWithReplay(trackId: TrackId, positionMs: number): Promise<void> {
     const cleanPos = Math.max(0, Math.round(positionMs));
     const origin = this.getTrackOrigin(trackId);
     if (origin.environmentId === LOCAL_ENVIRONMENT_ID) return;
     const api = this.getApiForTrack(trackId);
     if (!api) return;
+    const playedAtMs = Date.now();
+    const playId = makeClientPlayId(playedAtMs);
     try {
-      await api.recordPlay(origin.rawTrackId, cleanPos);
+      await this.enqueueMutation(`play:${trackId}`, this.playMutationChains, () =>
+        api.recordPlay(origin.rawTrackId, cleanPos, playedAtMs, playId),
+      );
     } catch {
-      this.pendingPlays.push({ trackId, positionMs: cleanPos });
+      this.pendingPlays.push({ trackId, positionMs: cleanPos, playedAtMs, playId });
       if (this.pendingPlays.length > MAX_PENDING_PLAYS) {
         this.pendingPlays = this.pendingPlays.slice(-MAX_PENDING_PLAYS);
       }
@@ -3147,56 +3363,182 @@ export class GraceClientStore {
   }
 
   private async flushOfflineReplayQueue(targetEnvId?: EnvironmentId): Promise<void> {
+    const previous = this.offlineReplayChain;
+    let release!: () => void;
+    const gate = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    this.offlineReplayChain = previous.then(() => gate);
+    await previous;
+    try {
+      if (this.disposed) return;
+      await this.flushOfflineReplayQueueNow(targetEnvId);
+    } finally {
+      release();
+    }
+  }
+
+  private async flushOfflineReplayQueueNow(targetEnvId?: EnvironmentId): Promise<void> {
     const favEntries = Object.entries(this.pendingFavorites);
-    for (const [trackId, favorite] of favEntries) {
-      const origin = this.getTrackOrigin(trackId as TrackId);
+    let favoritesChanged = false;
+    const replayableFavorites: Array<{
+      readonly trackId: TrackId;
+      readonly favorite: boolean;
+      readonly rawTrackId: TrackId;
+      readonly api: GraceApiClient;
+    }> = [];
+    for (const [key, favorite] of favEntries) {
+      const trackId = key as TrackId;
+      const origin = this.getTrackOrigin(trackId);
       if (origin.environmentId === LOCAL_ENVIRONMENT_ID) {
-        delete this.pendingFavorites[trackId];
-        this.favoritesVersion += 1;
-        this.persistPendingFavorites();
+        if (this.pendingFavorites[key] === favorite) {
+          delete this.pendingFavorites[key];
+          this.favoritesVersion += 1;
+          favoritesChanged = true;
+        }
         continue;
       }
       if (targetEnvId !== undefined && origin.environmentId !== targetEnvId) continue;
-      const api = this.getApiForTrack(trackId as TrackId);
+      const api = this.getApiForTrack(trackId);
       if (!api) continue;
-      try {
-        await api.setFavorite(origin.rawTrackId, favorite);
-        delete this.pendingFavorites[trackId];
-        this.favoritesVersion += 1;
-        this.persistPendingFavorites();
-      } catch {
-        // Keep failed mutations queued for the next reconnect.
-      }
+      replayableFavorites.push({ trackId, favorite, rawTrackId: origin.rawTrackId, api });
+    }
+    try {
+      await runWithConcurrency(
+        replayableFavorites,
+        this.offlineReplayConcurrency,
+        async (entry) => {
+          try {
+            await this.enqueueMutation(
+              `favorite:${entry.trackId}`,
+              this.favoriteMutationChains,
+              async () => {
+                await entry.api.setFavorite(entry.rawTrackId, entry.favorite);
+              },
+            );
+            if (this.pendingFavorites[entry.trackId] === entry.favorite) {
+              delete this.pendingFavorites[entry.trackId];
+              this.favoritesVersion += 1;
+              favoritesChanged = true;
+            }
+          } catch {
+            // Keep failed mutations queued for the next reconnect.
+          }
+        },
+        () => this.disposed,
+      );
+    } finally {
+      if (favoritesChanged) this.persistPendingFavorites();
     }
 
-    const remainingPlays: Array<PendingPlayEvent> = [];
-    let blocked = false;
-    for (const play of this.pendingPlays) {
-      const origin = this.getTrackOrigin(play.trackId);
-      if (origin.environmentId === LOCAL_ENVIRONMENT_ID) continue;
-      if (targetEnvId !== undefined && origin.environmentId !== targetEnvId) {
-        remainingPlays.push(play);
-        continue;
-      }
-      if (blocked) {
-        remainingPlays.push(play);
-        continue;
-      }
-      const api = this.getApiForTrack(play.trackId);
-      if (!api) {
-        remainingPlays.push(play);
-        continue;
-      }
-      try {
-        await api.recordPlay(origin.rawTrackId, play.positionMs);
-      } catch {
-        blocked = true;
-        remainingPlays.push(play);
+    if (this.disposed) return;
+    const originalSnapshot = [...this.pendingPlays];
+    if (originalSnapshot.length === 0) return;
+    const fallbackBaseMs = Date.now();
+    let legacyNormalized = false;
+    const playsSnapshot: Array<PendingPlayEvent> = [];
+    for (let index = 0; index < originalSnapshot.length; index += 1) {
+      const play = originalSnapshot[index]!;
+      if (play.playedAtMs !== undefined) {
+        playsSnapshot.push(play);
+      } else {
+        legacyNormalized = true;
+        playsSnapshot.push({
+          ...play,
+          playedAtMs: Math.max(0, fallbackBaseMs - (originalSnapshot.length - index)),
+        });
       }
     }
-    if (remainingPlays.length !== this.pendingPlays.length) {
-      this.pendingPlays = remainingPlays;
+    if (legacyNormalized) {
+      // Persist assigned legacy timestamps before replay so retries keep the same order.
+      this.pendingPlays = [...playsSnapshot];
       this.persistPendingPlays();
+    }
+    const remainingFlags = new Array<boolean>(playsSnapshot.length).fill(true);
+    let playsChanged = false;
+    const eligibleIndices: Array<number> = [];
+    for (let i = 0; i < playsSnapshot.length; i += 1) {
+      const play = playsSnapshot[i]!;
+      const origin = this.getTrackOrigin(play.trackId);
+      if (origin.environmentId === LOCAL_ENVIRONMENT_ID) {
+        remainingFlags[i] = false;
+        playsChanged = true;
+        continue;
+      }
+      if (targetEnvId !== undefined && origin.environmentId !== targetEnvId) continue;
+      const api = this.getApiForTrack(play.trackId);
+      if (!api) continue;
+      eligibleIndices.push(i);
+    }
+    const attemptPlay = async (index: number): Promise<boolean> => {
+      const play = playsSnapshot[index]!;
+      const origin = this.getTrackOrigin(play.trackId);
+      if (origin.environmentId === LOCAL_ENVIRONMENT_ID) {
+        remainingFlags[index] = false;
+        playsChanged = true;
+        return true;
+      }
+      if (targetEnvId !== undefined && origin.environmentId !== targetEnvId) return false;
+      const api = this.getApiForTrack(play.trackId);
+      if (!api) return false;
+      const playedAtMs = play.playedAtMs ?? 0;
+      const playId = play.playId ?? makeFallbackPlayId(play.trackId, playedAtMs, play.positionMs);
+      try {
+        await this.enqueueMutation(`play:${play.trackId}`, this.playMutationChains, () =>
+          api.recordPlay(origin.rawTrackId, play.positionMs, playedAtMs, playId),
+        );
+        remainingFlags[index] = false;
+        playsChanged = true;
+        return true;
+      } catch {
+        return false;
+      }
+    };
+    try {
+      if (this.offlineReplayConcurrency <= 1) {
+        const blockedTracks = new Set<TrackId>();
+        for (const index of eligibleIndices) {
+          if (this.disposed) break;
+          const trackId = playsSnapshot[index]!.trackId;
+          if (blockedTracks.has(trackId)) continue;
+          const succeeded = await attemptPlay(index);
+          if (!succeeded) blockedTracks.add(trackId);
+        }
+      } else {
+        const groupsByTrack = new Map<TrackId, Array<number>>();
+        for (const index of eligibleIndices) {
+          const trackId = playsSnapshot[index]!.trackId;
+          const group = groupsByTrack.get(trackId) ?? [];
+          group.push(index);
+          groupsByTrack.set(trackId, group);
+        }
+        const groups = [...groupsByTrack.values()];
+        await runWithConcurrency(
+          groups,
+          this.offlineReplayConcurrency,
+          async (group) => {
+            for (const index of group) {
+              if (this.disposed) return;
+              const succeeded = await attemptPlay(index);
+              if (!succeeded) return;
+            }
+          },
+          () => this.disposed,
+        );
+      }
+    } finally {
+      const remainingPlays: Array<PendingPlayEvent> = [];
+      const snapshotSet = new Set(playsSnapshot);
+      for (let i = 0; i < playsSnapshot.length; i += 1) {
+        if (remainingFlags[i]) remainingPlays.push(playsSnapshot[i]!);
+      }
+      for (const live of this.pendingPlays) {
+        if (!snapshotSet.has(live)) remainingPlays.push(live);
+      }
+      if (playsChanged || remainingPlays.length !== this.pendingPlays.length) {
+        this.pendingPlays = remainingPlays;
+        this.persistPendingPlays();
+      }
     }
   }
 
@@ -3685,7 +4027,7 @@ export class GraceClientStore {
       } catch (capError) {
         if (
           (capError instanceof GraceHttpError && capError.status === 404) ||
-          capError instanceof InvalidCapabilitiesError
+          isInvalidCapabilitiesError(capError)
         ) {
           const fallbackCaps =
             session.config.lastCapabilities ??
@@ -3874,7 +4216,12 @@ export class GraceClientStore {
       session.error = null;
 
       if (catalogChanged || cursor !== prevCursor) {
-        this.persistSessionCatalogAndCursor(activeEnvId, session, catalogChanged);
+        this.persistSessionCatalogAndCursor(
+          activeEnvId,
+          session,
+          catalogChanged,
+          trackDelta ?? undefined,
+        );
       }
 
       const recentIds = isPrimary ? history.entries.map((e) => e.trackId) : [];
@@ -5353,7 +5700,9 @@ export class GraceClientStore {
       return;
     }
     try {
-      await api.setFavorite(origin.rawTrackId, shouldFavorite);
+      await this.enqueueMutation(`favorite:${trackId}`, this.favoriteMutationChains, async () => {
+        await api.setFavorite(origin.rawTrackId, shouldFavorite);
+      });
       if (trackId in this.pendingFavorites) {
         delete this.pendingFavorites[trackId];
         this.favoritesVersion += 1;

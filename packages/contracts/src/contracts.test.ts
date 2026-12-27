@@ -30,6 +30,7 @@ import {
   DeviceCodePollResponse,
   DiscoveryLyricsResponse,
   EnvironmentCapabilities,
+  FavoriteMutationResponse,
   FavoritesResponse,
   HistoryExportResponse,
   LogoutResponse,
@@ -67,7 +68,7 @@ import {
 import {
   GraceHttpApi,
   GraceHttpBadRequestError,
-  GraceHttpCommonError,
+  isGraceHttpCommonError,
   GraceHttpConflictError,
   GraceHttpTooManyRequestsError,
 } from "./httpApi.ts";
@@ -93,6 +94,10 @@ const decodeDeviceCodePollResponse = Schema.decodeUnknownSync(DeviceCodePollResp
 const decodeDiscoveryLyricsResponse = Schema.decodeUnknownSync(DiscoveryLyricsResponse);
 const decodeEnvironmentCapabilitiesSchema = Schema.decodeSync(EnvironmentCapabilities);
 const decodeFavoritesResponse = Schema.decodeUnknownSync(FavoritesResponse);
+const decodeFavoriteMutationResponse = Schema.decodeUnknownSync(FavoriteMutationResponse);
+const decodeLegacySetFavoritePayload = Schema.decodeUnknownSync(
+  Schema.Struct({ trackId: TrackId, favorite: Schema.Boolean }),
+);
 const decodeGraceHttpBadRequestError = Schema.decodeUnknownSync(GraceHttpBadRequestError);
 const decodeGraceHttpConflictError = Schema.decodeUnknownSync(GraceHttpConflictError);
 const decodeGraceHttpTooManyRequestsError = Schema.decodeUnknownSync(GraceHttpTooManyRequestsError);
@@ -134,7 +139,6 @@ const encodeOnDemandUpgradeJobResponse = Schema.encodeSync(OnDemandUpgradeJobRes
 const encodePrewarmResponse = Schema.encodeSync(PrewarmResponse);
 const encodeSaveOnDemandPayload = Schema.encodeSync(SaveOnDemandPayload);
 const encodeStartOnDemandUpgradePayload = Schema.encodeSync(StartOnDemandUpgradePayload);
-const isGraceHttpCommonError = Schema.is(GraceHttpCommonError);
 
 type GraceWsRpc = RpcGroup.Rpcs<typeof GraceWsRpcGroup>;
 const rpcRequest = <Tag extends GraceWsRpc["_tag"]>(tag: Tag) => {
@@ -359,6 +363,20 @@ describe("@grace/contracts", () => {
         expect(favoriteEvent.trackIds).toEqual([TrackId.make("trk_01"), TrackId.make("trk_02")]);
       }
 
+      const favoriteToggleEvent = yield* decodeSyncEvent({
+        _tag: "FavoriteToggled",
+        cursor: 7,
+        userId: "user-01",
+        trackId: "trk_01",
+        favorite: false,
+        updatedAtMs: 1_796_880_000_000,
+      });
+      expect(favoriteToggleEvent.cursor).toBe(7);
+      if (favoriteToggleEvent._tag === "FavoriteToggled") {
+        expect(favoriteToggleEvent.trackId).toBe(TrackId.make("trk_01"));
+        expect(favoriteToggleEvent.favorite).toBe(false);
+      }
+
       const queueEvent = yield* decodeSyncEvent({
         _tag: "QueueChanged",
         cursor: 8,
@@ -468,6 +486,27 @@ describe("@grace/contracts", () => {
   it("decodes older server payloads and normalizes metadata candidates", () => {
     const legacyFavorites = decodeFavoritesResponse({ trackIds: ["trk_01"] });
     expect(legacyFavorites.favoritedAtMs).toEqual({});
+    expect(() =>
+      decodeFavoritesResponse({ trackId: "trk_01", favorite: true, updatedAtMs: 1 }),
+    ).toThrow();
+    expect(
+      decodeLegacySetFavoritePayload({
+        trackId: "trk_01",
+        favorite: true,
+        delta: true,
+      }),
+    ).toEqual({ trackId: TrackId.make("trk_01"), favorite: true });
+    expect(decodeRpcSetFavoritePayload({ trackId: "trk_01", favorite: false })).toEqual({
+      trackId: TrackId.make("trk_01"),
+      favorite: false,
+    });
+    const legacyRpcResponse = decodeRpcSetFavoriteSuccess({
+      trackIds: ["trk_01"],
+      favoritedAtMs: { trk_01: 1_796_880_000_000 },
+    });
+    expect("trackIds" in legacyRpcResponse && legacyRpcResponse.trackIds).toEqual([
+      TrackId.make("trk_01"),
+    ]);
 
     const legacyCapabilities = decodeEnvironmentCapabilitiesSchema({
       environmentId: "env_legacy",
@@ -570,12 +609,30 @@ describe("GraceHttpApi", () => {
       "https://grace.c-137.me/api/tracks/trk_01/metadata/apply",
     );
     expect(urls.library.favorites()).toBe("https://grace.c-137.me/api/favorites");
-    expect(urls.library.setFavorite({ params: { id: TrackId.make("trk_01") } })).toBe(
-      "https://grace.c-137.me/api/tracks/trk_01/favorite",
-    );
-    expect(urls.library.unsetFavorite({ params: { id: TrackId.make("trk_01") } })).toBe(
-      "https://grace.c-137.me/api/tracks/trk_01/favorite",
-    );
+    expect(
+      urls.library.setFavorite({
+        params: { id: TrackId.make("trk_01") },
+        query: {},
+      }),
+    ).toBe("https://grace.c-137.me/api/tracks/trk_01/favorite");
+    expect(
+      urls.library.setFavorite({
+        params: { id: TrackId.make("trk_01") },
+        query: { delta: "1" },
+      }),
+    ).toBe("https://grace.c-137.me/api/tracks/trk_01/favorite?delta=1");
+    expect(
+      urls.library.unsetFavorite({
+        params: { id: TrackId.make("trk_01") },
+        query: {},
+      }),
+    ).toBe("https://grace.c-137.me/api/tracks/trk_01/favorite");
+    expect(
+      urls.library.unsetFavorite({
+        params: { id: TrackId.make("trk_01") },
+        query: { delta: "1" },
+      }),
+    ).toBe("https://grace.c-137.me/api/tracks/trk_01/favorite?delta=1");
     expect(urls.library.previewYoutubeMusicImport()).toBe(
       "https://grace.c-137.me/api/library/import/ytmusic/preview",
     );
@@ -588,6 +645,9 @@ describe("GraceHttpApi", () => {
     );
     expect(urls.sync.events({ query: { cursor: 4, limit: 200 } })).toBe(
       "https://grace.c-137.me/api/sync/events?cursor=4&limit=200",
+    );
+    expect(urls.sync.events({ query: { cursor: 4, limit: 200, favorites: "delta" } })).toBe(
+      "https://grace.c-137.me/api/sync/events?cursor=4&limit=200&favorites=delta",
     );
     expect(urls.sync.mutations()).toBe("https://grace.c-137.me/api/mutations");
     expect(urls.sync.ws({ query: { ticket: "tkt_123" } })).toBe(
@@ -944,6 +1004,19 @@ describe("Grace consolidated wire schemas", () => {
     expect(favorites.trackIds).toEqual([TrackId.make("trk_01"), TrackId.make("trk_02")]);
     expect(favorites.favoritedAtMs.trk_01).toBe(1_796_880_000_000);
 
+    const fullMutation = decodeFavoriteMutationResponse({
+      trackIds: ["trk_01"],
+      favoritedAtMs: { trk_01: 1_796_880_000_000 },
+    });
+    expect("trackIds" in fullMutation && fullMutation.trackIds).toEqual([TrackId.make("trk_01")]);
+    const deltaMutation = decodeFavoriteMutationResponse({
+      trackId: "trk_01",
+      favorite: true,
+      updatedAtMs: 1_796_880_000_000,
+    });
+    expect("trackId" in deltaMutation && deltaMutation.trackId).toBe(TrackId.make("trk_01"));
+    expect("favorite" in deltaMutation && deltaMutation.favorite).toBe(true);
+
     const prewarm = decodePrewarmResponse({
       accepted: true,
       trackId: "trk_01",
@@ -1284,11 +1357,21 @@ describe("GraceWsRpcGroup", () => {
 
     expect(decodeRpcSetFavoritePayload({ trackId: "trk_01", favorite: true }).favorite).toBe(true);
     expect(
-      decodeRpcSetFavoriteSuccess({
-        trackIds: ["trk_01"],
-        favoritedAtMs: { trk_01: 1_796_880_000_000 },
-      }).trackIds,
-    ).toEqual([TrackId.make("trk_01")]);
+      decodeRpcSetFavoritePayload({ trackId: "trk_01", favorite: true, delta: true }).delta,
+    ).toBe(true);
+    const fullSetFavorite = decodeRpcSetFavoriteSuccess({
+      trackIds: ["trk_01"],
+      favoritedAtMs: { trk_01: 1_796_880_000_000 },
+    });
+    expect("trackIds" in fullSetFavorite && fullSetFavorite.trackIds).toEqual([
+      TrackId.make("trk_01"),
+    ]);
+    const deltaSetFavorite = decodeRpcSetFavoriteSuccess({
+      trackId: "trk_01",
+      favorite: true,
+      updatedAtMs: 1_796_880_000_000,
+    });
+    expect("trackId" in deltaSetFavorite && deltaSetFavorite.trackId).toBe(TrackId.make("trk_01"));
 
     expect(
       decodeRpcPlaybackUpdateStatePayload({

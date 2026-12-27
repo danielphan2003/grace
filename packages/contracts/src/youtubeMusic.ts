@@ -1,3 +1,4 @@
+import * as Predicate from "effect/Predicate";
 import * as Schema from "effect/Schema";
 import * as SchemaIssue from "effect/SchemaIssue";
 
@@ -112,10 +113,10 @@ function invalidYoutubeMusic(value: unknown): never {
 }
 
 function expectRecord(value: unknown): Record<string, unknown> {
-  if (typeof value !== "object" || value === null || Array.isArray(value)) {
+  if (!Predicate.isObject(value)) {
     invalidYoutubeMusic(value);
   }
-  return value as Record<string, unknown>;
+  return value;
 }
 
 function expectString(value: unknown): string {
@@ -349,8 +350,8 @@ export function parseYoutubeWatchHistoryJson(rawText: string): Array<YoutubeMusi
   }
   const events: Array<YoutubeMusicPlayEvent> = [];
   for (const item of parsed) {
-    if (!item || typeof item !== "object" || Array.isArray(item)) continue;
-    const record = item as Record<string, unknown>;
+    if (!Predicate.isObject(item)) continue;
+    const record = item;
     const header = typeof record.header === "string" ? record.header.trim() : "";
     const titleUrl = typeof record.titleUrl === "string" ? record.titleUrl.trim() : "";
     const isYtMusic =
@@ -370,8 +371,8 @@ export function parseYoutubeWatchHistoryJson(rawText: string): Array<YoutubeMusi
     const artists: Array<string> = [];
     if (Array.isArray(record.subtitles)) {
       for (const sub of record.subtitles) {
-        if (!sub || typeof sub !== "object" || Array.isArray(sub)) continue;
-        const rawName = (sub as Record<string, unknown>).name;
+        if (!Predicate.isObject(sub)) continue;
+        const rawName = sub.name;
         if (typeof rawName !== "string") continue;
         const cleaned = cleanChannelArtist(rawName);
         if (cleaned && !artists.includes(cleaned)) artists.push(cleaned);

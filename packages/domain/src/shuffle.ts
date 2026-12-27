@@ -1,3 +1,4 @@
+import * as Predicate from "effect/Predicate";
 import type { TrackId } from "@grace/contracts";
 import { civilFromDays, MS_PER_DAY } from "./calendar.ts";
 import { deterministicShuffle } from "./playback.ts";
@@ -62,17 +63,17 @@ export function getIsoWeekInfo(timestampMs: number): IsoWeekInfo {
 }
 
 export function sanitizeShuffleConfig(raw: unknown): ShuffleConfig {
-  if (typeof raw !== "object" || raw === null || Array.isArray(raw)) {
+  if (!Predicate.isObject(raw)) {
     return DEFAULT_SHUFFLE_CONFIG;
   }
-  const rec = raw as Record<string, unknown>;
+  const rec = raw;
   const mode: ShuffleMode = rec.mode === "tiered" ? "tiered" : "classic";
   const rawTiers = Array.isArray(rec.tiers) ? rec.tiers : [];
   const tiers: Array<ShuffleTierRule> = [];
   for (let i = 0; i < rawTiers.length; i += 1) {
     const entry = rawTiers[i];
-    if (typeof entry !== "object" || entry === null || Array.isArray(entry)) continue;
-    const t = entry as Record<string, unknown>;
+    if (!Predicate.isObject(entry)) continue;
+    const t = entry;
     const source: ShuffleTierSource = t.source === "favorites" ? "favorites" : "library";
     const order: ShuffleTierOrder = t.order === "recent" ? "recent" : "random";
     const withinWeeks =

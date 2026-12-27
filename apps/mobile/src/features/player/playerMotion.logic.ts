@@ -733,3 +733,17 @@ export function computeArtworkMorphFrame(
     blurOpacity: Math.max(0, baseBlurOpacity) * (1 - smooth),
   };
 }
+
+export type CoverRequestWidth = 1024 | 2048 | 3000;
+
+/**
+ * Selects the cover variant needed for the physical viewport (3x density assumes a
+ * typical high-density phone); smaller screens stay on the 1024px tier.
+ */
+export function computeCoverRequestWidth(viewportWidth: number): CoverRequestWidth {
+  const logicalWidth = Number.isFinite(viewportWidth) && viewportWidth > 0 ? viewportWidth : 412;
+  const physicalWidth = Math.ceil(logicalWidth * 3);
+  if (physicalWidth <= 1024) return 1024;
+  if (physicalWidth <= 2048) return 2048;
+  return 3000;
+}

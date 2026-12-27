@@ -192,14 +192,47 @@ const make = Effect.gen(function* () {
     string,
     { readonly identity: UserIdentity; readonly expiresAtMs: number }
   >();
+  const API_TOKEN_CACHE_TTL_MS = 30_000;
+  const MAX_API_TOKEN_CACHE = 256;
+  const apiTokenUsersCache = new Map<
+    string,
+    { readonly identity: UserIdentity; readonly expiresAtMs: number }
+  >();
   let lastKnownUserMutationEpoch = store.getUserMutationEpoch();
+  let lastKnownApiTokenMutationEpoch = store.getApiTokenMutationEpoch();
 
   const syncUserMutationEpoch = (): void => {
     const currentEpoch = store.getUserMutationEpoch();
     if (currentEpoch !== lastKnownUserMutationEpoch) {
       verifiedUsersCache.clear();
+      apiTokenUsersCache.clear();
       lastKnownUserMutationEpoch = currentEpoch;
     }
+  };
+
+  const syncApiTokenMutationEpoch = (): void => {
+    const currentEpoch = store.getApiTokenMutationEpoch();
+    if (currentEpoch !== lastKnownApiTokenMutationEpoch) {
+      apiTokenUsersCache.clear();
+      lastKnownApiTokenMutationEpoch = currentEpoch;
+    }
+  };
+
+  const cacheApiTokenUser = (
+    tokenHash: string,
+    identity: UserIdentity,
+    expiresAtMs: number,
+  ): UserIdentity => {
+    if (apiTokenUsersCache.has(tokenHash)) {
+      apiTokenUsersCache.delete(tokenHash);
+    } else if (apiTokenUsersCache.size >= MAX_API_TOKEN_CACHE) {
+      const oldest = apiTokenUsersCache.keys().next().value;
+      if (oldest !== undefined) {
+        apiTokenUsersCache.delete(oldest);
+      }
+    }
+    apiTokenUsersCache.set(tokenHash, { identity, expiresAtMs });
+    return identity;
   };
 
   const cacheVerifiedUser = (identity: UserIdentity, expiresAtMs: number): UserIdentity => {
@@ -286,9 +319,21 @@ const make = Effect.gen(function* () {
       if (token.length === 0) {
         return yield* new UnauthorizedError({ reason: "empty_bearer_token" });
       }
-      const matched = yield* store.findUserByTokenHash(hashApiToken(token));
+      syncUserMutationEpoch();
+      syncApiTokenMutationEpoch();
+      const tokenHash = hashApiToken(token);
+      const cached = apiTokenUsersCache.get(tokenHash);
+      if (cached !== undefined) {
+        const now = yield* Clock.currentTimeMillis;
+        if (cached.expiresAtMs > now) {
+          return cacheApiTokenUser(tokenHash, cached.identity, cached.expiresAtMs);
+        }
+        apiTokenUsersCache.delete(tokenHash);
+      }
+      const matched = yield* store.findUserByTokenHash(tokenHash);
       if (Option.isSome(matched)) {
-        return matched.value;
+        const now = yield* Clock.currentTimeMillis;
+        return cacheApiTokenUser(tokenHash, matched.value, now + API_TOKEN_CACHE_TTL_MS);
       }
       // Never fall through to proxy or dev headers when an invalid Bearer token is presented.
       return yield* new UnauthorizedError({ reason: "invalid_bearer_token" });

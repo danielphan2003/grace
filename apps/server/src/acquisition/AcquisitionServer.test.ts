@@ -13,12 +13,15 @@ import {
   buildYoutubeMatchQueries,
   createAcquisitionServer,
   isYoutubeDurationMismatch,
+  lookupLyrics,
   matchYoutubeForSongWithSearch,
   primaryArtistCredit,
   proxyDirectYoutubeStream,
+  resetLyricsCacheForTest,
   scoreYoutubeCandidate,
   statDiskYoutubeAudio,
 } from "./AcquisitionServer.ts";
+import { resetBetterLyricsThrottleForTest } from "./LyricsFetcher.ts";
 
 const VIDEO_ID = "dQw4w9WgXcQ";
 
@@ -87,6 +90,55 @@ const abortRangeRequest = (port: number, id: string) =>
     );
     request.once("error", () => resolve());
   });
+
+const LYRICS_CACHE_LRC = [
+  "[00:01.00]alpha line one",
+  "[00:04.00]beta line two",
+  "[00:07.00]gamma line three",
+  "[00:10.00]delta line four",
+  "[00:13.00]epsilon line five",
+].join("\n");
+
+const LYRICS_CACHE_WORD_TTML = `<?xml version="1.0" encoding="UTF-8"?>
+<tt xmlns="http://www.w3.org/ns/ttml" xmlns:itunes="http://music.apple.com/lyric-ttml-internal" itunes:timing="Word">
+  <body dur="03:20.000">
+    <div>
+      <p begin="00:01.000" end="00:03.000"><span begin="00:01.000" end="00:01.500">alpha</span><span begin="00:01.500" end="00:03.000"> line one</span></p>
+      <p begin="00:04.000" end="00:06.000"><span begin="00:04.000" end="00:04.500">beta</span><span begin="00:04.500" end="00:06.000"> line two</span></p>
+      <p begin="00:07.000" end="00:09.000"><span begin="00:07.000" end="00:07.500">gamma</span><span begin="00:07.500" end="00:09.000"> line three</span></p>
+      <p begin="00:10.000" end="00:12.000"><span begin="00:10.000" end="00:10.500">delta</span><span begin="00:10.500" end="00:12.000"> line four</span></p>
+      <p begin="00:13.000" end="00:15.000"><span begin="00:13.000" end="00:13.500">epsilon</span><span begin="00:13.500" end="00:15.000"> line five</span></p>
+    </div>
+  </body>
+</tt>`;
+
+const LYRICS_CACHE_LINE_TTML = `<?xml version="1.0" encoding="UTF-8"?>
+<tt xmlns="http://www.w3.org/ns/ttml" xmlns:itunes="http://music.apple.com/lyric-ttml-internal" itunes:timing="Line">
+  <body dur="03:20.000">
+    <div>
+      <p begin="00:01.000" end="00:03.000">alpha line one</p>
+      <p begin="00:04.000" end="00:06.000">beta line two</p>
+      <p begin="00:07.000" end="00:09.000">gamma line three</p>
+      <p begin="00:10.000" end="00:12.000">delta line four</p>
+      <p begin="00:13.000" end="00:15.000">epsilon line five</p>
+    </div>
+  </body>
+</tt>`;
+
+const LYRICS_CACHE_LRC_V2 = [
+  "[00:01.00]fresh line one",
+  "[00:04.00]fresh line two",
+  "[00:07.00]fresh line three",
+  "[00:10.00]fresh line four",
+  "[00:13.00]fresh line five",
+].join("\n");
+
+const requestUrlString = (input: string | URL | Request): string =>
+  typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
+
+const flushMicrotasks = async (): Promise<void> => {
+  for (let index = 0; index < 20; index += 1) await Promise.resolve();
+};
 
 describe("@grace/server/acquisition/AcquisitionServer YouTube disk cache", () => {
   it.effect(
@@ -666,6 +718,69 @@ describe("@grace/server/acquisition/AcquisitionServer proxyDirectYoutubeStream",
     expect(body).toEqual(payload);
   });
 
+  it("does not splice a different-itag background download into a direct stream", async () => {
+    const payload = makePayload(TOTAL_SIZE);
+    const mockFetch: (
+      input: string | URL | Request,
+      init?: RequestInit,
+    ) => Promise<Response> = async (_input, init) => {
+      const range = new Headers(init?.headers).get("range") ?? "";
+      if (range === `bytes=0-${FIRST_CHUNK - 1}`) {
+        return new Response(makeTrackedBody(payload.slice(0, FIRST_CHUNK)), {
+          status: 206,
+          headers: { "content-range": `bytes 0-${FIRST_CHUNK - 1}/${TOTAL_SIZE}` },
+        });
+      }
+      return new Response("forbidden", { status: 403 });
+    };
+    const server = NodeHttp.createServer((request, response) => {
+      void proxyDirectYoutubeStream(VIDEO_ID, request, response, {
+        getYoutube: async () =>
+          makeMockProvider([
+            {
+              url: "https://rr1.googlevideo.com/aac-direct",
+              contentLength: TOTAL_SIZE,
+              contentType: "audio/mp4",
+              codec: "aac",
+              itag: "140",
+              clientName: "ANDROID_VR",
+              userAgent: "test-agent",
+              expiresAt: EXPIRES_AT,
+            },
+          ]),
+        fetch: mockFetch,
+        download: async () => ({
+          data: Buffer.from(makePayload(TOTAL_SIZE)),
+          contentType: "audio/webm",
+          codec: "opus",
+          itag: "251",
+          expiresAt: EXPIRES_AT,
+        }),
+      });
+    });
+    const url = await listenLoopbackServer(server);
+    try {
+      const outcome = await new Promise<{ aborted: boolean; bytes: number }>((resolve, reject) => {
+        const req = NodeHttp.get(url, (response) => {
+          let bytes = 0;
+          response.on("data", (chunk: Buffer) => {
+            bytes += chunk.byteLength;
+          });
+          response.on("aborted", () => resolve({ aborted: true, bytes }));
+          response.on("end", () => resolve({ aborted: false, bytes }));
+          response.on("error", () => resolve({ aborted: true, bytes }));
+        });
+        req.on("error", reject);
+      });
+      expect(outcome.aborted).toBe(true);
+      expect(outcome.bytes).toBeLessThan(TOTAL_SIZE);
+    } finally {
+      const closed = closeLoopbackServer(server);
+      server.closeAllConnections();
+      await closed;
+    }
+  });
+
   it("cancels and aborts in-flight first chunk when probe fails and falls back to next client", async () => {
     const payload = makePayload(TOTAL_SIZE);
     let firstBodyCancelled = false;
@@ -936,6 +1051,431 @@ describe("@grace/server/acquisition/AcquisitionServer proxyDirectYoutubeStream",
     expect(res.headers.get("x-grace-youtube-client")).toBe("ANDROID_VR");
     expect(body).toEqual(payload);
   });
+});
+
+describe("@grace/server/acquisition/AcquisitionServer lyrics cache", () => {
+  it.effect("serves repeated /lyrics lookups from cache without provider requests", () =>
+    Effect.gen(function* () {
+      resetBetterLyricsThrottleForTest();
+      const cacheDir = yield* makeTempCache();
+      const { url: baseUrl } = yield* startCacheServer(cacheDir);
+      const origFetch = globalThis.fetch;
+      let lrclibRequests = 0;
+      globalThis.fetch = (async (input: string | URL | Request, init?: RequestInit) => {
+        const url = requestUrlString(input);
+        if (url.startsWith(baseUrl)) return origFetch(input, init);
+        if (url.includes("lrclib.net")) {
+          lrclibRequests += 1;
+          return new Response(JSON.stringify({ syncedLyrics: LYRICS_CACHE_LRC }), { status: 200 });
+        }
+        return new Response("not found", { status: 404 });
+      }) as typeof fetch;
+      yield* Effect.ensuring(
+        Effect.gen(function* () {
+          const queryUrl = `${baseUrl}/lyrics?artist=${encodeURIComponent("Cache Artist")}&title=${encodeURIComponent("Cache Song")}&album=${encodeURIComponent("Cache Album")}&durationMs=200000`;
+          const first = yield* Effect.promise(() => origFetch(queryUrl));
+          expect(first.status).toBe(200);
+          const firstPayload = (yield* Effect.promise(() => first.json())) as {
+            readonly source?: string;
+            readonly level?: string;
+          };
+          expect(firstPayload.source).toBe("lrclib");
+          expect(firstPayload.level).toBe("line");
+          const requestsAfterFirst = lrclibRequests;
+          expect(requestsAfterFirst).toBe(1);
+          const second = yield* Effect.promise(() => origFetch(queryUrl));
+          expect(second.status).toBe(200);
+          expect(yield* Effect.promise(() => second.json())).toEqual(firstPayload);
+          expect(lrclibRequests).toBe(requestsAfterFirst);
+        }),
+        Effect.sync(() => {
+          globalThis.fetch = origFetch;
+          resetBetterLyricsThrottleForTest();
+        }),
+      );
+    }),
+  );
+
+  it.effect("upgrades a cached line result when word timing arrives later", () =>
+    Effect.gen(function* () {
+      resetBetterLyricsThrottleForTest();
+      const origFetch = globalThis.fetch;
+      let betterRequests = 0;
+      let resolveBetterStarted!: () => void;
+      const betterStarted = new Promise<void>((resolve) => {
+        resolveBetterStarted = resolve;
+      });
+      let resolveBetterResponse!: (response: Response) => void;
+      const betterResponse = new Promise<Response>((resolve) => {
+        resolveBetterResponse = resolve;
+      });
+      let resolveUpgradeApplied!: () => void;
+      const upgradeApplied = new Promise<void>((resolve) => {
+        resolveUpgradeApplied = resolve;
+      });
+      globalThis.fetch = (async (input: string | URL | Request) => {
+        const url = requestUrlString(input);
+        if (url.includes("lrclib.net")) {
+          return new Response(JSON.stringify({ syncedLyrics: LYRICS_CACHE_LRC }), { status: 200 });
+        }
+        if (url.includes("api.betterlyrics.org")) {
+          betterRequests += 1;
+          resolveBetterStarted();
+          return betterResponse;
+        }
+        return new Response("not found", { status: 404 });
+      }) as typeof fetch;
+      yield* Effect.ensuring(
+        Effect.gen(function* () {
+          const first = yield* Effect.promise(() =>
+            lookupLyrics("Upgrade Artist", "Upgrade Song", "Upgrade Album", 200_000, {
+              onUpgradeApplied: () => resolveUpgradeApplied(),
+            }),
+          );
+          expect(first.source).toBe("lrclib");
+          expect(first.level).toBe("line");
+          expect(betterRequests).toBe(1);
+          yield* Effect.promise(() => betterStarted);
+          resolveBetterResponse(
+            new Response(JSON.stringify({ ttml: LYRICS_CACHE_WORD_TTML }), { status: 200 }),
+          );
+          yield* Effect.promise(() => upgradeApplied);
+          const second = yield* Effect.promise(() =>
+            lookupLyrics("Upgrade Artist", "Upgrade Song", "Upgrade Album", 200_000),
+          );
+          expect(second.source).toBe("betterlyrics");
+          expect(second.level).toBe("word");
+          expect(betterRequests).toBe(1);
+        }),
+        Effect.sync(() => {
+          globalThis.fetch = origFetch;
+          resetBetterLyricsThrottleForTest();
+        }),
+      );
+    }),
+  );
+
+  it.effect("promotes a late line TTML upgrade and serves it idempotently", () =>
+    Effect.gen(function* () {
+      resetLyricsCacheForTest();
+      resetBetterLyricsThrottleForTest();
+      const origFetch = globalThis.fetch;
+      let betterRequests = 0;
+      let resolveBetterStarted!: () => void;
+      const betterStarted = new Promise<void>((resolve) => {
+        resolveBetterStarted = resolve;
+      });
+      let resolveBetterResponse!: (response: Response) => void;
+      const betterResponse = new Promise<Response>((resolve) => {
+        resolveBetterResponse = resolve;
+      });
+      let upgradeCount = 0;
+      let resolveUpgradeApplied!: () => void;
+      const upgradeApplied = new Promise<void>((resolve) => {
+        resolveUpgradeApplied = resolve;
+      });
+      globalThis.fetch = (async (input: string | URL | Request) => {
+        const url = requestUrlString(input);
+        if (url.includes("lrclib.net")) {
+          return new Response(JSON.stringify({ syncedLyrics: LYRICS_CACHE_LRC }), { status: 200 });
+        }
+        if (url.includes("api.betterlyrics.org")) {
+          betterRequests += 1;
+          if (betterRequests === 1) {
+            resolveBetterStarted();
+            return betterResponse;
+          }
+          return new Response("not found", { status: 404 });
+        }
+        return new Response("not found", { status: 404 });
+      }) as typeof fetch;
+      yield* Effect.ensuring(
+        Effect.gen(function* () {
+          const first = yield* Effect.promise(() =>
+            lookupLyrics("Line Ttml Artist", "Line Ttml Song", "Line Ttml Album", 200_000, {
+              onUpgradeApplied: () => {
+                upgradeCount += 1;
+                resolveUpgradeApplied();
+              },
+            }),
+          );
+          expect(first.source).toBe("lrclib");
+          expect(first.level).toBe("line");
+          expect(first.extension).toBe(".lrc");
+          yield* Effect.promise(() => betterStarted);
+          resolveBetterResponse(
+            new Response(JSON.stringify({ ttml: LYRICS_CACHE_LINE_TTML }), { status: 200 }),
+          );
+          yield* Effect.promise(() => upgradeApplied);
+          expect(upgradeCount).toBe(1);
+          const second = yield* Effect.promise(() =>
+            lookupLyrics("Line Ttml Artist", "Line Ttml Song", "Line Ttml Album", 200_000),
+          );
+          expect(second.source).toBe("betterlyrics");
+          expect(second.level).toBe("line");
+          expect(second.extension).toBe(".ttml");
+          expect(upgradeCount).toBe(1);
+          expect(betterRequests).toBe(1);
+        }),
+        Effect.sync(() => {
+          globalThis.fetch = origFetch;
+          resetBetterLyricsThrottleForTest();
+          resetLyricsCacheForTest();
+        }),
+      );
+    }),
+  );
+
+  it.effect("ignores a stale background upgrade after a newer cache entry exists", () =>
+    Effect.gen(function* () {
+      resetLyricsCacheForTest();
+      resetBetterLyricsThrottleForTest();
+      const origFetch = globalThis.fetch;
+      let lrclibRequests = 0;
+      let betterRequests = 0;
+      let resolveBetterStarted!: () => void;
+      const betterStarted = new Promise<void>((resolve) => {
+        resolveBetterStarted = resolve;
+      });
+      let resolveBetterResponse!: (response: Response) => void;
+      const betterResponse = new Promise<Response>((resolve) => {
+        resolveBetterResponse = resolve;
+      });
+      let upgradeCount = 0;
+      globalThis.fetch = (async (input: string | URL | Request) => {
+        const url = requestUrlString(input);
+        if (url.includes("lrclib.net")) {
+          lrclibRequests += 1;
+          return new Response(
+            JSON.stringify({
+              syncedLyrics: lrclibRequests === 1 ? LYRICS_CACHE_LRC : LYRICS_CACHE_LRC_V2,
+            }),
+            { status: 200 },
+          );
+        }
+        if (url.includes("api.betterlyrics.org")) {
+          betterRequests += 1;
+          if (betterRequests === 1) {
+            resolveBetterStarted();
+            return betterResponse;
+          }
+          return new Response("not found", { status: 404 });
+        }
+        return new Response("not found", { status: 404 });
+      }) as typeof fetch;
+      yield* Effect.ensuring(
+        Effect.gen(function* () {
+          const first = yield* Effect.promise(() =>
+            lookupLyrics("Race Artist", "Race Song", "Race Album", 200_000, {
+              onUpgradeApplied: () => {
+                upgradeCount += 1;
+              },
+            }),
+          );
+          expect(first.source).toBe("lrclib");
+          expect(first.content).toContain("alpha line one");
+          yield* Effect.promise(() => betterStarted);
+          resetLyricsCacheForTest();
+          const second = yield* Effect.promise(() =>
+            lookupLyrics("Race Artist", "Race Song", "Race Album", 200_000),
+          );
+          expect(second.source).toBe("lrclib");
+          expect(second.level).toBe("line");
+          expect(second.content).toContain("fresh line one");
+          expect(lrclibRequests).toBe(2);
+          resolveBetterResponse(
+            new Response(JSON.stringify({ ttml: LYRICS_CACHE_WORD_TTML }), { status: 200 }),
+          );
+          yield* Effect.promise(flushMicrotasks);
+          expect(upgradeCount).toBe(0);
+          const third = yield* Effect.promise(() =>
+            lookupLyrics("Race Artist", "Race Song", "Race Album", 200_000),
+          );
+          expect(third.source).toBe("lrclib");
+          expect(third.content).toContain("fresh line one");
+          expect(lrclibRequests).toBe(2);
+        }),
+        Effect.sync(() => {
+          globalThis.fetch = origFetch;
+          resetBetterLyricsThrottleForTest();
+          resetLyricsCacheForTest();
+        }),
+      );
+    }),
+  );
+
+  it.effect("does not resurrect an expired cache entry from a late background upgrade", () =>
+    Effect.gen(function* () {
+      resetLyricsCacheForTest();
+      resetBetterLyricsThrottleForTest();
+      const origFetch = globalThis.fetch;
+      let lrclibRequests = 0;
+      let betterRequests = 0;
+      let resolveBetterStarted!: () => void;
+      const betterStarted = new Promise<void>((resolve) => {
+        resolveBetterStarted = resolve;
+      });
+      let resolveBetterResponse!: (response: Response) => void;
+      const betterResponse = new Promise<Response>((resolve) => {
+        resolveBetterResponse = resolve;
+      });
+      let upgradeCount = 0;
+      globalThis.fetch = (async (input: string | URL | Request) => {
+        const url = requestUrlString(input);
+        if (url.includes("lrclib.net")) {
+          lrclibRequests += 1;
+          return new Response(JSON.stringify({ syncedLyrics: LYRICS_CACHE_LRC }), { status: 200 });
+        }
+        if (url.includes("api.betterlyrics.org")) {
+          betterRequests += 1;
+          if (betterRequests === 1) {
+            resolveBetterStarted();
+            return betterResponse;
+          }
+          return new Response("not found", { status: 404 });
+        }
+        return new Response("not found", { status: 404 });
+      }) as typeof fetch;
+      yield* Effect.ensuring(
+        Effect.gen(function* () {
+          const first = yield* Effect.promise(() =>
+            lookupLyrics("Expire Artist", "Expire Song", "Expire Album", 200_000, {
+              onUpgradeApplied: () => {
+                upgradeCount += 1;
+              },
+            }),
+          );
+          expect(first.source).toBe("lrclib");
+          yield* Effect.promise(() => betterStarted);
+          resetLyricsCacheForTest();
+          resolveBetterResponse(
+            new Response(JSON.stringify({ ttml: LYRICS_CACHE_WORD_TTML }), { status: 200 }),
+          );
+          yield* Effect.promise(flushMicrotasks);
+          expect(upgradeCount).toBe(0);
+          const second = yield* Effect.promise(() =>
+            lookupLyrics("Expire Artist", "Expire Song", "Expire Album", 200_000),
+          );
+          expect(second.source).toBe("lrclib");
+          expect(second.level).toBe("line");
+          expect(lrclibRequests).toBe(2);
+        }),
+        Effect.sync(() => {
+          globalThis.fetch = origFetch;
+          resetBetterLyricsThrottleForTest();
+          resetLyricsCacheForTest();
+        }),
+      );
+    }),
+  );
+
+  it.effect("single-flights concurrent lookups and notifies every upgrade listener once", () =>
+    Effect.gen(function* () {
+      resetLyricsCacheForTest();
+      resetBetterLyricsThrottleForTest();
+      const origFetch = globalThis.fetch;
+      let lrclibRequests = 0;
+      let betterRequests = 0;
+      let resolveLrclibStarted!: () => void;
+      const lrclibStarted = new Promise<void>((resolve) => {
+        resolveLrclibStarted = resolve;
+      });
+      let resolveLrclibResponse!: (response: Response) => void;
+      const lrclibResponse = new Promise<Response>((resolve) => {
+        resolveLrclibResponse = resolve;
+      });
+      let resolveBetterStarted!: () => void;
+      const betterStarted = new Promise<void>((resolve) => {
+        resolveBetterStarted = resolve;
+      });
+      let resolveBetterResponse!: (response: Response) => void;
+      const betterResponse = new Promise<Response>((resolve) => {
+        resolveBetterResponse = resolve;
+      });
+      let firstCallbacks = 0;
+      let secondCallbacks = 0;
+      let resolveFirstCallback!: () => void;
+      const firstCallback = new Promise<void>((resolve) => {
+        resolveFirstCallback = resolve;
+      });
+      let resolveSecondCallback!: () => void;
+      const secondCallback = new Promise<void>((resolve) => {
+        resolveSecondCallback = resolve;
+      });
+      globalThis.fetch = (async (input: string | URL | Request) => {
+        const url = requestUrlString(input);
+        if (url.includes("lrclib.net")) {
+          lrclibRequests += 1;
+          resolveLrclibStarted();
+          return lrclibResponse;
+        }
+        if (url.includes("api.betterlyrics.org")) {
+          betterRequests += 1;
+          resolveBetterStarted();
+          return betterResponse;
+        }
+        return new Response("not found", { status: 404 });
+      }) as typeof fetch;
+      yield* Effect.ensuring(
+        Effect.gen(function* () {
+          const firstLookup = lookupLyrics(
+            "Flight Artist",
+            "Flight Song",
+            "Flight Album",
+            200_000,
+            {
+              onUpgradeApplied: () => {
+                firstCallbacks += 1;
+                resolveFirstCallback();
+              },
+            },
+          );
+          yield* Effect.promise(() => lrclibStarted);
+          const secondLookup = lookupLyrics(
+            "Flight Artist",
+            "Flight Song",
+            "Flight Album",
+            200_000,
+            {
+              onUpgradeApplied: () => {
+                secondCallbacks += 1;
+                resolveSecondCallback();
+              },
+            },
+          );
+          resolveLrclibResponse(
+            new Response(JSON.stringify({ syncedLyrics: LYRICS_CACHE_LRC }), { status: 200 }),
+          );
+          const [first, second] = yield* Effect.promise(() =>
+            Promise.all([firstLookup, secondLookup]),
+          );
+          expect(first.source).toBe("lrclib");
+          expect(second.source).toBe("lrclib");
+          expect(lrclibRequests).toBe(1);
+          expect(firstCallbacks).toBe(0);
+          expect(secondCallbacks).toBe(0);
+          yield* Effect.promise(() => betterStarted);
+          resolveBetterResponse(
+            new Response(JSON.stringify({ ttml: LYRICS_CACHE_WORD_TTML }), { status: 200 }),
+          );
+          yield* Effect.promise(() => Promise.all([firstCallback, secondCallback]));
+          expect(firstCallbacks).toBe(1);
+          expect(secondCallbacks).toBe(1);
+          const third = yield* Effect.promise(() =>
+            lookupLyrics("Flight Artist", "Flight Song", "Flight Album", 200_000),
+          );
+          expect(third.source).toBe("betterlyrics");
+          expect(third.level).toBe("word");
+          expect(betterRequests).toBe(1);
+        }),
+        Effect.sync(() => {
+          globalThis.fetch = origFetch;
+          resetBetterLyricsThrottleForTest();
+          resetLyricsCacheForTest();
+        }),
+      );
+    }),
+  );
 });
 
 describe("@grace/server/acquisition/AcquisitionServer single-flight deduplication", () => {

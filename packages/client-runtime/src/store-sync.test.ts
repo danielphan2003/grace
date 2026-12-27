@@ -6,6 +6,7 @@ import {
   bytesToBase64Url,
   deriveRelayKeys,
   encodeLengthPrefixedFrame,
+  encodeTrackRef,
   encryptRelayFrame,
   foldSearchText,
   generateRelayKey,
@@ -16,10 +17,12 @@ import {
   STORAGE_KEY_LINKED_ENVIRONMENTS,
   utf8Decode,
   utf8Encode,
+  type GraceFetchFn,
   type RelayConfig,
   type RelayHttpRequestEnvelope,
 } from "./index.ts";
 import type { GraceAudioHost } from "./host.ts";
+import { CatalogPersistence } from "./catalogPersistence.ts";
 import { decryptRelayFrameAsync } from "./relayCrypto.ts";
 import { GraceClientStore } from "./store.ts";
 import { makeStorage, makeTrack } from "./test-utils.ts";
@@ -1057,8 +1060,21 @@ describe("GraceClientStore sync", () => {
       expect(writeKeys.some((key) => key.includes("catalog"))).toBe(false);
       store.flushPersistence();
       expect(
-        JSON.parse(baseStorage.getItem("grace.catalog.v1") ?? "[]").map((t: Track) => t.id),
+        CatalogPersistence.restore(
+          baseStorage,
+          "grace.catalog.v1",
+          "grace.cursor.v1",
+          true,
+        ).tracks.map((track) => track.id),
       ).toEqual([trackA.id]);
+      expect(baseStorage.getItem("grace.catalog.v1")).toBeNull();
+      const baseStorageSnapshot = () =>
+        [...baseStorage.data.entries()]
+          .filter(
+            ([key]) => key.startsWith("grace.catalog.v1.base.") || key === "grace.catalog.v1.meta",
+          )
+          .sort(([left], [right]) => left.localeCompare(right));
+      const baseBeforeDelta = baseStorageSnapshot();
 
       writeKeys.length = 0;
       phase = 1;
@@ -1066,9 +1082,21 @@ describe("GraceClientStore sync", () => {
       expect(writeKeys.some((key) => key.includes("catalog"))).toBe(false);
       await vi.advanceTimersByTimeAsync(250);
       expect(writeKeys.some((key) => key.includes("catalog"))).toBe(true);
-      expect(
-        JSON.parse(baseStorage.getItem("grace.catalog.v1") ?? "[]").map((t: Track) => t.id),
-      ).toEqual([trackA.id, trackB.id]);
+      expect(baseStorageSnapshot()).toEqual(baseBeforeDelta);
+      const manifest = JSON.parse(baseStorage.getItem("grace.catalog.v1.delta") ?? "null") as {
+        readonly version: number;
+        readonly segments: ReadonlyArray<{ readonly index: number }>;
+      } | null;
+      expect(manifest?.version).toBe(3);
+      expect(manifest?.segments.map((segment) => segment.index)).toEqual([0]);
+      const restored = CatalogPersistence.restore(
+        baseStorage,
+        "grace.catalog.v1",
+        "grace.cursor.v1",
+        true,
+      );
+      expect(restored.tracks.map((track) => track.id)).toEqual([trackA.id, trackB.id]);
+      expect(restored.cursor).toBe(2);
 
       writeKeys.length = 0;
       phase = 1;
@@ -1261,6 +1289,352 @@ describe("GraceClientStore sync", () => {
       emitQueue(6, [trackA.id, trackB.id, trackC.id]);
       expect(store.getSnapshot().queue.map((t) => t.id)).toEqual([trackA.id, trackB.id, trackC.id]);
       expect(store.getSnapshot().shuffle).toBe(false);
+      store.dispose();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("replays pending favorites and plays with bounded concurrency and persists once per batch", async () => {
+    const tracks = Array.from({ length: 24 }, (_, index) => makeTrack(`trk_outbox_${index + 1}`));
+    const pendingFavorites: Record<string, boolean> = {};
+    for (const [index, item] of tracks.entries()) {
+      pendingFavorites[item.id] = index % 2 === 0;
+    }
+    const pendingPlays = tracks.map((item, index) => ({
+      trackId: item.id,
+      positionMs: 1000 + index,
+      playedAtMs: 1_796_880_000_000 + index,
+    }));
+    const rawStorage = makeStorage({
+      [STORAGE_KEY_LINKED_ENVIRONMENTS]: JSON.stringify([
+        {
+          id: "env_a",
+          name: "env_a",
+          serverUrl: "https://a.test",
+          authKind: "bearer",
+          token: "tok_a",
+          addedAtMs: 1,
+        },
+      ]),
+      "grace.pendingFavorites.v1": JSON.stringify(pendingFavorites),
+      "grace.pendingPlays.v1": JSON.stringify(pendingPlays),
+    });
+    const pendingWrites = { favorites: 0, plays: 0 };
+    const storage = {
+      getItem: (key: string) => rawStorage.getItem(key),
+      removeItem: (key: string) => rawStorage.removeItem(key),
+      setItem: (key: string, value: string) => {
+        if (key === "grace.pendingFavorites.v1") pendingWrites.favorites += 1;
+        if (key === "grace.pendingPlays.v1") pendingWrites.plays += 1;
+        rawStorage.setItem(key, value);
+      },
+    };
+    let inFlight = 0;
+    let maxInFlight = 0;
+    const releases: Array<() => void> = [];
+    const favoriteRequests: Array<{ readonly id: string; readonly favorite: boolean }> = [];
+    const playRequests: Array<{
+      readonly trackId: TrackId;
+      readonly positionMs: number;
+      readonly playedAtMs: number;
+    }> = [];
+    const serverFavorites = new Set<string>();
+    const fetch: GraceFetchFn = async (url, init) => {
+      const favoriteMatch = /\/api\/tracks\/([^/?]+)\/favorite(?:\?|$)/u.exec(url);
+      if (favoriteMatch) {
+        inFlight += 1;
+        maxInFlight = Math.max(maxInFlight, inFlight);
+        await new Promise<void>((resolve) => releases.push(resolve));
+        inFlight -= 1;
+        const id = decodeURIComponent(favoriteMatch[1] ?? "");
+        const favorite = init?.method === "PUT";
+        if (favorite) serverFavorites.add(id);
+        else serverFavorites.delete(id);
+        favoriteRequests.push({ id, favorite });
+        return jsonResponse({ ok: true });
+      }
+      if (url.includes("/api/history/play")) {
+        inFlight += 1;
+        maxInFlight = Math.max(maxInFlight, inFlight);
+        await new Promise<void>((resolve) => releases.push(resolve));
+        inFlight -= 1;
+        playRequests.push(
+          JSON.parse(String(init?.body ?? "{}")) as {
+            readonly trackId: TrackId;
+            readonly positionMs: number;
+            readonly playedAtMs: number;
+          },
+        );
+        return jsonResponse({ ok: true });
+      }
+      if (url.includes("/api/capabilities")) return makeCapabilitiesResponse("env_a", "env_a");
+      if (url.includes("/api/sync?")) return makeSyncResponse(tracks, { cursor: 1 });
+      if (url.includes("/api/favorites")) {
+        return jsonResponse({ trackIds: [...serverFavorites], favoritedAtMs: {} });
+      }
+      if (url.includes("/api/history?")) return jsonResponse({ entries: [] });
+      if (url.includes("/api/stats")) return makeStatsResponse({ trackCount: tracks.length });
+      return jsonResponse({}, 404);
+    };
+    const store = new GraceClientStore({ storage, audio: makeFakeAudio().host, fetch });
+    const syncPromise = store.syncEnvironment("env_a");
+    await flushMicrotasks(40);
+    expect(maxInFlight).toBeGreaterThan(1);
+    expect(maxInFlight).toBeLessThanOrEqual(16);
+    while (releases.length > 0) {
+      releases.pop()!();
+      await flushMicrotasks(40);
+    }
+    await syncPromise;
+    expect(maxInFlight).toBeLessThanOrEqual(16);
+    expect(favoriteRequests).toHaveLength(tracks.length);
+    expect(playRequests).toHaveLength(tracks.length);
+    expect(pendingWrites).toEqual({ favorites: 1, plays: 1 });
+    expect(JSON.parse(rawStorage.getItem("grace.pendingFavorites.v1") ?? "{}")).toEqual({});
+    expect(JSON.parse(rawStorage.getItem("grace.pendingPlays.v1") ?? "[]")).toEqual([]);
+    for (const request of favoriteRequests) {
+      expect(request.favorite).toBe(pendingFavorites[request.id]);
+    }
+    const expectedFavoriteIds = tracks
+      .filter((_, index) => index % 2 === 0)
+      .map((item) => item.id)
+      .sort();
+    expect([...store.getSnapshot().favoriteIds].sort()).toEqual(expectedFavoriteIds);
+    const expectedPlays = new Map(pendingPlays.map((play) => [play.trackId, play]));
+    for (const request of playRequests) {
+      expect(request.positionMs).toBe(expectedPlays.get(request.trackId)?.positionMs);
+      expect(request.playedAtMs).toBe(expectedPlays.get(request.trackId)?.playedAtMs);
+    }
+    store.dispose();
+  });
+
+  it("retains failed pending favorites and plays for the next replay", async () => {
+    const tracks = ["trk_fail_1", "trk_fail_2", "trk_fail_3", "trk_fail_4"].map((id) =>
+      makeTrack(id),
+    );
+    const pendingFavorites = {
+      trk_fail_1: true,
+      trk_fail_2: false,
+      trk_fail_3: true,
+      trk_fail_4: false,
+    };
+    const pendingPlays = tracks.map((item, index) => ({
+      trackId: item.id,
+      positionMs: 500 + index,
+      playedAtMs: 1_796_880_100_000 + index,
+    }));
+    const rawStorage = makeStorage({
+      [STORAGE_KEY_LINKED_ENVIRONMENTS]: JSON.stringify([
+        {
+          id: "env_a",
+          name: "env_a",
+          serverUrl: "https://a.test",
+          authKind: "bearer",
+          token: "tok_a",
+          addedAtMs: 1,
+        },
+      ]),
+      "grace.pendingFavorites.v1": JSON.stringify(pendingFavorites),
+      "grace.pendingPlays.v1": JSON.stringify(pendingPlays),
+    });
+    let failFavoriteId = "trk_fail_2";
+    let failPlayId = "trk_fail_3";
+    const favoriteRequests: Array<string> = [];
+    const playRequests: Array<{
+      readonly trackId: TrackId;
+      readonly positionMs: number;
+      readonly playedAtMs: number;
+    }> = [];
+    const fetch: GraceFetchFn = async (url, init) => {
+      const favoriteMatch = /\/api\/tracks\/([^/?]+)\/favorite(?:\?|$)/u.exec(url);
+      if (favoriteMatch) {
+        const id = decodeURIComponent(favoriteMatch[1] ?? "");
+        if (id === failFavoriteId) return jsonResponse({ error: "failed" }, 503);
+        favoriteRequests.push(`${init?.method ?? ""}:${id}`);
+        return jsonResponse({ ok: true });
+      }
+      if (url.includes("/api/history/play")) {
+        const body = JSON.parse(String(init?.body ?? "{}")) as {
+          readonly trackId: TrackId;
+          readonly positionMs: number;
+          readonly playedAtMs: number;
+        };
+        if (body.trackId === failPlayId) return jsonResponse({ error: "failed" }, 503);
+        playRequests.push(body);
+        return jsonResponse({ ok: true });
+      }
+      if (url.includes("/api/capabilities")) return makeCapabilitiesResponse("env_a", "env_a");
+      if (url.includes("/api/sync?")) return makeSyncResponse(tracks, { cursor: 1 });
+      if (url.includes("/api/favorites")) return jsonResponse({ trackIds: [], favoritedAtMs: {} });
+      if (url.includes("/api/history?")) return jsonResponse({ entries: [] });
+      if (url.includes("/api/stats")) return makeStatsResponse({ trackCount: tracks.length });
+      return jsonResponse({}, 404);
+    };
+    const store = new GraceClientStore({
+      storage: rawStorage,
+      audio: makeFakeAudio().host,
+      fetch,
+    });
+
+    await store.syncEnvironment("env_a");
+    expect(JSON.parse(rawStorage.getItem("grace.pendingFavorites.v1") ?? "{}")).toEqual({
+      trk_fail_2: false,
+    });
+    expect(JSON.parse(rawStorage.getItem("grace.pendingPlays.v1") ?? "[]")).toEqual([
+      pendingPlays[2],
+    ]);
+    expect(favoriteRequests.sort()).toEqual([
+      "DELETE:trk_fail_4",
+      "PUT:trk_fail_1",
+      "PUT:trk_fail_3",
+    ]);
+    expect(playRequests.map((play) => play.trackId).sort()).toEqual([
+      "trk_fail_1",
+      "trk_fail_2",
+      "trk_fail_4",
+    ]);
+
+    failFavoriteId = "";
+    failPlayId = "";
+    favoriteRequests.length = 0;
+    playRequests.length = 0;
+    await store.syncEnvironment("env_a");
+    expect(JSON.parse(rawStorage.getItem("grace.pendingFavorites.v1") ?? "{}")).toEqual({});
+    expect(JSON.parse(rawStorage.getItem("grace.pendingPlays.v1") ?? "[]")).toEqual([]);
+    expect(favoriteRequests).toEqual(["DELETE:trk_fail_2"]);
+    expect(playRequests).toHaveLength(1);
+    expect(playRequests[0]).toMatchObject(pendingPlays[2]!);
+    store.dispose();
+  });
+
+  it("keeps local cleanup and targetEnvId filtering during concurrent replay", async () => {
+    const envBTrackId = encodeTrackRef("env_b", "trk_b1") as TrackId;
+    const rawStorage = makeStorage({
+      [STORAGE_KEY_LINKED_ENVIRONMENTS]: JSON.stringify([
+        {
+          id: "env_a",
+          name: "env_a",
+          serverUrl: "https://a.test",
+          authKind: "bearer",
+          token: "tok_a",
+          addedAtMs: 1,
+        },
+        {
+          id: "env_b",
+          name: "env_b",
+          serverUrl: "https://b.test",
+          authKind: "bearer",
+          token: "tok_b",
+          addedAtMs: 2,
+        },
+      ]),
+      "grace.pendingFavorites.v1": JSON.stringify({
+        local_1: true,
+        trk_a1: true,
+        [envBTrackId]: true,
+        trk_a2: false,
+      }),
+      "grace.pendingPlays.v1": JSON.stringify([
+        { trackId: "local_1", positionMs: 1, playedAtMs: 10 },
+        { trackId: "trk_a1", positionMs: 2, playedAtMs: 11 },
+        { trackId: envBTrackId, positionMs: 3, playedAtMs: 12 },
+        { trackId: "trk_a2", positionMs: 4, playedAtMs: 13 },
+      ]),
+    });
+    const favoriteRequests: Array<string> = [];
+    const playRequests: Array<{ readonly trackId: string; readonly playedAtMs?: number }> = [];
+    const fetch: GraceFetchFn = async (url, init) => {
+      const favoriteMatch = /\/api\/tracks\/([^/?]+)\/favorite(?:\?|$)/u.exec(url);
+      if (favoriteMatch) {
+        const id = decodeURIComponent(favoriteMatch[1] ?? "");
+        favoriteRequests.push(`${init?.method ?? ""}:${id}`);
+        return jsonResponse({ ok: true });
+      }
+      if (url.includes("/api/history/play")) {
+        playRequests.push(
+          JSON.parse(String(init?.body ?? "{}")) as {
+            readonly trackId: string;
+            readonly playedAtMs?: number;
+          },
+        );
+        return jsonResponse({ ok: true });
+      }
+      if (url.includes("/api/capabilities")) return makeCapabilitiesResponse("env_a", "env_a");
+      if (url.includes("/api/sync?")) return makeSyncResponse([], { cursor: 1 });
+      if (url.includes("/api/favorites")) return jsonResponse({ trackIds: [], favoritedAtMs: {} });
+      if (url.includes("/api/history?")) return jsonResponse({ entries: [] });
+      if (url.includes("/api/stats")) return makeStatsResponse({ trackCount: 0 });
+      return jsonResponse({}, 404);
+    };
+    const store = new GraceClientStore({
+      storage: rawStorage,
+      audio: makeFakeAudio().host,
+      fetch,
+    });
+
+    await store.syncEnvironment("env_a");
+    expect(favoriteRequests.sort()).toEqual(["DELETE:trk_a2", "PUT:trk_a1"]);
+    expect(playRequests.map((play) => play.trackId).sort()).toEqual(["trk_a1", "trk_a2"]);
+    expect(JSON.parse(rawStorage.getItem("grace.pendingFavorites.v1") ?? "{}")).toEqual({
+      [envBTrackId]: true,
+    });
+    expect(JSON.parse(rawStorage.getItem("grace.pendingPlays.v1") ?? "[]")).toEqual([
+      { trackId: envBTrackId, positionMs: 3, playedAtMs: 12 },
+    ]);
+    store.dispose();
+  });
+
+  it("assigns increasing playedAtMs to legacy pending plays without timestamps", async () => {
+    vi.useFakeTimers();
+    try {
+      vi.setSystemTime(1_796_880_000_000);
+      const rawStorage = makeStorage({
+        [STORAGE_KEY_LINKED_ENVIRONMENTS]: JSON.stringify([
+          {
+            id: "env_a",
+            name: "env_a",
+            serverUrl: "https://a.test",
+            authKind: "bearer",
+            token: "tok_a",
+            addedAtMs: 1,
+          },
+        ]),
+        "grace.pendingPlays.v1": JSON.stringify([
+          { trackId: "trk_legacy_1", positionMs: 1 },
+          { trackId: "trk_legacy_2", positionMs: 2 },
+          { trackId: "trk_legacy_3", positionMs: 3 },
+        ]),
+      });
+      const timestampsByTrack = new Map<string, number>();
+      const fetch: GraceFetchFn = async (url, init) => {
+        if (url.includes("/api/history/play")) {
+          const body = JSON.parse(String(init?.body ?? "{}")) as {
+            readonly trackId: string;
+            readonly playedAtMs: number;
+          };
+          timestampsByTrack.set(body.trackId, body.playedAtMs);
+          return jsonResponse({ ok: true });
+        }
+        if (url.includes("/api/capabilities")) return makeCapabilitiesResponse("env_a", "env_a");
+        if (url.includes("/api/sync?")) return makeSyncResponse([], { cursor: 1 });
+        if (url.includes("/api/favorites")) {
+          return jsonResponse({ trackIds: [], favoritedAtMs: {} });
+        }
+        if (url.includes("/api/history?")) return jsonResponse({ entries: [] });
+        if (url.includes("/api/stats")) return makeStatsResponse({ trackCount: 0 });
+        return jsonResponse({}, 404);
+      };
+      const store = new GraceClientStore({
+        storage: rawStorage,
+        audio: makeFakeAudio().host,
+        fetch,
+      });
+      await store.syncEnvironment("env_a");
+      expect(timestampsByTrack.get("trk_legacy_1")).toBe(1_796_879_999_997);
+      expect(timestampsByTrack.get("trk_legacy_2")).toBe(1_796_879_999_998);
+      expect(timestampsByTrack.get("trk_legacy_3")).toBe(1_796_879_999_999);
+      expect(JSON.parse(rawStorage.getItem("grace.pendingPlays.v1") ?? "[]")).toEqual([]);
       store.dispose();
     } finally {
       vi.useRealTimers();

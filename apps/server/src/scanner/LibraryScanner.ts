@@ -19,12 +19,14 @@ import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as Path from "effect/Path";
+import * as Predicate from "effect/Predicate";
 import * as Schema from "effect/Schema";
 import * as Semaphore from "effect/Semaphore";
 
 import * as ServerConfig from "../config/ServerConfig.ts";
 import * as AudioMuseClient from "../library/AudioMuseClient.ts";
 import * as CoverVariants from "../library/CoverVariants.ts";
+import * as CoverStorage from "../library/CoverStorage.ts";
 import * as LibraryStore from "../library/LibraryStore.ts";
 import * as DrainableWorker from "../util/DrainableWorker.ts";
 import { audioEncoding, audioFormats } from "./AudioQuality.ts";
@@ -117,9 +119,6 @@ interface ProbedTrackMetadata {
   readonly picture: FlacParser.EmbeddedPicture | undefined;
 }
 
-const isRecord = (value: unknown): value is Record<string, unknown> =>
-  typeof value === "object" && value !== null && !Array.isArray(value);
-
 const asNonEmptyString = (value: unknown): string | undefined => {
   if (typeof value === "string") {
     const trimmed = value.trim();
@@ -200,7 +199,7 @@ const makeProbedMetadata = (input: {
 const collectNormalizedTags = (sources: ReadonlyArray<unknown>): Map<string, string> => {
   const tags = new Map<string, string>();
   for (const source of sources) {
-    if (!isRecord(source)) continue;
+    if (!Predicate.isObject(source)) continue;
     for (const [key, value] of Object.entries(source)) {
       const normalizedKey = key.trim().toUpperCase();
       const str = asNonEmptyString(value);
@@ -249,19 +248,20 @@ const parseFfprobeJson = (
 ):
   | { readonly meta: ProbedTrackMetadata; readonly attachedPic: AttachedPictureRef | undefined }
   | undefined => {
-  if (!isRecord(raw)) return undefined;
-  const format = isRecord(raw.format) ? raw.format : undefined;
+  if (!Predicate.isObject(raw)) return undefined;
+  const format = Predicate.isObject(raw.format) ? raw.format : undefined;
   const streams = Array.isArray(raw.streams) ? raw.streams : [];
   const audioStream = streams.find(
-    (entry): entry is Record<string, unknown> => isRecord(entry) && entry.codec_type === "audio",
+    (entry): entry is Record<string, unknown> =>
+      Predicate.isObject(entry) && entry.codec_type === "audio",
   );
   if (format === undefined && audioStream === undefined) {
     return undefined;
   }
 
   const pictureStream = streams.find((entry): entry is Record<string, unknown> => {
-    if (!isRecord(entry) || entry.codec_type !== "video") return false;
-    const disp = isRecord(entry.disposition) ? entry.disposition : undefined;
+    if (!Predicate.isObject(entry) || entry.codec_type !== "video") return false;
+    const disp = Predicate.isObject(entry.disposition) ? entry.disposition : undefined;
     return disp?.attached_pic === 1 || disp?.attached_pic === "1";
   });
   const picStreamIndex =
@@ -427,7 +427,7 @@ const collectMediabunnyRawTags = (raw: Mediabunny.MetadataTags["raw"]): Map<stri
   };
   for (const [key, value] of Object.entries(raw)) {
     if (value === null || value === undefined || value instanceof Uint8Array) continue;
-    if (isRecord(value) && !(value instanceof Mediabunny.RichImageData)) {
+    if (Predicate.isObject(value) && !(value instanceof Mediabunny.RichImageData)) {
       for (const [subKey, subVal] of Object.entries(value)) {
         recordEntry(subKey, subVal);
       }
@@ -840,11 +840,13 @@ const make = Effect.gen(function* () {
     readonly collectTrackIds: boolean;
     readonly existingCoverHashes?: ReadonlyMap<string, string | undefined>;
   }) {
-    const { files, filesByDir, existingByPath, now } = input;
+    const ignoredPaths = yield* store.listIgnoredTrackPaths();
+    const files = input.files.filter((file) => !ignoredPaths.has(file.relPath));
+    const { filesByDir, existingByPath, now } = input;
     const folderCoverStatCache = new Map<string, Option.Option<FolderCoverStat>>();
     const folderCoverHashCache = new Map<string, string | null>();
     const folderFingerprintCache = new Map<string, string>();
-    const knownCoverHashes = new Set<string>();
+    const knownCoverHashes = new Map<string, string>();
     const trackIdsByPath = new Map<string, TrackId>();
 
     const getFolderCoverStat = (dirPath: string) => {
@@ -856,38 +858,30 @@ const make = Effect.gen(function* () {
     };
 
     const coverSemaphore = yield* Semaphore.make(4);
-    const coverJobs = new Map<string, Deferred.Deferred<void, LibraryStore.LibraryStoreError>>();
+    const coverJobs = new Map<string, Deferred.Deferred<string, LibraryStore.LibraryStoreError>>();
     // Per-row helper already covered by the enclosing LibraryScanner.scanNow span.
     const storeCover = Effect.fnUntraced(function* (
-      hash: string,
+      sourceHash: string,
       data: Uint8Array,
       mimeType: string,
     ) {
-      if (knownCoverHashes.has(hash)) return;
-      const inFlight = coverJobs.get(hash);
+      const known = knownCoverHashes.get(sourceHash);
+      if (known !== undefined) return known;
+      const inFlight = coverJobs.get(sourceHash);
       if (inFlight !== undefined) {
-        yield* Deferred.await(inFlight);
-        return;
+        return yield* Deferred.await(inFlight);
       }
-      const job = Deferred.makeUnsafe<void, LibraryStore.LibraryStoreError>();
-      coverJobs.set(hash, job);
+      const job = Deferred.makeUnsafe<string, LibraryStore.LibraryStoreError>();
+      coverJobs.set(sourceHash, job);
       const work = Effect.gen(function* () {
-        const existingCover = yield* store.getCoverMeta(hash);
-        if (Option.isNone(existingCover)) {
-          const optimized = yield* coverSemaphore.withPermits(1)(
-            Effect.promise(() => CoverVariants.optimizeCanonicalCover(data, mimeType)),
-          );
-          yield* store.upsertCover({
-            hash,
-            mimeType: optimized.mimeType,
-            data: optimized.data,
-            sizeBytes: optimized.data.byteLength,
-            optimizeAttempted: optimized.attempted,
-          });
-        }
-        knownCoverHashes.add(hash);
+        const effectiveHash = yield* coverSemaphore.withPermits(1)(
+          CoverStorage.storeCanonicalCoverFromSource(store, data, mimeType),
+        );
+        knownCoverHashes.set(sourceHash, effectiveHash);
+        return effectiveHash;
       });
       yield* work.pipe(Effect.onExit((exit) => Deferred.done(job, exit).pipe(Effect.asVoid)));
+      return yield* Deferred.await(job);
     });
 
     let indexedTracks = 0;
@@ -977,9 +971,8 @@ const make = Effect.gen(function* () {
           let hasEmbeddedPicture = false;
           if (meta?.picture !== undefined) {
             const picture = meta.picture;
-            const hash = sha256Hex(picture.data).slice(0, 24);
-            yield* storeCover(hash, picture.data, picture.mimeType);
-            coverHash = hash;
+            const sourceHash = sha256Hex(picture.data).slice(0, 24);
+            coverHash = yield* storeCover(sourceHash, picture.data, picture.mimeType);
             hasEmbeddedPicture = true;
             coversExtracted += 1;
             meta = { ...meta, picture: undefined };
@@ -1016,9 +1009,8 @@ const make = Effect.gen(function* () {
             if (Option.isSome(folderStat)) {
               const folderData = yield* fs.readFile(folderStat.value.path);
               if (folderData.length > 0) {
-                const hash = sha256Hex(folderData).slice(0, 24);
-                yield* storeCover(hash, folderData, folderStat.value.mimeType);
-                cached = hash;
+                const sourceHash = sha256Hex(folderData).slice(0, 24);
+                cached = yield* storeCover(sourceHash, folderData, folderStat.value.mimeType);
                 coversExtracted += 1;
               } else {
                 cached = null;

@@ -1,7 +1,7 @@
 // @effect-diagnostics globalFetch:off globalTimers:off globalRandom:off -- visibility controls browser sockets, catch-up requests, jittered retry timers.
+import * as Predicate from "effect/Predicate";
 import {
   createRelayWebSocket,
-  isRecord,
   parseFavoritesWithTimestamps,
   parseListeningHistoryResponse,
   parseMusicMemory,
@@ -44,6 +44,7 @@ import {
 
 const HIDDEN_GRACE_MS = 5_000;
 const SYNC_PAGE_LIMIT = 1_000;
+const SYNC_EVENTS_PAGE_LIMIT = 2_000;
 const STABLE_CONNECTION_WINDOW_MS = 10_000;
 
 export const jitteredReconnectDelayMs = (attempt: number, randomUnit = Math.random()): number => {
@@ -296,7 +297,8 @@ export class LiveSync {
         return;
       }
       const body = (await res.json().catch(() => null)) as unknown;
-      const ticket = isRecord(body) && typeof body.ticket === "string" ? body.ticket : null;
+      const ticket =
+        Predicate.isObject(body) && typeof body.ticket === "string" ? body.ticket : null;
       if (!ticket) {
         if (this.enabled() && isNavigatorOnline() && !this.socket && !this.retry) {
           this.retry = setTimeout(this.reconcile, jitteredReconnectDelayMs(this.attempts++));
@@ -726,7 +728,7 @@ export class LiveSync {
       }
     }
     let memoriesSnapshot: ReadonlyArray<MusicMemory> | null = null;
-    if (isRecord(memoriesRaw) && Array.isArray(memoriesRaw.memories)) {
+    if (Predicate.isObject(memoriesRaw) && Array.isArray(memoriesRaw.memories)) {
       const parsedMemories: Array<MusicMemory> = [];
       for (const item of memoriesRaw.memories) {
         try {
@@ -830,7 +832,16 @@ export class LiveSync {
           const removedSet = new Set<TrackId>();
           const recordedMemories = new Map<MemoryId, MusicMemory>();
           const deletedMemoryIds = new Set<MemoryId>();
-          let latestFavorites: ReadonlyArray<TrackId> | null = null;
+          const favoriteUpdates: Array<
+            | { readonly kind: "snapshot"; readonly trackIds: ReadonlyArray<TrackId> }
+            | {
+                readonly kind: "toggle";
+                readonly trackId: TrackId;
+                readonly favorite: boolean;
+                readonly updatedAtMs: number;
+              }
+          > = [];
+          let latestPlaylists: ReadonlyArray<LibraryPlaylist> | null = null;
           const historyEntries: Array<ListeningHistoryEntry> = [];
           const queueUpdate: {
             full: PlaybackQueueState | null;
@@ -838,21 +849,28 @@ export class LiveSync {
           } = { full: null, patch: null };
 
           while (more && !signal.aborted) {
-            const response = await this.fetchApi(`/api/sync/events?cursor=${cursor}&limit=200`, {
-              signal,
-            });
+            const response = await this.fetchApi(
+              `/api/sync/events?cursor=${cursor}&limit=${SYNC_EVENTS_PAGE_LIMIT}&favorites=delta`,
+              { signal },
+            );
+            if (signal.aborted) return;
             if (response.status === 401) {
               this.handleUnauthorized();
               return;
             }
             if (!response.ok) throw new Error("Sync unavailable");
             const page = parseSyncEventsResponse(await response.json());
+            if (signal.aborted) return;
             if (
               page.fromCursor !== cursor ||
               page.cursor < cursor ||
+              page.cursor > page.serverMaxCursor ||
               (page.hasMore && page.cursor === cursor)
             )
               throw new Error("Invalid sync cursor");
+            if (page.events.length > SYNC_EVENTS_PAGE_LIMIT) {
+              throw new Error("Invalid sync page size");
+            }
             for (const event of page.events) {
               if (event.cursor <= cursor || event.cursor > page.cursor)
                 throw new Error("Unordered sync events");
@@ -867,10 +885,27 @@ export class LiveSync {
                   removedSet.add(event.trackId);
                   break;
                 case "PlaylistsChanged":
-                  this.receive.playlists?.(event.playlists);
+                  latestPlaylists = event.playlists;
                   break;
-                case "FavoritesChanged":
-                  latestFavorites = event.trackIds;
+                case "FavoritesChanged": {
+                  const lastFavoriteUpdate = favoriteUpdates[favoriteUpdates.length - 1];
+                  if (lastFavoriteUpdate?.kind === "snapshot") {
+                    favoriteUpdates[favoriteUpdates.length - 1] = {
+                      kind: "snapshot",
+                      trackIds: event.trackIds,
+                    };
+                  } else {
+                    favoriteUpdates.push({ kind: "snapshot", trackIds: event.trackIds });
+                  }
+                  break;
+                }
+                case "FavoriteToggled":
+                  favoriteUpdates.push({
+                    kind: "toggle",
+                    trackId: event.trackId,
+                    favorite: event.favorite,
+                    updatedAtMs: event.updatedAtMs,
+                  });
                   break;
                 case "HistoryChanged":
                   historyEntries.push(event.entry);
@@ -929,11 +964,21 @@ export class LiveSync {
               await this.receive.library();
             }
           }
-          if (latestFavorites !== null) {
+          if (favoriteUpdates.length > 0) {
             const replayed = await this.replayPendingFavoritesIfPending();
             if (signal.aborted) return;
             if (!replayed) {
-              this.receive.favorites(latestFavorites);
+              for (const update of favoriteUpdates) {
+                if (update.kind === "snapshot") {
+                  this.receive.favorites(update.trackIds);
+                } else {
+                  this.receive.favoriteToggled?.(
+                    update.trackId,
+                    update.favorite,
+                    update.updatedAtMs,
+                  );
+                }
+              }
             }
           }
           if (historyEntries.length > 0) {
@@ -949,6 +994,9 @@ export class LiveSync {
             this.receive.queue(queueUpdate.full);
           } else if (queueUpdate.patch !== null) {
             this.receive.queueState?.(queueUpdate.patch);
+          }
+          if (latestPlaylists !== null) {
+            this.receive.playlists?.(latestPlaylists);
           }
           for (const memoryId of deletedMemoryIds) {
             this.receive.memoryDeleted?.(memoryId);
@@ -1005,7 +1053,7 @@ export class LiveSync {
       if (response.status === 409) {
         if (this.pendingPublish === message) this.pendingPublish = null;
         const body = (await response.json().catch(() => null)) as unknown;
-        if (isRecord(body) && body.queue !== undefined) {
+        if (Predicate.isObject(body) && body.queue !== undefined) {
           try {
             const serverQueue = parsePlaybackQueueState(body.queue);
             this.receive.queue(serverQueue, true);
@@ -1019,12 +1067,12 @@ export class LiveSync {
       if (this.pendingPublish === message) this.pendingPublish = null;
       const body = (await response.json().catch(() => null)) as unknown;
       if (body !== null) {
-        const rawQueue = isRecord(body) && body.queue !== undefined ? body.queue : body;
+        const rawQueue = Predicate.isObject(body) && body.queue !== undefined ? body.queue : body;
         try {
           const savedQueue = parsePlaybackQueueState(rawQueue);
           this.receive.queue(savedQueue);
         } catch {
-          const rawPatch = isRecord(body) && body.state !== undefined ? body.state : body;
+          const rawPatch = Predicate.isObject(body) && body.state !== undefined ? body.state : body;
           const patch = parsePlaybackQueueStatePatch(rawPatch);
           this.receive.queueState?.(patch);
         }

@@ -1,4 +1,6 @@
-// @effect-diagnostics nodeBuiltinImport:off -- copies fixture tracks into an isolated temp directory to test scan invalidation.
+// @effect-diagnostics nodeBuiltinImport:off -- copies fixture tracks into an isolated temp directory and mocks child process spawns to test cache invalidation.
+import { spyOn } from "bun:test";
+import * as NodeChildProcess from "node:child_process";
 import * as NodeFS from "node:fs";
 import * as NodeOS from "node:os";
 import * as NodePath from "node:path";
@@ -10,6 +12,8 @@ import {
   decodeSyncDeltaResponse,
   decodeSyncEventsResponse,
   decodeTrackSearchResponse,
+  Track,
+  TrackId,
 } from "@grace/contracts";
 import * as BunServices from "@effect/platform-bun/BunServices";
 import * as Context from "effect/Context";
@@ -28,6 +32,7 @@ import {
   makeTestHttpLayer,
 } from "../testing/app.testkit.ts";
 import { describe, expect, it } from "../testing/effectTest.ts";
+import * as CoverVariants from "../library/CoverVariants.ts";
 import * as LibraryStore from "../library/LibraryStore.ts";
 
 type WebHandler = Pick<ReturnType<typeof HttpRouter.toWebHandler>, "handler">;
@@ -58,6 +63,7 @@ const makeSpySqlClient = (base: SqlClient.SqlClient, queries: string[]): SqlClie
 const makeSpiedHttpLayer = (
   queries: string[],
   options?: Parameters<typeof makeTestConfigLayer>[0],
+  seed?: Effect.Effect<void, never, LibraryStore.LibraryStore | SqlClient.SqlClient>,
 ) => {
   const baseSqlite = Sqlite.makeLayer(bunSqliteDriver, {
     filename: ":memory:",
@@ -75,7 +81,11 @@ const makeSpiedHttpLayer = (
       );
     }),
   ).pipe(Layer.provide(baseSqlite));
-  return Main.router.pipe(
+  const routerLayer =
+    seed === undefined
+      ? Main.router
+      : Layer.effectDiscard(seed).pipe(Layer.provideMerge(Main.router));
+  return routerLayer.pipe(
     Layer.provideMerge(spySqlite),
     Layer.provideMerge(Reactivity.layer),
     Layer.provideMerge(makeTestConfigLayer(options)),
@@ -816,6 +826,233 @@ describe("Conditional JSON response caches", () => {
             ),
           ),
       ),
+  );
+
+  it.effect(
+    "caches >4MB ml-priors payloads across warm requests and 304s with play invalidation",
+    () =>
+      Effect.acquireUseRelease(
+        Effect.sync(() => {
+          const queries: string[] = [];
+          const longName = "x".repeat(10_000);
+          const trackId = TrackId.make("trk_ml_priors_cache");
+          const seed = Effect.gen(function* () {
+            const store = yield* LibraryStore.LibraryStore;
+            const sql = yield* SqlClient.SqlClient;
+            const user = yield* store.upsertUser({
+              username: "danie",
+              displayName: "danie",
+              role: "admin",
+            });
+            yield* store.upsertTrack({
+              track: Track.make({
+                id: trackId,
+                title: "Cache Track",
+                artist: "Cache Artist",
+                album: "Cache Album",
+                durationMs: 180_000,
+                sizeBytes: 1_000,
+                codec: "flac",
+                hasLyrics: false,
+                updatedAtMs: 1,
+              }),
+              filePath: "priors/cache.flac",
+            });
+            for (let i = 0; i < 500; i += 1) {
+              yield* sql`
+                INSERT INTO play_events (user_id, track_id, title, artist, album, duration_ms, played_at_ms, position_ms, source)
+                VALUES (${user.id}, NULL, 't', ${`Artist ${i} ${longName}`}, 'a', 0, ${1_700_000_000_000 + i}, 0, 'grace')
+              `;
+            }
+          }).pipe(Effect.orDie);
+          const webHandler = HttpRouter.toWebHandler(makeSpiedHttpLayer(queries, {}, seed));
+          return { queries, webHandler, trackId };
+        }),
+        ({ queries, webHandler, trackId }) =>
+          Effect.gen(function* () {
+            const originalStringify = JSON.stringify;
+            let stringifyCalls = 0;
+            JSON.stringify = ((...args: Parameters<typeof JSON.stringify>) => {
+              stringifyCalls += 1;
+              return originalStringify(...args);
+            }) as typeof JSON.stringify;
+            yield* Effect.addFinalizer(() =>
+              Effect.sync(() => {
+                JSON.stringify = originalStringify;
+              }),
+            );
+            const drain = (response: Response) =>
+              Effect.promise(async () => new Uint8Array(await response.arrayBuffer()));
+            const priorsPath = "/api/history/ml-priors?tzOffsetMin=0";
+            const minBytes = 4 * 1024 * 1024;
+
+            queries.length = 0;
+            stringifyCalls = 0;
+            const cold = yield* webRequest(webHandler, priorsPath);
+            expect(cold.status).toBe(200);
+            const coldEtag = cold.headers.get("etag") ?? "";
+            expect(coldEtag.length).toBeGreaterThan(0);
+            const coldBytes = yield* drain(cold);
+            expect(coldBytes.byteLength).toBeGreaterThan(minBytes);
+            expect(countMatching(queries, "FROM play_events p")).toBe(1);
+            expect(stringifyCalls).toBeGreaterThan(0);
+
+            queries.length = 0;
+            stringifyCalls = 0;
+            const warm = yield* webRequest(webHandler, priorsPath);
+            expect(warm.status).toBe(200);
+            expect(warm.headers.get("etag")).toBe(coldEtag);
+            const warmBytes = yield* drain(warm);
+            expect(warmBytes).toEqual(coldBytes);
+            expect(countMatching(queries, "FROM play_events p")).toBe(0);
+            expect(stringifyCalls).toBe(0);
+
+            queries.length = 0;
+            stringifyCalls = 0;
+            const notMod = yield* webRequest(webHandler, priorsPath, {
+              headers: { "if-none-match": coldEtag },
+            });
+            expect(notMod.status).toBe(304);
+            expect(notMod.headers.get("etag")).toBe(coldEtag);
+            expect((yield* drain(notMod)).byteLength).toBe(0);
+            expect(countMatching(queries, "FROM play_events p")).toBe(0);
+            expect(stringifyCalls).toBe(0);
+
+            const playRes = yield* webRequest(webHandler, "/api/history/play", {
+              method: "POST",
+              headers: { "content-type": "application/json" },
+              body: JSON.stringify({
+                trackId,
+                positionMs: 0,
+                playedAtMs: 1_700_000_001_000,
+              }),
+            });
+            expect(playRes.status).toBe(200);
+            yield* drain(playRes);
+
+            queries.length = 0;
+            stringifyCalls = 0;
+            const afterPlay = yield* webRequest(webHandler, priorsPath, {
+              headers: { "if-none-match": coldEtag },
+            });
+            expect(afterPlay.status).toBe(200);
+            const afterPlayEtag = afterPlay.headers.get("etag") ?? "";
+            expect(afterPlayEtag).not.toBe(coldEtag);
+            const afterPlayBytes = yield* drain(afterPlay);
+            expect(afterPlayBytes.byteLength).toBeGreaterThan(minBytes);
+            expect(countMatching(queries, "FROM play_events p")).toBe(1);
+            expect(stringifyCalls).toBeGreaterThan(0);
+            expect(
+              (JSON.parse(new TextDecoder().decode(afterPlayBytes)) as { totalPlays: number })
+                .totalPlays,
+            ).toBe(501);
+
+            queries.length = 0;
+            stringifyCalls = 0;
+            const afterPlay304 = yield* webRequest(webHandler, priorsPath, {
+              headers: { "if-none-match": afterPlayEtag },
+            });
+            expect(afterPlay304.status).toBe(304);
+            yield* drain(afterPlay304);
+            expect(countMatching(queries, "FROM play_events p")).toBe(0);
+            expect(stringifyCalls).toBe(0);
+          }),
+        ({ webHandler }) => Effect.promise(() => webHandler.dispose()),
+      ),
+  );
+
+  it.effect(
+    "serves 304 for cached failed-transcode cover fallback without rerunning ffmpeg",
+    () => {
+      const hash = "fallbackcacherevalidate0001";
+      const bytes = new Uint8Array(64).fill(0x41);
+      bytes.set([0x52, 0x49, 0x46, 0x46, 0, 0, 0, 0, 0x57, 0x45, 0x42, 0x50], 0);
+      const seededHttpLayer = Layer.effectDiscard(
+        Effect.gen(function* () {
+          const store = yield* LibraryStore.LibraryStore;
+          yield* store.upsertCover({
+            hash,
+            mimeType: "image/webp",
+            data: bytes,
+            sizeBytes: bytes.byteLength,
+          });
+        }),
+      ).pipe(Layer.provideMerge(makeTestHttpLayer()));
+      return Effect.acquireUseRelease(
+        Effect.sync(() => {
+          CoverVariants.clearCoverVariantMemoryCache();
+          const bunGlobal = (globalThis as { Bun?: { Image?: unknown } }).Bun;
+          const originalImage = bunGlobal?.Image;
+          let spawnCalls = 0;
+          class FailingBunImage {
+            resize() {
+              return this;
+            }
+            webp() {
+              return this;
+            }
+            jpeg() {
+              return this;
+            }
+            async bytes(): Promise<Uint8Array> {
+              throw new Error("decode failed");
+            }
+          }
+          if (bunGlobal !== undefined) {
+            bunGlobal.Image = FailingBunImage;
+          }
+          const spawnSpy = spyOn(NodeChildProcess, "spawn").mockImplementation((() => {
+            spawnCalls += 1;
+            const child = {
+              on(event: string, listener: (...args: Array<unknown>) => void) {
+                if (event === "close") {
+                  queueMicrotask(() => listener(1, null));
+                }
+                return child;
+              },
+            };
+            return child as unknown as ReturnType<typeof NodeChildProcess.spawn>;
+          }) as typeof NodeChildProcess.spawn);
+          const webHandler = HttpRouter.toWebHandler(seededHttpLayer);
+          return {
+            webHandler,
+            spawnCalls: () => spawnCalls,
+            restore: () => {
+              spawnSpy.mockRestore();
+              if (bunGlobal !== undefined) {
+                bunGlobal.Image = originalImage;
+              }
+              CoverVariants.clearCoverVariantMemoryCache();
+            },
+          };
+        }),
+        (state) =>
+          Effect.gen(function* () {
+            const path = `/api/covers/${hash}?w=128`;
+            const res = yield* webRequest(state.webHandler, path, {
+              headers: { accept: "image/webp" },
+            });
+            expect(res.status).toBe(200);
+            expect(res.headers.get("etag")).toBe(`"${hash}"`);
+            expect(res.headers.get("cache-control")).toBe("private, max-age=60");
+            expect(new Uint8Array(yield* Effect.promise(() => res.arrayBuffer()))).toEqual(bytes);
+            expect(state.spawnCalls()).toBe(1);
+
+            const notMod = yield* webRequest(state.webHandler, path, {
+              headers: { accept: "image/webp", "if-none-match": `"${hash}"` },
+            });
+            expect(notMod.status).toBe(304);
+            expect(notMod.headers.get("etag")).toBe(`"${hash}"`);
+            expect(notMod.headers.get("cache-control")).toBe("private, max-age=60");
+            yield* Effect.promise(() => notMod.arrayBuffer());
+            expect(state.spawnCalls()).toBe(1);
+          }),
+        (state) =>
+          Effect.promise(() => state.webHandler.dispose()).pipe(
+            Effect.ensuring(Effect.sync(() => state.restore())),
+          ),
+      );
+    },
   );
 
   it.effect("preserves fallback cover etag and cache-control headers on 200 and 304", () => {

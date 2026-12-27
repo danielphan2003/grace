@@ -14,22 +14,57 @@ const fallbackSvgCache = new Map<string, string>();
 
 export function fallbackCoverSrc(
   track: Pick<Track, "album" | "artist" | "title"> | undefined,
+  compact = true,
 ): string {
   const input: { album: string; artist?: string; title?: string } = track ?? { album: "Grace" };
-  const key = `${input.album}\0${input.artist ?? ""}\0${input.album ? "" : (input.title ?? "")}`;
+  const key = `${compact ? "" : "full\0"}${input.album}\0${input.artist ?? ""}\0${input.album ? "" : (input.title ?? "")}`;
   const cached = fallbackSvgCache.get(key);
   if (cached !== undefined) {
     fallbackSvgCache.delete(key);
     fallbackSvgCache.set(key, cached);
     return cached;
   }
-  const src = `data:image/svg+xml;charset=utf-8,${encodeURIComponent(renderCoverArtSvg(input))}`;
+  const src = `data:image/svg+xml;charset=utf-8,${encodeURIComponent(
+    renderCoverArtSvg({ ...input, compact }),
+  )}`;
   if (fallbackSvgCache.size >= FALLBACK_SVG_CACHE_LIMIT) {
     const oldest = fallbackSvgCache.keys().next().value;
     if (oldest !== undefined) fallbackSvgCache.delete(oldest);
   }
   fallbackSvgCache.set(key, src);
   return src;
+}
+
+export function resolveCoverImage({
+  track,
+  hash,
+  onDemandArtwork,
+  failed,
+  resolvedRemoteOrLocal,
+  onDemandUrl,
+  compact = true,
+  defer = false,
+}: {
+  track: Pick<Track, "album" | "artist" | "title"> | undefined;
+  hash: string | undefined;
+  onDemandArtwork: string | undefined;
+  failed: string | undefined;
+  resolvedRemoteOrLocal: string | undefined;
+  onDemandUrl: string | undefined;
+  compact?: boolean;
+  defer?: boolean;
+}) {
+  const coverKey = hash ?? onDemandArtwork;
+  const original = Boolean(coverKey && coverKey !== failed);
+  if (defer) return { src: undefined, original, coverKey };
+  const fallback = () => fallbackCoverSrc(track, compact);
+  const src =
+    original && hash
+      ? (resolvedRemoteOrLocal ?? fallback())
+      : original && onDemandUrl
+        ? onDemandUrl
+        : fallback();
+  return { src, original, coverKey };
 }
 
 export function DiscoveryCover({
@@ -53,11 +88,13 @@ export function CoverArt({
   large = false,
   size,
   envId,
+  defer = false,
 }: {
   track?: Track | undefined;
   large?: boolean;
   size?: number;
   envId?: EnvironmentId;
+  defer?: boolean;
 }) {
   const [failed, setFailed] = useState<string>();
   const hash = track?.coverHash;
@@ -65,23 +102,25 @@ export function CoverArt({
   const onDemandArtwork = track ? player.getSnapshot().onDemand[track.id]?.artworkUrl : undefined;
   const onDemandEnvId = resolvedEnvId ?? player.getEnvIdForCapability("acquisition") ?? undefined;
   const onDemandUrl = useSyncExternalStore(subscribeCoverUrls, () =>
-    resolveDiscoveryCoverSrc(onDemandArtwork, onDemandEnvId),
+    defer ? undefined : resolveDiscoveryCoverSrc(onDemandArtwork, onDemandEnvId),
   );
   const targetWidth = (size ?? (large ? 1024 : 46)) <= 96 ? 128 : large ? 1024 : 512;
   const resolvedRemoteOrLocal = useSyncExternalStore(subscribeCoverUrls, () =>
-    resolveCoverArtSrc(hash, targetWidth, resolvedEnvId),
+    defer ? undefined : resolveCoverArtSrc(hash, targetWidth, resolvedEnvId),
   );
   const resolvedThumb = useSyncExternalStore(subscribeCoverUrls, () =>
-    large ? resolveCoverArtSrc(hash, 128, resolvedEnvId) : undefined,
+    !defer && large ? resolveCoverArtSrc(hash, 128, resolvedEnvId) : undefined,
   );
-  const coverKey = hash ?? onDemandArtwork;
-  const original = Boolean(coverKey && coverKey !== failed);
-  const src =
-    original && hash
-      ? (resolvedRemoteOrLocal ?? fallbackCoverSrc(track))
-      : original && onDemandUrl
-        ? onDemandUrl
-        : fallbackCoverSrc(track);
+  const { src, original, coverKey } = resolveCoverImage({
+    track,
+    hash,
+    onDemandArtwork,
+    failed,
+    resolvedRemoteOrLocal,
+    onDemandUrl,
+    compact: !large,
+    defer,
+  });
   const thumbFallback =
     large && original && resolvedThumb
       ? {
@@ -99,9 +138,9 @@ export function CoverArt({
       loading={large ? "eager" : "lazy"}
       fetchPriority={large ? "high" : undefined}
       decoding="async"
-      style={thumbFallback}
-      src={src}
-      onError={original && coverKey ? () => setFailed(coverKey) : undefined}
+      style={defer ? undefined : thumbFallback}
+      src={defer ? undefined : src}
+      onError={!defer && original && coverKey ? () => setFailed(coverKey) : undefined}
     />
   );
 }

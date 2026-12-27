@@ -415,7 +415,12 @@ describe("GraceClientStore", () => {
       }),
     );
     await flushMicrotasks();
-    expect(storage.getItem("grace.pendingPlays.v1")).toContain("trk_1");
+    const queuedPlays = JSON.parse(storage.getItem("grace.pendingPlays.v1") ?? "[]") as Array<
+      Record<string, unknown>
+    >;
+    expect(queuedPlays).toHaveLength(1);
+    expect(queuedPlays[0]?.trackId).toBe("trk_1");
+    expect(typeof queuedPlays[0]?.playedAtMs).toBe("number");
 
     // Reconnect and sync: replay runs before GET /favorites so the favorite survives.
     online = true;

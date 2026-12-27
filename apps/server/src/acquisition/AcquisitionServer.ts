@@ -4,6 +4,8 @@ import * as NodeFS from "node:fs";
 import * as NodeFSP from "node:fs/promises";
 import * as NodeHttp from "node:http";
 import * as NodePath from "node:path";
+import * as Predicate from "effect/Predicate";
+import * as Schema from "effect/Schema";
 
 import {
   AcoustIdProvider,
@@ -29,11 +31,12 @@ import {
   type YoutubeSearchResult,
 } from "@grace/providers/youtube";
 import { defaultGraceDataDir } from "../cli/NodeConfig.ts";
-import { asJsonRecord, readJsonBody } from "./LibraryImporter.ts";
+import { asJsonRecord, isRequestBodyTooLargeError, readJsonBody } from "./LibraryImporter.ts";
 import { isSafePeerUsername } from "./LibraryImporterResolve.ts";
 import {
   type LyricsLookupResult,
   type LyricsSearchCandidate,
+  isBetterLyricsResult,
   lookupBestLyrics,
   searchLyricsCandidates,
 } from "./LyricsFetcher.ts";
@@ -45,6 +48,7 @@ import {
 } from "./ArtistAlbumMetadata.ts";
 import {
   inferItunesCountries,
+  type MetadataLookupResult,
   rankItunesCatalogResults,
   resolveMetadataCandidates,
 } from "./MetadataResolver.ts";
@@ -61,6 +65,86 @@ type CatalogSong = {
   readonly youtubeVideoId?: string;
 };
 
+class InvalidVideoIdError extends Schema.TaggedError<InvalidVideoIdError>()("InvalidVideoIdError", {
+  videoId: Schema.String,
+}) {
+  override get message(): string {
+    return "invalid video id";
+  }
+}
+
+const CoverFetchFailureReason = Schema.Literals([
+  "disallowed_host",
+  "not_found",
+  "too_large",
+  "invalid_content_type",
+  "empty_body",
+  "upstream_failed",
+]);
+type CoverFetchFailureReason = typeof CoverFetchFailureReason.Type;
+
+class CoverFetchError extends Schema.TaggedError<CoverFetchError>()("CoverFetchError", {
+  reason: CoverFetchFailureReason,
+}) {
+  override get message(): string {
+    return this.reason;
+  }
+}
+
+const isInvalidVideoIdError = Schema.is(InvalidVideoIdError);
+const isCoverFetchError = Schema.is(CoverFetchError);
+
+const coverFetchErrorResponse = (
+  reason: CoverFetchFailureReason,
+): { readonly status: number; readonly error: string } => {
+  switch (reason) {
+    case "disallowed_host":
+      return { status: 400, error: "disallowed cover host" };
+    case "not_found":
+      return { status: 404, error: "cover not found" };
+    case "too_large":
+      return { status: 413, error: "cover too large" };
+    case "invalid_content_type":
+      return { status: 415, error: "invalid cover content type" };
+    case "empty_body":
+    case "upstream_failed":
+      return { status: 502, error: "provider unavailable" };
+  }
+};
+
+const respondForAcquisitionError = (response: NodeHttp.ServerResponse, error: unknown): void => {
+  if (error instanceof YoutubeVideoUnavailableError) {
+    response.writeHead(410, {
+      "content-type": "application/json; charset=utf-8",
+      "cache-control": "no-store",
+      "x-grace-youtube-unplayable": "1",
+      "x-content-type-options": "nosniff",
+    });
+    response.end(
+      JSON.stringify({
+        error: "video unavailable",
+        permanent: true,
+        reason: error.reason,
+      }),
+    );
+    return;
+  }
+  if (isInvalidVideoIdError(error)) {
+    json(response, { error: "invalid video id" }, 400);
+    return;
+  }
+  if (isCoverFetchError(error)) {
+    const mapped = coverFetchErrorResponse(error.reason);
+    json(response, { error: mapped.error }, mapped.status);
+    return;
+  }
+  if (isRequestBodyTooLargeError(error)) {
+    json(response, { error: "payload too large" }, 413);
+    return;
+  }
+  json(response, { error: "provider unavailable" }, 502);
+};
+
 const MAX_QUERY_LENGTH = 200;
 const MAX_OUTPUT_BYTES = 4 * 1024 * 1024;
 const MAX_AUDIO_BYTES = 64 * 1024 * 1024;
@@ -69,7 +153,7 @@ const MAX_DISK_AUDIO_CACHE_BYTES = 2 * 1024 * 1024 * 1024;
 const DISK_AUDIO_CACHE_TTL_MS = 30 * 24 * 60 * 60_000;
 const AUDIO_CACHE_TTL_MS = 15 * 60_000;
 const YOUTUBE_AUDIO_CACHE_CONTROL = "private, max-age=86400";
-const MAX_COVER_BYTES = 4 * 1024 * 1024;
+const MAX_COVER_BYTES = 8 * 1024 * 1024;
 const MAX_COVER_CACHE_BYTES = 32 * 1024 * 1024;
 const COVER_CACHE_TTL_MS = 60 * 60_000;
 const LYRICS_CACHE_TTL_MS = 30 * 60_000;
@@ -153,6 +237,7 @@ type CachedAudio = {
   readonly data: Buffer;
   readonly contentType: string;
   readonly codec: string;
+  readonly itag?: string;
   readonly expiresAt: number;
 };
 
@@ -161,6 +246,7 @@ type CachedDiskAudio = {
   readonly size: number;
   readonly contentType: string;
   readonly codec: string;
+  readonly itag?: string;
 };
 
 type CachedCover = {
@@ -173,6 +259,8 @@ const YT_SEARCH_CACHE_TTL_MS = 10 * 60_000;
 
 const youtubeAudioCache = new Map<string, CachedAudio>();
 const youtubeAudioInflight = new Map<string, Promise<CachedAudio>>();
+const youtubeAudioInflightKey = (id: string, formatId?: string): string =>
+  formatId === undefined ? id : `${id}:${formatId}`;
 let youtubeAudioCacheBytes = 0;
 
 const artistMetadataInflight = new Map<string, Promise<ExternalArtistMetadata>>();
@@ -201,13 +289,37 @@ const youtubeSearchCache = new Map<
   string,
   { readonly results: ReadonlyArray<YoutubeSearchResult>; readonly expiresAt: number }
 >();
+const CATALOG_SEARCH_CACHE_TTL_MS = 10 * 60_000;
+const METADATA_CANDIDATES_CACHE_TTL_MS = 10 * 60_000;
+const MAX_CATALOG_SEARCH_CACHE_ENTRIES = 128;
+const MAX_METADATA_CANDIDATES_CACHE_ENTRIES = 128;
+const catalogSearchCache = new Map<
+  string,
+  { readonly results: ReadonlyArray<CatalogSong>; readonly expiresAt: number }
+>();
+const catalogSearchInflight = new Map<string, Promise<ReadonlyArray<CatalogSong>>>();
+const metadataCandidatesCache = new Map<
+  string,
+  { readonly result: MetadataLookupResult; readonly expiresAt: number }
+>();
+const metadataCandidatesInflight = new Map<string, Promise<MetadataLookupResult>>();
 const coverCache = new Map<string, CachedCover>();
 let coverCacheBytes = 0;
 
 const lyricsCache = new Map<
   string,
-  { readonly result: LyricsLookupResult; readonly expiresAt: number }
+  { readonly result: LyricsLookupResult; readonly expiresAt: number; readonly token: symbol }
 >();
+const lyricsInflight = new Map<
+  string,
+  { readonly promise: Promise<LyricsLookupResult>; readonly listeners: Set<() => void> }
+>();
+
+/** @internal */
+export const resetLyricsCacheForTest = (): void => {
+  lyricsCache.clear();
+  lyricsInflight.clear();
+};
 
 const setBoundedTtlEntry = <K, V extends { readonly expiresAt: number }>(
   cache: Map<K, V>,
@@ -357,13 +469,10 @@ const recognitionProviders = buildRecognitionProviders();
 const parseRemoteRecognitionCredentials = (
   raw: unknown,
 ): RemoteRecognitionCredentials | undefined => {
-  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return undefined;
-  const obj = raw as Record<string, unknown>;
+  if (!Predicate.isObject(raw)) return undefined;
+  const obj = raw;
   const str = (value: unknown): string => (typeof value === "string" ? value.trim() : "");
-  const acrRaw =
-    obj.acrcloud && typeof obj.acrcloud === "object" && !Array.isArray(obj.acrcloud)
-      ? (obj.acrcloud as Record<string, unknown>)
-      : undefined;
+  const acrRaw = Predicate.isObject(obj.acrcloud) ? obj.acrcloud : undefined;
   const acrHost = str(acrRaw?.host);
   const acrKey = str(acrRaw?.accessKey);
   const acrSecret = str(acrRaw?.accessSecret);
@@ -371,16 +480,10 @@ const parseRemoteRecognitionCredentials = (
     acrHost && acrKey && acrSecret
       ? { host: acrHost, accessKey: acrKey, accessSecret: acrSecret }
       : undefined;
-  const auddRaw =
-    obj.audd && typeof obj.audd === "object" && !Array.isArray(obj.audd)
-      ? (obj.audd as Record<string, unknown>)
-      : undefined;
+  const auddRaw = Predicate.isObject(obj.audd) ? obj.audd : undefined;
   const auddToken = str(auddRaw?.token);
   const audd = auddToken ? { token: auddToken } : undefined;
-  const acoustRaw =
-    obj.acoustid && typeof obj.acoustid === "object" && !Array.isArray(obj.acoustid)
-      ? (obj.acoustid as Record<string, unknown>)
-      : undefined;
+  const acoustRaw = Predicate.isObject(obj.acoustid) ? obj.acoustid : undefined;
   const acoustToken = str(acoustRaw?.token);
   const acoustid = acoustToken ? { token: acoustToken } : undefined;
   if (!acrcloud && !audd && !acoustid) return undefined;
@@ -960,7 +1063,17 @@ const lookupYoutubeVideoById = async (id: string): Promise<YoutubeSearchResult |
   }
 };
 
-const searchCatalog = async (query: string): Promise<ReadonlyArray<CatalogSong>> => {
+const deepFreeze = <T>(value: T): T => {
+  if (value !== null && typeof value === "object" && !Object.isFrozen(value)) {
+    Object.freeze(value);
+    for (const child of Object.values(value as Record<string, unknown>)) {
+      deepFreeze(child);
+    }
+  }
+  return value;
+};
+
+const fetchCatalogSearch = async (query: string): Promise<ReadonlyArray<CatalogSong>> => {
   const videoId = parseYoutubeVideoQuery(query);
   if (videoId !== null) {
     const video = await lookupYoutubeVideoById(videoId);
@@ -987,6 +1100,137 @@ const searchCatalog = async (query: string): Promise<ReadonlyArray<CatalogSong>>
     }
   }
   return rankCatalogSongs(songs, query).slice(0, 12);
+};
+
+const searchCatalog = async (query: string): Promise<ReadonlyArray<CatalogSong>> => {
+  const cacheKey = query;
+  const now = Date.now();
+  const cached = catalogSearchCache.get(cacheKey);
+  if (cached !== undefined && cached.expiresAt > now) {
+    return cached.results;
+  }
+  return runSingleFlight(catalogSearchInflight, cacheKey, async () => {
+    const innerNow = Date.now();
+    const innerCached = catalogSearchCache.get(cacheKey);
+    if (innerCached !== undefined && innerCached.expiresAt > innerNow) {
+      return innerCached.results;
+    }
+    const results = deepFreeze(await fetchCatalogSearch(query));
+    const finishedAt = Date.now();
+    setBoundedTtlEntry(
+      catalogSearchCache,
+      cacheKey,
+      { results, expiresAt: finishedAt + CATALOG_SEARCH_CACHE_TTL_MS },
+      finishedAt,
+      MAX_CATALOG_SEARCH_CACHE_ENTRIES,
+    );
+    return results;
+  });
+};
+
+type MetadataCandidatesRequest = {
+  readonly title: string;
+  readonly artist: string;
+  readonly album: string;
+  readonly albumArtist: string;
+  readonly durationMs: number | undefined;
+  readonly query: string;
+  readonly limit: number | undefined;
+};
+
+const augmentMetadataCandidatesWithYoutube = async (
+  input: MetadataCandidatesRequest,
+  result: MetadataLookupResult,
+): Promise<MetadataLookupResult> => {
+  const hasArtworkCandidate = result.candidates.some((c) => Boolean(c.artworkUrl));
+  if (hasArtworkCandidate || result.query.length === 0) return result;
+  const ytLimit = Math.max(1, Math.min(input.limit ?? 5, 5));
+  const ytResults = await searchYoutube(result.query, ytLimit).catch(() => []);
+  const existingIds = new Set(result.candidates.map((c) => c.id));
+  const ytCandidates = [];
+  for (const item of ytResults) {
+    if (!YOUTUBE_ID.test(item.id) || existingIds.has(`youtube:${item.id}`)) continue;
+    const cleanChannel =
+      item.channel.replace(/\s+-\s+Topic$/iu, "").trim() || input.artist || "YouTube";
+    const thumb = `https://i.ytimg.com/vi/${item.id}/hqdefault.jpg`;
+    const score = Math.max(0.1, 0.5 - ytCandidates.length * 0.05);
+    ytCandidates.push({
+      id: `youtube:${item.id}`,
+      source: "youtube" as const,
+      title: item.title.trim() || input.title || result.query,
+      artist: cleanChannel,
+      album: input.album || item.title.trim() || input.title || result.query,
+      albumArtist: cleanChannel,
+      ...(Number.isFinite(item.durationMs) && item.durationMs > 0
+        ? { durationMs: Math.round(item.durationMs) }
+        : {}),
+      releaseType: "single" as const,
+      isCompilation: false,
+      isDeluxe: false,
+      artworkUrl: thumb,
+      artworkThumbUrl: thumb,
+      score,
+    });
+  }
+  if (ytCandidates.length === 0) return result;
+  const maxLimit = Math.max(1, Math.min(input.limit ?? 12, 25));
+  return {
+    ...result,
+    candidates: [...result.candidates, ...ytCandidates].slice(0, maxLimit),
+  };
+};
+
+const lookupMetadataCandidates = async (
+  input: MetadataCandidatesRequest,
+): Promise<MetadataLookupResult> => {
+  const cacheKey = JSON.stringify([
+    input.title,
+    input.artist,
+    input.album,
+    input.albumArtist,
+    input.durationMs ?? null,
+    input.query,
+    input.limit ?? null,
+  ]);
+  const now = Date.now();
+  const cached = metadataCandidatesCache.get(cacheKey);
+  if (cached !== undefined && cached.expiresAt > now) {
+    return cached.result;
+  }
+  return runSingleFlight(metadataCandidatesInflight, cacheKey, async () => {
+    const innerNow = Date.now();
+    const innerCached = metadataCandidatesCache.get(cacheKey);
+    if (innerCached !== undefined && innerCached.expiresAt > innerNow) {
+      return innerCached.result;
+    }
+    const resolved = await resolveMetadataCandidates({
+      ...(input.title ? { title: input.title } : {}),
+      ...(input.artist ? { artist: input.artist } : {}),
+      ...(input.album ? { album: input.album } : {}),
+      ...(input.albumArtist ? { albumArtist: input.albumArtist } : {}),
+      ...(input.durationMs !== undefined ? { durationMs: input.durationMs } : {}),
+      ...(input.query ? { query: input.query } : {}),
+      ...(input.limit !== undefined ? { limit: input.limit } : {}),
+    });
+    const result = deepFreeze(await augmentMetadataCandidatesWithYoutube(input, resolved));
+    const finishedAt = Date.now();
+    setBoundedTtlEntry(
+      metadataCandidatesCache,
+      cacheKey,
+      { result, expiresAt: finishedAt + METADATA_CANDIDATES_CACHE_TTL_MS },
+      finishedAt,
+      MAX_METADATA_CANDIDATES_CACHE_ENTRIES,
+    );
+    return result;
+  });
+};
+
+export const resetAcquisitionSearchCachesForTest = (): void => {
+  catalogSearchCache.clear();
+  catalogSearchInflight.clear();
+  metadataCandidatesCache.clear();
+  metadataCandidatesInflight.clear();
+  youtubeSearchCache.clear();
 };
 
 const searchYoutube = async (
@@ -1741,7 +1985,12 @@ export const proxyDirectYoutubeStream = async (
             if (clientAbort.signal.aborted || response.destroyed || response.writableEnded) {
               return true;
             }
-            if (local.data.byteLength !== total) {
+            if (
+              (resolved.itag !== undefined &&
+                local.itag !== undefined &&
+                local.itag !== resolved.itag) ||
+              local.data.byteLength !== total
+            ) {
               if (!response.writableEnded) response.destroy();
               return true;
             }
@@ -1943,8 +2192,8 @@ export const statDiskYoutubeAudio = async (
     if (metaRaw.length > 0) {
       try {
         const parsed: unknown = JSON.parse(metaRaw);
-        if (typeof parsed === "object" && parsed !== null && !Array.isArray(parsed)) {
-          meta = parsed as Record<string, unknown>;
+        if (Predicate.isObject(parsed)) {
+          meta = parsed;
         }
       } catch {
         meta = {};
@@ -1971,6 +2220,7 @@ export const statDiskYoutubeAudio = async (
         : undefined;
     const metaCodec =
       typeof meta.codec === "string" && meta.codec.length > 0 ? meta.codec : undefined;
+    const metaItag = typeof meta.itag === "string" && meta.itag.length > 0 ? meta.itag : undefined;
     let detected: { readonly contentType: string; readonly codec: string } | undefined;
     if (metaContentType === undefined || metaCodec === undefined) {
       const header = await readAudioFormatHeader(paths.audio);
@@ -1982,6 +2232,7 @@ export const statDiskYoutubeAudio = async (
       size: stat.size,
       contentType: metaContentType ?? detected?.contentType ?? "application/octet-stream",
       codec: metaCodec ?? detected?.codec ?? "unknown",
+      ...(metaItag !== undefined ? { itag: metaItag } : {}),
     };
   } catch {
     return null;
@@ -2001,6 +2252,7 @@ const readDiskYoutubeAudio = async (
       data,
       contentType: disk.contentType,
       codec: disk.codec,
+      ...(disk.itag !== undefined ? { itag: disk.itag } : {}),
       expiresAt: Date.now() + AUDIO_CACHE_TTL_MS,
     };
     cacheYoutubeAudio(id, entry);
@@ -2019,13 +2271,35 @@ const writeDiskYoutubeAudio = async (
   try {
     await NodeFSP.mkdir(cacheDir, { recursive: true, mode: 0o700 });
     const paths = diskYoutubeCachePaths(id, cacheDir);
+    if (entry.itag !== undefined) {
+      const existingRaw = await NodeFSP.readFile(paths.meta, "utf8").catch(() => "");
+      if (existingRaw.length > 0) {
+        try {
+          const existing: unknown = JSON.parse(existingRaw);
+          if (
+            Predicate.isObject(existing) &&
+            typeof existing.itag === "string" &&
+            existing.itag !== entry.itag
+          ) {
+            return;
+          }
+        } catch {
+          // Replace corrupt metadata with the newly downloaded format.
+        }
+      }
+    }
     const suffix = `${process.pid}.${Date.now()}.part`;
     const tmpAudio = `${paths.audio}.${suffix}`;
     const tmpMeta = `${paths.meta}.${suffix}`;
     await NodeFSP.writeFile(tmpAudio, entry.data, { mode: 0o600 });
     await NodeFSP.writeFile(
       tmpMeta,
-      JSON.stringify({ contentType: entry.contentType, codec: entry.codec, cachedAt: Date.now() }),
+      JSON.stringify({
+        contentType: entry.contentType,
+        codec: entry.codec,
+        ...(entry.itag !== undefined ? { itag: entry.itag } : {}),
+        cachedAt: Date.now(),
+      }),
       { mode: 0o600 },
     );
     await NodeFSP.rename(tmpAudio, paths.audio);
@@ -2060,17 +2334,20 @@ const downloadYoutubeAudio = async (
   cacheDir = config.youtubeCacheDir,
   formatId?: string,
 ): Promise<CachedAudio> => {
-  if (!YOUTUBE_ID.test(id)) throw new Error("invalid video id");
+  if (!YOUTUBE_ID.test(id)) throw new InvalidVideoIdError({ videoId: id });
   const now = Date.now();
+  const formatMatches = (entry: { readonly itag?: string }): boolean =>
+    formatId === undefined || entry.itag === formatId;
   const cached = youtubeAudioCache.get(id);
-  if (cached !== undefined && cached.expiresAt > now) {
+  if (cached !== undefined && cached.expiresAt > now && formatMatches(cached)) {
     youtubeAudioCache.delete(id);
     youtubeAudioCache.set(id, cached);
     return cached;
   }
   const fromDisk = await readDiskYoutubeAudio(id, cacheDir);
-  if (fromDisk !== null) return fromDisk;
-  const inflight = youtubeAudioInflight.get(id);
+  if (fromDisk !== null && formatMatches(fromDisk)) return fromDisk;
+  const inflightKey = youtubeAudioInflightKey(id, formatId);
+  const inflight = youtubeAudioInflight.get(inflightKey);
   if (inflight !== undefined) return inflight;
 
   const job = (async (): Promise<CachedAudio> => {
@@ -2098,11 +2375,26 @@ const downloadYoutubeAudio = async (
         MAX_AUDIO_BYTES,
       );
     };
+    const downloadViaYtDlpWithRetries = async (): Promise<Buffer> => {
+      let lastError: unknown;
+      const attempts = formatId !== undefined ? 3 : 2;
+      for (let attempt = 0; attempt < attempts; attempt += 1) {
+        try {
+          return await downloadViaYtDlp();
+        } catch (error) {
+          lastError = error;
+          if (attempt + 1 < attempts) {
+            await new Promise((resolve) => setTimeout(resolve, 250 * (attempt + 1)));
+          }
+        }
+      }
+      throw lastError instanceof Error ? lastError : new Error("yt-dlp download failed");
+    };
     const data =
       formatId !== undefined
-        ? await downloadViaYtDlp()
+        ? await downloadViaYtDlpWithRetries()
         : executable !== undefined
-          ? await downloadViaYtDlp().catch(async () => downloadViaSabr())
+          ? await downloadViaYtDlpWithRetries().catch(async () => downloadViaSabr())
           : await downloadViaSabr();
     if (data.byteLength === 0) throw new Error("empty audio stream");
     const detected = detectAudioFormat(data);
@@ -2110,18 +2402,22 @@ const downloadYoutubeAudio = async (
       data,
       contentType: detected.contentType,
       codec: detected.codec,
+      ...(formatId !== undefined ? { itag: formatId } : {}),
       expiresAt: Date.now() + AUDIO_CACHE_TTL_MS,
     };
-    cacheYoutubeAudio(id, entry);
+    const existingCached = youtubeAudioCache.get(id);
+    if (formatMatches(existingCached ?? {})) {
+      cacheYoutubeAudio(id, entry);
+    }
     await writeDiskYoutubeAudio(id, entry, cacheDir);
     return entry;
   })();
 
-  youtubeAudioInflight.set(id, job);
+  youtubeAudioInflight.set(inflightKey, job);
   try {
     return await job;
   } finally {
-    youtubeAudioInflight.delete(id);
+    youtubeAudioInflight.delete(inflightKey);
   }
 };
 
@@ -2140,7 +2436,7 @@ const fetchCoverImage = async (rawUrl: string): Promise<CachedCover> => {
     parsed.port !== "" ||
     !ALLOWED_COVER_HOSTS.some((pattern) => pattern.test(parsed.hostname))
   ) {
-    throw new Error("disallowed cover host");
+    throw new CoverFetchError({ reason: "disallowed_host" });
   }
   const href = parsed.href;
   const now = Date.now();
@@ -2157,14 +2453,31 @@ const fetchCoverImage = async (rawUrl: string): Promise<CachedCover> => {
       signal: AbortSignal.timeout(8_000),
       redirect: "error",
     });
-    if (!response.ok) throw new Error("cover fetch failed");
+    if (!response.ok) {
+      if (response.status === 404 || response.status === 410) {
+        throw new CoverFetchError({ reason: "not_found" });
+      }
+      throw new CoverFetchError({ reason: "upstream_failed" });
+    }
     const rawContentType = response.headers.get("content-type") ?? "";
     const mediaType = rawContentType.split(";")[0]?.trim().toLowerCase() ?? "";
-    if (!ALLOWED_COVER_MIME_TYPES.has(mediaType)) throw new Error("invalid cover content type");
+    if (!ALLOWED_COVER_MIME_TYPES.has(mediaType)) {
+      throw new CoverFetchError({ reason: "invalid_content_type" });
+    }
+    const contentLengthHeader = response.headers.get("content-length");
+    if (contentLengthHeader !== null) {
+      const declaredBytes = Number.parseInt(contentLengthHeader, 10);
+      if (Number.isFinite(declaredBytes) && declaredBytes > MAX_COVER_BYTES) {
+        throw new CoverFetchError({ reason: "too_large" });
+      }
+    }
     const contentType = mediaType === "image/jpg" ? "image/jpeg" : mediaType;
     const data = Buffer.from(await response.arrayBuffer());
-    if (data.byteLength === 0 || data.byteLength > MAX_COVER_BYTES) {
-      throw new Error("cover size out of bounds");
+    if (data.byteLength === 0) {
+      throw new CoverFetchError({ reason: "empty_body" });
+    }
+    if (data.byteLength > MAX_COVER_BYTES) {
+      throw new CoverFetchError({ reason: "too_large" });
     }
     const settledAt = Date.now();
     const entry: CachedCover = {
@@ -2184,11 +2497,12 @@ const fetchCoverImage = async (rawUrl: string): Promise<CachedCover> => {
   });
 };
 
-const lookupLyrics = async (
+export const lookupLyrics = async (
   artist: string,
   title: string,
   album: string,
   durationMs: number,
+  options?: { readonly onUpgradeApplied?: () => void },
 ): Promise<LyricsLookupResult> => {
   const durationSec = durationMs > 0 ? Math.round(durationMs / 1000) : 0;
   const cacheKey = `${normalizeMatchText(artist)}::${normalizeMatchText(title)}::${Math.round(durationSec / 3)}`;
@@ -2197,26 +2511,101 @@ const lookupLyrics = async (
     return cached.result;
   }
 
-  const result = await lookupBestLyrics(artist, title, album, durationSec).catch(
-    (): LyricsLookupResult => ({
-      level: "none",
-      extension: null,
-      content: null,
-      source: null,
-    }),
-  );
+  const existingFlight = lyricsInflight.get(cacheKey);
+  if (existingFlight !== undefined) {
+    if (options?.onUpgradeApplied) existingFlight.listeners.add(options.onUpgradeApplied);
+    return existingFlight.promise;
+  }
 
-  // Keep empty results on a short TTL so transient failures recover quickly.
-  const finishedAt = Date.now();
-  const cacheTtlMs = result.level === "none" ? 60_000 : LYRICS_CACHE_TTL_MS;
-  setBoundedTtlEntry(
-    lyricsCache,
-    cacheKey,
-    { result, expiresAt: finishedAt + cacheTtlMs },
-    finishedAt,
-    128,
-  );
-  return result;
+  const token = Symbol("lyrics-lookup");
+  const listeners = new Set<() => void>();
+  if (options?.onUpgradeApplied) listeners.add(options.onUpgradeApplied);
+  const notifyUpgradeApplied = () => {
+    for (const listener of listeners) {
+      try {
+        listener();
+      } catch (error) {
+        console.warn(
+          `grace-acquisition: lyrics upgrade listener failed: ${error instanceof Error ? error.message : "Unknown error"}`,
+        );
+      }
+    }
+  };
+
+  let initialSettled = false;
+  let pendingUpgrade: LyricsLookupResult | null = null;
+
+  const applyUpgrade = (upgraded: LyricsLookupResult) => {
+    if (!initialSettled) {
+      if (pendingUpgrade === null || isBetterLyricsResult(upgraded, pendingUpgrade)) {
+        pendingUpgrade = upgraded;
+      }
+      return;
+    }
+    const now = Date.now();
+    const current = lyricsCache.get(cacheKey);
+    if (current === undefined || current.expiresAt <= now) return;
+    if (current.token !== token) return;
+    if (!isBetterLyricsResult(upgraded, current.result)) return;
+    setBoundedTtlEntry(
+      lyricsCache,
+      cacheKey,
+      { result: upgraded, expiresAt: now + LYRICS_CACHE_TTL_MS, token },
+      now,
+      128,
+    );
+    notifyUpgradeApplied();
+  };
+
+  let promise!: Promise<LyricsLookupResult>;
+  promise = (async (): Promise<LyricsLookupResult> => {
+    try {
+      const result = await lookupBestLyrics(artist, title, album, durationSec, undefined, {
+        onUpgrade: applyUpgrade,
+      }).catch((): LyricsLookupResult => ({
+        level: "none",
+        extension: null,
+        content: null,
+        source: null,
+      }));
+
+      const finishedAt = Date.now();
+      const existingEntry = lyricsCache.get(cacheKey);
+      const hasNewerEntry =
+        existingEntry !== undefined &&
+        existingEntry.expiresAt > finishedAt &&
+        existingEntry.token !== token;
+      if (!hasNewerEntry) {
+        let toCache = result;
+        let didUpgrade = false;
+        if (pendingUpgrade !== null && isBetterLyricsResult(pendingUpgrade, toCache)) {
+          toCache = pendingUpgrade;
+          didUpgrade = true;
+        }
+        // Keep empty results on a short TTL so transient failures recover quickly.
+        const cacheTtlMs = toCache.level === "none" ? 60_000 : LYRICS_CACHE_TTL_MS;
+        setBoundedTtlEntry(
+          lyricsCache,
+          cacheKey,
+          { result: toCache, expiresAt: finishedAt + cacheTtlMs, token },
+          finishedAt,
+          128,
+        );
+        if (didUpgrade) {
+          pendingUpgrade = null;
+          notifyUpgradeApplied();
+        }
+      }
+      return result;
+    } finally {
+      initialSettled = true;
+      if (lyricsInflight.get(cacheKey)?.promise === promise) {
+        lyricsInflight.delete(cacheKey);
+      }
+    }
+  })();
+  lyricsInflight.set(cacheKey, { promise, listeners });
+  return promise;
 };
 
 const handleAcquisitionRequest = async (
@@ -2289,12 +2678,11 @@ const handleAcquisitionRequest = async (
       try {
         rawBody = await readJsonBody(request, 7.5 * 1024 * 1024);
       } catch (err) {
-        const msg = err instanceof Error ? err.message : "";
-        json(
-          response,
-          { error: msg === "request too large" ? "payload too large" : "invalid json" },
-          msg === "request too large" ? 413 : 400,
-        );
+        if (isRequestBodyTooLargeError(err)) {
+          json(response, { error: "payload too large" }, 413);
+        } else {
+          json(response, { error: "invalid json" }, 400);
+        }
         return;
       }
       const body = asJsonRecord(rawBody);
@@ -2416,54 +2804,15 @@ const handleAcquisitionRequest = async (
         json(response, { error: "invalid metadata query" }, 400);
         return;
       }
-      const result = await resolveMetadataCandidates({
-        ...(title ? { title } : {}),
-        ...(artist ? { artist } : {}),
-        ...(album ? { album } : {}),
-        ...(albumArtist ? { albumArtist } : {}),
-        ...(durationMs !== undefined ? { durationMs } : {}),
-        ...(query ? { query } : {}),
-        ...(limit !== undefined ? { limit } : {}),
+      const result = await lookupMetadataCandidates({
+        title,
+        artist,
+        album,
+        albumArtist,
+        durationMs,
+        query,
+        limit,
       });
-      const hasArtworkCandidate = result.candidates.some((c) => Boolean(c.artworkUrl));
-      if (!hasArtworkCandidate && result.query.length > 0) {
-        const ytLimit = Math.max(1, Math.min(limit ?? 5, 5));
-        const ytResults = await searchYoutube(result.query, ytLimit).catch(() => []);
-        const existingIds = new Set(result.candidates.map((c) => c.id));
-        const ytCandidates = [];
-        for (const item of ytResults) {
-          if (!YOUTUBE_ID.test(item.id) || existingIds.has(`youtube:${item.id}`)) continue;
-          const cleanChannel =
-            item.channel.replace(/\s+-\s+Topic$/iu, "").trim() || artist || "YouTube";
-          const thumb = `https://i.ytimg.com/vi/${item.id}/hqdefault.jpg`;
-          const score = Math.max(0.1, 0.5 - ytCandidates.length * 0.05);
-          ytCandidates.push({
-            id: `youtube:${item.id}`,
-            source: "youtube" as const,
-            title: item.title.trim() || title || result.query,
-            artist: cleanChannel,
-            album: album || item.title.trim() || title || result.query,
-            albumArtist: cleanChannel,
-            ...(Number.isFinite(item.durationMs) && item.durationMs > 0
-              ? { durationMs: Math.round(item.durationMs) }
-              : {}),
-            releaseType: "single" as const,
-            isCompilation: false,
-            isDeluxe: false,
-            artworkUrl: thumb,
-            artworkThumbUrl: thumb,
-            score,
-          });
-        }
-        if (ytCandidates.length > 0) {
-          const maxLimit = Math.max(1, Math.min(limit ?? 12, 25));
-          json(response, {
-            ...result,
-            candidates: [...result.candidates, ...ytCandidates].slice(0, maxLimit),
-          });
-          return;
-        }
-      }
       json(response, result);
       return;
     }
@@ -2541,10 +2890,7 @@ const handleAcquisitionRequest = async (
 
     if (request.method === "POST" && url.pathname === "/lyrics/candidates") {
       const rawBody = await readJsonBody(request);
-      const body =
-        rawBody && typeof rawBody === "object" && !Array.isArray(rawBody)
-          ? (rawBody as Record<string, unknown>)
-          : {};
+      const body = Predicate.isObject(rawBody) ? rawBody : {};
       const query = typeof body.query === "string" ? body.query.trim() : "";
       const title = typeof body.title === "string" ? body.title.trim() : "";
       const artist = typeof body.artist === "string" ? body.artist.trim() : "";
@@ -2613,8 +2959,9 @@ const handleAcquisitionRequest = async (
         await serveDiskYoutubeAudio(request, response, diskAudio);
         return;
       }
-      if (youtubeAudioInflight.has(videoId)) {
-        const audio = await downloadYoutubeAudio(videoId, cacheDir);
+      const inflightAudio = youtubeAudioInflight.get(videoId);
+      if (inflightAudio !== undefined) {
+        const audio = await inflightAudio;
         serveBufferedYoutubeAudio(request, response, audio);
         return;
       }
@@ -2624,7 +2971,10 @@ const handleAcquisitionRequest = async (
         ...(ytDlpAvailable ? { download: downloadYoutubeAudio } : {}),
       });
       if (streamed) {
-        prefetchYoutubeAudio(videoId, cacheDir);
+        // Direct streaming already starts a format-matched background download when
+        // yt-dlp is available. A generic prefetch here can race a partial prewarm range
+        // with a different codec/container and poison the fallback cache.
+        if (!ytDlpAvailable) prefetchYoutubeAudio(videoId, cacheDir);
         return;
       }
       const audio = await downloadYoutubeAudio(videoId, cacheDir);
@@ -2734,32 +3084,7 @@ const handleAcquisitionRequest = async (
     json(response, { error: "not found" }, 404);
   } catch (error) {
     if (!response.headersSent) {
-      if (error instanceof YoutubeVideoUnavailableError) {
-        response.writeHead(410, {
-          "content-type": "application/json; charset=utf-8",
-          "cache-control": "no-store",
-          "x-grace-youtube-unplayable": "1",
-          "x-content-type-options": "nosniff",
-        });
-        response.end(
-          JSON.stringify({
-            error: "video unavailable",
-            permanent: true,
-            reason: error.reason,
-          }),
-        );
-        return;
-      }
-      const message =
-        error instanceof Error &&
-        (error.message === "invalid video id" || error.message === "disallowed cover host")
-          ? error.message
-          : "provider unavailable";
-      json(
-        response,
-        { error: message },
-        message === "invalid video id" || message === "disallowed cover host" ? 400 : 502,
-      );
+      respondForAcquisitionError(response, error);
     } else {
       response.destroy();
     }

@@ -74,6 +74,7 @@ import {
   clampUnit,
   computeArtworkMorphFrame,
   computeCarouselSlotTransforms,
+  computeCoverRequestWidth,
   computeCoverSize,
   computeCrossStyleSlideFrame,
   computeHeroArtworkFrame,
@@ -287,6 +288,7 @@ export function ExpandablePlayer(props: ExpandablePlayerProps) {
   const insets = useSafeAreaInsets();
   const lyricSettingsBottomMargin = Math.max(insets.bottom + 8, 14);
   const windowSize = useWindowSize();
+  const coverRequestWidth = computeCoverRequestWidth(windowSize.width);
   const blurredCover = useActiveBlurredCover();
 
   const [expanded, setExpanded] = useState(false);
@@ -301,7 +303,7 @@ export function ExpandablePlayer(props: ExpandablePlayerProps) {
   const [frozenCarousel, setFrozenCarousel] = useState<FrozenCarouselSnapshot | null>(null);
 
   const track = state.currentTrack;
-  const coverUrl = track ? store.getCoverUrlForTrack(track, 1024) : null;
+  const coverUrl = track ? store.getCoverUrlForTrack(track, coverRequestWidth) : null;
   const trackAuthHeader = track ? store.getAuthHeaderForTrack(track) : null;
   const durationMs = track
     ? state.audio.durationMs > 0
@@ -1426,7 +1428,7 @@ export function ExpandablePlayer(props: ExpandablePlayerProps) {
             album: targetTrack.album,
             artist: targetTrack.artist,
             title: targetTrack.title,
-            hasArtwork: Boolean(store.getCoverUrlForTrack(targetTrack, 1024)),
+            hasArtwork: Boolean(store.getCoverUrlForTrack(targetTrack, coverRequestWidth)),
           });
       const willMorphStyle = targetStyleForSlide !== fromStyle;
 
@@ -2285,14 +2287,18 @@ export function ExpandablePlayer(props: ExpandablePlayerProps) {
       ? frozenCarousel.next
       : adjacent.nextTrack
     : null;
-  const carouselPrevCoverUrl = carouselPrev ? store.getCoverUrlForTrack(carouselPrev, 1024) : null;
+  const carouselPrevCoverUrl = carouselPrev
+    ? store.getCoverUrlForTrack(carouselPrev, coverRequestWidth)
+    : null;
   const carouselPrevAuthHeader = carouselPrev ? store.getAuthHeaderForTrack(carouselPrev) : null;
-  const carouselCurrentCoverUrl = store.getCoverUrlForTrack(carouselCurrent, 1024);
+  const carouselCurrentCoverUrl = store.getCoverUrlForTrack(carouselCurrent, coverRequestWidth);
   const carouselCurrentAuthHeader = store.getAuthHeaderForTrack(carouselCurrent);
-  const carouselNextCoverUrl = carouselNext ? store.getCoverUrlForTrack(carouselNext, 1024) : null;
+  const carouselNextCoverUrl = carouselNext
+    ? store.getCoverUrlForTrack(carouselNext, coverRequestWidth)
+    : null;
   const carouselNextAuthHeader = carouselNext ? store.getAuthHeaderForTrack(carouselNext) : null;
   const morphHeroTrack = frozenCarousel?.crossStyleMorph ? frozenCarousel.targetTrack : track;
-  const morphHeroCoverUrl = store.getCoverUrlForTrack(morphHeroTrack, 1024);
+  const morphHeroCoverUrl = store.getCoverUrlForTrack(morphHeroTrack, coverRequestWidth);
   const morphHeroAuthHeader = store.getAuthHeaderForTrack(morphHeroTrack);
   const isLocalTrack = store.getTrackOrigin(track.id).environmentId === LOCAL_ENVIRONMENT_ID;
   const onDemandEntry = state.onDemandEntry;

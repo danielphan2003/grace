@@ -16,6 +16,7 @@ function callGraceUIKit<T>(fallback: T, call: (uikit: GraceUIKit) => T): T {
     return call(graceUIKit());
   } catch (error) {
     const message = error instanceof Error ? error.message : String(error);
+    // oxlint-disable-next-line grace/no-ad-hoc-errors -- Nitro/TurboModule host throws untyped errors when a native module is absent.
     if (!/native module|not available|not found|TurboModule/i.test(message)) {
       console.error("GraceUIKit native call failed", error);
     }

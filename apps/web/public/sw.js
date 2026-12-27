@@ -2,6 +2,7 @@ const CACHE_NAME = "grace-shell-v11";
 const PIN_META_STORE = "grace-pins-meta-v1";
 const COVER_CACHE = "grace-covers-v1";
 const MAX_COVER_ENTRIES = 200;
+const COVER_TRIM_MARGIN = 20;
 
 self.addEventListener("install", (event) => {
   event.waitUntil(
@@ -52,13 +53,17 @@ const writeCache = async (cache, key, response) => {
   }
 };
 
+let coverEntryEstimate = null;
+
 const trimCoverCache = async (coverCache) => {
   const keys = await coverCache.keys();
-  if (keys.length <= MAX_COVER_ENTRIES) return;
-  const excess = keys.length - MAX_COVER_ENTRIES;
-  for (let i = 0; i < excess; i += 1) {
-    await coverCache.delete(keys[i]);
+  if (keys.length <= MAX_COVER_ENTRIES) {
+    coverEntryEstimate = keys.length;
+    return;
   }
+  const excess = keys.length - MAX_COVER_ENTRIES;
+  await Promise.all(keys.slice(0, excess).map((key) => coverCache.delete(key)));
+  coverEntryEstimate = keys.length - excess;
 };
 
 const trimCoverCacheBestEffort = async (coverCache) => {
@@ -69,7 +74,29 @@ const trimCoverCacheBestEffort = async (coverCache) => {
   }
 };
 
-const fetchAndCache = async (request, cache, key, shouldCache, afterCache) => {
+const noteCoverCacheWrite = async (coverCache) => {
+  if (coverEntryEstimate === null) {
+    await trimCoverCacheBestEffort(coverCache);
+    return;
+  }
+  coverEntryEstimate += 1;
+  if (coverEntryEstimate <= MAX_COVER_ENTRIES + COVER_TRIM_MARGIN) return;
+  await trimCoverCacheBestEffort(coverCache);
+};
+
+const scheduleBackground = (event, work) => {
+  event.waitUntil(
+    (async () => {
+      try {
+        await work();
+      } catch (error) {
+        console.warn("Grace service worker background task failed", error);
+      }
+    })(),
+  );
+};
+
+const fetchAndCache = async (event, request, cache, key, shouldCache, afterCache) => {
   let response;
   try {
     response = await fetch(request);
@@ -77,25 +104,46 @@ const fetchAndCache = async (request, cache, key, shouldCache, afterCache) => {
     return null;
   }
   if (shouldCache(response)) {
-    await writeCache(cache, key, response.clone());
-    if (afterCache) await afterCache();
+    const copy = response.clone();
+    scheduleBackground(event, async () => {
+      await writeCache(cache, key, copy);
+      if (afterCache) await afterCache();
+    });
   }
   return response;
 };
 
-const cacheFirst = async (cacheName, request) => {
+const cacheFirst = async (event, cacheName, request) => {
   const cache = await caches.open(cacheName);
   const cached = await cache.match(request);
   if (cached) return cached;
-  return (await fetchAndCache(request, cache, request, isCacheableResponse)) ?? Response.error();
+  return (
+    (await fetchAndCache(event, request, cache, request, isCacheableResponse)) ?? Response.error()
+  );
 };
 
-const networkFirst = async (cacheName, request, key, matchOptions) => {
-  const cache = await caches.open(cacheName);
-  const response = await fetchAndCache(request, cache, key, isCacheableResponse);
-  if (response) return response;
-  const cached = await cache.match(key, matchOptions);
-  return cached ?? Response.error();
+const staleWhileRevalidate = (event, cacheName, request, key, matchOptions) => {
+  const networkResponse = fetch(request).then(
+    (response) => {
+      const copy = isCacheableResponse(response) ? response.clone() : null;
+      return { response, copy };
+    },
+    () => null,
+  );
+  scheduleBackground(event, async () => {
+    const result = await networkResponse;
+    if (result?.copy) {
+      const cache = await caches.open(cacheName);
+      await writeCache(cache, key, result.copy);
+    }
+  });
+  return (async () => {
+    const cache = await caches.open(cacheName);
+    const cached = await cache.match(key, matchOptions);
+    if (cached) return cached;
+    const result = await networkResponse;
+    return result?.response ?? Response.error();
+  })();
 };
 
 self.addEventListener("fetch", (event) => {
@@ -107,18 +155,18 @@ self.addEventListener("fetch", (event) => {
     event.respondWith(
       (async () => {
         const pinMeta = await caches.open(PIN_META_STORE);
-        const pinned =
-          (await pinMeta.match(request)) ?? (await pinMeta.match(request, { ignoreSearch: true }));
+        const pinned = await pinMeta.match(request, { ignoreSearch: true });
         if (pinned) return pinned;
         const coverCache = await caches.open(COVER_CACHE);
         const cached = await coverCache.match(request);
         if (cached) return cached;
         const response = await fetchAndCache(
+          event,
           request,
           coverCache,
           request,
           isImmutableResponse,
-          () => trimCoverCacheBestEffort(coverCache),
+          () => noteCoverCacheWrite(coverCache),
         );
         return response ?? Response.error();
       })(),
@@ -131,10 +179,10 @@ self.addEventListener("fetch", (event) => {
     url.pathname === "/manifest.webmanifest" ||
     url.pathname === "/icon.svg"
   ) {
-    event.respondWith(cacheFirst(CACHE_NAME, request));
+    event.respondWith(cacheFirst(event, CACHE_NAME, request));
     return;
   }
 
   if (url.pathname !== "/") return;
-  event.respondWith(networkFirst(CACHE_NAME, request, "/", { ignoreSearch: true }));
+  event.respondWith(staleWhileRevalidate(event, CACHE_NAME, request, "/", { ignoreSearch: true }));
 });

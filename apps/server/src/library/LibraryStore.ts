@@ -1568,6 +1568,7 @@ interface CompactTrackArtistMap extends TrackArtistLookup {
   readonly offsets: Uint32Array;
   readonly artistIndexes: Uint32Array;
   readonly artistNames: ReadonlyArray<string>;
+  readonly artistNameBytes: number;
   readonly table: Int32Array;
 }
 
@@ -1613,15 +1614,8 @@ const compactMapHasString = (map: CompactTrackArtistMap, index: number, value: s
   const start = map.offsets[index]!;
   const end = map.offsets[index + 1]!;
   const byteLength = end - start;
-  let ascii = true;
-  for (let i = 0; i < value.length; i += 1) {
-    if (value.charCodeAt(i) >= 0x80) {
-      ascii = false;
-      break;
-    }
-  }
-  if (ascii) {
-    if (byteLength !== value.length) return false;
+  if (byteLength === value.length) {
+    // UTF-8 byte length equals UTF-16 length only for ASCII ids.
     for (let i = 0; i < value.length; i += 1) {
       if (map.arena[start + i] !== value.charCodeAt(i)) return false;
     }
@@ -1654,10 +1648,37 @@ const buildCompactTrackArtistMap = (
 ): CompactTrackArtistMap => {
   const count = rows.length;
   const offsets = new Uint32Array(count + 1);
+  const hashes = new Int32Array(count);
   let totalBytes = 0;
   for (let i = 0; i < count; i += 1) {
-    totalBytes += utf8ByteLength(rows[i]!.id);
+    const id = rows[i]!.id;
+    offsets[i] = totalBytes;
+    let hash = 2166136261;
+    let bytes = 0;
+    for (let j = 0; j < id.length; j += 1) {
+      const code = id.charCodeAt(j);
+      hash ^= code;
+      hash = Math.imul(hash, 16777619);
+      if (code < 0x80) bytes += 1;
+      else if (code < 0x800) bytes += 2;
+      else if (code >= 0xd800 && code <= 0xdbff && j + 1 < id.length) {
+        const next = id.charCodeAt(j + 1);
+        if (next >= 0xdc00 && next <= 0xdfff) {
+          bytes += 4;
+          j += 1;
+          hash ^= next;
+          hash = Math.imul(hash, 16777619);
+        } else {
+          bytes += 3;
+        }
+      } else {
+        bytes += 3;
+      }
+    }
+    hashes[i] = hash >>> 0;
+    totalBytes += bytes;
   }
+  offsets[count] = totalBytes;
   const arena = new Uint8Array(totalBytes);
   const artistIndexes = new Uint32Array(count);
   const artistNames: Array<string> = [];
@@ -1665,10 +1686,10 @@ const buildCompactTrackArtistMap = (
   const tableSize = nextPowerOfTwo(Math.max(2, count * 2));
   const table = new Int32Array(tableSize);
   const mask = tableSize - 1;
+  let artistNameBytes = 0;
   let used = 0;
   for (let i = 0; i < count; i += 1) {
     const row = rows[i]!;
-    offsets[i] = used;
     const encoded = UTF8_ENCODER.encodeInto(row.id, arena.subarray(used));
     used += encoded.written;
     let artistIndex = artistByName.get(row.artist);
@@ -1676,18 +1697,19 @@ const buildCompactTrackArtistMap = (
       artistIndex = artistNames.length;
       artistNames.push(row.artist);
       artistByName.set(row.artist, artistIndex);
+      artistNameBytes += utf8ByteLength(row.artist);
     }
     artistIndexes[i] = artistIndex;
-    let slot = stringHash(row.id) & mask;
+    let slot = hashes[i]! & mask;
     while (table[slot] !== 0) slot = (slot + 1) & mask;
     table[slot] = i + 1;
   }
-  offsets[count] = used;
   const map: CompactTrackArtistMap = {
     arena,
     offsets,
     artistIndexes,
     artistNames,
+    artistNameBytes,
     table,
     get(id) {
       return lookupCompactTrackArtist(map, id);
@@ -1702,6 +1724,7 @@ const ID_QUERY_CHUNK = 500;
 const MAX_CACHED_TRACK_ARTISTS = 4096;
 const MAX_RETAINED_COMPACT_TRACK_ARTISTS = 200_000;
 const MAX_RETAINED_COMPACT_ARTIST_BYTES = 8 * 1024 * 1024;
+const MAX_RETAINED_COMPACT_ARTIST_NAME_BYTES = 2 * 1024 * 1024;
 const TRACK_UPSERT_CHUNK = 128; // 27 columns
 const TRACK_ARTIST_INSERT_CHUNK = 250; // 3 columns
 const LYRICS_UPSERT_CHUNK = 100; // 7 columns
@@ -2422,7 +2445,8 @@ const make = Effect.gen(function* () {
       if (
         catalogCountsGeneration === generation &&
         artistRows.length <= MAX_RETAINED_COMPACT_TRACK_ARTISTS &&
-        snapshot.artists.arena.byteLength <= MAX_RETAINED_COMPACT_ARTIST_BYTES
+        snapshot.artists.arena.byteLength <= MAX_RETAINED_COMPACT_ARTIST_BYTES &&
+        snapshot.artists.artistNameBytes <= MAX_RETAINED_COMPACT_ARTIST_NAME_BYTES
       ) {
         cachedTrackArtistMap = snapshot;
       }

@@ -1416,6 +1416,75 @@ describe("@grace/server/library/LibraryStore performance paths", () => {
     },
   );
 
+  it.effect("compact artist map skips retention when artist name bytes exceed cap", () => {
+    const queries: string[] = [];
+    return Effect.gen(function* () {
+      const store = yield* LibraryStore.LibraryStore;
+      const sql = yield* SqlClient.SqlClient;
+      const user = yield* store.upsertUser({
+        username: "artist-name-cap",
+        displayName: "Artist Name Cap",
+        role: "member",
+      });
+      yield* sql`
+          WITH RECURSIVE seq(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM seq WHERE n < 4100)
+          INSERT INTO tracks (
+            id, title, artist, album, duration_ms, size_bytes, codec,
+            has_lyrics, file_path, updated_at_ms
+          )
+          SELECT
+            printf('trk_cap_%05d', n),
+            printf('Cap %d', n),
+            printf('Cap Artist %05d ', n) || hex(zeroblob(300)),
+            'Cap Album',
+            1000,
+            100,
+            'flac',
+            0,
+            printf('cap/%d.flac', n),
+            1
+          FROM seq
+        `;
+      yield* sql`
+          WITH RECURSIVE seq(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM seq WHERE n < 4100)
+          INSERT INTO play_events (
+            user_id, track_id, title, artist, album, duration_ms, played_at_ms, position_ms, source
+          )
+          SELECT
+            ${user.id},
+            printf('trk_cap_%05d', n),
+            printf('Cap %d', n),
+            printf('Cap Artist %05d ', n) || hex(zeroblob(300)),
+            'Cap Album',
+            1000,
+            1000 + n,
+            0,
+            'grace'
+          FROM seq
+        `;
+      yield* sql`
+          WITH RECURSIVE seq(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM seq WHERE n < 4100)
+          INSERT INTO listening_history (
+            user_id, track_id, last_played_at_ms, last_position_ms, play_count
+          )
+          SELECT ${user.id}, printf('trk_cap_%05d', n), 1000 + n, 0, 1 FROM seq
+        `;
+
+      const mapQuery = "SELECT id, artist FROM tracks";
+      const countMapLoads = () => queries.filter((query) => query.includes(mapQuery)).length;
+      queries.length = 0;
+      const priors = yield* store.getHistoryMlPriors(user.id, 0);
+      expect(priors.totalPlays).toBe(4100);
+      expect(countMapLoads()).toBe(1);
+
+      queries.length = 0;
+      const taste = yield* store.getUserTasteProfile(user.id);
+      expect(taste.trackPlayCounts.size).toBe(4100);
+      expect(taste.artistPlayCounts.size).toBe(4100);
+      expect(countMapLoads()).toBe(1);
+    }).pipe(Effect.provide(makeSpiedStoreLayer(queries)));
+  });
+
   it.effect("getUserTasteProfile retries when a catalog rename races with history reads", () => {
     const queries: string[] = [];
     let rename: (() => Effect.Effect<void, LibraryStore.LibraryStoreError>) | undefined;

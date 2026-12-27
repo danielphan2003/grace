@@ -974,11 +974,13 @@ describe("@grace/server/persistence/Sqlite", () => {
         expect(yield* readRevision()).toBe(1);
         yield* writer`UPDATE tracks SET artist = 'Renamed' WHERE id = 'trg_track'`;
         expect(yield* readRevision()).toBe(2);
+        yield* writer`UPDATE tracks SET id = 'trg_track_renamed' WHERE id = 'trg_track'`;
+        expect(yield* readRevision()).toBe(3);
 
         yield* Migration0036;
-        expect(yield* readRevision()).toBe(2);
-        yield* writer`DELETE FROM tracks WHERE id = 'trg_track'`;
         expect(yield* readRevision()).toBe(3);
+        yield* writer`DELETE FROM tracks WHERE id = 'trg_track_renamed'`;
+        expect(yield* readRevision()).toBe(4);
       }).pipe(Effect.provide(sqliteLayer));
     }).pipe(Effect.provide(baseLayer)),
   );

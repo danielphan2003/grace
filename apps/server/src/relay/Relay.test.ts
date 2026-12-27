@@ -1,6 +1,7 @@
 // @effect-diagnostics nodeBuiltinImport:off globalFetch:off globalFetchInEffect:off -- Relay tests inspect relay-key.json POSIX permissions and execute client-runtime fetch adapters against the ephemeral local relay server.
 import * as NodeFS from "node:fs";
 import * as NodePath from "node:path";
+import * as NodeZlib from "node:zlib";
 
 import * as BunHttpServer from "@effect/platform-bun/BunHttpServer";
 import * as BunServices from "@effect/platform-bun/BunServices";
@@ -51,6 +52,7 @@ import * as Cli from "../cli.ts";
 import * as ServerConfig from "../config/ServerConfig.ts";
 import * as LibraryStore from "../library/LibraryStore.ts";
 import * as Main from "../Main.ts";
+import * as SyncHub from "../sync/SyncHub.ts";
 import * as Sqlite from "../persistence/Sqlite.ts";
 import * as FlacParser from "../scanner/FlacParser.ts";
 import * as LibraryScanner from "../scanner/LibraryScanner.ts";
@@ -130,6 +132,64 @@ const makeRelayTestConfig = (
   subsonicServicePassword: Option.none(),
   ...overrides,
 });
+
+const startTestRelayServer = Effect.gen(function* () {
+  const relayLayer = HttpRouter.serve(Main.router, { disableLogger: true }).pipe(
+    Layer.provideMerge(BunHttpServer.layer({ hostname: "127.0.0.1", port: 0 })),
+    Layer.provideMerge(
+      Sqlite.makeLayer(
+        { open: (options) => SqliteClient.make(options) },
+        { filename: ":memory:", backgroundMaintenance: false },
+      ),
+    ),
+    Layer.provideMerge(Reactivity.layer),
+    Layer.provideMerge(
+      Layer.succeed(ServerConfig.ServerConfig, makeRelayTestConfig({ relayEnabled: true })),
+    ),
+    Layer.provideMerge(BunServices.layer),
+  );
+
+  const relayCtx = yield* Layer.build(relayLayer);
+  const relayHttp = yield* Effect.service(HttpServer.HttpServer).pipe(Effect.provide(relayCtx));
+  const relayAddr = relayHttp.address;
+  if (relayAddr._tag !== "InetAddressV4" && relayAddr._tag !== "InetAddressV6") {
+    return yield* Effect.die(new Error("Expected Inet address for relay"));
+  }
+  return { relayUrl: `http://127.0.0.1:${relayAddr.port}` };
+});
+
+const makeRelayNodeTestContext = (relayUrl: string, dataDir: string) =>
+  Layer.mergeAll(
+    Layer.succeed(
+      ServerConfig.ServerConfig,
+      makeRelayTestConfig({
+        dbPath: NodePath.join(dataDir, "grace.sqlite"),
+        relayEnabled: false,
+        relayUrl: Option.some(relayUrl),
+        relayDataDir: Option.some(dataDir),
+      }),
+    ),
+    // HTTP-only relay tests never invoke the WebSocket ticket or sync callbacks.
+    Layer.succeed(AuthService.AuthService, {
+      consumeWsTicket: () => Effect.succeed(null),
+    } as unknown as AuthService.AuthService["Service"]),
+    Layer.succeed(LibraryStore.LibraryStore, {
+      environmentId: "relay-test-env",
+      getUserSyncCursor: () => Effect.succeed(0),
+      getQueue: () => Effect.die("unused in HTTP relay tests"),
+      updatePlaybackState: () => Effect.die("unused in HTTP relay tests"),
+      saveQueue: () => Effect.die("unused in HTTP relay tests"),
+    } as unknown as LibraryStore.LibraryStore["Service"]),
+    Layer.succeed(SyncHub.SyncHub, {} as unknown as SyncHub.SyncHub["Service"]),
+  );
+
+const makeDeterministicBytes = (length: number): Uint8Array => {
+  const out = new Uint8Array(length);
+  for (let index = 0; index < length; index += 1) {
+    out[index] = (index * 131 + (index >>> 8) * 17 + (index >>> 16) * 29) & 0xff;
+  }
+  return out;
+};
 
 describe("Grace E2EE Relay and Node", () => {
   it.effect("returns 404 for all /api/relay/* endpoints when relayEnabled is false", () =>
@@ -755,5 +815,291 @@ describe("Grace E2EE Relay and Node", () => {
           }
         }).pipe(Effect.provide(BunServices.layer)),
       ),
+  );
+
+  it.live(
+    "streams 12 MB byte-for-byte, preserves multi-chunk ranges, and gzip-compresses JSON",
+    () =>
+      Effect.scoped(
+        Effect.gen(function* () {
+          const fs = yield* FileSystem.FileSystem;
+          const path = yield* Path.Path;
+          const tempDir = yield* fs.makeTempDirectoryScoped({ prefix: "grace-relay-stream-" });
+          const relayDataDir = path.join(tempDir, "node-data");
+          const { relayUrl } = yield* startTestRelayServer;
+
+          const totalBytes = 12 * 1024 * 1024;
+          const expected12 = makeDeterministicBytes(totalBytes);
+          const jsonPayload = {
+            items: Array.from({ length: 24_000 }, (_, index) => ({
+              id: index,
+              title: "Grace relay compression sample ".repeat(2),
+              tags: ["flac", "stream", "relay"],
+            })),
+          };
+          const expectedJsonText = JSON.stringify(jsonPayload);
+
+          const handler = async (request: Request): Promise<Response> => {
+            const url = new URL(request.url);
+            if (url.pathname === "/relay-test/12mb") {
+              const streamChunkBytes = 200_000;
+              const body = new ReadableStream<Uint8Array>({
+                start(controller) {
+                  for (let offset = 0; offset < totalBytes; offset += streamChunkBytes) {
+                    controller.enqueue(
+                      expected12.subarray(offset, Math.min(offset + streamChunkBytes, totalBytes)),
+                    );
+                  }
+                  controller.close();
+                },
+              });
+              return new Response(body, {
+                status: 200,
+                headers: {
+                  "content-type": "application/octet-stream",
+                  "content-length": String(totalBytes),
+                },
+              });
+            }
+            if (url.pathname === "/relay-test/range") {
+              const match = /^bytes=(\d+)-(\d+)$/u.exec(request.headers.get("range") ?? "");
+              if (match === null) {
+                return new Response("range required", { status: 416 });
+              }
+              const start = Number.parseInt(match[1]!, 10);
+              const end = Math.min(Number.parseInt(match[2]!, 10), totalBytes - 1);
+              const slice = expected12.slice(start, end + 1);
+              return new Response(slice, {
+                status: 206,
+                headers: {
+                  "content-type": "application/octet-stream",
+                  "content-range": `bytes ${start}-${end}/${totalBytes}`,
+                  "content-length": String(slice.byteLength),
+                },
+              });
+            }
+            if (url.pathname === "/relay-test/json") {
+              return new Response(expectedJsonText, {
+                status: 200,
+                headers: { "content-type": "application/json; charset=utf-8" },
+              });
+            }
+            return new Response("not found", { status: 404 });
+          };
+
+          const connectedDeferred = yield* Deferred.make<void>();
+          const nodeHandle = yield* RelayNodeClient.acquireWithHandler({
+            handler,
+            onConnected: () => {
+              Deferred.doneUnsafe(connectedDeferred, Exit.succeed(undefined));
+            },
+          }).pipe(Effect.provide(makeRelayNodeTestContext(relayUrl, relayDataDir)));
+          if (nodeHandle === undefined) {
+            return yield* Effect.die(new Error("Expected relay node handle"));
+          }
+          yield* Deferred.await(connectedDeferred).pipe(Effect.timeout("5 seconds"));
+
+          const identity = RelayNodeClient.loadOrCreateRelayIdentity(relayDataDir, "desk-node");
+          const relayConfig = {
+            relayUrl,
+            nodeId: identity.nodeId,
+            e2eeKey: identity.e2eeKey,
+          };
+          const relayGraceFetch = createRelayGraceFetch(relayConfig, toGraceFetch());
+          const relayWebFetch = createRelayWebFetch(relayConfig, fetch);
+
+          // 12 MB complete response, byte-for-byte across 512 KB encrypted chunks.
+          const full12 = yield* Effect.promise(() => relayGraceFetch("/relay-test/12mb")).pipe(
+            Effect.timeout("15 seconds"),
+          );
+          expect(full12.status).toBe(200);
+          const full12Bytes = new Uint8Array(yield* Effect.promise(() => full12.arrayBuffer!()));
+          expect(full12Bytes.byteLength).toBe(totalBytes);
+          expect(Buffer.compare(Buffer.from(full12Bytes), Buffer.from(expected12))).toBe(0);
+
+          // Streaming web adapter also preserves the 12 MB body byte-for-byte.
+          const stream12 = yield* Effect.promise(() =>
+            relayWebFetch(`https://grace-relay.local/${identity.nodeId}/relay-test/12mb`, {}),
+          ).pipe(Effect.timeout("15 seconds"));
+          expect(stream12.status).toBe(200);
+          const stream12Bytes = new Uint8Array(yield* Effect.promise(() => stream12.arrayBuffer()));
+          expect(Buffer.compare(Buffer.from(stream12Bytes), Buffer.from(expected12))).toBe(0);
+
+          // A range spanning multiple 512 KB chunks preserves status, headers, and bytes.
+          const rangeStart = 700_000;
+          const rangeEnd = 1_900_000;
+          const rangeRes = yield* Effect.promise(() =>
+            relayWebFetch(`https://grace-relay.local/${identity.nodeId}/relay-test/range`, {
+              headers: { range: `bytes=${rangeStart}-${rangeEnd}` },
+            }),
+          );
+          expect(rangeRes.status).toBe(206);
+          expect(rangeRes.headers.get("content-range")).toBe(
+            `bytes ${rangeStart}-${rangeEnd}/${totalBytes}`,
+          );
+          const rangeBytes = new Uint8Array(yield* Effect.promise(() => rangeRes.arrayBuffer()));
+          expect(rangeBytes.byteLength).toBe(rangeEnd - rangeStart + 1);
+          expect(
+            Buffer.compare(
+              Buffer.from(rangeBytes),
+              Buffer.from(expected12.subarray(rangeStart, rangeEnd + 1)),
+            ),
+          ).toBe(0);
+
+          // Compressible JSON round-trips byte-for-byte and travels gzip-compressed on the wire.
+          let jsonTunnelBytes = 0;
+          const countingBaseFetch: GraceFetchFn = async (input, init) => {
+            const res = await fetch(input, {
+              method: init?.method ?? "GET",
+              ...(init?.headers !== undefined ? { headers: init.headers } : {}),
+              ...(init?.body !== undefined ? { body: init.body } : {}),
+            });
+            const headers: Record<string, string> = {};
+            res.headers.forEach((value, key) => {
+              headers[key] = value;
+            });
+            const raw = new Uint8Array(await res.arrayBuffer());
+            if (input.includes("/api/relay/tunnel/")) {
+              jsonTunnelBytes = raw.byteLength;
+            }
+            return {
+              ok: res.ok,
+              status: res.status,
+              headers,
+              json: async () => JSON.parse(utf8Decode(raw)) as unknown,
+              text: async () => utf8Decode(raw),
+              arrayBuffer: async () => {
+                const copy = new Uint8Array(raw.length);
+                copy.set(raw);
+                return copy.buffer;
+              },
+            };
+          };
+          const countingRelayFetch = createRelayGraceFetch(relayConfig, countingBaseFetch);
+          const jsonRes = yield* Effect.promise(() => countingRelayFetch("/relay-test/json")).pipe(
+            Effect.timeout("15 seconds"),
+          );
+          expect(jsonRes.status).toBe(200);
+          expect(yield* Effect.promise(() => jsonRes.text())).toBe(expectedJsonText);
+          expect(jsonTunnelBytes).toBeGreaterThan(0);
+          expect(jsonTunnelBytes).toBeLessThan(expectedJsonText.length / 2);
+
+          // A paused slow consumer does not block a concurrent fast download; both stay intact.
+          const slowRes = yield* Effect.promise(() =>
+            relayWebFetch(`https://grace-relay.local/${identity.nodeId}/relay-test/12mb`, {}),
+          ).pipe(Effect.timeout("15 seconds"));
+          expect(slowRes.status).toBe(200);
+          const slowBody = slowRes.body;
+          if (slowBody === null) {
+            return yield* Effect.die(new Error("Expected streaming response body"));
+          }
+          const slowReader = slowBody.getReader();
+          const firstChunk = yield* Effect.promise(() => slowReader.read());
+          expect(firstChunk.done).toBe(false);
+
+          const fastRes = yield* Effect.promise(() => relayGraceFetch("/relay-test/12mb")).pipe(
+            Effect.timeout("15 seconds"),
+          );
+          expect(fastRes.status).toBe(200);
+          const fastBytes = new Uint8Array(yield* Effect.promise(() => fastRes.arrayBuffer!()));
+          expect(Buffer.compare(Buffer.from(fastBytes), Buffer.from(expected12))).toBe(0);
+
+          const slowChunks: Array<Uint8Array> = [];
+          if (!firstChunk.done) slowChunks.push(firstChunk.value);
+          for (;;) {
+            const next = yield* Effect.promise(() => slowReader.read());
+            if (next.done) break;
+            slowChunks.push(next.value);
+          }
+          const slowTotal = slowChunks.reduce((sum, chunk) => sum + chunk.byteLength, 0);
+          expect(slowTotal).toBe(totalBytes);
+          const slowCombined = new Uint8Array(slowTotal);
+          let slowOffset = 0;
+          for (const chunk of slowChunks) {
+            slowCombined.set(chunk, slowOffset);
+            slowOffset += chunk.byteLength;
+          }
+          expect(Buffer.compare(Buffer.from(slowCombined), Buffer.from(expected12))).toBe(0);
+        }).pipe(Effect.provide(BunServices.layer)),
+      ),
+  );
+
+  it.live("gzip-compresses relay JSON off the event loop and waits for WebSocket drain", () =>
+    Effect.promise(async () => {
+      const jsonBody = utf8Encode(
+        JSON.stringify({
+          items: Array.from({ length: 24_000 }, (_, index) => ({
+            id: index,
+            title: "Grace relay compression sample ".repeat(2),
+            tags: ["flac", "stream", "relay"],
+          })),
+        }),
+      );
+      let tickedWhileCompressing = false;
+      const compressedPromise = RelayNodeClient.gzipRelayBody(jsonBody);
+      setImmediate(() => {
+        tickedWhileCompressing = true;
+      });
+      const compressed = await compressedPromise;
+      expect(tickedWhileCompressing).toBe(true);
+      expect(compressed.byteLength).toBeLessThan(jsonBody.byteLength / 2);
+      const inflated = NodeZlib.gunzipSync(compressed);
+      expect(Buffer.compare(inflated, Buffer.from(jsonBody))).toBe(0);
+
+      const maxBuffered = 8 * 1024 * 1024;
+      const fakeWs = { bufferedAmount: maxBuffered + 1 };
+      let sendable = true;
+      const draining = RelayNodeClient.waitForWsDrain(
+        fakeWs,
+        () => sendable,
+        new AbortController().signal,
+        maxBuffered,
+        1_000,
+        1,
+      );
+      queueMicrotask(() => {
+        fakeWs.bufferedAmount = maxBuffered;
+      });
+      expect(await draining).toBe(true);
+
+      fakeWs.bufferedAmount = maxBuffered + 1;
+      const abortController = new AbortController();
+      const abortWait = RelayNodeClient.waitForWsDrain(
+        fakeWs,
+        () => sendable,
+        abortController.signal,
+        maxBuffered,
+        1_000,
+        1,
+      );
+      queueMicrotask(() => {
+        abortController.abort();
+      });
+      expect(await abortWait).toBe(false);
+
+      expect(
+        await RelayNodeClient.waitForWsDrain(
+          fakeWs,
+          () => sendable,
+          new AbortController().signal,
+          maxBuffered,
+          10,
+          1,
+        ),
+      ).toBe(false);
+
+      sendable = false;
+      fakeWs.bufferedAmount = 0;
+      expect(
+        await RelayNodeClient.waitForWsDrain(
+          fakeWs,
+          () => sendable,
+          new AbortController().signal,
+          maxBuffered,
+          10,
+          1,
+        ),
+      ).toBe(false);
+    }),
   );
 });

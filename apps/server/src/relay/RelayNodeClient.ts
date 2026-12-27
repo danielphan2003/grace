@@ -86,9 +86,11 @@ registerNativeAesGcmBackend({
   },
 });
 
-const MAX_RESPONSE_CHUNK_BYTES = 128 * 1024;
-const HTTP_RESPONSE_WINDOW_FRAMES = 16;
-const MAX_WS_BUFFERED_AMOUNT = 4 * 1024 * 1024;
+const MAX_RESPONSE_CHUNK_BYTES = 512 * 1024;
+const HTTP_RESPONSE_WINDOW_FRAMES = 4;
+const MAX_WS_BUFFERED_AMOUNT = 8 * 1024 * 1024;
+const WS_DRAIN_POLL_INTERVAL_MS = 5;
+const WS_DRAIN_TIMEOUT_MS = 30_000;
 const TUNNEL_GZIP_MIN_BYTES = 512;
 const INITIAL_RECONNECT_DELAY_MS = 1_000;
 const MAX_RECONNECT_DELAY_MS = 30_000;
@@ -105,6 +107,63 @@ const isCompressibleContentType = (contentType: string | undefined): boolean => 
     lower.startsWith("image/svg+xml")
   );
 };
+
+export interface RelayWsBufferLike {
+  readonly bufferedAmount: number;
+}
+
+export const waitForWsDrain = (
+  ws: RelayWsBufferLike,
+  isSendable: () => boolean,
+  signal: AbortSignal,
+  maxBufferedAmount: number = MAX_WS_BUFFERED_AMOUNT,
+  timeoutMs: number = WS_DRAIN_TIMEOUT_MS,
+  pollIntervalMs: number = WS_DRAIN_POLL_INTERVAL_MS,
+): Promise<boolean> => {
+  if (signal.aborted || !isSendable()) return Promise.resolve(false);
+  if (ws.bufferedAmount <= maxBufferedAmount) return Promise.resolve(true);
+  return new Promise<boolean>((resolve) => {
+    let settled = false;
+    let pollTimer: ReturnType<typeof setTimeout> | undefined;
+    const finish = (ok: boolean) => {
+      if (settled) return;
+      settled = true;
+      if (pollTimer !== undefined) clearTimeout(pollTimer);
+      signal.removeEventListener("abort", onAbort);
+      resolve(ok);
+    };
+    const onAbort = () => finish(false);
+    const deadline = Date.now() + timeoutMs;
+    const check = () => {
+      if (signal.aborted || !isSendable()) {
+        finish(false);
+        return;
+      }
+      if (ws.bufferedAmount <= maxBufferedAmount) {
+        finish(true);
+        return;
+      }
+      if (Date.now() >= deadline) {
+        finish(false);
+        return;
+      }
+      pollTimer = setTimeout(check, pollIntervalMs);
+    };
+    signal.addEventListener("abort", onAbort, { once: true });
+    pollTimer = setTimeout(check, pollIntervalMs);
+  });
+};
+
+export const gzipRelayBody = (bytes: Uint8Array): Promise<Uint8Array> =>
+  new Promise((resolve, reject) => {
+    NodeZlib.gzip(bytes, { level: 6 }, (err, compressed) => {
+      if (err !== null) {
+        reject(err);
+        return;
+      }
+      resolve(new Uint8Array(compressed.buffer, compressed.byteOffset, compressed.byteLength));
+    });
+  });
 
 const decodeWsClientMessageJson = Schema.decodeUnknownEffect(
   Schema.fromJsonString(WsClientMessage),
@@ -330,8 +389,11 @@ function startRelayNodeClient(options: RelayNodeClientOptions): RelayNodeHandle 
     wsSessions.clear();
   };
 
+  const isWsSendable = (ws: WebSocket): boolean =>
+    !stopped && ws === currentWs && ws.readyState === WebSocket.OPEN;
+
   const sendJson = (ws: WebSocket, payload: unknown): boolean => {
-    if (stopped || ws !== currentWs || ws.readyState !== WebSocket.OPEN) {
+    if (!isWsSendable(ws)) {
       return false;
     }
     try {
@@ -342,11 +404,18 @@ function startRelayNodeClient(options: RelayNodeClientOptions): RelayNodeHandle 
     }
   };
 
-  const sendBinary = (ws: WebSocket, payload: Uint8Array): boolean => {
-    if (stopped || ws !== currentWs || ws.readyState !== WebSocket.OPEN) {
+  const sendBinary = async (
+    ws: WebSocket,
+    payload: Uint8Array,
+    signal: AbortSignal,
+  ): Promise<boolean> => {
+    if (!isWsSendable(ws)) {
       return false;
     }
-    if (ws.bufferedAmount > MAX_WS_BUFFERED_AMOUNT) {
+    if (!(await waitForWsDrain(ws, () => isWsSendable(ws), signal))) {
+      return false;
+    }
+    if (!isWsSendable(ws)) {
       return false;
     }
     try {
@@ -453,13 +522,10 @@ function startRelayNodeClient(options: RelayNodeClientOptions): RelayNodeHandle 
         const rawBody = new Uint8Array(await localResponse.arrayBuffer());
         if (controller.signal.aborted || ws !== currentWs) return;
         if (rawBody.byteLength >= TUNNEL_GZIP_MIN_BYTES) {
-          const compressed = NodeZlib.gzipSync(rawBody, { level: 6 });
+          const compressed = await gzipRelayBody(rawBody);
+          if (controller.signal.aborted || ws !== currentWs) return;
           if (compressed.byteLength < rawBody.byteLength) {
-            bufferedBody = new Uint8Array(
-              compressed.buffer,
-              compressed.byteOffset,
-              compressed.byteLength,
-            );
+            bufferedBody = compressed;
             tunnelEncoding = "gzip";
           } else {
             bufferedBody = rawBody;
@@ -484,7 +550,13 @@ function startRelayNodeClient(options: RelayNodeClientOptions): RelayNodeHandle 
         undefined,
         rand,
       );
-      if (!sendBinary(ws, encodeRelayBinaryFrame(BIN_OP_HTTP_FRAME, reqId, headFrame))) {
+      if (
+        !(await sendBinary(
+          ws,
+          encodeRelayBinaryFrame(BIN_OP_HTTP_FRAME, reqId, headFrame),
+          controller.signal,
+        ))
+      ) {
         controller.abort();
         return;
       }
@@ -492,13 +564,13 @@ function startRelayNodeClient(options: RelayNodeClientOptions): RelayNodeHandle 
       let seq = 0;
       const emitChunk = async (chunk: Uint8Array): Promise<boolean> => {
         for (let offset = 0; offset < chunk.byteLength; offset += MAX_RESPONSE_CHUNK_BYTES) {
-          if (controller.signal.aborted || ws.bufferedAmount > MAX_WS_BUFFERED_AMOUNT) {
+          if (controller.signal.aborted || ws !== currentWs) {
             controller.abort();
             return false;
           }
           if (flowControlSupported && flow.sent - flow.acked >= HTTP_RESPONSE_WINDOW_FRAMES) {
             const ready = await waitForFlowWindow(flow, controller.signal);
-            if (!ready || controller.signal.aborted || ws.bufferedAmount > MAX_WS_BUFFERED_AMOUNT) {
+            if (!ready || controller.signal.aborted || ws !== currentWs) {
               controller.abort();
               return false;
             }
@@ -517,7 +589,13 @@ function startRelayNodeClient(options: RelayNodeClientOptions): RelayNodeHandle 
           );
           seq += 1;
           flow.sent += 1;
-          if (!sendBinary(ws, encodeRelayBinaryFrame(BIN_OP_HTTP_FRAME, reqId, encrypted))) {
+          if (
+            !(await sendBinary(
+              ws,
+              encodeRelayBinaryFrame(BIN_OP_HTTP_FRAME, reqId, encrypted),
+              controller.signal,
+            ))
+          ) {
             controller.abort();
             return false;
           }
@@ -580,7 +658,13 @@ function startRelayNodeClient(options: RelayNodeClientOptions): RelayNodeHandle 
         undefined,
         rand,
       );
-      if (!sendBinary(ws, encodeRelayBinaryFrame(BIN_OP_HTTP_FRAME, reqId, eofFrame))) {
+      if (
+        !(await sendBinary(
+          ws,
+          encodeRelayBinaryFrame(BIN_OP_HTTP_FRAME, reqId, eofFrame),
+          controller.signal,
+        ))
+      ) {
         return;
       }
       sendJson(ws, { type: "http_end", reqId });

@@ -269,6 +269,66 @@ describe("RelayHub backpressure", () => {
     }).pipe(Effect.provide(RelayServer.layer)),
   );
 
+  it.effect("bounds a slow 512 KB tunnel queue by bytes before the frame capacity", () =>
+    Effect.gen(function* () {
+      const hub = yield* RelayServer.RelayHub;
+      const nodeId = "byte-bound-node";
+      const nodeAuthProof = "9".repeat(64);
+      const clientAuthProof = "8".repeat(64);
+      const reqIdQueue = yield* Queue.unbounded<string>();
+      const controlMessages: Array<string> = [];
+      const node = yield* hub.registerNode({
+        nodeId,
+        nodeAuthProof,
+        clientAuthProof,
+        sendToNode: (payload) => {
+          if (payload instanceof Uint8Array) {
+            const frame = decodeRelayBinaryFrame(payload, BIN_OP_HTTP_REQ);
+            if (frame !== undefined) Queue.offerUnsafe(reqIdQueue, frame.reqId);
+          } else {
+            controlMessages.push(payload);
+          }
+          return true;
+        },
+        closeNode: () => {},
+      });
+
+      const openFiber = yield* Effect.forkChild(
+        hub.openTunnelRequest({
+          nodeId,
+          clientAuthProof,
+          bodyBytes: new Uint8Array([1, 2, 3]),
+        }),
+      );
+      const reqId = yield* Queue.take(reqIdQueue);
+      hub.handleNodeMessage(
+        node,
+        encodeRelayBinaryFrame(BIN_OP_HTTP_FRAME, reqId, new Uint8Array([9])),
+      );
+      const tunnel = yield* Fiber.join(openFiber);
+
+      const chunkBytes = 512 * 1024;
+      for (let index = 0; index < 20; index += 1) {
+        hub.handleNodeMessage(
+          node,
+          encodeRelayBinaryFrame(BIN_OP_HTTP_FRAME, reqId, new Uint8Array(chunkBytes)),
+        );
+      }
+
+      const error = yield* Effect.flip(tunnel.rest.pipe(Stream.runDrain));
+      expect(error).toMatchObject({
+        _tag: "RelayTunnelError",
+        status: 429,
+        reason: "tunnel_backpressure",
+      });
+      expect(
+        controlMessages.some(
+          (message) => message.includes("http_cancel") && message.includes(reqId),
+        ),
+      ).toBe(true);
+    }).pipe(Effect.provide(RelayServer.layer)),
+  );
+
   it.effect("ignores late frames from legacy nodes after cancellation in O(1)", () =>
     Effect.gen(function* () {
       const hub = yield* RelayServer.RelayHub;

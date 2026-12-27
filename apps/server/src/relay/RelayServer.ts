@@ -40,9 +40,10 @@ const MAX_NODES = 64;
 const MAX_INFLIGHT_HTTP_PER_NODE = 32;
 const MAX_CLIENT_WS_PER_NODE = 32;
 const MAX_TUNNEL_REQUEST_BYTES = 16 * 1024 * 1024;
-// 64 frames at 128 KB each bounds a single slow tunnel to 8 MB while absorbing
-// bursts from legacy nodes that do not implement http_ack flow control.
+// Bound each slow tunnel to 64 frames and 8 MB of queued payload bytes while
+// absorbing bursts from legacy nodes that do not implement http_ack flow control.
 const HTTP_TUNNEL_QUEUE_CAPACITY = 64;
+const HTTP_TUNNEL_QUEUE_BYTE_LIMIT = 8 * 1024 * 1024;
 const HTTP_ACK_BATCH_FRAMES = 4;
 const TUNNEL_DRAIN_CHECK_INTERVAL_MS = 5_000;
 const TUNNEL_DRAIN_TIMEOUT_MS = 30_000;
@@ -105,6 +106,7 @@ interface InflightHttpEntry {
   failed: boolean;
   closed: boolean;
   endPending: boolean;
+  queuedBytes: number;
   idleTimer: ReturnType<typeof setTimeout> | undefined;
   watchdog: Fiber.Fiber<void> | undefined;
   readonly resetIdleTimer: () => void;
@@ -302,9 +304,13 @@ const makeHub = Effect.sync(() => {
       req.started = true;
       req.noteQueued();
       Deferred.doneUnsafe(req.firstFrameDeferred, Effect.succeed(framed));
-    } else if (!Queue.offerUnsafe(req.queue, framed)) {
+    } else if (
+      req.queuedBytes + framed.byteLength > HTTP_TUNNEL_QUEUE_BYTE_LIMIT ||
+      !Queue.offerUnsafe(req.queue, framed)
+    ) {
       req.fail(429, "tunnel_backpressure");
     } else {
+      req.queuedBytes += framed.byteLength;
       req.noteQueued();
     }
   };
@@ -429,6 +435,7 @@ const makeHub = Effect.sync(() => {
       failed: false,
       closed: false,
       endPending: false,
+      queuedBytes: 0,
       idleTimer: undefined,
       watchdog: undefined,
       resetIdleTimer: () => {
@@ -533,8 +540,9 @@ const makeHub = Effect.sync(() => {
     let unackedConsumed = 0;
     const rest = Stream.fromQueue(queue).pipe(
       Stream.takeWhile((item): item is Uint8Array => item !== TUNNEL_END),
-      Stream.tap(() =>
+      Stream.tap((item) =>
         Effect.sync(() => {
+          entry.queuedBytes = Math.max(0, entry.queuedBytes - item.byteLength);
           entry.noteConsumed();
           if (!entry.settled) {
             unackedConsumed += 1;

@@ -2,10 +2,12 @@ package com.margelo.nitro.renderer
 
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNotSame
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertSame
+import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class ListItemPatchTest {
@@ -188,5 +190,214 @@ class ListItemPatchTest {
       sameIdentity = { row, descriptor -> row.id == descriptor.id },
     )
     assertArrayEquals(intArrayOf(0), noCrash)
+  }
+
+  @Test
+  fun dispatchesContiguousRangesWithinItemBounds() {
+    val ranges = mutableListOf<Pair<Int, Int>>()
+    notifyContiguousRanges(15, intArrayOf(0, 2, 3, 7, 8, 8, 12)) { start, count ->
+      ranges.add(start to count)
+    }
+    assertEquals(listOf(0 to 1, 2 to 2, 7 to 2, 12 to 1), ranges)
+
+    val clamped = mutableListOf<Pair<Int, Int>>()
+    notifyContiguousRanges(5, intArrayOf(-2, -1, 0, 3, 4, 5, 9)) { start, count ->
+      clamped.add(start to count)
+    }
+    assertEquals(listOf(0 to 1, 3 to 2), clamped)
+
+    val empty = mutableListOf<Pair<Int, Int>>()
+    notifyContiguousRanges(0, intArrayOf(0, 1)) { start, count ->
+      empty.add(start to count)
+    }
+    notifyContiguousRanges(5, IntArray(0)) { start, count ->
+      empty.add(start to count)
+    }
+    assertTrue(empty.isEmpty())
+  }
+
+  @Test
+  fun tracksOnePendingCompletionPerGeneration() {
+    val lifecycle = ListSnapshotCompletion()
+    var first = 0
+    val firstGeneration = lifecycle.begin { first++ }
+    assertTrue(lifecycle.isPending)
+    assertEquals(firstGeneration, lifecycle.currentGeneration)
+    assertFalse(lifecycle.complete(firstGeneration - 1))
+    assertEquals(0, first)
+    assertTrue(lifecycle.complete(firstGeneration))
+    assertEquals(1, first)
+    assertFalse(lifecycle.isPending)
+    assertFalse(lifecycle.complete(firstGeneration))
+    assertEquals(1, first)
+
+    var superseded = 0
+    val staleGeneration = lifecycle.begin { superseded += 10 }
+    var current = 0
+    val currentGeneration = lifecycle.begin { current++ }
+    assertFalse(lifecycle.complete(staleGeneration))
+    assertEquals(0, superseded)
+    assertTrue(lifecycle.complete(currentGeneration))
+    assertEquals(1, current)
+    assertEquals(0, superseded)
+
+    var failed = 0
+    lifecycle.begin { failed++ }
+    val beforeClear = lifecycle.currentGeneration
+    lifecycle.clear()
+    assertFalse(lifecycle.isPending)
+    assertFalse(lifecycle.complete(beforeClear))
+    assertEquals(0, failed)
+
+    lifecycle.begin { failed++ }
+    assertTrue(lifecycle.failCurrent())
+    assertEquals(1, failed)
+    assertFalse(lifecycle.failCurrent())
+
+    var throwing = 0
+    lifecycle.begin {
+      throwing++
+      throw IllegalStateException("callback failed")
+    }
+    try {
+      lifecycle.failCurrent()
+    } catch (_: IllegalStateException) {
+      // The callback is cleared before invocation, so a failure cannot replay it.
+    }
+    assertFalse(lifecycle.isPending)
+    assertFalse(lifecycle.complete(lifecycle.currentGeneration))
+    assertEquals(1, throwing)
+  }
+
+  @Test
+  fun preservesWrappersAndOrderAcrossReorderInsertRemoveWithStalePatches() {
+    val rows = mutableListOf(
+      Row("c", 3.0, 12, 2, "plain"),
+      Row("a", 1.0, 10, 0, "anchor"),
+      Row("d", 4.0, 13, 1, "plain"),
+      Row("b", 2.0, 11, 1, "plain"),
+    )
+    val anchor = rows[1]
+    val ids = rows.map { it.id }
+    assertNotNull(listItemPatchError(rows.size, { ids[it] }, doubleArrayOf(1.0), arrayOf("b")))
+    assertNotNull(listItemPatchError(rows.size, { ids[it] }, doubleArrayOf(4.0), arrayOf("x")))
+    assertNull(listItemPatchError(rows.size, { ids[it] }, doubleArrayOf(2.0), arrayOf("d")))
+
+    val staleChanged = applyListItemPatch(
+      rows,
+      indices = doubleArrayOf(0.0, 1.0, 2.0, 4.0),
+      descriptors = arrayOf(
+        Row("a", 8.0, 99, 9, "bad"),
+        Row("b", 8.0, 99, 9, "bad"),
+        Row("d", 8.0, 99, 9, "bad"),
+        Row("x", 8.0, 99, 9, "bad"),
+      ),
+      sameDescriptor = { row, descriptor -> row.id == descriptor.id && row.version == descriptor.version },
+      replace = { row, descriptor -> row.copy(version = descriptor.version) },
+      sameIdentity = { row, descriptor -> row.id == descriptor.id },
+    )
+    assertArrayEquals(intArrayOf(2), staleChanged)
+    assertEquals(listOf("c", "a", "d", "b"), rows.map { it.id })
+    assertSame(anchor, rows[1])
+    assertEquals(listOf(10L, 11L, 12L, 13L), rows.sortedBy { it.id }.map { it.stableId })
+    assertEquals(listOf(0, 1, 2, 1), rows.sortedBy { it.id }.map { it.viewType })
+    assertEquals(listOf("plain", "anchor", "plain", "plain"), rows.map { it.anchor })
+
+    rows.add(1, Row("x", 9.0, 19, 3, "plain"))
+    val inserted = applyListItemPatch(
+      rows,
+      indices = doubleArrayOf(0.0, 2.0, 5.0),
+      descriptors = arrayOf(
+        Row("b", 10.0, 99, 9, "bad"),
+        Row("a", 10.0, 99, 9, "bad"),
+        Row("b", 10.0, 99, 9, "bad"),
+      ),
+      sameDescriptor = { row, descriptor -> row.id == descriptor.id && row.version == descriptor.version },
+      replace = { row, descriptor -> row.copy(version = descriptor.version) },
+      sameIdentity = { row, descriptor -> row.id == descriptor.id },
+    )
+    assertArrayEquals(intArrayOf(2), inserted)
+    assertEquals(listOf("c", "x", "a", "d", "b"), rows.map { it.id })
+    assertNotSame(anchor, rows[2])
+    assertEquals("anchor", rows[2].anchor)
+    assertEquals(10, rows[2].stableId)
+    assertEquals(0, rows[2].viewType)
+    val currentAnchor = rows[2]
+
+    rows.removeAt(1)
+    val removed = applyListItemPatch(
+      rows,
+      indices = doubleArrayOf(3.0),
+      descriptors = arrayOf(Row("b", 11.0, 99, 9, "bad")),
+      sameDescriptor = { row, descriptor -> row.id == descriptor.id && row.version == descriptor.version },
+      replace = { row, descriptor -> row.copy(version = descriptor.version) },
+      sameIdentity = { row, descriptor -> row.id == descriptor.id },
+    )
+    assertArrayEquals(intArrayOf(3), removed)
+    assertEquals(listOf("c", "a", "d", "b"), rows.map { it.id })
+    assertSame(currentAnchor, rows[1])
+    assertEquals(11, rows[3].stableId)
+    assertEquals(1, rows[3].viewType)
+    assertEquals(11.0, rows[3].version, 0.0)
+  }
+
+  @Test
+  fun matchesSharedDeterministicVectors() {
+    // Mirrors nitroListPatchVectors.json and NativeListSnapshotTests.swift.
+    val sameOrderRows = mutableListOf(
+      Row("a", 1.0, 10, 0, "plain"),
+      Row("b", 2.0, 11, 1, "anchor"),
+      Row("c", 3.0, 12, 2, "plain"),
+      Row("d", 4.0, 13, 1, "plain"),
+    )
+    val sameOrderChanged = applyListItemPatch(
+      sameOrderRows,
+      indices = doubleArrayOf(0.0, 2.0, 3.0),
+      descriptors = arrayOf(Descriptor("a", 5.0), Descriptor("c", 6.0), Descriptor("d", 7.0)),
+      sameDescriptor = { row, descriptor -> row.id == descriptor.id && row.version == descriptor.version },
+      replace = { row, descriptor -> row.copy(version = descriptor.version) },
+      sameIdentity = { row, descriptor -> row.id == descriptor.id },
+    )
+    assertArrayEquals(intArrayOf(0, 2, 3), sameOrderChanged)
+    val sameOrderRanges = mutableListOf<Pair<Int, Int>>()
+    notifyContiguousRanges(sameOrderRows.size, sameOrderChanged) { start, count ->
+      sameOrderRanges.add(start to count)
+    }
+    assertEquals(listOf(0 to 1, 2 to 2), sameOrderRanges)
+    assertEquals(listOf(5.0, 2.0, 6.0, 7.0), sameOrderRows.map { it.version })
+    assertEquals(listOf(10L, 11L, 12L, 13L), sameOrderRows.map { it.stableId })
+    assertEquals(listOf(0, 1, 2, 1), sameOrderRows.map { it.viewType })
+    assertEquals(listOf("plain", "anchor", "plain", "plain"), sameOrderRows.map { it.anchor })
+
+    val reorderedRows = mutableListOf(
+      Row("c", 3.0, 12, 2, "plain"),
+      Row("a", 1.0, 10, 0, "anchor"),
+      Row("d", 4.0, 13, 1, "plain"),
+      Row("b", 2.0, 11, 1, "plain"),
+    )
+    val staleChanged = applyListItemPatch(
+      reorderedRows,
+      indices = doubleArrayOf(0.0, 1.0, 2.0, 4.0),
+      descriptors = arrayOf(
+        Descriptor("a", 5.0),
+        Descriptor("b", 5.0),
+        Descriptor("d", 5.0),
+        Descriptor("x", 5.0),
+      ),
+      sameDescriptor = { row, descriptor -> row.id == descriptor.id && row.version == descriptor.version },
+      replace = { row, descriptor -> row.copy(version = descriptor.version) },
+      sameIdentity = { row, descriptor -> row.id == descriptor.id },
+    )
+    assertArrayEquals(intArrayOf(2), staleChanged)
+    val staleRanges = mutableListOf<Pair<Int, Int>>()
+    notifyContiguousRanges(reorderedRows.size, staleChanged) { start, count ->
+      staleRanges.add(start to count)
+    }
+    assertEquals(listOf(2 to 1), staleRanges)
+    assertEquals(listOf("c", "a", "d", "b"), reorderedRows.map { it.id })
+    assertEquals(listOf(3.0, 1.0, 5.0, 2.0), reorderedRows.map { it.version })
+    assertEquals(listOf(12L, 10L, 13L, 11L), reorderedRows.map { it.stableId })
+    assertEquals(listOf(2, 0, 1, 1), reorderedRows.map { it.viewType })
+    assertEquals(listOf("plain", "anchor", "plain", "plain"), reorderedRows.map { it.anchor })
   }
 }

@@ -1,0 +1,65 @@
+{
+  "initialRows": [
+    { "id": "a", "version": 1, "stableId": 10, "viewType": 0, "anchor": "plain" },
+    { "id": "b", "version": 2, "stableId": 11, "viewType": 1, "anchor": "anchor" },
+    { "id": "c", "version": 3, "stableId": 12, "viewType": 2, "anchor": "plain" },
+    { "id": "d", "version": 4, "stableId": 13, "viewType": 1, "anchor": "plain" }
+  ],
+  "sameOrderPatch": {
+    "indices": [0, 2, 3],
+    "descriptors": [
+      { "id": "a", "version": 5 },
+      { "id": "c", "version": 6 },
+      { "id": "d", "version": 7 }
+    ],
+    "expectedChangedPositions": [0, 2, 3],
+    "expectedRanges": [
+      [0, 1],
+      [2, 2]
+    ],
+    "expectedRows": [
+      { "id": "a", "version": 5, "stableId": 10, "viewType": 0, "anchor": "plain" },
+      { "id": "b", "version": 2, "stableId": 11, "viewType": 1, "anchor": "anchor" },
+      { "id": "c", "version": 6, "stableId": 12, "viewType": 2, "anchor": "plain" },
+      { "id": "d", "version": 7, "stableId": 13, "viewType": 1, "anchor": "plain" }
+    ]
+  },
+  "reorderedRows": [
+    { "id": "c", "version": 3, "stableId": 12, "viewType": 2, "anchor": "plain" },
+    { "id": "a", "version": 1, "stableId": 10, "viewType": 0, "anchor": "anchor" },
+    { "id": "d", "version": 4, "stableId": 13, "viewType": 1, "anchor": "plain" },
+    { "id": "b", "version": 2, "stableId": 11, "viewType": 1, "anchor": "plain" }
+  ],
+  "staleAfterReorder": {
+    "indices": [0, 1, 2, 4],
+    "descriptors": [
+      { "id": "a", "version": 5 },
+      { "id": "b", "version": 5 },
+      { "id": "d", "version": 5 },
+      { "id": "x", "version": 5 }
+    ],
+    "invalidChecks": [
+      { "index": 1, "descriptorId": "b", "error": true },
+      { "index": 4, "descriptorId": "x", "error": true },
+      { "index": 2, "descriptorId": "d", "error": false }
+    ],
+    "expectedChangedPositions": [2],
+    "expectedRanges": [[2, 1]],
+    "expectedRows": [
+      { "id": "c", "version": 3, "stableId": 12, "viewType": 2, "anchor": "plain" },
+      { "id": "a", "version": 1, "stableId": 10, "viewType": 0, "anchor": "anchor" },
+      { "id": "d", "version": 5, "stableId": 13, "viewType": 1, "anchor": "plain" },
+      { "id": "b", "version": 2, "stableId": 11, "viewType": 1, "anchor": "plain" }
+    ]
+  },
+  "contiguousPositions": {
+    "itemCount": 15,
+    "positions": [0, 2, 3, 7, 8, 8, 12],
+    "expectedRanges": [
+      [0, 1],
+      [2, 2],
+      [7, 2],
+      [12, 1]
+    ]
+  }
+}

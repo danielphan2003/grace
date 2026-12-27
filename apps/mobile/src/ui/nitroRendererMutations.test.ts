@@ -1,4 +1,5 @@
 import { describe, expect, it, vi } from "vite-plus/test";
+import listPatchVectors from "./nitroListPatchVectors.json";
 
 vi.mock("nitro-ui-runtime", () => ({}));
 vi.mock("nitro-ui-core", () => ({ Platform: { OS: "ios", select: (v: any) => v.ios } }));
@@ -577,6 +578,24 @@ describe("nitro renderer ListDataSource updates", () => {
     expect(dataSource.getSnapshot()).toBe(before);
     expect(snapshots).toHaveLength(1);
 
+    expect(() =>
+      dataSource.updateItems([
+        { index: 0, item: row("b", "collides-before-free") },
+        { index: 1, item: row("y", "would-free-b") },
+      ]),
+    ).toThrow(/duplicate/);
+    expect(dataSource.getSnapshot()).toBe(before);
+    expect(snapshots).toHaveLength(1);
+
+    expect(() =>
+      dataSource.updateItems([
+        { index: 0, item: row("a", "valid-before-invalid") },
+        { index: 99, item: row("z", "out-of-range") },
+      ]),
+    ).toThrow(RangeError);
+    expect(dataSource.getSnapshot()).toBe(before);
+    expect(snapshots).toHaveLength(1);
+
     const sequential = new ListDataSource<TestListTypes>();
     const batched = new ListDataSource<TestListTypes>();
     const initial = [row("a", "a0"), row("b", "b0"), row("c", "c0")];
@@ -646,6 +665,37 @@ describe("nitro renderer ListDataSource updates", () => {
     expect(snapshots).toHaveLength(2);
     expect(dataSource.getSnapshot().patch).toEqual({ indices: [], entries: [] });
     expect(dataSource.getSnapshot().entries).toEqual(beforeNoop.entries);
+  });
+
+  it("matches the shared same-order and reorder vectors", async () => {
+    const { ListDataSource } = await import("nitro-ui-renderer");
+    const initial = listPatchVectors.initialRows.map((entry) => row(entry.id, `v${entry.version}`));
+    const dataSource = new ListDataSource<TestListTypes>(testRowConfig);
+    dataSource.replaceData(initial);
+    const sameOrder = listPatchVectors.sameOrderPatch;
+    dataSource.updateItems(
+      sameOrder.indices.map((index, offset) => ({
+        index,
+        item: row(sameOrder.descriptors[offset]!.id, `v${sameOrder.descriptors[offset]!.version}`),
+      })),
+    );
+    const snapshot = dataSource.getSnapshot();
+    expect(snapshot.patch?.indices).toEqual(sameOrder.indices);
+    expect(snapshot.patch?.entries.map((entry: any) => [entry.item.key, entry.version])).toEqual(
+      sameOrder.descriptors.map((descriptor) => [descriptor.id, descriptor.version]),
+    );
+    expect(snapshot.entries.map((entry: any) => [entry.item.key, entry.version])).toEqual(
+      sameOrder.expectedRows.map((entry) => [entry.id, entry.version]),
+    );
+
+    const reordered = new ListDataSource<TestListTypes>(testRowConfig);
+    reordered.replaceData(initial);
+    reordered.moveItem(2, 0);
+    reordered.moveItem(3, 2);
+    expect(reordered.getSnapshot().patch).toBeUndefined();
+    expect(
+      reordered.getSnapshot().entries.map((entry: any) => [entry.item.key, entry.version]),
+    ).toEqual(listPatchVectors.reorderedRows.map((entry) => [entry.id, entry.version]));
   });
 });
 
@@ -903,5 +953,153 @@ describe("nitro renderer List patch updates", () => {
     await flushMicrotasks();
     expect(list.snapshotCalls).toBe(initialSnapshots);
     expect(list.patchCalls).toHaveLength(0);
+  });
+
+  it("matches shared vectors and forwards descriptor dimensions to native patches", async () => {
+    const { ListDataSource } = await import("nitro-ui-renderer");
+    const initial = listPatchVectors.initialRows.map((entry) => row(entry.id, `v${entry.version}`));
+    const dataSource = new ListDataSource<TestListTypes>(testRowConfig);
+    const list = await mountList(dataSource);
+    dataSource.replaceData(initial);
+    await flushMicrotasks();
+    const initialSnapshots = list.snapshotCalls;
+    const sameOrder = listPatchVectors.sameOrderPatch;
+    dataSource.updateItems(
+      sameOrder.indices.map((index, offset) => ({
+        index,
+        item: row(sameOrder.descriptors[offset]!.id, `v${sameOrder.descriptors[offset]!.version}`),
+      })),
+    );
+    await flushMicrotasks();
+    expect(list.patchCalls).toHaveLength(1);
+    expect(list.patchCalls[0]?.indices).toEqual(sameOrder.indices);
+    expect(list.patchCalls[0]?.animated).toBe(true);
+    expect(list.patchCalls[0]?.items.map((item: any) => [item.id, item.version])).toEqual(
+      sameOrder.descriptors.map((descriptor) => [
+        JSON.stringify(["row", descriptor.id]),
+        descriptor.version,
+      ]),
+    );
+    expect(list.snapshotItems.map((item: any) => [item.id, item.version])).toEqual(
+      sameOrder.expectedRows.map((entry) => [JSON.stringify(["row", entry.id]), entry.version]),
+    );
+    expect(list.snapshotCalls).toBe(initialSnapshots);
+
+    const reordered = new ListDataSource<TestListTypes>(testRowConfig);
+    const reorderedList = await mountList(reordered);
+    reordered.replaceData(initial);
+    await flushMicrotasks();
+    const reorderedSnapshots = reorderedList.snapshotCalls;
+    reordered.moveItem(2, 0);
+    await flushMicrotasks();
+    reordered.moveItem(3, 2);
+    await flushMicrotasks();
+    expect(reorderedList.snapshotCalls).toBe(reorderedSnapshots + 2);
+    expect(reorderedList.snapshotItems.map((item: any) => [item.id, item.version])).toEqual(
+      listPatchVectors.reorderedRows.map((entry) => [
+        JSON.stringify(["row", entry.id]),
+        entry.version,
+      ]),
+    );
+
+    reordered.updateItems([{ index: 2, item: row("d", "v8") }]);
+    await flushMicrotasks();
+    expect(reorderedList.patchCalls).toHaveLength(1);
+    expect(reorderedList.patchCalls[0]?.indices).toEqual([2]);
+    expect(reorderedList.snapshotItems.map((item: any) => [item.id, item.version])).toEqual(
+      listPatchVectors.staleAfterReorder.expectedRows.map((entry) => [
+        JSON.stringify(["row", entry.id]),
+        entry.version,
+      ]),
+    );
+
+    const sized = new ListDataSource<TestListTypes>(testRowConfig);
+    const sizedList = await mountList(sized);
+    sized.replaceData([{ ...row("a", "a0"), width: 120, height: 44 }]);
+    await flushMicrotasks();
+    sized.updateItem(0, { ...row("a", "a1"), width: 140, height: 48 });
+    await flushMicrotasks();
+    expect(sizedList.patchCalls).toHaveLength(1);
+    expect(sizedList.patchCalls[0]?.items[0]).toMatchObject({ width: 140, height: 48 });
+  });
+
+  it("falls back to a full snapshot for malformed patch metadata", async () => {
+    const makeEntry = (id: string, version: number) => ({
+      id: JSON.stringify(["row", id]),
+      item: { key: id, type: "row", data: { value: `v${version}` } },
+      version,
+    });
+    const baseEntries = () => [
+      makeEntry("a", 1),
+      makeEntry("b", 2),
+      makeEntry("c", 3),
+      makeEntry("d", 4),
+    ];
+    let snapshot: any = { entries: baseEntries(), animated: false };
+    const listeners = new Set<(next: any) => void>();
+    const source = {
+      getSnapshot: () => snapshot,
+      subscribe(listener: (next: any) => void) {
+        listeners.add(listener);
+        return () => {
+          listeners.delete(listener);
+        };
+      },
+      publish(next: any) {
+        snapshot = next;
+        for (const listener of listeners) {
+          listener(snapshot);
+        }
+      },
+    };
+    const list = await mountList(source);
+    const initialSnapshots = list.snapshotCalls;
+    expect(list.snapshotItems).toHaveLength(4);
+
+    const variants: Array<{ entries: any[]; patch: any }> = [
+      {
+        entries: [makeEntry("a", 5), makeEntry("b", 2), makeEntry("c", 6), makeEntry("d", 4)],
+        patch: { indices: [2, 0], entries: [makeEntry("c", 6), makeEntry("a", 5)] },
+      },
+      {
+        entries: [makeEntry("a", 5), makeEntry("b", 7), makeEntry("c", 3), makeEntry("d", 4)],
+        patch: { indices: [1, 1], entries: [makeEntry("b", 7), makeEntry("b", 7)] },
+      },
+      {
+        entries: [makeEntry("a", 8), makeEntry("b", 2), makeEntry("c", 3), makeEntry("d", 4)],
+        patch: { indices: [4], entries: [makeEntry("x", 9)] },
+      },
+      {
+        entries: [makeEntry("a", 9), makeEntry("b", 2), makeEntry("c", 3), makeEntry("d", 4)],
+        patch: { indices: [0.5], entries: [makeEntry("a", 9)] },
+      },
+      {
+        entries: [makeEntry("a", 10), makeEntry("b", 2), makeEntry("c", 3), makeEntry("d", 4)],
+        patch: { indices: [0], entries: [] },
+      },
+      {
+        entries: [makeEntry("a", 11), makeEntry("b", 2), makeEntry("c", 3), makeEntry("d", 4)],
+        patch: { indices: [0], entries: [makeEntry("b", 9)] },
+      },
+      {
+        entries: [makeEntry("a", 12), makeEntry("b", 2), makeEntry("c", 3), makeEntry("d", 4)],
+        patch: { indices: [], entries: [] },
+      },
+      {
+        entries: [makeEntry("z", 5), makeEntry("b", 2), makeEntry("c", 3), makeEntry("d", 4)],
+        patch: { indices: [0], entries: [makeEntry("z", 5)] },
+      },
+    ];
+    let expectedSnapshots = initialSnapshots;
+    for (const variant of variants) {
+      source.publish({ entries: variant.entries, animated: true, patch: variant.patch });
+      await flushMicrotasks();
+      expectedSnapshots++;
+      expect(list.patchCalls).toHaveLength(0);
+      expect(list.snapshotCalls).toBe(expectedSnapshots);
+      expect(list.snapshotItems.map((item: any) => [item.id, item.version])).toEqual(
+        variant.entries.map((entry) => [entry.id, entry.version]),
+      );
+    }
   });
 });

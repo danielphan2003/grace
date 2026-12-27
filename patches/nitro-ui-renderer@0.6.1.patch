@@ -1,3 +1,22 @@
+diff --git a/Package.swift b/Package.swift
+index 1a9e554..0624ad9 100644
+--- a/Package.swift
++++ b/Package.swift
+@@ -77,6 +77,14 @@ let package = Package(
+         .unsafeFlags(["-I${GENERATED_MODULEMAP_DIR}", "-fno-modules"])
+       ]
+     ),
++    .testTarget(
++      name: "\(name)Tests",
++      dependencies: [.target(name: name)] + nitroDependencies,
++      path: "Tests/NitroUIRendererTests",
++      swiftSettings: [
++        .swiftLanguageMode(.v5),
++      ]
++    ),
+   ],
+   cxxLanguageStandard: .cxx20
+ )
 diff --git a/Sources/NitroUIRenderer/Components/HybridLabel.swift b/Sources/NitroUIRenderer/Components/HybridLabel.swift
 index a1e022a..8145b20 100644
 --- a/Sources/NitroUIRenderer/Components/HybridLabel.swift
@@ -790,7 +809,7 @@ index 7a200d3..6d091ee 100644
    }
  
 diff --git a/Sources/NitroUIRenderer/Components/List/NativeListCollectionView.swift b/Sources/NitroUIRenderer/Components/List/NativeListCollectionView.swift
-index 2cff4bc..8438053 100644
+index 2cff4bc..02f581b 100644
 --- a/Sources/NitroUIRenderer/Components/List/NativeListCollectionView.swift
 +++ b/Sources/NitroUIRenderer/Components/List/NativeListCollectionView.swift
 @@ -1,9 +1,88 @@
@@ -974,34 +993,15 @@ index 2cff4bc..8438053 100644
      let previous = isHorizontal ? contentOffset.x : contentOffset.y
      let difference = abs(offset - previous)
      guard difference >= 1 / traitCollection.displayScale else { return }
-@@ -139,7 +236,39 @@ final class NativeListCollectionView: UICollectionView, UICollectionViewDelegate
+@@ -139,7 +236,20 @@ final class NativeListCollectionView: UICollectionView, UICollectionViewDelegate
      return crossAxisChanged
    }
  
 +  func validatePatch(indices: [Double], items: [ListItemDescriptor]) throws {
-+    guard indices.count == items.count else {
-+      throw RuntimeError("ListView item updates must have one descriptor per index.")
-+    }
 +    guard let snapshot else {
 +      throw RuntimeError("ListView item updates require an applied snapshot.")
 +    }
-+    var seen: Set<Int> = []
-+    for (offset, rawIndex) in indices.enumerated() {
-+      guard rawIndex.isFinite,
-+        rawIndex.rounded() == rawIndex,
-+        rawIndex >= 0,
-+        rawIndex < Double(snapshot.items.count)
-+      else {
-+        throw RuntimeError("ListView item update index \(rawIndex) is outside 0...\(snapshot.items.count - 1).")
-+      }
-+      let index = Int(rawIndex)
-+      guard seen.insert(index).inserted else {
-+        throw RuntimeError("ListView item update index \(rawIndex) appears more than once.")
-+      }
-+      guard snapshot.items[index].id == items[offset].id else {
-+        throw RuntimeError("ListView item updates must keep row identities.")
-+      }
-+    }
++    try snapshot.validatePatch(indices: indices, items: items)
 +  }
 +
    func apply(_ update: NativeListUpdate, crossAxisChanged: Bool) {
@@ -1014,7 +1014,7 @@ index 2cff4bc..8438053 100644
      applyGeneration += 1
      let generation = applyGeneration
      var nativeSnapshot = NSDiffableDataSourceSnapshot<Int, String>()
-@@ -174,22 +303,321 @@ final class NativeListCollectionView: UICollectionView, UICollectionViewDelegate
+@@ -174,22 +284,321 @@ final class NativeListCollectionView: UICollectionView, UICollectionViewDelegate
        cellRenderer = renderer
        onApplied = completion
        animated = shouldAnimate
@@ -1336,7 +1336,7 @@ index 2cff4bc..8438053 100644
    func updateContentLayout(crossAxisChanged: Bool) {
      if crossAxisChanged {
        for visibleCell in visibleCells {
-@@ -205,19 +633,56 @@ final class NativeListCollectionView: UICollectionView, UICollectionViewDelegate
+@@ -205,19 +614,56 @@ final class NativeListCollectionView: UICollectionView, UICollectionViewDelegate
      guard bindingCell !== cell else { return }
      let mainAxisChanged = isHorizontal ? size.width != previousSize.width : size.height != previousSize.height
      guard mainAxisChanged else { return }
@@ -1394,7 +1394,7 @@ index 2cff4bc..8438053 100644
      }
    }
  
-@@ -227,9 +692,13 @@ final class NativeListCollectionView: UICollectionView, UICollectionViewDelegate
+@@ -227,9 +673,13 @@ final class NativeListCollectionView: UICollectionView, UICollectionViewDelegate
        itemsById = snapshot.itemsById
        indices = snapshot.indices
        renderableIds = Set(snapshot.indices.keys)
@@ -1408,7 +1408,7 @@ index 2cff4bc..8438053 100644
      }
      let completion = onApplied
      onApplied = nil
-@@ -267,14 +736,55 @@ final class NativeListCollectionView: UICollectionView, UICollectionViewDelegate
+@@ -267,14 +717,55 @@ final class NativeListCollectionView: UICollectionView, UICollectionViewDelegate
      } else {
        width = width ?? Double(crossAxisSize)
      }
@@ -1473,7 +1473,7 @@ index 2cff4bc..8438053 100644
    }
  }
 diff --git a/Sources/NitroUIRenderer/Components/List/NativeListSnapshot.swift b/Sources/NitroUIRenderer/Components/List/NativeListSnapshot.swift
-index 7ed3b04..4f286de 100644
+index 7ed3b04..2bc9342 100644
 --- a/Sources/NitroUIRenderer/Components/List/NativeListSnapshot.swift
 +++ b/Sources/NitroUIRenderer/Components/List/NativeListSnapshot.swift
 @@ -1,9 +1,9 @@
@@ -1489,10 +1489,33 @@ index 7ed3b04..4f286de 100644
  
    init(items: [ListItemDescriptor]) throws {
      var itemsById: [String: ListItemDescriptor] = [:]
-@@ -21,4 +21,28 @@ struct NativeListSnapshot {
+@@ -21,4 +21,51 @@ struct NativeListSnapshot {
      self.itemsById = itemsById
      self.indices = indices
    }
++
++  func validatePatch(indices patchIndices: [Double], items patchItems: [ListItemDescriptor]) throws {
++    guard patchIndices.count == patchItems.count else {
++      throw RuntimeError("ListView item updates must have one descriptor per index.")
++    }
++    var seen: Set<Int> = []
++    for (offset, rawIndex) in patchIndices.enumerated() {
++      guard rawIndex.isFinite,
++        rawIndex.rounded() == rawIndex,
++        rawIndex >= 0,
++        rawIndex < Double(items.count)
++      else {
++        throw RuntimeError("ListView item update index \(rawIndex) is outside 0...\(items.count - 1).")
++      }
++      let index = Int(rawIndex)
++      guard seen.insert(index).inserted else {
++        throw RuntimeError("ListView item update index \(rawIndex) appears more than once.")
++      }
++      guard items[index].id == patchItems[offset].id else {
++        throw RuntimeError("ListView item updates must keep row identities.")
++      }
++    }
++  }
 +
 +  mutating func applyPatch(indices patchIndices: [Double], items patchItems: [ListItemDescriptor]) -> [String] {
 +    var changedIds: [String] = []
@@ -1737,6 +1760,62 @@ index 7db0ff6..ad75e8d 100644
        NLDestroy(ref)
      }
    }
+diff --git a/Tests/NitroUIRendererTests/NativeListSnapshotTests.swift b/Tests/NitroUIRendererTests/NativeListSnapshotTests.swift
+new file mode 100644
+index 0000000..eb0a8c0
+--- /dev/null
++++ b/Tests/NitroUIRendererTests/NativeListSnapshotTests.swift
+@@ -0,0 +1,50 @@
++import XCTest
++@testable import NitroUIRenderer
++
++final class NativeListSnapshotTests: XCTestCase {
++  private func descriptor(_ id: String, _ version: Double) -> ListItemDescriptor {
++    ListItemDescriptor(id: id, type: "row", version: version, width: nil, height: nil)
++  }
++
++  private func snapshot(_ ids: [String], versions: [Double]) throws -> NativeListSnapshot {
++    let items = zip(ids, versions).map { self.descriptor($0, $1) }
++    return try NativeListSnapshot(items: items)
++  }
++
++  // Mirrors projects/grace/apps/mobile/src/ui/nitroListPatchVectors.json.
++  func testSharedSameOrderPatchVector() throws {
++    var snapshot = try self.snapshot(["a", "b", "c", "d"], versions: [1, 2, 3, 4])
++    let changed = snapshot.applyPatch(
++      indices: [0, 2, 3],
++      items: [descriptor("a", 5), descriptor("c", 6), descriptor("d", 7)]
++    )
++    XCTAssertEqual(changed, ["a", "c", "d"])
++    XCTAssertEqual(snapshot.items.map { $0.id }, ["a", "b", "c", "d"])
++    XCTAssertEqual(snapshot.items.map { $0.version }, [5, 2, 6, 7])
++    XCTAssertEqual(snapshot.indices, ["a": 0, "b": 1, "c": 2, "d": 3])
++  }
++
++  func testSharedReorderStaleVector() throws {
++    var snapshot = try self.snapshot(["c", "a", "d", "b"], versions: [3, 1, 4, 2])
++    let staleChanged = snapshot.applyPatch(
++      indices: [0, 1, 2, 4],
++      items: [
++        descriptor("a", 5), descriptor("b", 5), descriptor("d", 5), descriptor("x", 5),
++      ]
++    )
++    XCTAssertEqual(staleChanged, ["d"])
++    XCTAssertEqual(snapshot.items.map { $0.id }, ["c", "a", "d", "b"])
++    XCTAssertEqual(snapshot.items.map { $0.version }, [3, 1, 5, 2])
++    XCTAssertEqual(snapshot.indices, ["c": 0, "a": 1, "d": 2, "b": 3])
++    XCTAssertEqual(snapshot.indices["a"], 1)
++
++    XCTAssertNoThrow(try snapshot.validatePatch(indices: [2], items: [descriptor("d", 5)]))
++    XCTAssertThrowsError(try snapshot.validatePatch(indices: [1], items: [descriptor("b", 5)]))
++    XCTAssertThrowsError(try snapshot.validatePatch(indices: [4], items: [descriptor("x", 5)]))
++    XCTAssertThrowsError(
++      try snapshot.validatePatch(indices: [2, 2], items: [descriptor("d", 5), descriptor("d", 9)])
++    )
++    XCTAssertThrowsError(try snapshot.validatePatch(indices: [2], items: []))
++    XCTAssertThrowsError(try snapshot.validatePatch(indices: [Double.nan], items: [descriptor("d", 5)]))
++  }
++}
 diff --git a/android/src/main/cpp/AndroidViewFastPath.cpp b/android/src/main/cpp/AndroidViewFastPath.cpp
 new file mode 100644
 index 0000000..5c3cdaf
@@ -2633,7 +2712,7 @@ index 00e7b1a..87274cd 100644
    }
  }
 diff --git a/android/src/main/java/com/margelo/nitro/renderer/HybridListView.kt b/android/src/main/java/com/margelo/nitro/renderer/HybridListView.kt
-index 9450810..86196ab 100644
+index 9450810..bac2dae 100644
 --- a/android/src/main/java/com/margelo/nitro/renderer/HybridListView.kt
 +++ b/android/src/main/java/com/margelo/nitro/renderer/HybridListView.kt
 @@ -1,24 +1,59 @@
@@ -2699,7 +2778,7 @@ index 9450810..86196ab 100644
    private val recyclerView = RecyclerView(shell.context)
    private val layoutManager = LinearLayoutManager(shell.context)
    private val horizontal: Boolean get() = layoutManager.orientation == RecyclerView.HORIZONTAL
-@@ -34,14 +69,17 @@ class HybridListView private constructor(
+@@ -34,14 +69,16 @@ class HybridListView private constructor(
    private val itemAnimator = DefaultItemAnimator()
    private val handler = createMainHandler()
    private var cellRenderer: Callback<(Double, HybridViewSpec, String, Double) -> Unit>? = null
@@ -2709,16 +2788,17 @@ index 9450810..86196ab 100644
    private var anchorAlignment = 0.0
    private var anchorPosition = RecyclerView.NO_POSITION
    private var pendingSnapshot: PendingSnapshot? = null
+-  private var snapshotCompletion: Callback<() -> Unit>? = null
+-  private var snapshotGeneration = 0L
 +  private var pendingItemUpdates: PendingItemUpdates? = null
-   private var snapshotCompletion: Callback<() -> Unit>? = null
-   private var snapshotGeneration = 0L
++  private val snapshotLifecycle = ListSnapshotCompletion()
    private var appliedFrame: Frame? = null
 +  private var appliedContentWidth = -1
 +  private var appliedContentHeight = -1
    private var contentPadding: EdgeInsets? = null
    private var appliedPaddingDensity: Double? = null
    private var appliedCrossAxisSize = 0.0
-@@ -52,21 +90,160 @@ class HybridListView private constructor(
+@@ -52,21 +89,160 @@ class HybridListView private constructor(
    private var nextCellId = 0
    private var nextItemId = 0L
    private val viewTypes = mutableMapOf<String, Int>()
@@ -2882,7 +2962,7 @@ index 9450810..86196ab 100644
        }
      })
      recyclerView.clipToPadding = false
-@@ -173,7 +350,9 @@ class HybridListView private constructor(
+@@ -173,7 +349,9 @@ class HybridListView private constructor(
  
    override fun setHorizontal(horizontal: Boolean) {
      val orientation = if (horizontal) RecyclerView.HORIZONTAL else RecyclerView.VERTICAL
@@ -2893,7 +2973,7 @@ index 9450810..86196ab 100644
    }
  
    override fun setRefreshControl(onRefresh: Callback<() -> Unit>, refreshing: Boolean, offset: Double, tint: Double?) {
-@@ -200,6 +379,8 @@ class HybridListView private constructor(
+@@ -200,6 +378,8 @@ class HybridListView private constructor(
      control.addView(recyclerView)
      shell.addView(control)
      refreshLayout = control
@@ -2902,7 +2982,7 @@ index 9450810..86196ab 100644
      scheduleApply()
      return control
    }
-@@ -213,6 +394,8 @@ class HybridListView private constructor(
+@@ -213,6 +393,8 @@ class HybridListView private constructor(
      shell.addView(recyclerView)
      refreshLayout = null
      refreshOffset = null
@@ -2911,7 +2991,7 @@ index 9450810..86196ab 100644
      scheduleApply()
    }
  
-@@ -260,6 +443,7 @@ class HybridListView private constructor(
+@@ -260,6 +442,7 @@ class HybridListView private constructor(
      require(validTop && validRight && validBottom && validLeft) {
        "List contentPadding edges must be finite and non-negative."
      }
@@ -2919,12 +2999,12 @@ index 9450810..86196ab 100644
      contentPadding = padding
      appliedPaddingDensity = null
      scheduleApply()
-@@ -271,16 +455,40 @@ class HybridListView private constructor(
+@@ -271,17 +454,40 @@ class HybridListView private constructor(
      renderer: Callback<(Double, HybridViewSpec, String, Double) -> Unit>,
      onApplied: Callback<() -> Unit>,
    ) {
 -    check(pendingSnapshot == null && snapshotCompletion == null) {
-+    check(pendingSnapshot == null && pendingItemUpdates == null && snapshotCompletion == null) {
++    check(pendingSnapshot == null && pendingItemUpdates == null && snapshotLifecycle.isPending == false) {
        "List snapshots must be applied serially."
      }
      pendingSnapshot = PendingSnapshot(items, animated, renderer, onApplied)
@@ -2938,7 +3018,7 @@ index 9450810..86196ab 100644
 +    renderer: Callback<(Double, HybridViewSpec, String, Double) -> Unit>,
 +    onApplied: Callback<() -> Unit>,
 +  ) {
-+    check(pendingSnapshot == null && pendingItemUpdates == null && snapshotCompletion == null) {
++    check(pendingSnapshot == null && pendingItemUpdates == null && snapshotLifecycle.isPending == false) {
 +      "List snapshots must be applied serially."
 +    }
 +    val error = listItemPatchError(
@@ -2955,13 +3035,15 @@ index 9450810..86196ab 100644
 +  }
 +
    override fun clearDataSource() {
-     snapshotGeneration += 1
+-    snapshotGeneration += 1
++    snapshotLifecycle.clear()
      pendingSnapshot = null
+-    snapshotCompletion = null
 +    pendingItemUpdates = null
-     snapshotCompletion = null
      cellRenderer = null
      anchorId = null
-@@ -308,25 +516,30 @@ class HybridListView private constructor(
+     anchorPosition = RecyclerView.NO_POSITION
+@@ -308,25 +514,30 @@ class HybridListView private constructor(
      isApplyScheduled = false
      isApplying = true
      try {
@@ -3000,13 +3082,15 @@ index 9450810..86196ab 100644
        val crossAxisPixels = if (horizontal) {
          height.toDouble() - recyclerView.paddingTop - recyclerView.paddingBottom
        } else {
-@@ -336,31 +549,73 @@ class HybridListView private constructor(
+@@ -336,31 +547,73 @@ class HybridListView private constructor(
        val crossAxisChanged = appliedCrossAxisSize != crossAxisSize
        appliedCrossAxisSize = crossAxisSize
        val snapshot = pendingSnapshot
 +      val itemUpdates = pendingItemUpdates
        pendingSnapshot = null
 -      if (snapshot != null) applySnapshotUpdate(snapshot)
+-      val generation = snapshotGeneration
+-      if (crossAxisChanged) adapter.notifyItemRangeChanged(0, items.size)
 +      pendingItemUpdates = null
 +      val hasUpdate = snapshot != null || itemUpdates != null
 +      if (snapshot != null) {
@@ -3018,8 +3102,7 @@ index 9450810..86196ab 100644
 +        needsContentLayout = true
 +        adapterChanged = true
 +      }
-       val generation = snapshotGeneration
--      if (crossAxisChanged) adapter.notifyItemRangeChanged(0, items.size)
++      val generation = snapshotLifecycle.currentGeneration
 +      if (crossAxisChanged) {
 +        adapter.notifyItemRangeChanged(0, items.size)
 +        needsContentLayout = true
@@ -3079,11 +3162,11 @@ index 9450810..86196ab 100644
        }
 +    } catch (_: RuntimeException) {
 +      // A broken update must not leave JS waiting forever for onApplied.
-+      completeSnapshot(snapshotGeneration)
++      snapshotLifecycle.failCurrent()
      } finally {
        isApplying = false
        shell.hasPendingLayout = isApplyScheduled
-@@ -369,10 +624,11 @@ class HybridListView private constructor(
+@@ -369,10 +622,11 @@ class HybridListView private constructor(
  
    private fun clearNativeDataSource() {
      needsClearDataSource = false
@@ -3096,12 +3179,13 @@ index 9450810..86196ab 100644
      if (isClosed) {
        recyclerView.adapter = null
      } else {
-@@ -382,14 +638,94 @@ class HybridListView private constructor(
+@@ -381,15 +635,94 @@ class HybridListView private constructor(
+   }
  
    private fun applySnapshotUpdate(snapshot: PendingSnapshot) {
-     snapshotGeneration += 1
+-    snapshotGeneration += 1
++    snapshotLifecycle.begin { snapshot.onApplied.callSync() }
 +    cellRenderer = snapshot.renderer
-+    snapshotCompletion = snapshot.onApplied
      val previous = items
 -    val previousById = previous.associateBy { it.descriptor.id }
 -    val next = snapshot.items.map { descriptor ->
@@ -3136,7 +3220,7 @@ index 9450810..86196ab 100644
 +        id
 +      }
 +      next.add(CellItem(descriptor, stableId, viewType))
-+    }
+     }
 +
 +    recyclerView.itemAnimator?.endAnimations()
 +    if (snapshot.animated) {
@@ -3150,7 +3234,7 @@ index 9450810..86196ab 100644
 +    if (previous.isEmpty()) {
 +      if (next.isNotEmpty()) adapter.notifyItemRangeInserted(0, next.size)
 +      return
-     }
++    }
 +    if (next.isEmpty()) {
 +      adapter.notifyItemRangeRemoved(0, previous.size)
 +      return
@@ -3196,7 +3280,7 @@ index 9450810..86196ab 100644
      val difference = DiffUtil.calculateDiff(object : DiffUtil.Callback() {
        override fun getOldListSize(): Int = previous.size
        override fun getNewListSize(): Int = next.size
-@@ -403,18 +739,33 @@ class HybridListView private constructor(
+@@ -403,25 +736,34 @@ class HybridListView private constructor(
          val newItem = next[newItemPosition].descriptor
          return oldItem.version == newItem.version && oldItemPosition == newItemPosition
        }
@@ -3206,9 +3290,8 @@ index 9450810..86196ab 100644
 +  }
 +
 +  private fun applyItemUpdatesNow(update: PendingItemUpdates) {
-+    snapshotGeneration += 1
++    snapshotLifecycle.begin { update.onApplied.callSync() }
 +    cellRenderer = update.renderer
-+    snapshotCompletion = update.onApplied
 +    val changed = applyListItemPatch(
 +      items,
 +      update.indices,
@@ -3229,15 +3312,21 @@ index 9450810..86196ab 100644
 -    cellRenderer = snapshot.renderer
 -    snapshotCompletion = snapshot.onApplied
 -    difference.dispatchUpdatesTo(adapter)
-+    forEachContiguousRange(changed) { start, count ->
-+      if (start >= 0 && count > 0 && start + count <= items.size) {
-+        adapter.notifyItemRangeChanged(start, count)
-+      }
++    notifyContiguousRanges(items.size, changed) { start, count ->
++      adapter.notifyItemRangeChanged(start, count)
 +    }
    }
  
    private fun completeSnapshot(generation: Long) {
-@@ -430,7 +781,10 @@ class HybridListView private constructor(
+-    if (snapshotGeneration != generation) return
+-    val completion = snapshotCompletion
+-    snapshotCompletion = null
+-    completion?.callSync()
++    snapshotLifecycle.complete(generation)
+   }
+ 
+   override fun close() {
+@@ -430,7 +772,10 @@ class HybridListView private constructor(
      onScroll = null
      trackedFirst.holder = null
      trackedLast.holder = null
@@ -3248,7 +3337,7 @@ index 9450810..86196ab 100644
      clearRefreshControl()
      clearDataSource()
      RuntimeResources.unregister(this)
-@@ -509,6 +863,14 @@ class HybridListView private constructor(
+@@ -509,6 +854,14 @@ class HybridListView private constructor(
      val onApplied: Callback<() -> Unit>,
    )
  
@@ -3263,7 +3352,7 @@ index 9450810..86196ab 100644
    private class CellHolder(
      view: CellView,
      val container: HybridView,
-@@ -543,9 +905,12 @@ class HybridListView private constructor(
+@@ -543,9 +896,12 @@ class HybridListView private constructor(
      }
    }
  
@@ -3277,7 +3366,7 @@ index 9450810..86196ab 100644
  
      override fun onMeasure(widthMeasureSpec: Int, heightMeasureSpec: Int) {
        val width = MeasureSpec.getSize(widthMeasureSpec)
-@@ -554,8 +919,16 @@ class HybridListView private constructor(
+@@ -554,8 +910,16 @@ class HybridListView private constructor(
      }
  
      override fun onLayout(changed: Boolean, l: Int, t: Int, r: Int, b: Int) {
@@ -3331,11 +3420,48 @@ index c9b2da4..29d782f 100644
        val measure = textMeasure(editor)
 diff --git a/android/src/main/java/com/margelo/nitro/renderer/ListItemPatch.kt b/android/src/main/java/com/margelo/nitro/renderer/ListItemPatch.kt
 new file mode 100644
-index 0000000..cfd11d4
+index 0000000..aea0d42
 --- /dev/null
 +++ b/android/src/main/java/com/margelo/nitro/renderer/ListItemPatch.kt
-@@ -0,0 +1,84 @@
+@@ -0,0 +1,137 @@
 +package com.margelo.nitro.renderer
++
++/**
++ * Tracks the one in-flight native list update completion. Completions from a
++ * superseded generation are ignored, and clearing or failing a generation
++ * releases any pending callback exactly once.
++ */
++internal class ListSnapshotCompletion {
++  private var generation = 0L
++  private var completion: (() -> Unit)? = null
++
++  val isPending: Boolean
++    get() = completion != null
++
++  val currentGeneration: Long
++    get() = generation
++
++  fun begin(onApplied: () -> Unit): Long {
++    generation += 1
++    completion = onApplied
++    return generation
++  }
++
++  fun clear() {
++    generation += 1
++    completion = null
++  }
++
++  fun complete(expectedGeneration: Long): Boolean {
++    if (expectedGeneration != generation) return false
++    val callback = completion ?: return false
++    completion = null
++    callback()
++    return true
++  }
++
++  fun failCurrent(): Boolean = complete(generation)
++}
 +
 +/**
 + * Returns the contract error for an item update batch that does not match the
@@ -3417,6 +3543,22 @@ index 0000000..cfd11d4
 +    val last = positions[end - 1]
 +    action(start, last - start + 1)
 +    index = end
++  }
++}
++
++/** Dispatches bounded contiguous adapter change ranges, ignoring stale positions. */
++internal inline fun notifyContiguousRanges(
++  itemCount: Int,
++  positions: IntArray,
++  notify: (start: Int, count: Int) -> Unit,
++) {
++  if (itemCount <= 0 || positions.isEmpty()) return
++  forEachContiguousRange(positions) { start, count ->
++    val clampedStart = maxOf(start, 0)
++    val clampedLast = minOf(start + count - 1, itemCount - 1)
++    if (clampedStart <= clampedLast) {
++      notify(clampedStart, clampedLast - clampedStart + 1)
++    }
 +  }
 +}
 diff --git a/android/src/main/java/com/margelo/nitro/renderer/NativeTextInputView.kt b/android/src/main/java/com/margelo/nitro/renderer/NativeTextInputView.kt
@@ -6023,7 +6165,7 @@ index de99141..b447d87 100644
    image(view, propValue) {
      view.image = propValue;
 diff --git a/src/components/List/List.tsx b/src/components/List/List.tsx
-index 3956d4e..0d67858 100644
+index 3956d4e..59b6376 100644
 --- a/src/components/List/List.tsx
 +++ b/src/components/List/List.tsx
 @@ -1,4 +1,4 @@
@@ -6093,7 +6235,7 @@ index 3956d4e..0d67858 100644
  /** A recycling native list driven by stable, typed data-source snapshots. */
  export function List<Types>(props: ListProps<Types>) {
    const estimate = props.estimatedItemSize
-@@ -124,16 +150,211 @@ function ListInstance<Types>(props: ListProps<Types>) {
+@@ -124,16 +150,232 @@ function ListInstance<Types>(props: ListProps<Types>) {
      let applying = false
      let appliedEntries: readonly ListDataSourceEntry<Types>[] | undefined
      let pending: ListDataSourceSnapshot<Types> | undefined
@@ -6223,7 +6365,8 @@ index 3956d4e..0d67858 100644
 +          index <= lastIndex ||
 +          incoming[index] !== entry ||
 +          previous === undefined ||
-+          previous.id !== entry.id
++          previous.id !== entry.id ||
++          previous.item.type !== entry.item.type
 +        ) {
 +          return false
 +        }
@@ -6232,17 +6375,37 @@ index 3956d4e..0d67858 100644
 +      if (typeof list.applyItemUpdates !== 'function') {
 +        return false
 +      }
-+      applying = true
-+      refreshedEntries = incoming
-+      outgoingEntries = undefined
-+      outgoing = undefined
 +      if (indices.length === 0) {
++        const previousEntries = appliedEntries
++        if (previousEntries === undefined || previousEntries.length !== incoming.length) {
++          return false
++        }
++        for (let index = 0; index < incoming.length; index += 1) {
++          const entry = incoming[index]
++          const oldEntry = previousEntries[index]
++          if (
++            entry === undefined ||
++            oldEntry === undefined ||
++            entry.id !== oldEntry.id ||
++            entry.version !== oldEntry.version
++          ) {
++            return false
++          }
++        }
 +        // Native already has these IDs, versions and order. Refresh payloads
 +        // for cells that bind later without crossing JNI.
++        applying = true
++        refreshedEntries = incoming
++        outgoingEntries = undefined
++        outgoing = undefined
 +        appliedEntries = incoming
 +        applyPending()
 +        return true
 +      }
++      applying = true
++      refreshedEntries = incoming
++      outgoingEntries = undefined
++      outgoing = undefined
 +      const descriptors: ListItemDescriptor[] = []
 +      const previousEntries: Array<[string, ListDataSourceEntry<Types> | undefined]> = []
 +      for (const entry of patchEntries) {
@@ -6306,7 +6469,7 @@ index 3956d4e..0d67858 100644
        if (previous !== undefined && previous.length === incoming.length) {
          // This runs for every replacement. An indexed loop avoids a callback per row.
          let equivalent = true
-@@ -156,30 +377,11 @@ function ListInstance<Types>(props: ListProps<Types>) {
+@@ -156,30 +398,11 @@ function ListInstance<Types>(props: ListProps<Types>) {
  
        applying = true
        refreshedEntries = undefined
@@ -6341,7 +6504,7 @@ index 3956d4e..0d67858 100644
          entries.set(entry.id, entry)
          descriptors.push({
            id: entry.id,
-@@ -189,68 +391,8 @@ function ListInstance<Types>(props: ListProps<Types>) {
+@@ -189,68 +412,8 @@ function ListInstance<Types>(props: ListProps<Types>) {
            height: entry.item.height,
          })
        }
@@ -6412,7 +6575,7 @@ index 3956d4e..0d67858 100644
        })
      }
  
-@@ -270,10 +412,7 @@ function ListInstance<Types>(props: ListProps<Types>) {
+@@ -270,10 +433,7 @@ function ListInstance<Types>(props: ListProps<Types>) {
  
    const portals: ReactNode[] = []
    for (const slot of slots.values()) {

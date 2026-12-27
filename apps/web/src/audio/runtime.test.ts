@@ -3837,6 +3837,49 @@ describe("WebAudioEngine media handoff and autoplay safety", () => {
     expect(env.audios).toHaveLength(1);
   });
 
+  it("refreshes Media Session artwork only when the resolved cover source changes", async () => {
+    vi.useFakeTimers();
+    createHandoffHarness({ durationSec: 10, initialState: "running" });
+    const metadataCalls: Array<Record<string, unknown>> = [];
+    vi.stubGlobal(
+      "MediaMetadata",
+      vi.fn(function (init: Record<string, unknown>) {
+        metadataCalls.push(init);
+        return init;
+      }),
+    );
+    const mediaSession = { metadata: null as unknown, playbackState: "none" };
+    vi.stubGlobal("navigator", {
+      mediaSession,
+      connection: { type: "wifi" },
+      maxTouchPoints: 0,
+    });
+    const cache = new OpfsAudioCache();
+    const cold: Track = {
+      ...track,
+      id: tid("refresh-media-session-a"),
+      durationMs: 10_000,
+      sizeBytes: 4,
+    };
+    await cache.write(cold.id, new ArrayBuffer(4));
+    let coverSrc = "/api/covers/a?w=512";
+    const engine = new WebAudioEngine(cache, vi.fn(), vi.fn(), undefined, undefined, {
+      resolveCoverUrl: () => coverSrc,
+    });
+    await engine.loadAndPlay(cold);
+    expect(engine.getSnapshot().isPlaying).toBe(true);
+    metadataCalls.length = 0;
+
+    engine.refreshMediaSession();
+    expect(metadataCalls).toHaveLength(0);
+    coverSrc = "/api/covers/b?w=512";
+    engine.refreshMediaSession();
+    expect(metadataCalls).toHaveLength(1);
+    expect(metadataCalls[0]?.artwork).toEqual([{ src: "/api/covers/b?w=512", sizes: "512x512" }]);
+    engine.refreshMediaSession();
+    expect(metadataCalls).toHaveLength(1);
+  });
+
   it("maps cached codec MIME types with a safe unknown-codec fallback", async () => {
     vi.useFakeTimers();
     const env = createHandoffHarness({ durationSec: 10, initialState: "running" });

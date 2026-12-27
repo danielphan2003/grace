@@ -174,6 +174,7 @@ export class WebAudioEngine {
   private playbackRate = 1;
   private replayGainMode: ReplayGainMode = "track";
   private errorMessage: string | null = null;
+  private mediaSessionArtworkSrc: string | undefined;
   private playGeneration = 0;
   private loadAbort: AbortController | null = null;
   private lookahead: AbortController | null = null;
@@ -665,23 +666,18 @@ export class WebAudioEngine {
     return gainDb;
   }
 
-  private updateMediaSession(track: Track | undefined): void {
+  private resolveMediaSessionCoverSrc(track: Track): string | undefined {
+    if (this.resolveCoverUrl !== undefined) return this.resolveCoverUrl(track);
+    return track.coverHash !== undefined && !this.isLocalAudioTrack(track)
+      ? `/api/covers/${encodeURIComponent(track.coverHash)}?w=512`
+      : undefined;
+  }
+
+  private applyMediaSessionMetadata(track: Track, coverSrc: string | undefined): void {
     if (typeof navigator === "undefined" || !("mediaSession" in navigator)) return;
     const ms = navigator.mediaSession;
     if (ms === null || ms === undefined) return;
-    if (track === undefined) {
-      try {
-        ms.metadata = null;
-      } catch {
-        // Media Session metadata may be read-only or unavailable.
-      }
-      return;
-    }
-    const coverSrc =
-      this.resolveCoverUrl?.(track) ??
-      (track.coverHash !== undefined && !this.isLocalAudioTrack(track)
-        ? `/api/covers/${encodeURIComponent(track.coverHash)}?w=512`
-        : undefined);
+    this.mediaSessionArtworkSrc = coverSrc;
     if (typeof MediaMetadata !== "undefined") {
       try {
         ms.metadata = new MediaMetadata({
@@ -707,6 +703,33 @@ export class WebAudioEngine {
     } catch {
       // Some browsers expose a partial Media Session implementation.
     }
+  }
+
+  private updateMediaSession(track: Track | undefined): void {
+    if (typeof navigator === "undefined" || !("mediaSession" in navigator)) return;
+    const ms = navigator.mediaSession;
+    if (ms === null || ms === undefined) return;
+    if (track === undefined) {
+      this.mediaSessionArtworkSrc = undefined;
+      try {
+        ms.metadata = null;
+      } catch {
+        // Media Session metadata may be read-only or unavailable.
+      }
+      return;
+    }
+    this.applyMediaSessionMetadata(track, this.resolveMediaSessionCoverSrc(track));
+  }
+
+  refreshMediaSession(): void {
+    if (typeof navigator === "undefined" || !("mediaSession" in navigator)) return;
+    const ms = navigator.mediaSession;
+    if (ms === null || ms === undefined) return;
+    const track = this.currentTrack;
+    if (track === undefined) return;
+    const coverSrc = this.resolveMediaSessionCoverSrc(track);
+    if (coverSrc === this.mediaSessionArtworkSrc) return;
+    this.applyMediaSessionMetadata(track, coverSrc);
   }
 
   private mediaCanPlayMimeType(mime: string): boolean {

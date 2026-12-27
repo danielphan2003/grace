@@ -3,6 +3,7 @@ import type { Track, TrackId } from "@grace/contracts";
 import type { Props } from "../components/Library.tsx";
 import { afterEach, describe, expect, it, vi } from "vite-plus/test";
 import {
+  FAVORITE_JOURNAL_CHECKPOINT_ENTRIES,
   FAVORITE_JOURNAL_COMPACT_DELAY_MS,
   FAVORITE_JOURNAL_STORAGE_KEY,
   FAVORITE_SNAPSHOT_STORAGE_KEY,
@@ -237,6 +238,7 @@ interface StoreInternals {
     favorite: boolean,
     updatedAtMs: number,
   ) => void;
+  deleteSessionPendingFavorite: (session: TestSession, rawId: TrackId) => boolean;
   applySessionFavorites: (
     session: TestSession,
     trackIds: ReadonlyArray<TrackId>,
@@ -483,7 +485,9 @@ describe("GracePlayerStore favorite persistence", () => {
     expect(store.getSnapshot().favoriteAddedAtMs.get(scoped(q))).toBe(15);
     expect(store.getSnapshot().favoriteAddedAtMs.has(q)).toBe(false);
 
+    const overlaySpy = vi.spyOn(internals, "getSessionOverlayFavorites");
     internals.applySessionFavoriteDelta(secondary, tid("trk_new"), true, 99);
+    expect(overlaySpy).not.toHaveBeenCalled();
     expect(store.getSnapshot().favoriteIds.has(scoped(tid("trk_new")))).toBe(true);
     expect(store.getSnapshot().favoriteAddedAtMs.get(scoped(tid("trk_new")))).toBe(99);
     expect([...store.getSnapshot().favoriteIds]).toEqual([
@@ -494,6 +498,69 @@ describe("GracePlayerStore favorite persistence", () => {
       scoped(q),
       scoped(tid("trk_new")),
     ]);
+  });
+
+  it("matches full recomputation after incremental multi-session, pending, and local updates", async () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(NOW);
+    const controller = createStorageController();
+    installGlobals(controller, false);
+    const a = tid("trk_parity_a");
+    const b = tid("trk_parity_b");
+    const p = tid("trk_parity_pending");
+    const local = tid("local_parity_1");
+    const primary = makeSession("env_primary" as EnvironmentId, {
+      isPrimary: true,
+      favoriteIds: [a],
+      favoriteAddedAtMs: new Map([[a, 10]]),
+      pendingFavorites: new Map([[p, { favorited: true, updatedAtMs: 20 }]]),
+    });
+    const secondary = makeSession("env_secondary" as EnvironmentId, {
+      isPrimary: false,
+      favoriteIds: [b],
+      favoriteAddedAtMs: new Map([[b, 5]]),
+    });
+    const { store, internals } = createHarness([primary, secondary], {
+      localFavoriteIds: [local],
+    });
+    const assertParity = (): void => {
+      const snapshot = store.getSnapshot();
+      const incrementalIds = [...snapshot.favoriteIds];
+      const incrementalTimestamps = [...snapshot.favoriteAddedAtMs.entries()].sort(
+        ([left], [right]) => String(left).localeCompare(String(right)),
+      );
+      internals.cachedFavoritesState = null;
+      internals.recomputeMergedState();
+      const full = store.getSnapshot();
+      expect([...full.favoriteIds]).toEqual(incrementalIds);
+      expect(
+        [...full.favoriteAddedAtMs.entries()].sort(([left], [right]) =>
+          String(left).localeCompare(String(right)),
+        ),
+      ).toEqual(incrementalTimestamps);
+    };
+
+    assertParity();
+    internals.applySessionFavoriteDelta(primary, tid("trk_parity_new_primary"), true, 30);
+    assertParity();
+    internals.applySessionFavoriteDelta(secondary, tid("trk_parity_new_secondary"), true, 40);
+    assertParity();
+    internals.deleteSessionPendingFavorite(primary, p);
+    internals.recomputeFavoritesOnly();
+    assertParity();
+    await store.toggleFavorite(local);
+    assertParity();
+    await store.toggleFavorite(local);
+    assertParity();
+    internals.applySessionFavoriteDelta(secondary, tid("trk_parity_new_secondary"), false, 60);
+    assertParity();
+    const onDemand = tid("od_parity");
+    internals.applySessionFavoriteDelta(secondary, onDemand, true, 70);
+    assertParity();
+    internals.applySessionFavoriteDelta(primary, onDemand, true, 80);
+    assertParity();
+    internals.applySessionFavoriteDelta(secondary, onDemand, false, 90);
+    assertParity();
   });
 
   it("handles corrupt journal tails without losing valid earlier entries and repairs on load", () => {
@@ -558,6 +625,33 @@ describe("GracePlayerStore favorite persistence", () => {
     expect(replacementReload.getSnapshot().favoriteAddedAtMs.get(d)).toBe(40);
   });
 
+  it("does not overwrite a valid snapshot when a checkpointed journal baseline is corrupt", () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(NOW);
+    const controller = createStorageController();
+    installGlobals(controller, false);
+    const base = tid("trk_baseline");
+    const added = tid("trk_after_baseline");
+    const snapshotValue = JSON.stringify({
+      v: 1,
+      journalEpoch: 0,
+      favoriteIds: [base],
+      favoriteAddedAtMs: { [base]: 11 },
+    });
+    const journalKey = favoriteJournalStorageKey("__grace_cookie__" as EnvironmentId, true);
+    controller.map.set(FAVORITE_SNAPSHOT_STORAGE_KEY, snapshotValue);
+    controller.map.set(journalKey, "0:5:6");
+    controller.map.set(`${journalKey}.5`, "not-json");
+    controller.map.set(`${journalKey}.6`, JSON.stringify([added, 1, 22]));
+
+    const store = new GracePlayerStore();
+    expect(store.getSnapshot().favoriteIds.has(base)).toBe(true);
+    expect(store.getSnapshot().favoriteIds.has(added)).toBe(true);
+    expect(controller.map.get(FAVORITE_SNAPSHOT_STORAGE_KEY)).toBe(snapshotValue);
+    expect(controller.map.get(journalKey)).toBe("0:5:6");
+    expect(controller.map.has(`${journalKey}.5`)).toBe(true);
+  });
+
   it("falls back safely on journal quota failure and keeps journal durable when compaction fails", () => {
     vi.useFakeTimers();
     vi.setSystemTime(NOW);
@@ -601,6 +695,46 @@ describe("GracePlayerStore favorite persistence", () => {
     expect(afterCompactionFailure.getSnapshot().favoriteIds.has(c)).toBe(true);
   });
 
+  it("bounds journal replay with checkpoints and retains entries past 4,096 through snapshot failure and quota recovery", () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(NOW);
+    const controller = createStorageController();
+    installGlobals(controller, false);
+    const { internals } = createHarness([makeSession("env_journal" as EnvironmentId)]);
+    const session = internals.sessions.values().next().value!;
+    const total = 4_900;
+    const idAt = (index: number) => tid(`trk_ck_${String(index).padStart(5, "0")}`);
+    controller.setFailure((key) => key === FAVORITE_SNAPSHOT_STORAGE_KEY);
+    for (let index = 0; index < total; index += 1) {
+      if (index === 3_500) controller.setFailure(() => true);
+      if (index === 3_503) {
+        controller.setFailure((key) => key === FAVORITE_SNAPSHOT_STORAGE_KEY);
+      }
+      internals.applySessionFavoriteDelta(session, idAt(index), true, index + 1);
+    }
+    const journalEntryKeys = [...controller.map.keys()].filter((key) =>
+      key.startsWith(`${FAVORITE_JOURNAL_STORAGE_KEY}.`),
+    );
+    expect(journalEntryKeys.length).toBeLessThanOrEqual(FAVORITE_JOURNAL_CHECKPOINT_ENTRIES + 32);
+    expect(controller.map.has(FAVORITE_SNAPSHOT_STORAGE_KEY)).toBe(false);
+
+    controller.setFailure(null);
+    const reloaded = new GracePlayerStore();
+    expect(reloaded.getSnapshot().favoriteIds.size).toBe(total);
+    expect(reloaded.getSnapshot().favoriteIds.has(idAt(0))).toBe(true);
+    expect(reloaded.getSnapshot().favoriteIds.has(idAt(total - 1))).toBe(true);
+    expect(reloaded.getSnapshot().favoriteAddedAtMs.get(idAt(0))).toBe(1);
+    expect(reloaded.getSnapshot().favoriteAddedAtMs.get(idAt(total - 1))).toBe(total);
+
+    vi.advanceTimersByTime(FAVORITE_JOURNAL_COMPACT_DELAY_MS);
+    expect(controller.map.has(FAVORITE_SNAPSHOT_STORAGE_KEY)).toBe(true);
+    const compacted = new GracePlayerStore();
+    expect(compacted.getSnapshot().favoriteIds.size).toBe(total);
+    expect(compacted.getSnapshot().favoriteIds.has(idAt(0))).toBe(true);
+    expect(compacted.getSnapshot().favoriteIds.has(idAt(total - 1))).toBe(true);
+    expect(compacted.getSnapshot().favoriteAddedAtMs.get(idAt(total - 1))).toBe(total);
+  });
+
   it("does not rewrite favorites on cursor or history updates", () => {
     const controller = createStorageController();
     installGlobals(controller, false);
@@ -639,13 +773,16 @@ describe("GracePlayerStore favorite persistence", () => {
     expect(Array.isArray(parsed.recentHistory)).toBe(true);
   });
 
-  it("invalidates Library favorite rows with a new favoriteIds identity", () => {
+  it("invalidates Library favorite rows with a new favoriteIds identity and preserves favorite sort order", () => {
     const controller = createStorageController();
     installGlobals(controller, false);
-    const t1 = makeTrack("lib_fav_1", { title: "Alpha" });
-    const t2 = makeTrack("lib_fav_2", { title: "Beta" });
+    const t1 = makeTrack("lib_fav_1", { title: "Alpha", artist: "Zed" });
+    const t2 = makeTrack("lib_fav_2", { title: "Beta", artist: "Amy" });
     const tracks: ReadonlyArray<Track> = [t1, t2];
-    const makeProps = (favoriteIds: GracePlayerState["favoriteIds"]): Props => ({
+    const makeProps = (
+      favoriteIds: GracePlayerState["favoriteIds"],
+      sort: Props["sort"] = "Newest",
+    ): Props => ({
       state: {
         tracks,
         favoriteIds,
@@ -657,7 +794,7 @@ describe("GracePlayerStore favorite persistence", () => {
         trackEnvironments: new Map<TrackId, EnvironmentId>(),
       } as unknown as GracePlayerState,
       tab: "Favorites",
-      sort: "Newest",
+      sort,
       group: null,
       search: false,
       query: "",
@@ -697,10 +834,22 @@ describe("GracePlayerStore favorite persistence", () => {
     return import("../components/Library.tsx").then(({ libraryRows }) => {
       const first = libraryRows(makeProps(view1), false);
       expect(first.map((row) => row.id)).toEqual([t1.id]);
-      const second = libraryRows(makeProps(view2), false);
+      const second = libraryRows(makeProps(view2, "Newest"), false);
       expect(second.map((row) => row.id)).toEqual([t2.id, t1.id]);
       expect(view1).not.toBe(view2);
-      expect(libraryRows(makeProps(view2), false)).toBe(second);
+      expect(libraryRows(makeProps(view2, "Newest"), false)).toBe(second);
+      expect(libraryRows(makeProps(view2, "Oldest"), false).map((row) => row.id)).toEqual([
+        t1.id,
+        t2.id,
+      ]);
+      expect(libraryRows(makeProps(view2, "Title"), false).map((row) => row.id)).toEqual([
+        t1.id,
+        t2.id,
+      ]);
+      expect(libraryRows(makeProps(view2, "Artist"), false).map((row) => row.id)).toEqual([
+        t2.id,
+        t1.id,
+      ]);
     });
   });
 
@@ -748,5 +897,69 @@ describe("GracePlayerStore favorite persistence", () => {
     expect(controller.writes).toHaveLength(1);
     expect(controller.writes[0]!.key).toBe("grace.syncState.v1");
     expect(controller.writes[0]!.value.length).toBeLessThan(512);
+  });
+
+  it("keeps 100k multi-session and local favorite changes incremental without full scans or writes", async () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(NOW);
+    const controller = createStorageController();
+    installGlobals(controller, false);
+    const primaryIds: Array<TrackId> = [];
+    const secondaryIds: Array<TrackId> = [];
+    const primaryTimestamps = new Map<TrackId, number>();
+    const secondaryTimestamps = new Map<TrackId, number>();
+    for (let index = 0; index < 50_000; index += 1) {
+      const primaryId = tid(`trk_p_${String(index).padStart(6, "0")}`);
+      const secondaryId = tid(`trk_s_${String(index).padStart(6, "0")}`);
+      primaryIds.push(primaryId);
+      secondaryIds.push(secondaryId);
+      primaryTimestamps.set(primaryId, 1_700_000_000_000 + index);
+      secondaryTimestamps.set(secondaryId, 1_700_100_000_000 + index);
+    }
+    const primary = makeSession("env_primary_big" as EnvironmentId, {
+      isPrimary: true,
+      favoriteIds: primaryIds,
+      favoriteAddedAtMs: primaryTimestamps,
+    });
+    const secondary = makeSession("env_secondary_big" as EnvironmentId, {
+      isPrimary: false,
+      favoriteIds: secondaryIds,
+      favoriteAddedAtMs: secondaryTimestamps,
+    });
+    const { store, internals } = createHarness([primary, secondary]);
+    clearWrites(controller);
+    const overlaySpy = vi.spyOn(internals, "getSessionOverlayFavorites");
+    const secondaryDelta = tid("trk_secondary_big_new");
+    internals.applySessionFavoriteDelta(secondary, secondaryDelta, true, NOW);
+    const scopedDelta = tid(`env_secondary_big:${secondaryDelta}`);
+    expect(overlaySpy).not.toHaveBeenCalled();
+    expect(store.getSnapshot().favoriteIds.has(scopedDelta)).toBe(true);
+    expect(store.getSnapshot().favoriteAddedAtMs.get(scopedDelta)).toBe(NOW);
+    expect(internals.state.favoriteIds.size).toBe(100_001);
+    const deltaBytes = controller.writes.reduce((sum, entry) => sum + entry.value.length, 0);
+    expect(deltaBytes).toBeLessThan(256);
+    expect(
+      controller.writes.some(
+        (entry) =>
+          entry.key === FAVORITE_SNAPSHOT_STORAGE_KEY ||
+          entry.key === "grace.syncState.v1" ||
+          entry.key === "grace.favoriteTimestamps.v1",
+      ),
+    ).toBe(false);
+
+    clearWrites(controller);
+    const localTrack = tid("local_big_new");
+    await store.toggleFavorite(localTrack);
+    expect(overlaySpy).not.toHaveBeenCalled();
+    expect(store.getSnapshot().favoriteIds.has(localTrack)).toBe(true);
+    expect(store.getSnapshot().favoriteIds.size).toBe(100_002);
+    expect(
+      controller.writes.some(
+        (entry) =>
+          entry.key === FAVORITE_SNAPSHOT_STORAGE_KEY ||
+          entry.key === "grace.syncState.v1" ||
+          entry.key === "grace.favoriteTimestamps.v1",
+      ),
+    ).toBe(false);
   });
 });

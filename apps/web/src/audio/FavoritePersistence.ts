@@ -6,10 +6,11 @@ import * as Predicate from "effect/Predicate";
 export const FAVORITE_SNAPSHOT_STORAGE_KEY = "grace.favoriteSnapshot.v1";
 export const FAVORITE_JOURNAL_STORAGE_KEY = "grace.favoriteJournal.v1";
 export const FAVORITE_JOURNAL_COMPACT_ENTRIES = 128;
+export const FAVORITE_JOURNAL_CHECKPOINT_ENTRIES = 512;
 export const FAVORITE_JOURNAL_COMPACT_DELAY_MS = 2_000;
 
-const FAVORITE_JOURNAL_REPLAY_LIMIT = 4_096;
-const FAVORITE_JOURNAL_SCAN_LIMIT = 512;
+const FAVORITE_JOURNAL_REPLAY_WINDOW_LIMIT = 65_536;
+const FAVORITE_JOURNAL_SCAN_LIMIT = 4_096;
 
 export interface FavoriteStorage {
   getItem(key: string): string | null;
@@ -210,29 +211,57 @@ const parseFavoriteJournalEntry = (raw: string): FavoriteJournalRecord | null =>
 export interface FavoriteJournalRead {
   readonly epoch: number;
   readonly entries: ReadonlyArray<FavoriteJournalRecord>;
+  readonly baseSeq: number;
   readonly maxSeq: number;
   readonly corrupt: boolean;
+  readonly baselineCorrupt: boolean;
   readonly staleEpoch: boolean;
+  readonly overflow: boolean;
 }
+
+const emptyJournalRead = (
+  epoch: number,
+  corrupt = false,
+  staleEpoch = false,
+): FavoriteJournalRead => ({
+  epoch,
+  entries: [],
+  baseSeq: 0,
+  maxSeq: 0,
+  corrupt,
+  baselineCorrupt: false,
+  staleEpoch,
+  overflow: false,
+});
 
 const parseJournalMeta = (
   raw: string | null,
-): { readonly epoch: number; readonly seq: number } | null => {
+): { readonly epoch: number; readonly baseSeq: number; readonly seq: number } | null => {
   if (raw === null) return null;
-  const match = /^(\d+):(\d+)$/u.exec(raw.trim());
+  const match = /^(\d+):(\d+)(?::(\d+))?$/u.exec(raw.trim());
   if (match === null) return null;
   const epoch = Number(match[1]);
-  const seq = Number(match[2]);
-  if (!Number.isSafeInteger(epoch) || !Number.isSafeInteger(seq) || epoch < 0 || seq < 0) {
+  const first = Number(match[2]);
+  const seq = match[3] === undefined ? first : Number(match[3]);
+  const baseSeq = match[3] === undefined ? 0 : first;
+  if (
+    !Number.isSafeInteger(epoch) ||
+    !Number.isSafeInteger(baseSeq) ||
+    !Number.isSafeInteger(seq) ||
+    epoch < 0 ||
+    baseSeq < 0 ||
+    seq < 0 ||
+    baseSeq > seq
+  ) {
     return null;
   }
-  return { epoch, seq };
+  return { epoch, baseSeq, seq };
 };
 
 export const readFavoriteJournalMeta = (
   storage: FavoriteStorage | null,
   journalKey: string,
-): { readonly epoch: number; readonly seq: number } | null => {
+): { readonly epoch: number; readonly baseSeq: number; readonly seq: number } | null => {
   if (storage === null) return null;
   try {
     return parseJournalMeta(storage.getItem(journalKey));
@@ -241,29 +270,93 @@ export const readFavoriteJournalMeta = (
   }
 };
 
-const scannedJournalSeq = (storage: FavoriteStorage, journalKey: string): number => {
+const enumeratedJournalSeqs = (
+  storage: FavoriteStorage,
+  journalKey: string,
+): ReadonlyArray<number> | null => {
+  if (typeof storage.key !== "function" || typeof storage.length !== "number") return null;
   const prefix = `${journalKey}.`;
-  if (typeof storage.key === "function" && typeof storage.length === "number") {
-    let maxSeq = 0;
-    for (let index = 0; index < storage.length; index += 1) {
-      const key = storage.key(index);
-      if (key === null || !key.startsWith(prefix)) continue;
-      const seq = Number(key.slice(prefix.length));
-      if (Number.isSafeInteger(seq) && seq > maxSeq) maxSeq = seq;
-    }
-    return Math.min(maxSeq, FAVORITE_JOURNAL_REPLAY_LIMIT);
+  const seqs: Array<number> = [];
+  for (let index = 0; index < storage.length; index += 1) {
+    const key = storage.key(index);
+    if (key === null || !key.startsWith(prefix)) continue;
+    const seq = Number(key.slice(prefix.length));
+    if (Number.isSafeInteger(seq) && seq > 0) seqs.push(seq);
   }
-  let maxSeq = 0;
+  seqs.sort((a, b) => a - b);
+  return seqs;
+};
+
+const scannedJournalSeqs = (storage: FavoriteStorage, journalKey: string): Array<number> => {
+  const enumerated = enumeratedJournalSeqs(storage, journalKey);
+  if (enumerated !== null) return [...enumerated];
+  const seqs: Array<number> = [];
   for (let seq = 1; seq <= FAVORITE_JOURNAL_SCAN_LIMIT; seq += 1) {
     try {
       if (storage.getItem(favoriteJournalEntryKey(journalKey, seq)) !== null) {
-        maxSeq = seq;
+        seqs.push(seq);
       }
     } catch {
       break;
     }
   }
-  return maxSeq;
+  return seqs;
+};
+
+const readEntriesAtSeqs = (
+  storage: FavoriteStorage,
+  journalKey: string,
+  seqs: ReadonlyArray<number>,
+  baseSeq: number,
+  epoch: number,
+): FavoriteJournalRead => {
+  if (seqs.length > FAVORITE_JOURNAL_REPLAY_WINDOW_LIMIT) {
+    return {
+      epoch,
+      entries: [],
+      baseSeq,
+      maxSeq: seqs[seqs.length - 1] ?? 0,
+      corrupt: true,
+      baselineCorrupt: false,
+      staleEpoch: false,
+      overflow: true,
+    };
+  }
+  const entries: Array<FavoriteJournalRecord> = [];
+  let corrupt = false;
+  let baselineCorrupt = false;
+  for (const seq of seqs) {
+    let raw: string | null = null;
+    try {
+      raw = storage.getItem(favoriteJournalEntryKey(journalKey, seq));
+    } catch {
+      corrupt = true;
+      if (seq === baseSeq) baselineCorrupt = true;
+      continue;
+    }
+    if (raw === null) {
+      corrupt = true;
+      if (seq === baseSeq) baselineCorrupt = true;
+      continue;
+    }
+    const entry = parseFavoriteJournalEntry(raw);
+    if (entry === null) {
+      corrupt = true;
+      if (seq === baseSeq) baselineCorrupt = true;
+      continue;
+    }
+    entries.push(entry);
+  }
+  return {
+    epoch,
+    entries,
+    baseSeq,
+    maxSeq: seqs[seqs.length - 1] ?? 0,
+    corrupt,
+    baselineCorrupt,
+    staleEpoch: false,
+    overflow: false,
+  };
 };
 
 export const readFavoriteJournal = (
@@ -271,64 +364,66 @@ export const readFavoriteJournal = (
   journalKey: string,
   expectedEpoch: number,
 ): FavoriteJournalRead => {
-  if (storage === null) {
-    return { epoch: expectedEpoch, entries: [], maxSeq: 0, corrupt: false, staleEpoch: false };
-  }
+  if (storage === null) return emptyJournalRead(expectedEpoch);
   try {
     const metaRaw = storage.getItem(journalKey);
     let corrupt = false;
     let meta = parseJournalMeta(metaRaw);
     if (metaRaw !== null && meta === null) {
       corrupt = true;
-      meta = { epoch: expectedEpoch, seq: scannedJournalSeq(storage, journalKey) };
+      const seqs = scannedJournalSeqs(storage, journalKey);
+      if (seqs.length === 0) return emptyJournalRead(expectedEpoch, true);
+      return readEntriesAtSeqs(storage, journalKey, seqs, seqs[0]!, expectedEpoch);
     }
     if (meta === null) {
-      let hasAnyEntry = false;
-      try {
-        hasAnyEntry = storage.getItem(favoriteJournalEntryKey(journalKey, 1)) !== null;
-      } catch {
-        hasAnyEntry = false;
-      }
-      if (!hasAnyEntry) {
-        return { epoch: expectedEpoch, entries: [], maxSeq: 0, corrupt: false, staleEpoch: false };
-      }
-      corrupt = true;
-      meta = { epoch: expectedEpoch, seq: scannedJournalSeq(storage, journalKey) };
+      const seqs = scannedJournalSeqs(storage, journalKey);
+      if (seqs.length === 0) return emptyJournalRead(expectedEpoch);
+      return readEntriesAtSeqs(storage, journalKey, seqs, seqs[0]!, expectedEpoch);
     }
     if (meta.epoch !== expectedEpoch) {
       return {
         epoch: expectedEpoch,
         entries: [],
+        baseSeq: 0,
         maxSeq: 0,
         corrupt,
+        baselineCorrupt: false,
         staleEpoch: true,
+        overflow: false,
       };
     }
-    if (meta.seq > FAVORITE_JOURNAL_REPLAY_LIMIT) corrupt = true;
-    const seqLimit = Math.min(meta.seq, FAVORITE_JOURNAL_REPLAY_LIMIT);
-    const entries: Array<FavoriteJournalRecord> = [];
-    for (let seq = 1; seq <= seqLimit; seq += 1) {
-      let raw: string | null = null;
-      try {
-        raw = storage.getItem(favoriteJournalEntryKey(journalKey, seq));
-      } catch {
-        corrupt = true;
-        continue;
-      }
-      if (raw === null) {
-        corrupt = true;
-        continue;
-      }
-      const entry = parseFavoriteJournalEntry(raw);
-      if (entry === null) {
-        corrupt = true;
-        continue;
-      }
-      entries.push(entry);
+    if (meta.seq === 0) {
+      return {
+        epoch: meta.epoch,
+        entries: [],
+        baseSeq: 0,
+        maxSeq: 0,
+        corrupt,
+        baselineCorrupt: false,
+        staleEpoch: false,
+        overflow: false,
+      };
     }
-    return { epoch: meta.epoch, entries, maxSeq: meta.seq, corrupt, staleEpoch: false };
+    const baseSeq = meta.baseSeq > 0 ? meta.baseSeq : 1;
+    const windowSize = meta.seq - baseSeq + 1;
+    if (windowSize > FAVORITE_JOURNAL_REPLAY_WINDOW_LIMIT) {
+      return {
+        epoch: meta.epoch,
+        entries: [],
+        baseSeq,
+        maxSeq: meta.seq,
+        corrupt: true,
+        baselineCorrupt: false,
+        staleEpoch: false,
+        overflow: true,
+      };
+    }
+    const seqs: Array<number> = [];
+    for (let seq = baseSeq; seq <= meta.seq; seq += 1) seqs.push(seq);
+    const read = readEntriesAtSeqs(storage, journalKey, seqs, baseSeq, meta.epoch);
+    return { ...read, corrupt: corrupt || read.corrupt };
   } catch {
-    return { epoch: expectedEpoch, entries: [], maxSeq: 0, corrupt: true, staleEpoch: false };
+    return emptyJournalRead(expectedEpoch, true);
   }
 };
 
@@ -337,10 +432,16 @@ export const writeFavoriteJournalMeta = (
   journalKey: string,
   epoch: number,
   seq: number,
+  baseSeq = 0,
 ): boolean => {
   if (storage === null) return false;
   try {
-    storage.setItem(journalKey, `${String(epoch)}:${String(seq)}`);
+    storage.setItem(
+      journalKey,
+      baseSeq > 0
+        ? `${String(epoch)}:${String(baseSeq)}:${String(seq)}`
+        : `${String(epoch)}:${String(seq)}`,
+    );
     return true;
   } catch {
     return false;
@@ -362,9 +463,38 @@ export const writeFavoriteJournalEntry = (
   }
 };
 
+export const pruneFavoriteJournalEntries = (
+  storage: FavoriteStorage | null,
+  journalKey: string,
+  fromSeq: number,
+  beforeSeq: number,
+): void => {
+  if (storage === null || beforeSeq <= fromSeq) return;
+  const enumerated = enumeratedJournalSeqs(storage, journalKey);
+  if (enumerated !== null) {
+    for (const seq of enumerated) {
+      if (seq >= beforeSeq) continue;
+      try {
+        storage.removeItem(favoriteJournalEntryKey(journalKey, seq));
+      } catch {
+        // Checkpoint metadata already ignores pruned keys; cleanup is best effort.
+      }
+    }
+    return;
+  }
+  for (let seq = Math.max(1, fromSeq); seq < beforeSeq; seq += 1) {
+    try {
+      storage.removeItem(favoriteJournalEntryKey(journalKey, seq));
+    } catch {
+      // Checkpoint metadata already ignores pruned keys; cleanup is best effort.
+    }
+  }
+};
+
 export const removeFavoriteJournal = (
   storage: FavoriteStorage | null,
   journalKey: string,
+  fromSeq: number,
   maxSeq: number,
 ): void => {
   if (storage === null) return;
@@ -373,8 +503,19 @@ export const removeFavoriteJournal = (
   } catch {
     // Snapshot epoch makes stale journal metadata harmless; continue clearing entries.
   }
-  const seqLimit = Math.min(maxSeq, FAVORITE_JOURNAL_REPLAY_LIMIT);
-  for (let seq = 1; seq <= seqLimit; seq += 1) {
+  const enumerated = enumeratedJournalSeqs(storage, journalKey);
+  if (enumerated !== null) {
+    for (const seq of enumerated) {
+      try {
+        storage.removeItem(favoriteJournalEntryKey(journalKey, seq));
+      } catch {
+        // Best-effort cleanup; stale entry keys are ignored by the snapshot epoch.
+      }
+    }
+    return;
+  }
+  const startSeq = Math.max(1, fromSeq);
+  for (let seq = startSeq; seq <= maxSeq; seq += 1) {
     try {
       storage.removeItem(favoriteJournalEntryKey(journalKey, seq));
     } catch {

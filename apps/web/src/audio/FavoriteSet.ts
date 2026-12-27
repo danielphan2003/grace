@@ -1,4 +1,9 @@
 // @effect-diagnostics globalDate:off -- immutable favorite set views over copy-on-write order overlays.
+import {
+  isOnDemandTrackId,
+  scopedTrackIdForEnvironment,
+  type EnvironmentId,
+} from "@grace/client-runtime";
 import type { TrackId } from "@grace/contracts";
 
 const ORDERED_SET_FLATTEN_DEPTH = 24;
@@ -199,6 +204,17 @@ export const orderedSetDelete = <T>(set: ReadonlySet<T>, value: T): ReadonlySet<
 
 export const emptyOrderedSet = <T>(): ReadonlySet<T> => new Set<T>();
 
+export const rawFavoriteIdForSessionScoped = (
+  scopedId: TrackId,
+  sessionId: EnvironmentId,
+  primaryRemoteEnvId: EnvironmentId | null,
+): TrackId | null => {
+  if (sessionId === primaryRemoteEnvId || isOnDemandTrackId(scopedId)) return scopedId;
+  const prefix = `${encodeURIComponent(sessionId)}:`;
+  if (!scopedId.startsWith(prefix)) return null;
+  return scopedId.slice(prefix.length) as TrackId;
+};
+
 export class SingleSessionFavoriteSet implements ReadonlySet<TrackId> {
   readonly size: number;
   private readonly localOrder: ReadonlySet<TrackId>;
@@ -216,6 +232,7 @@ export class SingleSessionFavoriteSet implements ReadonlySet<TrackId> {
     readonly pendingAdded: ReadonlyArray<TrackId>;
     readonly pendingRemoved: ReadonlySet<TrackId>;
     readonly virtualIds: ReadonlyArray<TrackId>;
+    readonly size?: number;
   }) {
     this.localOrder = args.localOrder;
     this.sessionOrder = args.sessionOrder;
@@ -224,6 +241,10 @@ export class SingleSessionFavoriteSet implements ReadonlySet<TrackId> {
     this.pendingAddedSet = new Set(args.pendingAdded);
     this.virtualIds = args.virtualIds;
     this.virtualSet = new Set(args.virtualIds);
+    if (args.size !== undefined) {
+      this.size = args.size;
+      return;
+    }
     let overlaySize = args.sessionOrder.size;
     for (const id of args.pendingRemoved) {
       if (args.sessionOrder.has(id)) overlaySize -= 1;
@@ -258,6 +279,146 @@ export class SingleSessionFavoriteSet implements ReadonlySet<TrackId> {
     for (const id of this.pendingAdded) result.add(id);
     for (const id of this.sessionOrder) {
       if (!this.pendingRemoved.has(id)) result.add(id);
+    }
+    for (const id of this.virtualIds) result.add(id);
+    this.ordered = result;
+    return result;
+  }
+
+  forEach(
+    callbackfn: (value: TrackId, value2: TrackId, set: ReadonlySet<TrackId>) => void,
+    thisArg?: unknown,
+  ): void {
+    for (const value of this.materialize()) {
+      callbackfn.call(thisArg, value, value, this);
+    }
+  }
+
+  entries(): SetIterator<[TrackId, TrackId]> {
+    return this.materialize().entries();
+  }
+
+  keys(): SetIterator<TrackId> {
+    return this.materialize().keys();
+  }
+
+  values(): SetIterator<TrackId> {
+    return this.materialize().values();
+  }
+
+  [Symbol.iterator](): SetIterator<TrackId> {
+    return this.materialize().values();
+  }
+
+  union<U>(other: ReadonlySetLike<U>): Set<TrackId | U> {
+    const result = new Set<TrackId | U>(this.materialize());
+    iterateSetLike(other, (value) => result.add(value));
+    return result;
+  }
+
+  intersection<U>(other: ReadonlySetLike<U>): Set<TrackId & U> {
+    const result = new Set<TrackId & U>();
+    for (const value of this.materialize()) {
+      if (other.has(value as unknown as U)) result.add(value as TrackId & U);
+    }
+    return result;
+  }
+
+  difference<U>(other: ReadonlySetLike<U>): Set<TrackId> {
+    const result = new Set<TrackId>();
+    for (const value of this.materialize()) {
+      if (!other.has(value as unknown as U)) result.add(value);
+    }
+    return result;
+  }
+
+  symmetricDifference<U>(other: ReadonlySetLike<U>): Set<TrackId | U> {
+    const result = new Set<TrackId | U>(this.materialize());
+    iterateSetLike(other, (value) => {
+      if (this.has(value as unknown as TrackId)) result.delete(value);
+      else result.add(value);
+    });
+    return result;
+  }
+
+  isSubsetOf(other: ReadonlySetLike<unknown>): boolean {
+    for (const value of this.materialize()) {
+      if (!other.has(value)) return false;
+    }
+    return true;
+  }
+
+  isSupersetOf(other: ReadonlySetLike<unknown>): boolean {
+    let result = true;
+    iterateSetLike(other, (value) => {
+      if (!this.has(value as TrackId)) result = false;
+    });
+    return result;
+  }
+
+  isDisjointFrom(other: ReadonlySetLike<unknown>): boolean {
+    for (const value of this.materialize()) {
+      if (other.has(value)) return false;
+    }
+    return true;
+  }
+}
+
+export interface MultiSessionFavoriteSection {
+  readonly id: EnvironmentId;
+  readonly order: ReadonlySet<TrackId>;
+  readonly pendingAdded: ReadonlyArray<TrackId>;
+  readonly pendingRemoved: ReadonlySet<TrackId>;
+  readonly pendingAddedSet: ReadonlySet<TrackId>;
+}
+
+export class MultiSessionFavoriteSet implements ReadonlySet<TrackId> {
+  readonly size: number;
+  private readonly primaryRemoteEnvId: EnvironmentId | null;
+  private readonly localOrder: ReadonlySet<TrackId>;
+  private readonly sections: ReadonlyArray<MultiSessionFavoriteSection>;
+  private readonly virtualIds: ReadonlyArray<TrackId>;
+  private readonly virtualSet: ReadonlySet<TrackId>;
+  private ordered: Set<TrackId> | null = null;
+
+  constructor(args: {
+    readonly primaryRemoteEnvId: EnvironmentId | null;
+    readonly localOrder: ReadonlySet<TrackId>;
+    readonly sections: ReadonlyArray<MultiSessionFavoriteSection>;
+    readonly virtualIds: ReadonlyArray<TrackId>;
+    readonly size: number;
+  }) {
+    this.primaryRemoteEnvId = args.primaryRemoteEnvId;
+    this.localOrder = args.localOrder;
+    this.sections = args.sections;
+    this.virtualIds = args.virtualIds;
+    this.virtualSet = new Set(args.virtualIds);
+    this.size = args.size;
+  }
+
+  has(id: TrackId): boolean {
+    if (this.localOrder.has(id) || this.virtualSet.has(id)) return true;
+    for (const section of this.sections) {
+      const rawId = rawFavoriteIdForSessionScoped(id, section.id, this.primaryRemoteEnvId);
+      if (rawId === null) continue;
+      if (section.pendingRemoved.has(rawId)) continue;
+      if (section.pendingAddedSet.has(rawId) || section.order.has(rawId)) return true;
+    }
+    return false;
+  }
+
+  materialize(): Set<TrackId> {
+    if (this.ordered !== null) return this.ordered;
+    const result = new Set<TrackId>();
+    for (const id of this.localOrder) result.add(id);
+    for (const section of this.sections) {
+      for (const rawId of section.pendingAdded) {
+        result.add(scopedTrackIdForEnvironment(section.id, rawId, this.primaryRemoteEnvId));
+      }
+      for (const rawId of section.order) {
+        if (section.pendingRemoved.has(rawId)) continue;
+        result.add(scopedTrackIdForEnvironment(section.id, rawId, this.primaryRemoteEnvId));
+      }
     }
     for (const id of this.virtualIds) result.add(id);
     this.ordered = result;

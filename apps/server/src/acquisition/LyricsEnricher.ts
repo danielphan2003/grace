@@ -122,7 +122,7 @@ export const layer = Layer.effect(
           const res = await fetch(endpoint, {
             method: "GET",
             redirect: "error",
-            signal: AbortSignal.timeout(22_000),
+            signal: AbortSignal.timeout(8_000),
           });
           if (!res.ok) return null;
           return (await res.json()) as UpstreamLyricsPayload;

@@ -10,6 +10,15 @@ export interface LyricsLookupResult {
   readonly source: string | null;
 }
 
+export interface LyricsLookupOptions {
+  readonly mode?: "parallel" | "sequential";
+  readonly graceMs?: number;
+  readonly totalBudgetMs?: number;
+  readonly providerTimeoutMs?: number;
+  readonly onUpgrade?: (result: LyricsLookupResult) => void;
+  readonly signal?: AbortSignal;
+}
+
 export interface LyricsSearchCandidate {
   readonly id: string;
   readonly source: "amll" | "lrclib" | "netease" | "qq" | "unison" | "betterlyrics";
@@ -41,6 +50,21 @@ interface ParsedLine {
 const UA = "Mozilla/5.0 (X11; Linux x86_64)";
 const AMLL_URL = "https://raw.githubusercontent.com/Steve-xmh/amll-ttml-db/main/ncm-lyrics/";
 const HTTP_TIMEOUT_MS = 8_000;
+const BETTER_LYRICS_THROTTLE_MS = 4_000;
+const PARALLEL_GRACE_MS = 400;
+const PARALLEL_TOTAL_BUDGET_MS = 3_000;
+const PARALLEL_PROVIDER_TIMEOUTS = {
+  "netease-search": 2_000,
+  "netease-lyrics": 2_000,
+  amll: 1_500,
+  lrclib: 2_000,
+  unison: 2_000,
+  betterlyrics: 1_500,
+  qq: 2_000,
+  kugou: 2_000,
+  zing: 1_500,
+  nhaccuatui: 2_000,
+} as const;
 
 const VERSIONS = [
   "live",
@@ -1111,6 +1135,30 @@ export const fixSpaces = (text: string, reference: ReferenceLyrics): string => {
 const repair = (text: string, reference: ReferenceLyrics): string =>
   unwatermark(fixSpaces(uncensor(text, reference), reference));
 
+const createFetchSignal = (
+  parent: AbortSignal | undefined,
+  timeoutMs: number,
+): { readonly signal: AbortSignal; readonly cleanup: () => void } => {
+  const controller = new AbortController();
+  const onParentAbort = () => controller.abort(parent?.reason);
+  if (parent !== undefined) {
+    if (parent.aborted) controller.abort(parent.reason);
+    else parent.addEventListener("abort", onParentAbort, { once: true });
+  }
+  const timer = setTimeout(
+    () => controller.abort(new Error(`lyrics request timed out after ${timeoutMs}ms`)),
+    timeoutMs,
+  );
+  timer.unref?.();
+  return {
+    signal: controller.signal,
+    cleanup: () => {
+      clearTimeout(timer);
+      parent?.removeEventListener("abort", onParentAbort);
+    },
+  };
+};
+
 const fetchBuffer = async (
   url: string,
   options?: {
@@ -1118,16 +1166,22 @@ const fetchBuffer = async (
     readonly headers?: Readonly<Record<string, string>>;
     readonly body?: string | Uint8Array;
     readonly timeoutMs?: number;
+    readonly signal?: AbortSignal;
   },
 ): Promise<{ readonly status: number; readonly data: Buffer; readonly headers: Headers }> => {
-  const response = await fetch(url, {
-    method: options?.method ?? "GET",
-    headers: { "user-agent": UA, ...options?.headers },
-    ...(options?.body === undefined ? {} : { body: options.body }),
-    signal: AbortSignal.timeout(options?.timeoutMs ?? HTTP_TIMEOUT_MS),
-  });
-  const data = Buffer.from(await response.arrayBuffer());
-  return { status: response.status, data, headers: response.headers };
+  const timed = createFetchSignal(options?.signal, options?.timeoutMs ?? HTTP_TIMEOUT_MS);
+  try {
+    const response = await fetch(url, {
+      method: options?.method ?? "GET",
+      headers: { "user-agent": UA, ...options?.headers },
+      ...(options?.body === undefined ? {} : { body: options.body }),
+      signal: timed.signal,
+    });
+    const data = Buffer.from(await response.arrayBuffer());
+    return { status: response.status, data, headers: response.headers };
+  } finally {
+    timed.cleanup();
+  }
 };
 
 const fetchJson = async <T>(
@@ -1137,6 +1191,7 @@ const fetchJson = async <T>(
     readonly headers?: Readonly<Record<string, string>>;
     readonly body?: string;
     readonly timeoutMs?: number;
+    readonly signal?: AbortSignal;
   },
 ): Promise<T | null> => {
   const res = await fetchBuffer(url, options);
@@ -1160,6 +1215,7 @@ const findNeteaseSongId = async (
   artist: string,
   title: string,
   seconds: number,
+  signal?: AbortSignal,
 ): Promise<number | null> => {
   const body = new URLSearchParams({ s: `${artist} ${title}`, type: "1", limit: "10" }).toString();
   const payload = await fetchJson<{
@@ -1178,6 +1234,7 @@ const findNeteaseSongId = async (
       referer: "https://music.163.com/",
     },
     body,
+    ...(signal === undefined ? {} : { signal }),
   });
   const songs = payload?.result?.songs ?? [];
   const want = words(title);
@@ -1241,7 +1298,9 @@ const fetchLrclib = async (
   title: string,
   album: string,
   seconds: number,
+  signal?: AbortSignal,
 ): Promise<{ readonly synced: string | null; readonly plain: string | null }> => {
+  const fetchOptions = signal === undefined ? undefined : { signal };
   if (seconds > 0) {
     const exactUrl = `https://lrclib.net/api/get?${new URLSearchParams({
       artist_name: artist,
@@ -1252,7 +1311,7 @@ const fetchLrclib = async (
     const exact = await fetchJson<{
       readonly syncedLyrics?: string | null;
       readonly plainLyrics?: string | null;
-    }>(exactUrl);
+    }>(exactUrl, fetchOptions);
     if (exact && (exact.syncedLyrics || exact.plainLyrics)) {
       return { synced: exact.syncedLyrics ?? null, plain: exact.plainLyrics ?? null };
     }
@@ -1271,7 +1330,7 @@ const fetchLrclib = async (
         readonly syncedLyrics?: string | null;
         readonly plainLyrics?: string | null;
       }>
-    >(searchUrl)) ?? [];
+    >(searchUrl, fetchOptions)) ?? [];
   const want = words(title);
   const good = hits.filter((h) => {
     if (matchTitleTokens(words(h.trackName ?? ""), want, { versionMode: "none" }) === null) {
@@ -1301,10 +1360,12 @@ const fetchUnison = async (
   seconds: number,
   reference: ReferenceLyrics,
   isrc?: string,
+  signal?: AbortSignal,
 ): Promise<string | null> => {
   const queries: Array<Record<string, string>> = [];
   if (isrc) queries.push({ isrc });
   queries.push({ song: title, artist });
+  const fetchOptions = signal === undefined ? undefined : { signal };
   for (const query of queries) {
     const answer = await fetchJson<{
       readonly success?: boolean;
@@ -1315,7 +1376,10 @@ const fetchUnison = async (
         readonly song?: string;
         readonly artist?: string;
       };
-    }>(`https://unison.betterlyrics.org/lyrics?${new URLSearchParams(query).toString()}`);
+    }>(
+      `https://unison.betterlyrics.org/lyrics?${new URLSearchParams(query).toString()}`,
+      fetchOptions,
+    );
     const data = answer?.success ? answer.data : undefined;
     if (!data || data.format !== "ttml" || data.syncType !== "richsync" || !data.lyrics) continue;
     const text = data.lyrics;
@@ -1352,14 +1416,20 @@ const fetchBetterLyrics = async (
   album: string,
   seconds: number,
   reference: ReferenceLyrics,
+  options?: { readonly signal?: AbortSignal; readonly throttleMode?: "wait" | "skip" },
 ): Promise<BetterLyricsResult | null> => {
   if (!isTimedReference(reference) || seconds <= 0) return null;
   const now = Date.now();
-  const wait = lastBetterLyricsAtMs + 4_000 - now;
-  if (wait > 0 && wait <= 4_000) {
-    await new Promise((resolve) => setTimeout(resolve, wait));
+  if (options?.throttleMode === "skip") {
+    if (now - lastBetterLyricsAtMs < BETTER_LYRICS_THROTTLE_MS) return null;
+    lastBetterLyricsAtMs = now;
+  } else {
+    const wait = lastBetterLyricsAtMs + BETTER_LYRICS_THROTTLE_MS - now;
+    if (wait > 0 && wait <= BETTER_LYRICS_THROTTLE_MS) {
+      await new Promise((resolve) => setTimeout(resolve, wait));
+    }
+    lastBetterLyricsAtMs = Date.now();
   }
-  lastBetterLyricsAtMs = Date.now();
   const answer = await fetchJson<{ readonly ttml?: string }>(
     `https://api.betterlyrics.org/getLyrics?${new URLSearchParams({
       s: title,
@@ -1367,6 +1437,7 @@ const fetchBetterLyrics = async (
       al: album,
       d: String(Math.round(seconds)),
     }).toString()}`,
+    options?.signal === undefined ? undefined : { signal: options.signal },
   );
   const text = answer?.ttml ?? "";
   if (!text) return null;
@@ -1468,7 +1539,9 @@ const fetchKugou = async (
   title: string,
   seconds: number,
   reference: ReferenceLyrics,
+  signal?: AbortSignal,
 ): Promise<ReadonlyArray<ParsedLine> | null> => {
+  const fetchOptions = signal === undefined ? undefined : { signal };
   const found = await fetchJson<{
     readonly data?: {
       readonly info?: ReadonlyArray<{
@@ -1486,6 +1559,7 @@ const fetchKugou = async (
       pagesize: "10",
       showtype: "1",
     }).toString()}`,
+    fetchOptions,
   );
   for (const song of (found?.data?.info ?? []).slice(0, 10)) {
     if (!song.hash || !song.duration) continue;
@@ -1516,6 +1590,7 @@ const fetchKugou = async (
         hash: song.hash,
         album_audio_id: "",
       }).toString()}`,
+      fetchOptions,
     );
     for (const cand of (candResp?.candidates ?? []).slice(0, 2)) {
       if (!cand.id || !cand.accesskey) continue;
@@ -1537,6 +1612,7 @@ const fetchKugou = async (
           fmt: "krc",
           charset: "utf8",
         }).toString()}`,
+        fetchOptions,
       );
       if (!body?.content) continue;
       const decrypted = decryptKrc(Buffer.from(body.content, "base64"));
@@ -1863,7 +1939,12 @@ const fetchQq = async (
   title: string,
   seconds: number,
   reference: ReferenceLyrics,
+  signal?: AbortSignal,
 ): Promise<ReadonlyArray<ParsedLine> | null> => {
+  const fetchOptions =
+    signal === undefined
+      ? { headers: { referer: "https://y.qq.com/" } }
+      : { headers: { referer: "https://y.qq.com/" }, signal };
   const found = await fetchJson<{
     readonly data?: {
       readonly song?: {
@@ -1882,7 +1963,7 @@ const fetchQq = async (
       n: "10",
       w: `${artist} ${title}`,
     }).toString()}`,
-    { headers: { referer: "https://y.qq.com/" } },
+    fetchOptions,
   );
   let tried = 0;
   for (const song of found?.data?.song?.list ?? []) {
@@ -1904,6 +1985,7 @@ const fetchQq = async (
     }>("https://u.y.qq.com/cgi-bin/musicu.fcg", {
       method: "POST",
       headers: { referer: "https://y.qq.com/", "content-type": "application/json" },
+      ...(signal === undefined ? {} : { signal }),
       body: JSON.stringify({
         comm: { ct: "19", cv: "1859", uin: "0" },
         req: {
@@ -1952,9 +2034,16 @@ const ZING_VERSION = "1.22.4";
 const ZING_SIGNED = new Set(["ctime", "id", "type", "page", "count", "version"]);
 let zingCookieHeader: string | null = null;
 
-const zingApi = async <T>(path: string, params: Record<string, string>): Promise<T | null> => {
+const zingApi = async <T>(
+  path: string,
+  params: Record<string, string>,
+  signal?: AbortSignal,
+): Promise<T | null> => {
   if (zingCookieHeader === null) {
-    const landing = await fetchBuffer("https://zingmp3.vn/");
+    const landing = await fetchBuffer(
+      "https://zingmp3.vn/",
+      signal === undefined ? undefined : { signal },
+    );
     const setCookies = landing.headers.getSetCookie?.() ?? [];
     const pairs = setCookies
       .map((entry) => entry.split(";")[0]?.trim() ?? "")
@@ -1981,6 +2070,7 @@ const zingApi = async <T>(path: string, params: Record<string, string>): Promise
     readonly data?: T;
   }>(`https://zingmp3.vn${path}?${new URLSearchParams(allParams).toString()}`, {
     headers: zingCookieHeader ? { cookie: zingCookieHeader } : {},
+    ...(signal === undefined ? {} : { signal }),
   });
   if (!answer || answer.err !== 0) return null;
   return answer.data ?? null;
@@ -1991,6 +2081,7 @@ const fetchZing = async (
   title: string,
   seconds: number,
   reference: ReferenceLyrics,
+  signal?: AbortSignal,
 ): Promise<ReadonlyArray<ParsedLine> | null> => {
   const found = await zingApi<{
     readonly items?: ReadonlyArray<{
@@ -1999,7 +2090,7 @@ const fetchZing = async (
       readonly artistsNames?: string;
       readonly duration?: number;
     }>;
-  }>("/api/v2/search", { q: `${artist} ${title}`, type: "song", page: "1", count: "10" });
+  }>("/api/v2/search", { q: `${artist} ${title}`, type: "song", page: "1", count: "10" }, signal);
   let tried = 0;
   for (const song of (found?.items ?? []).slice(0, 10)) {
     if (!song.encodeId) continue;
@@ -2021,7 +2112,7 @@ const fetchZing = async (
           readonly data?: string;
         }>;
       }>;
-    }>("/api/v2/lyric/get/lyric", { id: song.encodeId });
+    }>("/api/v2/lyric/get/lyric", { id: song.encodeId }, signal);
     const lines: Array<ParsedLine> = [];
     for (const sentence of lyricData?.sentences ?? []) {
       const cues: Array<ParsedCue> = (sentence.words ?? [])
@@ -2123,9 +2214,12 @@ const fetchNhacCuaTui = async (
   artist: string,
   title: string,
   seconds: number,
+  signal?: AbortSignal,
 ): Promise<string | null> => {
+  const fetchOptions = signal === undefined ? undefined : { signal };
   const searchPage = await fetchBuffer(
     `https://www.nhaccuatui.com/search?${new URLSearchParams({ key: `${artist} ${title}` }).toString()}`,
+    fetchOptions,
   );
   if (searchPage.status !== 200) return null;
   const records: Array<Record<string, unknown>> = [];
@@ -2153,6 +2247,7 @@ const fetchNhacCuaTui = async (
     if (match !== 2) continue;
     const detailPage = await fetchBuffer(
       `https://www.nhaccuatui.com/song/${encodeURIComponent(song.key)}`,
+      fetchOptions,
     );
     if (detailPage.status !== 200) continue;
     const detail = decodeNuxtData(detailPage.data.toString("utf8")) as {
@@ -2160,7 +2255,7 @@ const fetchNhacCuaTui = async (
     };
     const timedUrl = detail?.data?.[`dataDetail:${song.key}`]?.LyricDetail?.timedLyric;
     if (typeof timedUrl !== "string" || !timedUrl.startsWith("https://")) continue;
-    const hexBuf = await fetchBuffer(timedUrl);
+    const hexBuf = await fetchBuffer(timedUrl, fetchOptions);
     if (hexBuf.status !== 200) continue;
     const text = rc4(NCT_KEY, Buffer.from(hexBuf.data.toString("utf8").trim(), "hex")).toString(
       "utf8",
@@ -2207,7 +2302,632 @@ const formatWordTimedResult = (
   };
 };
 
-const lookupBestLyricsOnce = async (
+const NONE_LOOKUP_RESULT: LyricsLookupResult = {
+  level: "none",
+  extension: null,
+  content: null,
+  source: null,
+};
+
+const resolveLookupMode = (options?: LyricsLookupOptions): "parallel" | "sequential" => {
+  if (options?.mode !== undefined) return options.mode;
+  return process.env.GRACE_LYRICS_LOOKUP_MODE?.trim().toLowerCase() === "sequential"
+    ? "sequential"
+    : "parallel";
+};
+
+interface ProviderTask<T> {
+  readonly promise: Promise<T | null>;
+  readonly cancel: () => void;
+}
+
+const startProviderTask = <T>(
+  provider: string,
+  timeoutMs: number,
+  parentSignal: AbortSignal,
+  run: (signal: AbortSignal) => Promise<T | null>,
+): ProviderTask<T> => {
+  const controller = new AbortController();
+  let settled = false;
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  let settle: (value: T | null) => void = () => {};
+  let resolveTask: (value: T | null) => void = () => {};
+  const cleanup = () => {
+    if (timer !== undefined) {
+      clearTimeout(timer);
+      timer = undefined;
+    }
+    parentSignal.removeEventListener("abort", onParentAbort);
+  };
+  const onParentAbort = () => {
+    if (!controller.signal.aborted) controller.abort(parentSignal.reason);
+    settle(null);
+  };
+  const promise = new Promise<T | null>((resolve) => {
+    resolveTask = resolve;
+  });
+  settle = (value: T | null) => {
+    if (settled) return;
+    settled = true;
+    cleanup();
+    resolveTask(value);
+  };
+  if (parentSignal.aborted) {
+    settle(null);
+    return { promise, cancel: () => {} };
+  }
+  parentSignal.addEventListener("abort", onParentAbort, { once: true });
+  timer = setTimeout(
+    () => {
+      if (!controller.signal.aborted) {
+        controller.abort(new Error(`lyrics provider ${provider} timed out`));
+      }
+      settle(null);
+    },
+    Math.max(1, timeoutMs),
+  );
+  timer.unref?.();
+  Promise.resolve()
+    .then(() => run(controller.signal))
+    .then(
+      (value) => settle(value),
+      (error) => {
+        if (!controller.signal.aborted && !parentSignal.aborted) {
+          console.warn(
+            `grace-acquisition: lyrics provider ${provider} failed: ${error instanceof Error ? error.message : "Unknown error"}`,
+          );
+        }
+        settle(null);
+      },
+    );
+  return {
+    promise,
+    cancel: () => {
+      if (!controller.signal.aborted) controller.abort(new Error("lyrics lookup stopped"));
+      settle(null);
+    },
+  };
+};
+
+const lookupBestLyricsOnceParallel = async (
+  artist: string,
+  title: string,
+  album: string,
+  seconds: number,
+  isrc: string | undefined,
+  options?: LyricsLookupOptions,
+): Promise<LyricsLookupResult> => {
+  const graceMs = Math.max(0, options?.graceMs ?? PARALLEL_GRACE_MS);
+  const totalBudgetMs = Math.max(1, options?.totalBudgetMs ?? PARALLEL_TOTAL_BUDGET_MS);
+  const providerTimeoutCap = options?.providerTimeoutMs;
+  const timeoutFor = (provider: keyof typeof PARALLEL_PROVIDER_TIMEOUTS): number => {
+    const base = PARALLEL_PROVIDER_TIMEOUTS[provider];
+    return providerTimeoutCap === undefined ? base : Math.min(base, providerTimeoutCap);
+  };
+  const onUpgrade = options?.onUpgrade;
+  const externalSignal = options?.signal;
+  const budgetController = new AbortController();
+  const budgetSignal = budgetController.signal;
+  const onExternalAbort = () => budgetController.abort(externalSignal?.reason);
+  if (externalSignal !== undefined) {
+    if (externalSignal.aborted) budgetController.abort(externalSignal.reason);
+    else externalSignal.addEventListener("abort", onExternalAbort, { once: true });
+  }
+  let changeWaiters: Array<() => void> = [];
+  const notifyChange = (): void => {
+    const waiters = changeWaiters;
+    changeWaiters = [];
+    for (const resolve of waiters) resolve();
+  };
+  const onBudgetAbort = () => notifyChange();
+  budgetSignal.addEventListener("abort", onBudgetAbort, { once: true });
+  let budgetTimer: ReturnType<typeof setTimeout> | undefined;
+  if (!budgetSignal.aborted) {
+    budgetTimer = setTimeout(() => {
+      budgetController.abort(new Error("lyrics lookup budget exceeded"));
+      notifyChange();
+    }, totalBudgetMs);
+    budgetTimer.unref?.();
+  }
+  const waitForChange = (): Promise<void> =>
+    new Promise((resolve) => {
+      changeWaiters.push(resolve);
+    });
+
+  let finished = false;
+  let lrclib: { readonly synced: string | null; readonly plain: string | null } = {
+    synced: null,
+    plain: null,
+  };
+  let lrclibDone = false;
+  let netease: NeteasePayload | null = null;
+  let neteaseDone = false;
+  let nctLrc: string | null = null;
+  let betterLineTtml: string | null = null;
+  let reference: ReferenceLyrics = null;
+  let wordTasksStarted = false;
+  let neteaseYrcRegistered = false;
+  const pending = new Set<string>();
+  const cancelables: Array<{ cancel: () => void }> = [];
+  let wordCandidates: Array<{
+    readonly priority: number;
+    readonly build: () => LyricsLookupResult;
+  }> = [];
+
+  const selectReference = (): ReferenceLyrics => {
+    const neteaseLrc = netease === null || netease.pureMusic ? "" : (netease.lrc?.lyric ?? "");
+    for (const candidate of [lrclib.synced, neteaseLrc]) {
+      if (candidate && realLines(candidate).length >= 5 && TIMESTAMP_LINE_RE.test(candidate)) {
+        return parseSimpleLrc(realLines(candidate).join("\n"));
+      }
+    }
+    if (nctLrc !== null) return parseSimpleLrc(nctLrc);
+    if (lrclib.plain && realLines(lrclib.plain).length >= 5) return lrclib.plain;
+    return null;
+  };
+
+  const computeFallback = (): LyricsLookupResult | null => {
+    const neteaseLrc = netease === null || netease.pureMusic ? "" : (netease.lrc?.lyric ?? "");
+    if (betterLineTtml !== null) {
+      return {
+        level: "line",
+        extension: ".ttml",
+        content: repair(betterLineTtml, reference),
+        source: "betterlyrics",
+      };
+    }
+    if (lrclib.synced && realLines(lrclib.synced).length >= 5) {
+      return {
+        level: "line",
+        extension: ".lrc",
+        content: unwatermark(lrclib.synced),
+        source: "lrclib",
+      };
+    }
+    if (realLines(neteaseLrc).length >= 5 && TIMESTAMP_LINE_RE.test(neteaseLrc)) {
+      const cleanedNeteaseLrc = `${realLines(neteaseLrc).join("\n")}\n`;
+      if (netease?.romalrc?.lyric) {
+        const parsedNeteaseLrc = parseSimpleLrc(cleanedNeteaseLrc);
+        if (attachLineRomanizations(parsedNeteaseLrc, netease.romalrc.lyric)) {
+          return {
+            level: "line",
+            extension: ".ttml",
+            content: unwatermark(toTtml(parsedNeteaseLrc)),
+            source: "netease",
+          };
+        }
+      }
+      return {
+        level: "line",
+        extension: ".lrc",
+        content: unwatermark(cleanedNeteaseLrc),
+        source: "netease",
+      };
+    }
+    if (nctLrc !== null) {
+      return {
+        level: "line",
+        extension: ".lrc",
+        content: unwatermark(nctLrc),
+        source: "nhaccuatui",
+      };
+    }
+    if (lrclib.plain && realLines(lrclib.plain).length >= 5) {
+      return {
+        level: "plain",
+        extension: ".txt",
+        content: unwatermark(lrclib.plain),
+        source: "lrclib",
+      };
+    }
+    if (realLines(neteaseLrc).length >= 5) {
+      const stripped = realLines(neteaseLrc)
+        .map((line) => stripLeadingTimestampTags(line).trim())
+        .join("\n");
+      return {
+        level: "plain",
+        extension: ".txt",
+        content: unwatermark(`${stripped}\n`),
+        source: "netease",
+      };
+    }
+    return null;
+  };
+
+  const selectBestWord = (): LyricsLookupResult | null => {
+    if (wordCandidates.length === 0) return null;
+    let best = wordCandidates[0]!;
+    for (let index = 1; index < wordCandidates.length; index += 1) {
+      const candidate = wordCandidates[index]!;
+      if (candidate.priority < best.priority) best = candidate;
+    }
+    return best.build();
+  };
+
+  let wordTieTimer: ReturnType<typeof setTimeout> | undefined;
+  const scheduleWordDecision = () => {
+    if (finished || wordTieTimer !== undefined) return;
+    wordTieTimer = setTimeout(() => {
+      wordTieTimer = undefined;
+      notifyChange();
+    }, 0);
+    wordTieTimer.unref?.();
+  };
+
+  const addWordCandidate = (priority: number, build: () => LyricsLookupResult) => {
+    if (finished) return;
+    wordCandidates.push({ priority, build });
+    scheduleWordDecision();
+  };
+
+  const hasPendingWordSources = (): boolean => {
+    for (const name of [
+      "amll",
+      "unison",
+      "betterlyrics",
+      "netease-search",
+      "netease-lyrics",
+      "qq",
+      "kugou",
+      "zing",
+    ]) {
+      if (pending.has(name)) return true;
+    }
+    return false;
+  };
+
+  const hasPendingProviders = (): boolean => pending.size > 0;
+
+  const clearGraceTimer = () => {
+    if (graceTimer !== undefined) {
+      clearTimeout(graceTimer);
+      graceTimer = undefined;
+    }
+  };
+
+  const cancelAllTasks = () => {
+    for (const task of cancelables.splice(0)) task.cancel();
+  };
+
+  const cleanupSession = () => {
+    if (finished) return;
+    finished = true;
+    clearGraceTimer();
+    if (wordTieTimer !== undefined) {
+      clearTimeout(wordTieTimer);
+      wordTieTimer = undefined;
+    }
+    if (budgetTimer !== undefined) {
+      clearTimeout(budgetTimer);
+      budgetTimer = undefined;
+    }
+    externalSignal?.removeEventListener("abort", onExternalAbort);
+    budgetSignal.removeEventListener("abort", onBudgetAbort);
+  };
+
+  const registerNeteaseYrc = () => {
+    if (neteaseYrcRegistered || netease === null || !wordTasksStarted || finished) return;
+    neteaseYrcRegistered = true;
+    const yrcLines = parseYrc(netease.yrc?.lyric ?? "");
+    if (yrcLines !== null && agrees(yrcLines, reference) !== false) {
+      const yrcReference = reference;
+      attachLineRomanizations(yrcLines, netease.yromalrc?.lyric);
+      attachLineRomanizations(yrcLines, netease.romalrc?.lyric);
+      addWordCandidate(3, () =>
+        formatWordTimedResult(yrcLines, "netease", yrcReference, betterLineTtml),
+      );
+    }
+  };
+
+  const launchWordTasks = () => {
+    if (wordTasksStarted || finished) return;
+    wordTasksStarted = true;
+    const taskReference = reference;
+    startTracked(
+      "unison",
+      (signal) => fetchUnison(artist, title, seconds, taskReference, isrc, signal),
+      (xml) => {
+        if (xml) {
+          addWordCandidate(1, () => ({
+            level: "word",
+            extension: ".ttml",
+            content: repair(xml, taskReference),
+            source: "unison",
+          }));
+        }
+      },
+    );
+    startTracked(
+      "betterlyrics",
+      (signal) =>
+        fetchBetterLyrics(artist, title, album, seconds, taskReference, {
+          signal,
+          throttleMode: "skip",
+        }),
+      (res) => {
+        if (res === null) return;
+        if (res.level === "word") {
+          addWordCandidate(2, () => ({
+            level: "word",
+            extension: ".ttml",
+            content: repair(res.ttml, taskReference),
+            source: "betterlyrics",
+          }));
+        } else {
+          betterLineTtml = res.ttml;
+          notifyChange();
+        }
+      },
+    );
+    startTracked(
+      "qq",
+      (signal) => fetchQq(artist, title, seconds, taskReference, signal),
+      (lines) => {
+        if (lines) {
+          addWordCandidate(4, () =>
+            formatWordTimedResult(lines, "qq", taskReference, betterLineTtml),
+          );
+        }
+      },
+    );
+    startTracked(
+      "kugou",
+      (signal) => fetchKugou(artist, title, seconds, taskReference, signal),
+      (lines) => {
+        if (lines) {
+          addWordCandidate(5, () =>
+            formatWordTimedResult(lines, "kugou", taskReference, betterLineTtml),
+          );
+        }
+      },
+    );
+    startTracked(
+      "zing",
+      (signal) => fetchZing(artist, title, seconds, taskReference, signal),
+      (lines) => {
+        if (lines) {
+          addWordCandidate(6, () =>
+            formatWordTimedResult(lines, "zing", taskReference, betterLineTtml),
+          );
+        }
+      },
+    );
+    registerNeteaseYrc();
+  };
+
+  const maybeStartWordFanout = () => {
+    if (wordTasksStarted || finished) return;
+    reference = selectReference();
+    if (Array.isArray(reference)) {
+      launchWordTasks();
+      return;
+    }
+    if (!lrclibDone || !neteaseDone) return;
+    startTracked(
+      "nhaccuatui",
+      (signal) => fetchNhacCuaTui(artist, title, seconds, signal),
+      (found) => {
+        if (found && realLines(found).length >= 5) {
+          nctLrc = `${realLines(found).join("\n")}\n`;
+          reference = selectReference();
+        }
+      },
+    );
+    launchWordTasks();
+  };
+
+  const startTracked = <T>(
+    name: keyof typeof PARALLEL_PROVIDER_TIMEOUTS,
+    run: (signal: AbortSignal) => Promise<T | null>,
+    onResult?: (value: T | null) => void,
+  ): ProviderTask<T> => {
+    const task = startProviderTask(name, timeoutFor(name), budgetSignal, run);
+    cancelables.push(task);
+    pending.add(name);
+    void task.promise.then((value) => {
+      if (!finished) onResult?.(value);
+      pending.delete(name);
+      notifyChange();
+    });
+    return task;
+  };
+
+  let initialResolved = false;
+  let upgradeDelivered = false;
+  let graceTimer: ReturnType<typeof setTimeout> | undefined;
+  let graceDeadlineReached = false;
+  let resolveInitial: (result: LyricsLookupResult) => void = () => {};
+  const initialPromise = new Promise<LyricsLookupResult>((resolve) => {
+    resolveInitial = resolve;
+  });
+
+  const finishWithoutUpgrade = (result: LyricsLookupResult) => {
+    initialResolved = true;
+    cancelAllTasks();
+    cleanupSession();
+    resolveInitial(result);
+  };
+
+  startTracked(
+    "lrclib",
+    (signal) => fetchLrclib(artist, title, album, seconds, signal),
+    (result) => {
+      lrclib = result ?? { synced: null, plain: null };
+      lrclibDone = true;
+      reference = selectReference();
+      maybeStartWordFanout();
+    },
+  );
+
+  startTracked(
+    "netease-search",
+    (signal) => findNeteaseSongId(artist, title, seconds, signal),
+    (songId) => {
+      if (songId === null) {
+        netease = {};
+        neteaseDone = true;
+        reference = selectReference();
+        maybeStartWordFanout();
+        return;
+      }
+      startTracked(
+        "netease-lyrics",
+        (signal) =>
+          fetchJson<NeteasePayload>(
+            `https://music.163.com/api/song/lyric/v1?id=${songId}&lv=1&yv=1&tv=-1&rv=1`,
+            { headers: { referer: "https://music.163.com/" }, signal },
+          ),
+        (payload) => {
+          netease = payload ?? {};
+          neteaseDone = true;
+          reference = selectReference();
+          maybeStartWordFanout();
+          registerNeteaseYrc();
+        },
+      );
+      startTracked(
+        "amll",
+        async (signal) => {
+          const res = await fetchBuffer(`${AMLL_URL}${songId}.ttml`, { signal });
+          if (res.status !== 200) return null;
+          const xml = res.data.toString("utf8");
+          return ttmlHasWordTiming(xml) ? normalizeTtmlClockTimes(xml) : null;
+        },
+        (amll) => {
+          if (amll) {
+            addWordCandidate(0, () => ({
+              level: "word",
+              extension: ".ttml",
+              content: unwatermark(amll),
+              source: "amll",
+            }));
+          }
+        },
+      );
+    },
+  );
+
+  void (async () => {
+    try {
+      while (true) {
+        if (finished) return;
+        if (budgetSignal.aborted) {
+          if (!initialResolved) {
+            finishWithoutUpgrade(selectBestWord() ?? computeFallback() ?? NONE_LOOKUP_RESULT);
+          } else {
+            cancelAllTasks();
+            cleanupSession();
+          }
+          return;
+        }
+        if (!initialResolved) {
+          const word = selectBestWord();
+          if (word !== null) {
+            if (wordTieTimer !== undefined) {
+              await waitForChange();
+              continue;
+            }
+            finishWithoutUpgrade(word);
+            return;
+          }
+          if (!wordTasksStarted) {
+            if (!hasPendingProviders()) {
+              maybeStartWordFanout();
+              if (!wordTasksStarted) {
+                finishWithoutUpgrade(computeFallback() ?? NONE_LOOKUP_RESULT);
+                return;
+              }
+              continue;
+            }
+            await waitForChange();
+            continue;
+          }
+          const fallback = computeFallback();
+          if (fallback !== null) {
+            const pendingWord = hasPendingWordSources();
+            if (!pendingWord) {
+              finishWithoutUpgrade(fallback);
+              return;
+            }
+            if (!graceDeadlineReached) {
+              if (graceTimer === undefined) {
+                if (graceMs > 0) {
+                  graceTimer = setTimeout(() => {
+                    graceTimer = undefined;
+                    graceDeadlineReached = true;
+                    notifyChange();
+                  }, graceMs);
+                  graceTimer.unref?.();
+                } else {
+                  graceDeadlineReached = true;
+                }
+              }
+              if (!graceDeadlineReached) {
+                await waitForChange();
+                continue;
+              }
+            }
+            initialResolved = true;
+            const keepForUpgrade = onUpgrade !== undefined && pendingWord;
+            if (!keepForUpgrade) {
+              cancelAllTasks();
+              cleanupSession();
+            }
+            resolveInitial(fallback);
+            if (!keepForUpgrade) return;
+            continue;
+          }
+          if (!hasPendingProviders()) {
+            finishWithoutUpgrade(NONE_LOOKUP_RESULT);
+            return;
+          }
+          await waitForChange();
+          continue;
+        }
+        const word = selectBestWord();
+        if (word !== null) {
+          if (wordTieTimer !== undefined) {
+            await waitForChange();
+            continue;
+          }
+          if (!upgradeDelivered) {
+            upgradeDelivered = true;
+            try {
+              onUpgrade?.(word);
+            } catch (error) {
+              console.warn(
+                `grace-acquisition: lyrics upgrade callback failed: ${error instanceof Error ? error.message : "Unknown error"}`,
+              );
+            }
+          }
+          cancelAllTasks();
+          cleanupSession();
+          return;
+        }
+        if (!hasPendingWordSources()) {
+          cancelAllTasks();
+          cleanupSession();
+          return;
+        }
+        await waitForChange();
+      }
+    } catch (error) {
+      if (!initialResolved) {
+        finishWithoutUpgrade(computeFallback() ?? NONE_LOOKUP_RESULT);
+      } else {
+        cancelAllTasks();
+        cleanupSession();
+      }
+      console.warn(
+        `grace-acquisition: lyrics lookup failed: ${error instanceof Error ? error.message : "Unknown error"}`,
+      );
+    }
+  })();
+
+  return await initialPromise;
+};
+
+const lookupBestLyricsOnceSequential = async (
   artist: string,
   title: string,
   album: string,
@@ -2384,13 +3104,26 @@ export const lookupBestLyrics = async (
   album: string,
   seconds: number,
   isrc?: string,
+  options?: LyricsLookupOptions,
 ): Promise<LyricsLookupResult> => {
   const cleaned = cleanTitle(title);
-  const first = await lookupBestLyricsOnce(artist, cleaned, album, seconds, isrc);
+  const mode = resolveLookupMode(options);
+  const parallelDeadline =
+    Date.now() + Math.max(1, options?.totalBudgetMs ?? PARALLEL_TOTAL_BUDGET_MS);
+  const lookupOnce =
+    mode === "sequential"
+      ? (queryTitle: string) =>
+          lookupBestLyricsOnceSequential(artist, queryTitle, album, seconds, isrc)
+      : (queryTitle: string) =>
+          lookupBestLyricsOnceParallel(artist, queryTitle, album, seconds, isrc, {
+            ...options,
+            totalBudgetMs: Math.max(1, parallelDeadline - Date.now()),
+          });
+  const first = await lookupOnce(cleaned);
   if (first.level !== "none") return first;
   const bare = stripCjkSubtitle(cleaned);
   if (bare !== cleaned) {
-    return lookupBestLyricsOnce(artist, bare, album, seconds, isrc);
+    return lookupOnce(bare);
   }
   return first;
 };

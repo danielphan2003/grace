@@ -2388,11 +2388,12 @@ const fetchCoverImage = async (rawUrl: string): Promise<CachedCover> => {
   });
 };
 
-const lookupLyrics = async (
+export const lookupLyrics = async (
   artist: string,
   title: string,
   album: string,
   durationMs: number,
+  options?: { readonly onUpgradeApplied?: () => void },
 ): Promise<LyricsLookupResult> => {
   const durationSec = durationMs > 0 ? Math.round(durationMs / 1000) : 0;
   const cacheKey = `${normalizeMatchText(artist)}::${normalizeMatchText(title)}::${Math.round(durationSec / 3)}`;
@@ -2401,14 +2402,28 @@ const lookupLyrics = async (
     return cached.result;
   }
 
-  const result = await lookupBestLyrics(artist, title, album, durationSec).catch(
-    (): LyricsLookupResult => ({
-      level: "none",
-      extension: null,
-      content: null,
-      source: null,
-    }),
-  );
+  const result = await lookupBestLyrics(artist, title, album, durationSec, undefined, {
+    onUpgrade: (upgraded) => {
+      if (upgraded.level !== "word") return;
+      const now = Date.now();
+      const current = lyricsCache.get(cacheKey);
+      if (current === undefined || current.expiresAt <= now) return;
+      if (current.result.level === "word") return;
+      setBoundedTtlEntry(
+        lyricsCache,
+        cacheKey,
+        { result: upgraded, expiresAt: now + LYRICS_CACHE_TTL_MS },
+        now,
+        128,
+      );
+      options?.onUpgradeApplied?.();
+    },
+  }).catch((): LyricsLookupResult => ({
+    level: "none",
+    extension: null,
+    content: null,
+    source: null,
+  }));
 
   // Keep empty results on a short TTL so transient failures recover quickly.
   const finishedAt = Date.now();

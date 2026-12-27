@@ -858,7 +858,7 @@ export const discoveryLyrics = Effect.fn("GraceOperations.discoveryLyrics")(func
         {
           method: "GET",
           redirect: "error",
-          signal: AbortSignal.timeout(18_000),
+          signal: AbortSignal.timeout(8_000),
         },
       ),
     catch: () => "acquisition_unreachable" as const,

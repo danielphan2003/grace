@@ -62,6 +62,16 @@ export default Effect.gen(function* () {
     }
   }
 
+  if (updates.length > 0) {
+    const now = Date.now();
+    for (const row of updates) {
+      yield* sql`
+        INSERT INTO sync_events (event_tag, entity_id, created_at_ms)
+        VALUES ('TrackUpserted', ${row.id}, ${now})
+      `;
+    }
+  }
+
   yield* sql`DELETE FROM album_summary`;
   yield* sql`
     INSERT INTO album_summary (artist, album, track_count, duration_ms, cover_hash)

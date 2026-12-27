@@ -12,7 +12,7 @@ import * as Migrations from "./Migrations.ts";
 import Migration0025 from "./Migrations/025_CoverOptimizeAttemptedAndPartialIndexes.ts";
 import Migration0029 from "./Migrations/029_UpgraderAndCoverIndexes.ts";
 import Migration0030 from "./Migrations/030_NormalizeArtistCredits.ts";
-import Migration0033 from "./Migrations/033_PlayEventUserPlayedAtIndex.ts";
+import Migration0034 from "./Migrations/034_PlayEventUserPlayedAtIndex.ts";
 import * as Sqlite from "./Sqlite.ts";
 
 const bunDriver: Sqlite.SqliteDriver = {
@@ -824,12 +824,12 @@ describe("@grace/server/persistence/Sqlite", () => {
   );
 
   it.effect(
-    "applies migration 33 idempotently and priors queries use idx_play_events_user_played_at_id",
+    "applies migration 34 idempotently and priors queries use idx_play_events_user_played_at_id",
     () =>
       Effect.gen(function* () {
         const fs = yield* FileSystem.FileSystem;
         const path = yield* Path.Path;
-        const dir = yield* fs.makeTempDirectoryScoped({ prefix: "grace-m33-test-" });
+        const dir = yield* fs.makeTempDirectoryScoped({ prefix: "grace-m34-test-" });
         const dbPath = path.join(dir, "grace.sqlite");
         const sqliteLayer = Sqlite.makeLayer(bunDriver, {
           filename: dbPath,
@@ -841,13 +841,13 @@ describe("@grace/server/persistence/Sqlite", () => {
           const applied = yield* writer<{ readonly migration_id: number; readonly name: string }>`
             SELECT migration_id, name
             FROM effect_sql_migrations
-            WHERE migration_id = 33
+            WHERE migration_id = 34
           `;
           expect(applied.map((row) => [row.migration_id, row.name])).toEqual([
-            [33, "PlayEventUserPlayedAtIndex"],
+            [34, "PlayEventUserPlayedAtIndex"],
           ]);
 
-          yield* Migration0033;
+          yield* Migration0034;
 
           const created = yield* writer<{ readonly name: string }>`
             SELECT name FROM sqlite_schema

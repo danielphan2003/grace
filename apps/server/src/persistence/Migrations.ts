@@ -30,11 +30,11 @@ import Migration0025 from "./Migrations/025_CoverOptimizeAttemptedAndPartialInde
 import Migration0026 from "./Migrations/026_CoverDimensionsAndUpgradeState.ts";
 import Migration0027 from "./Migrations/027_TrackUpgradeState.ts";
 import Migration0028 from "./Migrations/028_ArtistLookupIndexes.ts";
+import Migration0034 from "./Migrations/034_PlayEventUserPlayedAtIndex.ts";
 import Migration0029 from "./Migrations/029_UpgraderAndCoverIndexes.ts";
 import Migration0030 from "./Migrations/030_NormalizeArtistCredits.ts";
 import Migration0031 from "./Migrations/031_TrackBrowseSortIndex.ts";
 import Migration0032 from "./Migrations/032_StreamTickets.ts";
-import Migration0033 from "./Migrations/033_PlayEventUserPlayedAtIndex.ts";
 
 const migrationEntries = [
   [1, "InitialLibrary", Migration0001],
@@ -68,11 +68,13 @@ const migrationEntries = [
   [29, "UpgraderAndCoverIndexes", Migration0029],
   [30, "NormalizeArtistCredits", Migration0030],
   [31, "TrackBrowseSortIndex", Migration0031],
+  [34, "PlayEventUserPlayedAtIndex", Migration0034],
   [32, "StreamTickets", Migration0032],
-  [33, "PlayEventUserPlayedAtIndex", Migration0033],
 ] as const;
 
-export const migrationManifest = migrationEntries.map(([id, name]) => [id, name] as const);
+export const migrationManifest = [...migrationEntries]
+  .sort(([a], [b]) => a - b)
+  .map(([id, name]) => [id, name] as const);
 
 const latestMigrationId = Math.max(...migrationEntries.map(([id]) => id));
 

@@ -8,6 +8,7 @@ import {
 import { isNonEmptyString } from "@grace/contracts";
 import * as Predicate from "effect/Predicate";
 import { Catalog } from "./Catalog.ts";
+import type { CatalogDeltaHint } from "./Catalog.ts";
 
 import { LiveSync } from "./LiveSync.ts";
 import {
@@ -528,6 +529,134 @@ const computeUnavailableTrackIds = (
   return next.size === baseUnavailable.size ? baseUnavailable : next;
 };
 
+const MAP_DELETED = Symbol("map-deleted");
+type MapChange<V> = V | typeof MAP_DELETED;
+// Overlay snapshots keep published maps immutable while making incremental edits O(delta).
+// Collapsing bounds lookup chain depth and materializing bounds long-lived delta size.
+const MAP_FLATTEN_DEPTH = 24;
+
+class ImmutableDeltaMap<K, V> implements ReadonlyMap<K, V> {
+  readonly size: number;
+  readonly depth: number;
+  readonly base: ReadonlyMap<K, V>;
+  readonly changes: ReadonlyMap<K, MapChange<V>>;
+  constructor(
+    base: ReadonlyMap<K, V>,
+    changes: ReadonlyMap<K, MapChange<V>>,
+    depth: number,
+    size: number,
+  ) {
+    this.base = base;
+    this.changes = changes;
+    this.depth = depth;
+    this.size = size;
+  }
+
+  get(key: K): V | undefined {
+    let node: ReadonlyMap<K, V> | ImmutableDeltaMap<K, V> = this;
+    while (node instanceof ImmutableDeltaMap) {
+      if (node.changes.has(key)) {
+        const value = node.changes.get(key)!;
+        return value === MAP_DELETED ? undefined : (value as V);
+      }
+      node = node.base;
+    }
+    return node.get(key);
+  }
+
+  has(key: K): boolean {
+    let node: ReadonlyMap<K, V> | ImmutableDeltaMap<K, V> = this;
+    while (node instanceof ImmutableDeltaMap) {
+      if (node.changes.has(key)) return node.changes.get(key) !== MAP_DELETED;
+      node = node.base;
+    }
+    return node.has(key);
+  }
+
+  private materialize(): Map<K, V> {
+    const chain: Array<ReadonlyMap<K, MapChange<V>>> = [];
+    let node: ReadonlyMap<K, V> | ImmutableDeltaMap<K, V> = this;
+    while (node instanceof ImmutableDeltaMap) {
+      chain.push(node.changes);
+      node = node.base;
+    }
+    const result = new Map<K, V>(node);
+    for (let index = chain.length - 1; index >= 0; index -= 1) {
+      for (const [key, value] of chain[index]!) {
+        if (value === MAP_DELETED) result.delete(key);
+        else result.set(key, value as V);
+      }
+    }
+    return result;
+  }
+
+  entries(): MapIterator<[K, V]> {
+    return this.materialize().entries();
+  }
+
+  keys(): MapIterator<K> {
+    return this.materialize().keys();
+  }
+
+  values(): MapIterator<V> {
+    return this.materialize().values();
+  }
+
+  [Symbol.iterator](): MapIterator<[K, V]> {
+    return this.materialize().entries();
+  }
+
+  forEach(callbackfn: (value: V, key: K, map: ReadonlyMap<K, V>) => void, thisArg?: unknown): void {
+    for (const [key, value] of this.materialize()) {
+      callbackfn.call(thisArg, value, key, this);
+    }
+  }
+}
+
+const mapWithChanges = <K, V>(
+  base: ReadonlyMap<K, V>,
+  changes: ReadonlyMap<K, MapChange<V>> | null,
+): ReadonlyMap<K, V> => {
+  if (changes === null || changes.size === 0) return base;
+  let root: ReadonlyMap<K, V> = base;
+  let net: ReadonlyMap<K, MapChange<V>> = changes;
+  if (base instanceof ImmutableDeltaMap && base.depth >= MAP_FLATTEN_DEPTH) {
+    // Collapse the overlay chain into one delta relative to the root instead of copying
+    // the whole map. This keeps lookup depth bounded and edit cost amortized O(1).
+    const chain: Array<ReadonlyMap<K, MapChange<V>>> = [changes];
+    let node: ReadonlyMap<K, V> | ImmutableDeltaMap<K, V> = base;
+    while (node instanceof ImmutableDeltaMap) {
+      chain.push(node.changes);
+      node = node.base;
+    }
+    root = node;
+    const combined = new Map<K, MapChange<V>>();
+    for (let index = chain.length - 1; index >= 0; index -= 1) {
+      for (const [key, value] of chain[index]!) combined.set(key, value);
+    }
+    net = combined;
+  }
+  let size = root.size;
+  for (const [key, value] of net) {
+    const existed = root.has(key);
+    if (value === MAP_DELETED) {
+      if (existed) size -= 1;
+    } else if (!existed) {
+      size += 1;
+    }
+  }
+  if (net.size >= Math.max(64, root.size >> 2)) {
+    const flattened = new Map<K, V>(root);
+    for (const [key, value] of net) {
+      if (value === MAP_DELETED) flattened.delete(key);
+      else flattened.set(key, value as V);
+    }
+    return flattened;
+  }
+  const depth = root instanceof ImmutableDeltaMap ? root.depth + 1 : 1;
+  return new ImmutableDeltaMap(root, net, depth, size);
+};
+
 const buildTrackIndexes = (
   tracks: ReadonlyArray<Track>,
   prevTracks?: ReadonlyArray<Track>,
@@ -648,6 +777,10 @@ const writePersistedSleepTimer = (value: PersistedSleepTimer | null): void => {
     // Storage can be disabled in private browsing.
   }
 };
+
+interface CatalogMergeDeltaHint extends CatalogDeltaHint {
+  readonly environmentId: EnvironmentId;
+}
 
 interface WebRemoteSession {
   id: EnvironmentId;
@@ -816,6 +949,21 @@ export class GracePlayerStore {
     readonly baseUnavailableTrackIds: ReadonlySet<TrackId>;
     readonly searchIndex: ReadonlyMap<TrackId, string>;
     readonly tracksById: ReadonlyMap<TrackId, Track>;
+  } | null = null;
+  private favoritesRevision = 0;
+  private cachedFavoritesState: {
+    readonly revision: number;
+    readonly primaryRemoteEnvId: EnvironmentId | null;
+    readonly localFavoriteIds: ReadonlySet<TrackId>;
+    readonly localFavoriteAddedAtMs: ReadonlyMap<TrackId, number>;
+    readonly sessions: ReadonlyArray<{
+      readonly id: EnvironmentId;
+      readonly favoriteIds: ReadonlySet<TrackId>;
+      readonly favoriteAddedAtMs: ReadonlyMap<TrackId, number>;
+      readonly pendingFavorites: ReadonlyMap<TrackId, PendingFavoriteMutation>;
+    }>;
+    readonly favoriteIds: Set<TrackId>;
+    readonly favoriteAddedAtMs: Map<TrackId, number>;
   } | null = null;
   private cachedUnavailableState: {
     readonly base: ReadonlySet<TrackId>;
@@ -1233,7 +1381,7 @@ export class GracePlayerStore {
     };
 
     session.catalog = new Catalog(
-      (tracks, stats) => {
+      (tracks, stats, delta) => {
         session.tracks = tracks;
         if (stats !== null) {
           session.stats = stats;
@@ -1242,6 +1390,13 @@ export class GracePlayerStore {
           session.isPrimary && stats !== null
             ? { stats, statusMessage: null }
             : { statusMessage: null },
+          delta === undefined
+            ? undefined
+            : {
+                environmentId: session.id,
+                upserted: delta.upserted,
+                removedIds: delta.removedIds,
+              },
         );
         if (session.isPrimary && this.pendingRemoteQueue && this.state.tracks.length > 0) {
           const pending = this.pendingRemoteQueue;
@@ -1336,6 +1491,7 @@ export class GracePlayerStore {
           session.favoriteAddedAtMs.delete(trackId);
         }
         session.favoriteIds = nextIds;
+        this.markFavoritesChanged();
         this.persistSessionSyncState(session);
         this.recomputeFavoritesOnly();
       },
@@ -2725,6 +2881,7 @@ export class GracePlayerStore {
         }
       }
     }
+    this.markFavoritesChanged();
     this.persistSessionSyncState(session);
     this.recomputeFavoritesOnly();
   }
@@ -2799,7 +2956,7 @@ export class GracePlayerStore {
               isLocalTrackId(rawTrackId) ||
               (isOnDemandTrackId(rawTrackId) && !session.tracks.some((t) => t.id === rawTrackId))
             ) {
-              session.pendingFavorites.delete(rawTrackId);
+              if (session.pendingFavorites.delete(rawTrackId)) this.markFavoritesChanged();
               this.persistSessionPendingFavorites(session);
               return;
             }
@@ -2815,7 +2972,7 @@ export class GracePlayerStore {
             }
             if (!res.ok) {
               if (res.status === 400 || res.status === 404) {
-                session.pendingFavorites.delete(rawTrackId);
+                if (session.pendingFavorites.delete(rawTrackId)) this.markFavoritesChanged();
                 this.persistSessionPendingFavorites(session);
               }
               return;
@@ -2826,7 +2983,7 @@ export class GracePlayerStore {
               latest.updatedAtMs === mutation.updatedAtMs &&
               latest.favorited === mutation.favorited
             ) {
-              session.pendingFavorites.delete(rawTrackId);
+              if (session.pendingFavorites.delete(rawTrackId)) this.markFavoritesChanged();
               this.persistSessionPendingFavorites(session);
             }
             replayedAny = true;
@@ -2967,6 +3124,7 @@ export class GracePlayerStore {
         this.localFavoriteIds.delete(trackId);
         this.localFavoriteAddedAtMs.delete(trackId);
       }
+      this.markFavoritesChanged();
       this.recomputeFavoritesOnly();
       await localLibrary.setLocalFavorite(trackId, shouldFavorite, nowMs).catch(() => undefined);
       return;
@@ -2990,13 +3148,13 @@ export class GracePlayerStore {
         if (!shouldFavorite) {
           const next = new Set(this.state.favoriteIds);
           next.delete(trackId);
-          acqSession?.pendingFavorites.delete(trackId);
+          if (acqSession?.pendingFavorites.delete(trackId)) this.markFavoritesChanged();
           if (acqSession) this.persistSessionPendingFavorites(acqSession);
           this.setState({ favoriteIds: next });
           return;
         }
         const next = new Set<TrackId>([trackId, ...this.state.favoriteIds]);
-        acqSession?.pendingFavorites.delete(trackId);
+        if (acqSession?.pendingFavorites.delete(trackId)) this.markFavoritesChanged();
         if (acqSession) this.persistSessionPendingFavorites(acqSession);
         this.setState({ favoriteIds: next });
         if (entry?.youtubeVideoId !== undefined && acqSession !== null) {
@@ -3042,6 +3200,7 @@ export class GracePlayerStore {
     } else {
       session.favoriteAddedAtMs.delete(rawTrackId);
     }
+    this.markFavoritesChanged();
     this.persistSessionSyncState(session);
     this.recomputeFavoritesOnly();
 
@@ -3065,7 +3224,7 @@ export class GracePlayerStore {
           return;
         }
         if (res.ok) {
-          session.pendingFavorites.delete(rawTrackId);
+          if (session.pendingFavorites.delete(rawTrackId)) this.markFavoritesChanged();
           this.persistSessionPendingFavorites(session);
           try {
             const payload = (await res.json()) as { readonly trackIds?: ReadonlyArray<TrackId> };
@@ -3079,7 +3238,7 @@ export class GracePlayerStore {
             // Empty 2xx body; optimistic state already matches.
           }
         } else if (res.status === 400 || res.status === 404) {
-          session.pendingFavorites.delete(rawTrackId);
+          if (session.pendingFavorites.delete(rawTrackId)) this.markFavoritesChanged();
           this.persistSessionPendingFavorites(session);
         }
       } catch {
@@ -3098,10 +3257,49 @@ export class GracePlayerStore {
     return ordered;
   }
 
+  private markFavoritesChanged(): void {
+    this.favoritesRevision += 1;
+  }
+
   private computeMergedFavorites(primaryRemoteEnvId: EnvironmentId | null): {
     readonly favoriteIds: Set<TrackId>;
     readonly favoriteAddedAtMs: Map<TrackId, number>;
   } {
+    const orderedSessions = this.orderedSessions();
+    const sessionRefs = orderedSessions.map((session) => ({
+      id: session.id,
+      favoriteIds: session.favoriteIds,
+      favoriteAddedAtMs: session.favoriteAddedAtMs,
+      pendingFavorites: session.pendingFavorites,
+    }));
+    const cached = this.cachedFavoritesState;
+    if (
+      cached !== null &&
+      cached.revision === this.favoritesRevision &&
+      cached.primaryRemoteEnvId === primaryRemoteEnvId &&
+      cached.localFavoriteIds === this.localFavoriteIds &&
+      cached.localFavoriteAddedAtMs === this.localFavoriteAddedAtMs &&
+      cached.localFavoriteIds.size === this.localFavoriteIds.size &&
+      cached.localFavoriteAddedAtMs.size === this.localFavoriteAddedAtMs.size &&
+      cached.sessions.length === sessionRefs.length &&
+      cached.sessions.every((entry, idx) => {
+        const current = sessionRefs[idx]!;
+        return (
+          entry.id === current.id &&
+          entry.favoriteIds === current.favoriteIds &&
+          entry.favoriteAddedAtMs === current.favoriteAddedAtMs &&
+          entry.pendingFavorites === current.pendingFavorites &&
+          entry.favoriteIds.size === current.favoriteIds.size &&
+          entry.favoriteAddedAtMs.size === current.favoriteAddedAtMs.size &&
+          entry.pendingFavorites.size === current.pendingFavorites.size
+        );
+      })
+    ) {
+      return {
+        favoriteIds: cached.favoriteIds,
+        favoriteAddedAtMs: cached.favoriteAddedAtMs,
+      };
+    }
     const favoriteIds = new Set<TrackId>();
     const favoriteAddedAtMs = new Map<TrackId, number>();
     for (const rawFavId of this.localFavoriteIds) {
@@ -3119,7 +3317,7 @@ export class GracePlayerStore {
       const prev = favoriteAddedAtMs.get(scoped) ?? 0;
       if (ts > prev) favoriteAddedAtMs.set(scoped, ts);
     }
-    for (const session of this.orderedSessions()) {
+    for (const session of orderedSessions) {
       for (const rawFavId of this.getSessionOverlayFavorites(session)) {
         favoriteIds.add(scopedTrackIdForEnvironment(session.id, rawFavId, primaryRemoteEnvId));
       }
@@ -3130,6 +3328,15 @@ export class GracePlayerStore {
         if (ts > prev) favoriteAddedAtMs.set(scoped, ts);
       }
     }
+    this.cachedFavoritesState = {
+      revision: this.favoritesRevision,
+      primaryRemoteEnvId,
+      localFavoriteIds: this.localFavoriteIds,
+      localFavoriteAddedAtMs: this.localFavoriteAddedAtMs,
+      sessions: sessionRefs,
+      favoriteIds,
+      favoriteAddedAtMs,
+    };
     return { favoriteIds, favoriteAddedAtMs };
   }
 
@@ -3166,15 +3373,16 @@ export class GracePlayerStore {
   private recomputeFavoritesOnly(extraPatch: Partial<GracePlayerState> = {}): void {
     const primaryRemoteEnvId = this.getPrimaryRemoteEnvId();
     const merged = this.computeMergedFavorites(primaryRemoteEnvId);
+    const favoriteIds = new Set(merged.favoriteIds);
     // Preserve unsaved virtual On-Demand optimistic favorites when not in catalog yet.
     for (const existingFav of this.state.favoriteIds) {
       if (isOnDemandTrackId(existingFav) && this.state.onDemand[existingFav] !== undefined) {
-        merged.favoriteIds.add(existingFav);
+        favoriteIds.add(existingFav);
       }
     }
     const favoriteAddedAtMs = this.persistFavoriteTimestampsIfChanged(merged.favoriteAddedAtMs);
     this.setState({
-      favoriteIds: merged.favoriteIds,
+      favoriteIds,
       favoriteAddedAtMs,
       ...extraPatch,
     });
@@ -3183,43 +3391,16 @@ export class GracePlayerStore {
     }
   }
 
-  private recomputeMergedState(extraPatch: Partial<GracePlayerState> = {}): void {
+  private recomputeMergedState(
+    extraPatch: Partial<GracePlayerState> = {},
+    catalogDelta?: CatalogMergeDeltaHint,
+  ): void {
     const primaryRemoteEnvId = this.getPrimaryRemoteEnvId();
-    const slices: Array<EnvironmentLibrarySlice> = [
-      {
-        environmentId: LOCAL_ENVIRONMENT_ID,
-        status: "local",
-        tracks: this.localTracks,
-        favoriteIds: this.localFavoriteIds,
-        favoriteAddedAtMs: this.localFavoriteAddedAtMs,
-        memories: this.localMemories,
-      },
-    ];
-
     const primarySession = this.getPrimaryRemoteSession();
-    if (primarySession !== null) {
-      slices.push({
-        environmentId: primarySession.id,
-        status: primarySession.status,
-        tracks: primarySession.tracks,
-        favoriteIds: this.getSessionOverlayFavorites(primarySession),
-        favoriteAddedAtMs: primarySession.favoriteAddedAtMs,
-        memories: primarySession.memories,
-      });
-    }
-    for (const session of this.sessions.values()) {
-      if (session === primarySession) continue;
-      slices.push({
-        environmentId: session.id,
-        status: session.status,
-        tracks: session.tracks,
-        favoriteIds: this.getSessionOverlayFavorites(session),
-        favoriteAddedAtMs: session.favoriteAddedAtMs,
-        memories: session.memories,
-      });
-    }
-
-    const sessionSig = slices.slice(1).map((s) => [s.environmentId, s.status, s.tracks] as const);
+    const orderedSessions = this.orderedSessions();
+    const sessionSig = orderedSessions.map(
+      (session) => [session.id, session.status, session.tracks] as const,
+    );
     const cached = this.cachedCatalogMergeState;
     const canReuseCatalog =
       cached !== null &&
@@ -3232,6 +3413,29 @@ export class GracePlayerStore {
           entry[1] === sessionSig[idx]![1] &&
           entry[2] === sessionSig[idx]![2],
       );
+    const canIncrementCatalog =
+      !canReuseCatalog &&
+      cached !== null &&
+      catalogDelta !== undefined &&
+      primarySession !== null &&
+      primaryRemoteEnvId === primarySession.id &&
+      primarySession.status === "connected" &&
+      catalogDelta.environmentId === primarySession.id &&
+      this.sessions.size === 1 &&
+      this.localTracks.length === 0 &&
+      cached.localTracks === this.localTracks &&
+      cached.primaryRemoteEnvId === primaryRemoteEnvId &&
+      cached.sessionSig.length === 1 &&
+      cached.sessionSig[0]![0] === primarySession.id &&
+      cached.sessionSig[0]![1] === "connected" &&
+      cached.sessionSig[0]![2] !== primarySession.tracks &&
+      cached.tracks.length === cached.sessionSig[0]![2].length &&
+      cached.tracksById.size === cached.tracks.length &&
+      cached.searchIndex.size === cached.tracks.length &&
+      cached.trackOrigins.size === cached.tracks.length &&
+      cached.trackEnvironments.size === cached.tracks.length &&
+      cached.baseUnavailableTrackIds.size === 0 &&
+      cached.localDuplicateMap.size === 0;
 
     let finalTracks: ReadonlyArray<Track>;
     let trackOrigins: ReadonlyMap<TrackId, TrackOrigin>;
@@ -3256,16 +3460,139 @@ export class GracePlayerStore {
       tracksById = cached.tracksById;
       mergedFavorites = this.computeMergedFavorites(primaryRemoteEnvId);
       mergedMemories = this.computeMergedMemories();
+    } else if (canIncrementCatalog) {
+      const delta = catalogDelta;
+      const sessionId = primarySession.id;
+      finalTracks = primarySession.tracks;
+      localDuplicateMap = cached.localDuplicateMap;
+      baseUnavailableTrackIds = cached.baseUnavailableTrackIds;
+      // Copy-on-write snapshots: overlays keep previously published maps immutable while
+      // making each delta O(delta); unchanged maps keep their identity.
+      let tracksByIdChanges: Map<TrackId, MapChange<Track>> | null = null;
+      let searchIndexChanges: Map<TrackId, MapChange<string>> | null = null;
+      let trackOriginsChanges: Map<TrackId, MapChange<TrackOrigin>> | null = null;
+      let trackEnvironmentsChanges: Map<TrackId, MapChange<EnvironmentId>> | null = null;
+      const hasCurrent = <K, V>(
+        base: ReadonlyMap<K, V>,
+        changes: ReadonlyMap<K, MapChange<V>> | null,
+        key: K,
+      ): boolean => {
+        if (changes !== null && changes.has(key)) return changes.get(key) !== MAP_DELETED;
+        return base.has(key);
+      };
+      const getCurrent = <K, V>(
+        base: ReadonlyMap<K, V>,
+        changes: ReadonlyMap<K, MapChange<V>> | null,
+        key: K,
+      ): V | undefined => {
+        if (changes !== null && changes.has(key)) {
+          const value = changes.get(key)!;
+          return value === MAP_DELETED ? undefined : (value as V);
+        }
+        return base.get(key);
+      };
+      for (const id of delta.removedIds) {
+        if (hasCurrent(cached.tracksById, tracksByIdChanges, id)) {
+          (tracksByIdChanges ??= new Map()).set(id, MAP_DELETED);
+        }
+        if (hasCurrent(cached.searchIndex, searchIndexChanges, id)) {
+          (searchIndexChanges ??= new Map()).set(id, MAP_DELETED);
+        }
+        if (hasCurrent(cached.trackOrigins, trackOriginsChanges, id)) {
+          (trackOriginsChanges ??= new Map()).set(id, MAP_DELETED);
+        }
+        if (hasCurrent(cached.trackEnvironments, trackEnvironmentsChanges, id)) {
+          (trackEnvironmentsChanges ??= new Map()).set(id, MAP_DELETED);
+        }
+      }
+      for (const track of delta.upserted) {
+        const previous = getCurrent(cached.tracksById, tracksByIdChanges, track.id);
+        if (previous !== track) {
+          (tracksByIdChanges ??= new Map()).set(track.id, track);
+        }
+        if (
+          previous === undefined ||
+          previous.title !== track.title ||
+          previous.album !== track.album ||
+          previous.artist !== track.artist
+        ) {
+          (searchIndexChanges ??= new Map()).set(
+            track.id,
+            foldSearchText(`${track.title} ${track.album} ${track.artist}`),
+          );
+        }
+        if (!hasCurrent(cached.trackOrigins, trackOriginsChanges, track.id)) {
+          (trackOriginsChanges ??= new Map()).set(track.id, {
+            environmentId: sessionId,
+            rawTrackId: track.id,
+            scopedTrackId: track.id,
+          });
+        }
+        if (
+          getCurrent(cached.trackEnvironments, trackEnvironmentsChanges, track.id) !== sessionId
+        ) {
+          (trackEnvironmentsChanges ??= new Map()).set(track.id, sessionId);
+        }
+      }
+      tracksById = mapWithChanges(cached.tracksById, tracksByIdChanges);
+      searchIndex = mapWithChanges(cached.searchIndex, searchIndexChanges);
+      trackOrigins = mapWithChanges(cached.trackOrigins, trackOriginsChanges);
+      trackEnvironments = mapWithChanges(cached.trackEnvironments, trackEnvironmentsChanges);
+      mergedFavorites = this.computeMergedFavorites(primaryRemoteEnvId);
+      mergedMemories = this.computeMergedMemories();
+      this.cachedCatalogMergeState = {
+        localTracks: this.localTracks,
+        primaryRemoteEnvId,
+        sessionSig,
+        tracks: finalTracks,
+        trackOrigins,
+        trackEnvironments,
+        localDuplicateMap,
+        baseUnavailableTrackIds,
+        searchIndex,
+        tracksById,
+      };
     } else {
+      const slices: Array<EnvironmentLibrarySlice> = [
+        {
+          environmentId: LOCAL_ENVIRONMENT_ID,
+          status: "local",
+          tracks: this.localTracks,
+          favoriteIds: this.localFavoriteIds,
+          favoriteAddedAtMs: this.localFavoriteAddedAtMs,
+          memories: this.localMemories,
+        },
+      ];
+      if (primarySession !== null) {
+        slices.push({
+          environmentId: primarySession.id,
+          status: primarySession.status,
+          tracks: primarySession.tracks,
+          favoriteIds: this.getSessionOverlayFavorites(primarySession),
+          favoriteAddedAtMs: primarySession.favoriteAddedAtMs,
+          memories: primarySession.memories,
+        });
+      }
+      for (const session of this.sessions.values()) {
+        if (session === primarySession) continue;
+        slices.push({
+          environmentId: session.id,
+          status: session.status,
+          tracks: session.tracks,
+          favoriteIds: this.getSessionOverlayFavorites(session),
+          favoriteAddedAtMs: session.favoriteAddedAtMs,
+          memories: session.memories,
+        });
+      }
       const merged = mergeEnvironmentLibraries(slices, {
         primaryRemoteEnvId,
         pinnedTrackIds: EMPTY_TRACK_ID_SET,
       });
       finalTracks = merged.tracks;
-      trackOrigins = merged.trackOrigins;
-      trackEnvironments = merged.trackEnvironments;
-      localDuplicateMap = merged.localDuplicateMap;
-      baseUnavailableTrackIds = merged.unavailableTrackIds;
+      trackOrigins = new Map(merged.trackOrigins);
+      trackEnvironments = new Map(merged.trackEnvironments);
+      localDuplicateMap = new Map(merged.localDuplicateMap);
+      baseUnavailableTrackIds = new Set(merged.unavailableTrackIds);
       mergedFavorites = {
         favoriteIds: new Set(merged.favoriteIds),
         favoriteAddedAtMs: new Map(merged.favoriteAddedAtMs),
@@ -5483,6 +5810,7 @@ export class GracePlayerStore {
     this.localTracks = localTracks;
     this.localFavoriteIds = new Set(localFavs.trackIds);
     this.localFavoriteAddedAtMs = new Map(localFavs.addedAtMs);
+    this.markFavoritesChanged();
     this.localMemories = localMemories;
     this.localHistoryEntries = localHistory;
     for (const entry of localHistory) {
@@ -5585,6 +5913,7 @@ export class GracePlayerStore {
     await localLibrary.removeTrack(trackId);
     if (this.localFavoriteIds.delete(trackId)) {
       this.localFavoriteAddedAtMs.delete(trackId);
+      this.markFavoritesChanged();
       await localLibrary.setLocalFavorite(trackId, false).catch(() => undefined);
     }
     this.localTracks = await localLibrary.loadTracks();
@@ -5865,7 +6194,10 @@ export class GracePlayerStore {
     this.pendingRemoteQueue = null;
 
     for (const session of this.sessions.values()) {
-      session.pendingFavorites.clear();
+      if (session.pendingFavorites.size > 0) {
+        session.pendingFavorites.clear();
+        this.markFavoritesChanged();
+      }
       this.persistSessionPendingFavorites(session);
       session.sync.dispose();
       void session.catalog.resetCursor();

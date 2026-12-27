@@ -26,9 +26,11 @@ const storage = "grace-catalog-v1";
 const key = "/.grace/catalog";
 const deltaLogKey = "/.grace/catalog.delta";
 const DELTA_LOG_VERSION = 1;
-const MAX_DELTA_COUNT = 64;
-const MAX_DELTA_ITEMS = 256;
-const MAX_DELTA_BYTES = 256_000;
+const DELTA_MANIFEST_VERSION = 2;
+const DELTA_SEGMENT_VERSION = 2;
+const MAX_DELTA_COUNT = 4096;
+const MAX_DELTA_ITEMS = 50_000;
+const MAX_DELTA_BYTES = 8_000_000;
 const CURSOR_STORAGE_KEY = "grace.catalogCursor.v1";
 const CURSOR_META_STORAGE_KEY = "grace.catalogCursorMeta.v1";
 const IDB_NAME = "grace-catalog-meta-v1";
@@ -86,8 +88,21 @@ interface PersistedDelta {
   readonly removedTrackIds: ReadonlyArray<TrackId>;
 }
 
-interface PersistedDeltaLog {
-  readonly version: typeof DELTA_LOG_VERSION;
+interface PersistedDeltaSegmentRef {
+  readonly index: number;
+  readonly deltaCount: number;
+  readonly itemCount: number;
+  readonly byteCount: number;
+}
+
+interface PersistedDeltaManifest {
+  readonly version: typeof DELTA_MANIFEST_VERSION;
+  readonly generation: string;
+  readonly segments: ReadonlyArray<PersistedDeltaSegmentRef>;
+}
+
+interface PersistedDeltaSegment {
+  readonly version: typeof DELTA_SEGMENT_VERSION;
   readonly generation: string;
   readonly deltas: ReadonlyArray<PersistedDelta>;
 }
@@ -96,6 +111,18 @@ interface ParsedDeltaLog {
   readonly deltas: PersistedDelta[];
   readonly itemCount: number;
   readonly byteCount: number;
+}
+
+interface ParsedDeltaManifest {
+  readonly segments: PersistedDeltaSegmentRef[];
+  readonly deltaCount: number;
+  readonly itemCount: number;
+  readonly byteCount: number;
+}
+
+export interface CatalogDeltaHint {
+  readonly upserted: ReadonlyArray<Track>;
+  readonly removedIds: ReadonlyArray<TrackId>;
 }
 
 let generationCounter = 0;
@@ -121,7 +148,62 @@ const cursorGenerationFor = (baseGeneration: string | null, deltaCount: number):
   return deltaCount === 0 ? baseGeneration : `${baseGeneration}:${deltaCount}`;
 };
 
-const parsePersistedDeltaLog = (
+const deltaSegmentKeyPrefix = (keys: CatalogStorageKeys): string => `${keys.deltaLogKey}.seg.`;
+
+const deltaSegmentKeyFor = (keys: CatalogStorageKeys, generation: string, index: number): string =>
+  `${deltaSegmentKeyPrefix(keys)}${encodeURIComponent(generation)}.${index}`;
+
+const cacheKeyPath = (entry: unknown): string | null => {
+  if (typeof entry === "string") return entry;
+  if (typeof URL !== "undefined" && entry instanceof URL) return entry.pathname;
+  if (typeof entry === "object" && entry !== null && "url" in entry) {
+    const url = (entry as { readonly url?: unknown }).url;
+    if (typeof url === "string") {
+      try {
+        return new URL(url).pathname;
+      } catch {
+        return url.startsWith("/") ? url : null;
+      }
+    }
+  }
+  return null;
+};
+
+const parsePersistedDeltaEntry = (
+  entry: unknown,
+  previousCursor: number,
+): {
+  readonly delta: PersistedDelta;
+  readonly itemCount: number;
+  readonly byteCount: number;
+} | null => {
+  if (!Predicate.isObject(entry)) return null;
+  let parsed: SyncDeltaResponse;
+  try {
+    parsed = parseSyncDeltaResponse({
+      fromCursor: previousCursor,
+      cursor: entry.cursor,
+      hasMore: false,
+      upsertedTracks: entry.upsertedTracks,
+      removedTrackIds: entry.removedTrackIds,
+    });
+  } catch {
+    return null;
+  }
+  if (parsed.cursor <= previousCursor) return null;
+  const delta: PersistedDelta = {
+    cursor: parsed.cursor,
+    upsertedTracks: parsed.upsertedTracks,
+    removedTrackIds: parsed.removedTrackIds,
+  };
+  return {
+    delta,
+    itemCount: delta.upsertedTracks.length + delta.removedTrackIds.length,
+    byteCount: jsonByteLength(delta),
+  };
+};
+
+const parseLegacyDeltaLog = (
   raw: unknown,
   baseGeneration: string,
   baseCursor: number,
@@ -165,6 +247,136 @@ const parsePersistedDeltaLog = (
     if (byteCount > MAX_DELTA_BYTES) return null;
     deltas.push(delta);
     previousCursor = parsed.cursor;
+  }
+  return { deltas, itemCount, byteCount };
+};
+
+const parsePersistedDeltaManifest = (
+  raw: unknown,
+  baseGeneration: string,
+): ParsedDeltaManifest | null => {
+  if (
+    !Predicate.isObject(raw) ||
+    raw.version !== DELTA_MANIFEST_VERSION ||
+    raw.generation !== baseGeneration ||
+    !Array.isArray(raw.segments) ||
+    raw.segments.length > MAX_DELTA_COUNT
+  ) {
+    return null;
+  }
+  const segments: PersistedDeltaSegmentRef[] = [];
+  let deltaCount = 0;
+  let itemCount = 0;
+  let byteCount = 0;
+  for (let index = 0; index < raw.segments.length; index += 1) {
+    const entry = raw.segments[index];
+    if (!Predicate.isObject(entry) || entry.index !== index) return null;
+    const segmentDeltaCount = entry.deltaCount;
+    const segmentItemCount = entry.itemCount;
+    const segmentByteCount = entry.byteCount;
+    if (
+      typeof segmentDeltaCount !== "number" ||
+      !Number.isInteger(segmentDeltaCount) ||
+      segmentDeltaCount <= 0 ||
+      typeof segmentItemCount !== "number" ||
+      !Number.isInteger(segmentItemCount) ||
+      segmentItemCount < 0 ||
+      typeof segmentByteCount !== "number" ||
+      !Number.isInteger(segmentByteCount) ||
+      segmentByteCount < 0
+    ) {
+      return null;
+    }
+    deltaCount += segmentDeltaCount;
+    itemCount += segmentItemCount;
+    byteCount += segmentByteCount;
+    if (deltaCount > MAX_DELTA_COUNT) return null;
+    if (itemCount > MAX_DELTA_ITEMS) return null;
+    if (byteCount > MAX_DELTA_BYTES) return null;
+    segments.push({
+      index,
+      deltaCount: segmentDeltaCount,
+      itemCount: segmentItemCount,
+      byteCount: segmentByteCount,
+    });
+  }
+  return { segments, deltaCount, itemCount, byteCount };
+};
+
+const SEGMENT_READ_CONCURRENCY = 4;
+
+const parsePersistedDeltaSegments = async (
+  cache: Cache,
+  keys: CatalogStorageKeys,
+  manifest: ParsedDeltaManifest,
+  baseGeneration: string,
+  baseCursor: number,
+): Promise<ParsedDeltaLog | null> => {
+  const deltas: PersistedDelta[] = [];
+  let previousCursor = baseCursor;
+  let itemCount = 0;
+  let byteCount = 0;
+  let rawBytesRead = 0;
+  // Read segments in small batches and cap cumulative raw JSON so a corrupt or oversized
+  // segment chain cannot exhaust memory or block startup. Byte counts in the manifest are
+  // advisory budget checks; parsed shapes and cursor monotonicity are the integrity checks.
+  for (let start = 0; start < manifest.segments.length; start += SEGMENT_READ_CONCURRENCY) {
+    const batch = manifest.segments.slice(start, start + SEGMENT_READ_CONCURRENCY);
+    let responses: ReadonlyArray<Response | undefined>;
+    try {
+      responses = await Promise.all(
+        batch.map((segment) =>
+          cache.match(deltaSegmentKeyFor(keys, baseGeneration, segment.index)),
+        ),
+      );
+    } catch {
+      return null;
+    }
+    for (let offset = 0; offset < batch.length; offset += 1) {
+      const segmentRef = batch[offset]!;
+      const response = responses[offset];
+      if (!response) return null;
+      let text: string;
+      try {
+        text = await response.text();
+      } catch {
+        return null;
+      }
+      rawBytesRead += utf8ByteLength(text);
+      if (rawBytesRead > MAX_DELTA_BYTES) return null;
+      let raw: unknown;
+      try {
+        raw = JSON.parse(text) as unknown;
+      } catch {
+        return null;
+      }
+      if (
+        !Predicate.isObject(raw) ||
+        raw.version !== DELTA_SEGMENT_VERSION ||
+        raw.generation !== baseGeneration ||
+        !Array.isArray(raw.deltas) ||
+        raw.deltas.length !== segmentRef.deltaCount
+      ) {
+        return null;
+      }
+      let segmentItems = 0;
+      for (const entry of raw.deltas) {
+        const parsed = parsePersistedDeltaEntry(entry, previousCursor);
+        if (parsed === null) return null;
+        deltas.push(parsed.delta);
+        previousCursor = parsed.delta.cursor;
+        segmentItems += parsed.itemCount;
+        itemCount += parsed.itemCount;
+        byteCount += parsed.byteCount;
+        if (deltas.length > MAX_DELTA_COUNT) return null;
+        if (itemCount > MAX_DELTA_ITEMS) return null;
+        if (byteCount > MAX_DELTA_BYTES) return null;
+      }
+      if (segmentItems !== segmentRef.itemCount) return null;
+    }
+  }
+  if (deltas.length !== manifest.deltaCount || itemCount !== manifest.itemCount) {
+    return null;
   }
   return { deltas, itemCount, byteCount };
 };
@@ -381,6 +593,8 @@ export class Catalog {
   private deltaLog: PersistedDelta[] = [];
   private deltaItems = 0;
   private deltaBytes = 0;
+  private persistedDeltaSegments: PersistedDeltaSegmentRef[] = [];
+  private persistedDeltaCount = 0;
   private needsCompaction = false;
   private snapshotDirty = false;
   private tracks = new Map<TrackId, Track>();
@@ -392,7 +606,11 @@ export class Catalog {
   private deferredCursor = 0;
   private pending = Promise.resolve();
   private persistTimer: ReturnType<typeof setTimeout> | undefined;
-  private readonly publish: (tracks: Track[], stats: LibraryStats | null) => void;
+  private readonly publish: (
+    tracks: Track[],
+    stats: LibraryStats | null,
+    delta?: CatalogDeltaHint,
+  ) => void;
   private envId: EnvironmentId | undefined;
   private isPrimary: boolean;
   private storageKeys: CatalogStorageKeys;
@@ -401,7 +619,7 @@ export class Catalog {
   private readonly getFetchFn: (() => typeof globalThis.fetch) | undefined;
 
   constructor(
-    publish: (tracks: Track[], stats: LibraryStats | null) => void,
+    publish: (tracks: Track[], stats: LibraryStats | null, delta?: CatalogDeltaHint) => void,
     options?: CatalogOptions,
   ) {
     this.publish = publish;
@@ -422,6 +640,8 @@ export class Catalog {
     this.deltaLog = [];
     this.deltaItems = 0;
     this.deltaBytes = 0;
+    this.persistedDeltaSegments = [];
+    this.persistedDeltaCount = 0;
     this.needsCompaction = true;
     if (this.sortedTracks.length > 0) {
       this.snapshotGeneration = createSnapshotGeneration();
@@ -493,23 +713,51 @@ export class Catalog {
           Promise.resolve(readLocalStorageCursorRecord(keys)),
           readIdbCursorRecord(keys.idbCursorKey),
         ]);
-        if (!saved) return;
+        if (!saved) {
+          if (deltaSaved) await this.deleteDeltaStorage(cache);
+          return;
+        }
         const rawSnapshot = (await saved.json()) as PersistedCatalogSnapshot;
         const snapshot = parseSyncDeltaResponse(rawSnapshot) as PersistedCatalogSnapshot;
         const snapshotGen = isNonEmptyString(rawSnapshot.snapshotGeneration)
           ? rawSnapshot.snapshotGeneration
           : undefined;
         let parsedDeltaLog: ParsedDeltaLog | null = null;
-        if (snapshotGen !== undefined && deltaSaved) {
+        let persistedSegments: PersistedDeltaSegmentRef[] = [];
+        let deltaLogWasPersisted = false;
+        let discardDeltaStorage = false;
+        if (snapshotGen === undefined) {
+          discardDeltaStorage = deltaSaved !== undefined;
+        } else if (deltaSaved) {
           try {
-            parsedDeltaLog = parsePersistedDeltaLog(
-              (await deltaSaved.json()) as unknown,
-              snapshotGen,
-              snapshot.cursor,
-            );
+            const rawDelta = (await deltaSaved.json()) as unknown;
+            if (Predicate.isObject(rawDelta) && rawDelta.version === DELTA_MANIFEST_VERSION) {
+              const manifest = parsePersistedDeltaManifest(rawDelta, snapshotGen);
+              if (manifest !== null) {
+                const parsedSegments = await parsePersistedDeltaSegments(
+                  cache,
+                  keys,
+                  manifest,
+                  snapshotGen,
+                  snapshot.cursor,
+                );
+                if (parsedSegments !== null) {
+                  parsedDeltaLog = parsedSegments;
+                  persistedSegments = manifest.segments;
+                  deltaLogWasPersisted = true;
+                }
+              }
+            } else {
+              parsedDeltaLog = parseLegacyDeltaLog(rawDelta, snapshotGen, snapshot.cursor);
+            }
           } catch {
             parsedDeltaLog = null;
+            persistedSegments = [];
+            deltaLogWasPersisted = false;
           }
+          // A legacy v1 delta log stays on disk until the next flush migrates it into
+          // segments; anything else that could not be restored is stale or corrupt.
+          discardDeltaStorage = parsedDeltaLog === null;
         }
         const deltas = parsedDeltaLog?.deltas ?? [];
         const tracks = new Map<TrackId, Track>(
@@ -542,9 +790,12 @@ export class Catalog {
         this.deltaLog = deltas;
         this.deltaItems = parsedDeltaLog?.itemCount ?? 0;
         this.deltaBytes = parsedDeltaLog?.byteCount ?? 0;
+        this.persistedDeltaSegments = persistedSegments;
+        this.persistedDeltaCount = deltaLogWasPersisted ? deltas.length : 0;
         this.needsCompaction = false;
         this.snapshotDirty = false;
         this.cursor = Math.max(restoredCursor, lsCursor ?? 0, idbCursor ?? 0);
+        if (discardDeltaStorage) await this.deleteDeltaStorage(cache);
         this.publish(this.sortedTracks, null);
       } catch {
         // Private browsing may disable Cache Storage.
@@ -588,6 +839,8 @@ export class Catalog {
       this.deltaLog = [];
       this.deltaItems = 0;
       this.deltaBytes = 0;
+      this.persistedDeltaSegments = [];
+      this.persistedDeltaCount = 0;
       this.needsCompaction = false;
       this.snapshotDirty = false;
       this.tracks.clear();
@@ -598,8 +851,8 @@ export class Catalog {
       try {
         const cache = await caches.open(storage);
         await Promise.allSettled([
-          cache.delete(this.storageKeys.cacheKey),
-          cache.delete(this.storageKeys.deltaLogKey),
+          this.safeCacheDelete(cache, this.storageKeys.cacheKey),
+          this.deleteDeltaStorage(cache),
         ]);
       } catch {
         // Cache Storage is unavailable; there is no persisted snapshot to clear.
@@ -678,38 +931,43 @@ export class Catalog {
       }
       this.sortedTracks = sorted;
       this.appendDeltaOrCompact(upserted, removedIds);
-      this.publish(sorted, null);
+      this.publish(sorted, null, { upserted, removedIds });
     } else {
-      const removedSet = new Set(removedIds);
       const upsertedById = new Map<TrackId, Track>();
       for (const track of upserted) upsertedById.set(track.id, track);
+      const skippedOldTracks = new Set<Track>();
       for (const id of removedIds) {
+        const existing = this.tracks.get(id);
+        if (existing !== undefined) skippedOldTracks.add(existing);
         this.tracks.delete(id);
         this.trackSequences.delete(id);
       }
       for (const track of upsertedById.values()) {
-        if (!this.tracks.has(track.id)) {
+        const existing = this.tracks.get(track.id);
+        if (existing !== undefined) {
+          skippedOldTracks.add(existing);
+        } else {
           this.trackSequences.set(track.id, this.nextTrackSequence);
           this.nextTrackSequence += 1;
         }
         this.tracks.set(track.id, track);
       }
-      const retained = this.sortedTracks.filter(
-        (track) => !removedSet.has(track.id) && !upsertedById.has(track.id),
-      );
+      const retained =
+        skippedOldTracks.size > 0
+          ? this.sortedTracks.filter((track) => !skippedOldTracks.has(track))
+          : this.sortedTracks;
       const additions = [...upsertedById.values()].sort(compare);
       const merged = new Array<Track>(retained.length + additions.length);
       let retainedIndex = 0;
-      let additionIndex = 0;
       let outputIndex = 0;
-      while (retainedIndex < retained.length && additionIndex < additions.length) {
-        if (compare(retained[retainedIndex]!, additions[additionIndex]!) <= 0) {
+      for (const addition of additions) {
+        const target = upperBound(retained, addition, compare);
+        while (retainedIndex < target) {
           merged[outputIndex] = retained[retainedIndex]!;
           retainedIndex += 1;
-        } else {
-          merged[outputIndex] = additions[additionIndex]!;
-          additionIndex += 1;
+          outputIndex += 1;
         }
+        merged[outputIndex] = addition;
         outputIndex += 1;
       }
       while (retainedIndex < retained.length) {
@@ -717,14 +975,9 @@ export class Catalog {
         retainedIndex += 1;
         outputIndex += 1;
       }
-      while (additionIndex < additions.length) {
-        merged[outputIndex] = additions[additionIndex]!;
-        additionIndex += 1;
-        outputIndex += 1;
-      }
       this.sortedTracks = merged;
       this.appendDeltaOrCompact(upserted, removedIds);
-      this.publish(merged, null);
+      this.publish(merged, null, { upserted: [...upsertedById.values()], removedIds });
     }
     if (!options?.deferPersist) this.schedulePersist();
   }
@@ -844,6 +1097,8 @@ export class Catalog {
     this.deltaLog = [];
     this.deltaItems = 0;
     this.deltaBytes = 0;
+    this.persistedDeltaSegments = [];
+    this.persistedDeltaCount = 0;
     this.needsCompaction = true;
     this.snapshotDirty = true;
   }
@@ -920,13 +1175,43 @@ export class Catalog {
       this.deltaBytes <= MAX_DELTA_BYTES
     ) {
       const baseGeneration = this.persistedBaseGeneration;
-      const serialized = JSON.stringify({
-        version: DELTA_LOG_VERSION,
+      if (this.deltaLog.length <= this.persistedDeltaCount) {
+        this.snapshotDirty = false;
+        await this.persistCursor(this.cursor, this.cursorGeneration());
+        return true;
+      }
+      const newDeltas = this.deltaLog.slice(this.persistedDeltaCount);
+      let segmentItems = 0;
+      let segmentBytes = 0;
+      for (const delta of newDeltas) {
+        segmentItems += delta.upsertedTracks.length + delta.removedTrackIds.length;
+        segmentBytes += jsonByteLength(delta);
+      }
+      const serializedSegment = JSON.stringify({
+        version: DELTA_SEGMENT_VERSION,
         generation: baseGeneration,
-        deltas: this.deltaLog,
-      } satisfies PersistedDeltaLog);
-      if (utf8ByteLength(serialized) <= MAX_DELTA_BYTES) {
-        return this.persistDeltaLog(baseGeneration, serialized);
+        deltas: newDeltas,
+      } satisfies PersistedDeltaSegment);
+      if (utf8ByteLength(serializedSegment) <= MAX_DELTA_BYTES) {
+        const segmentIndex = this.persistedDeltaSegments.length;
+        const segmentRef: PersistedDeltaSegmentRef = {
+          index: segmentIndex,
+          deltaCount: newDeltas.length,
+          itemCount: segmentItems,
+          byteCount: segmentBytes,
+        };
+        const manifest: PersistedDeltaManifest = {
+          version: DELTA_MANIFEST_VERSION,
+          generation: baseGeneration,
+          segments: [...this.persistedDeltaSegments, segmentRef],
+        };
+        return this.persistDeltaSegment(
+          baseGeneration,
+          deltaSegmentKeyFor(this.storageKeys, baseGeneration, segmentIndex),
+          serializedSegment,
+          manifest,
+          this.persistedDeltaCount + newDeltas.length,
+        );
       }
       this.planFullSnapshot();
     }
@@ -934,26 +1219,101 @@ export class Catalog {
     this.snapshotGeneration = targetGeneration;
     return this.persistSnapshot(this.sortedTracks, this.cursor, targetGeneration);
   }
-  private async persistDeltaLog(baseGeneration: string, serialized: string): Promise<boolean> {
+  private async persistDeltaSegment(
+    baseGeneration: string,
+    segmentKey: string,
+    serializedSegment: string,
+    manifest: PersistedDeltaManifest,
+    persistedDeltaCount: number,
+  ): Promise<boolean> {
+    let cache: Cache | null = null;
+    let manifestWritten = false;
     try {
-      const cache = await caches.open(storage);
+      cache = await caches.open(storage);
+      // Write the segment before the manifest: a crash in between leaves the previous
+      // manifest valid and restorable, and the uncommitted segment is overwritten by the
+      // next flush at the same index.
+      await cache.put(
+        segmentKey,
+        new Response(serializedSegment, { headers: { "content-type": "application/json" } }),
+      );
       await cache.put(
         this.storageKeys.deltaLogKey,
-        new Response(serialized, { headers: { "content-type": "application/json" } }),
+        new Response(JSON.stringify(manifest), {
+          headers: { "content-type": "application/json" },
+        }),
       );
+      manifestWritten = true;
+      this.persistedDeltaSegments = [...manifest.segments];
+      this.persistedDeltaCount = persistedDeltaCount;
       this.snapshotGeneration = baseGeneration;
       this.snapshotDirty = false;
       await this.persistCursor(
         this.cursor,
-        cursorGenerationFor(baseGeneration, this.deltaLog.length),
+        cursorGenerationFor(baseGeneration, persistedDeltaCount),
       );
       return true;
     } catch {
+      if (cache !== null && !manifestWritten) {
+        // Best-effort orphan cleanup when the manifest was not committed.
+        await this.safeCacheDelete(cache, segmentKey);
+      }
       this.snapshotDirty = true;
       // Keep the pending delta log for the next flush, and never advance the durable cursor
       // past changes that were not written to Cache Storage.
       return false;
     }
+  }
+  private async safeCacheDelete(cache: Cache, path: string): Promise<void> {
+    try {
+      await cache.delete(path);
+    } catch {
+      // Cache Storage deletions are best-effort; stale entries are ignored by generation.
+    }
+  }
+  private async deleteDeltaStorage(cache: Cache): Promise<void> {
+    const keys = this.storageKeys;
+    const deletions = new Set<string>([keys.deltaLogKey]);
+    // Even when Cache.keys() is unavailable or fails, the manifest names every committed
+    // segment for its generation, so those keys can still be removed deterministically.
+    try {
+      const manifestResponse = await cache.match(keys.deltaLogKey);
+      if (manifestResponse) {
+        const raw: unknown = await manifestResponse.clone().json();
+        if (
+          Predicate.isObject(raw) &&
+          raw.version === DELTA_MANIFEST_VERSION &&
+          isNonEmptyString(raw.generation) &&
+          Array.isArray(raw.segments)
+        ) {
+          for (const entry of raw.segments) {
+            if (
+              Predicate.isObject(entry) &&
+              typeof entry.index === "number" &&
+              Number.isInteger(entry.index) &&
+              entry.index >= 0
+            ) {
+              deletions.add(deltaSegmentKeyFor(keys, raw.generation, entry.index));
+            }
+          }
+        }
+      }
+    } catch {
+      // Unreadable manifest: fall back to known keys and key enumeration below.
+    }
+    if (typeof cache.keys === "function") {
+      try {
+        const prefix = deltaSegmentKeyPrefix(keys);
+        const entries = await cache.keys();
+        for (const entry of entries) {
+          const path = cacheKeyPath(entry);
+          if (path !== null && path.startsWith(prefix)) deletions.add(path);
+        }
+      } catch {
+        // Cache Storage key enumeration is best-effort; known keys still get removed.
+      }
+    }
+    await Promise.allSettled([...deletions].map((path) => this.safeCacheDelete(cache, path)));
   }
   private async persistSnapshot(
     sorted: ReadonlyArray<Track>,
@@ -973,11 +1333,7 @@ export class Catalog {
           snapshotGeneration: generation,
         }),
       );
-      try {
-        await cache.delete(this.storageKeys.deltaLogKey);
-      } catch {
-        // A stale delta log with an older generation is ignored on restore.
-      }
+      await this.deleteDeltaStorage(cache);
       this.snapshotGeneration = generation;
       this.persistedBaseGeneration = generation;
       this.persistedBaseCursor = cursor;
@@ -986,6 +1342,8 @@ export class Catalog {
       this.deltaLog = [];
       this.deltaItems = 0;
       this.deltaBytes = 0;
+      this.persistedDeltaSegments = [];
+      this.persistedDeltaCount = 0;
       await this.persistCursor(cursor, generation);
       return true;
     } catch {

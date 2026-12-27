@@ -4,6 +4,15 @@ import java.io.InputStream
 import java.util.zip.CRC32
 
 /**
+ * Once a scan validates the local_covers listing, unchanged scans skip another directory listing
+ * for this TTL so a large library does not pay O(covers) filesystem metadata work every refresh.
+ * Cover deletions or additions inside the TTL are observed on the next validation: TTL expiry,
+ * forceFull, or any document or cache meta change. Future or non-positive validation timestamps
+ * are treated as stale. This trades bounded cover staleness for a flat unchanged scan.
+ */
+const val LOCAL_SCAN_COVER_VALIDATION_TTL_MS: Long = 15L * 60L * 1000L
+
+/**
  * Pure local-library scan logic shared by the Android platform bridge and JVM tests.
  * Keeps fingerprint, sentinel, and cache decisions independent of Android content resolvers.
  */
@@ -39,12 +48,21 @@ data class LocalScanExtractedMetadata(
   val coverUri: String?,
 )
 
+data class LocalScanCoverState(
+  val validCoverIds: Set<String> = emptySet(),
+) {
+  fun isValid(trackId: String): Boolean = validCoverIds.contains(trackId)
+}
+
 data class LocalScanCacheMeta(
   val schemaVersion: Int,
   val revision: String,
   val count: Int,
   val cacheBytes: Long,
   val checksum: String,
+  val documentRevision: String = "",
+  val coverValidatedAtMs: Long = 0L,
+  val coverListFingerprint: String = "",
 )
 
 data class LocalScanCacheWrite(
@@ -60,6 +78,13 @@ interface LocalScanCacheStore {
   fun writeMeta(meta: LocalScanCacheMeta)
 }
 
+/**
+ * CRC32 detects accidental cache drift, not adversarial tampering. The cache lives in app-private
+ * filesDir and meta also pins exact byte length; any mismatch rejects record reuse and forces a
+ * full metadata rebuild. SHA-256 would add hundreds of milliseconds over a multi-megabyte cache
+ * on every unchanged scan (Android MessageDigest has no hardware CRC-style throughput), so CRC32
+ * plus length and the JS count/revision guard stay the accidental-drift boundary.
+ */
 object LocalScanChecksum {
   fun crc32Hex(bytes: ByteArray): String = format(CRC32().apply { update(bytes) }.value)
 
@@ -68,14 +93,19 @@ object LocalScanChecksum {
     val buffer = ByteArray(8192)
     while (true) {
       val read = input.read(buffer)
-      if (read <= 0) break
+      if (read < 0) break
+      if (read == 0) continue
       crc.update(buffer, 0, read)
     }
     return format(crc.value)
   }
 
   fun format(crc32: Long): String = crc32.toString(16).padStart(8, '0')
+
+  fun isValidCrc32Hex(value: String): Boolean = value.length == 8 && value.all(::isLowerHexChar)
 }
+
+private fun isLowerHexChar(char: Char): Boolean = char in '0'..'9' || char in 'a'..'f'
 
 data class LocalScanResult(
   val unchanged: Boolean,
@@ -94,13 +124,9 @@ object LocalScanRevision {
   private const val OFFSET2 = 0x517cc1b727220a95L
   private const val PRIME2 = 1469598103934665603L
 
-  fun compute(
-    folders: List<String>,
-    documents: List<LocalScanDocument>,
-    coverValid: (String) -> Boolean,
-  ): String {
-    var h1 = OFFSET1
-    var h2 = OFFSET2
+  private class Accumulator {
+    private var h1 = OFFSET1
+    private var h2 = OFFSET2
 
     fun mixLong(value: Long) {
       h1 = (h1 xor value) * PRIME1
@@ -114,39 +140,111 @@ object LocalScanRevision {
 
     fun mixString(value: String) {
       mixInt(value.length)
-      mixLong(value.hashCode().toLong())
+      mixLong(hashString(value))
     }
 
-    mixString("local-scan-v$SCHEMA_VERSION")
-    mixInt(folders.size)
-    for (folder in folders) {
-      mixString(folder)
+    fun finish(): String {
+      h1 = h1 xor (h2 ushr 33)
+      h2 = h2 xor (h1 ushr 29)
+      return hex(h1) + hex(h2)
     }
-    mixInt(documents.size)
-    for (doc in documents) {
-      mixString(doc.id)
-      mixString(doc.audioUri)
-      mixString(doc.displayName)
-      mixString(doc.codec)
-      mixLong(doc.sizeBytes)
-      mixLong(doc.lastModified)
-      mixLong(if (coverValid(doc.id)) 1L else 0L)
-    }
-    h1 = h1 xor (h2 ushr 33)
-    h2 = h2 xor (h1 ushr 29)
-    return hex(h1) + hex(h2)
   }
+
+  private fun hashString(value: String): Long {
+    var hash = OFFSET1
+    var index = 0
+    val length = value.length
+    while (index + 2 <= length) {
+      val pair = (value[index].code.toLong() shl 16) or value[index + 1].code.toLong()
+      hash = (hash xor pair) * PRIME1
+      index += 2
+    }
+    if (index < length) {
+      hash = (hash xor value[index].code.toLong()) * PRIME1
+    }
+    return hash xor (hash ushr 33)
+  }
+
+  private fun mixFolders(accumulator: Accumulator, folders: List<String>) {
+    accumulator.mixInt(folders.size)
+    for (folder in folders) {
+      accumulator.mixString(folder)
+    }
+  }
+
+  private fun mixDocuments(
+    accumulator: Accumulator,
+    documents: List<LocalScanDocument>,
+    coverValid: ((String) -> Boolean)? = null,
+  ) {
+    accumulator.mixInt(documents.size)
+    for (doc in documents) {
+      accumulator.mixString(doc.id)
+      accumulator.mixString(doc.audioUri)
+      accumulator.mixString(doc.displayName)
+      accumulator.mixString(doc.codec)
+      accumulator.mixLong(doc.sizeBytes)
+      accumulator.mixLong(doc.lastModified)
+      if (coverValid != null) {
+        accumulator.mixLong(if (coverValid(doc.id)) 1L else 0L)
+      }
+    }
+  }
+
+  fun compute(
+    folders: List<String>,
+    documents: List<LocalScanDocument>,
+    coverValid: (String) -> Boolean,
+  ): String {
+    val accumulator = Accumulator()
+    accumulator.mixString("local-scan-v$SCHEMA_VERSION")
+    mixFolders(accumulator, folders)
+    mixDocuments(accumulator, documents, coverValid)
+    return accumulator.finish()
+  }
+
+  fun compute(
+    folders: List<String>,
+    documents: List<LocalScanDocument>,
+    coverState: LocalScanCoverState,
+  ): String = compute(folders, documents) { trackId -> coverState.isValid(trackId) }
+
+  fun computeDocuments(
+    folders: List<String>,
+    documents: List<LocalScanDocument>,
+  ): String {
+    val accumulator = Accumulator()
+    accumulator.mixString("local-scan-documents-v$SCHEMA_VERSION")
+    mixFolders(accumulator, folders)
+    mixDocuments(accumulator, documents)
+    return accumulator.finish()
+  }
+
+  fun computeCoverList(coverIds: Set<String>): String {
+    val sorted = coverIds.sorted()
+    val accumulator = Accumulator()
+    accumulator.mixString("local-scan-covers-v$SCHEMA_VERSION")
+    accumulator.mixInt(sorted.size)
+    for (coverId in sorted) {
+      accumulator.mixString(coverId)
+    }
+    return accumulator.finish()
+  }
+
+  fun isValidFingerprint(value: String): Boolean =
+    value.length == 32 && value.all(::isLowerHexChar)
 
   private fun hex(value: Long): String = value.toULong().toString(16).padStart(16, '0')
 }
 
 class LocalLibraryScanEngine(
   private val cache: LocalScanCacheStore,
-  private val loadCoverState: () -> (String) -> Boolean,
+  private val loadCoverState: () -> LocalScanCoverState,
   private val extractMetadata: (LocalScanDocument) -> LocalScanExtractedMetadata?,
   private val isCoverUriValid: (String) -> Boolean,
   private val nowMs: () -> Long = { System.currentTimeMillis() },
   private val forceFullKillSwitch: () -> Boolean = { false },
+  private val coverValidationTtlMs: Long = LOCAL_SCAN_COVER_VALIDATION_TTL_MS,
 ) {
   fun scan(
     folders: List<String>,
@@ -155,23 +253,52 @@ class LocalLibraryScanEngine(
   ): LocalScanResult {
     val effectiveForceFull = forceFull || forceFullKillSwitch()
     val uniqueDocuments = canonicalizeDocuments(documents)
-    val initialCoverState = loadCoverState()
-    val initialRevision = LocalScanRevision.compute(folders, uniqueDocuments, initialCoverState)
+    val documentRevision = LocalScanRevision.computeDocuments(folders, uniqueDocuments)
     val rawMeta = cache.readMeta()
     val previousMeta = if (effectiveForceFull) null else rawMeta
     val cacheIntegrityValid = rawMeta == null || cache.isCacheValid(rawMeta)
     val hasStableTimestamps = uniqueDocuments.all { it.lastModified > 0L }
+    val now = nowMs()
+    val matchingMeta = previousMeta?.takeIf { meta ->
+      meta.schemaVersion == LocalScanRevision.SCHEMA_VERSION &&
+        LocalScanRevision.isValidFingerprint(meta.revision) &&
+        LocalScanChecksum.isValidCrc32Hex(meta.checksum) &&
+        meta.count == uniqueDocuments.size &&
+        cacheIntegrityValid &&
+        hasStableTimestamps
+    }
 
     if (
       !effectiveForceFull &&
-      hasStableTimestamps &&
-      previousMeta != null &&
-      previousMeta.schemaVersion == LocalScanRevision.SCHEMA_VERSION &&
-      previousMeta.checksum.isNotEmpty() &&
-      previousMeta.revision == initialRevision &&
-      previousMeta.count == uniqueDocuments.size &&
-      cacheIntegrityValid
+      matchingMeta != null &&
+      LocalScanRevision.isValidFingerprint(matchingMeta.documentRevision) &&
+      matchingMeta.documentRevision == documentRevision &&
+      isCoverValidationFresh(matchingMeta, now)
     ) {
+      return LocalScanResult(
+        unchanged = true,
+        revision = matchingMeta.revision,
+        count = uniqueDocuments.size,
+        records = null,
+      )
+    }
+
+    val initialCoverState = loadCoverState()
+    val initialRevision = LocalScanRevision.compute(folders, uniqueDocuments, initialCoverState)
+
+    if (
+      !effectiveForceFull &&
+      matchingMeta != null &&
+      matchingMeta.revision == initialRevision &&
+      (matchingMeta.documentRevision.isEmpty() || matchingMeta.documentRevision == documentRevision)
+    ) {
+      cache.writeMeta(
+        matchingMeta.copy(
+          documentRevision = documentRevision,
+          coverValidatedAtMs = now.coerceAtLeast(0L),
+          coverListFingerprint = LocalScanRevision.computeCoverList(initialCoverState.validCoverIds),
+        ),
+      )
       return LocalScanResult(
         unchanged = true,
         revision = initialRevision,
@@ -203,7 +330,8 @@ class LocalLibraryScanEngine(
         cached.sizeBytes == doc.sizeBytes &&
         cached.updatedAtMs == doc.lastModified &&
         cached.codec == doc.codec &&
-        cachedCoverValid(cached, isCoverUriValid)
+        cachedCoverValid(cached, isCoverUriValid) &&
+        (cached.coverUri != null || !initialCoverState.isValid(doc.id))
       ) {
         records.add(cached)
         continue
@@ -244,6 +372,9 @@ class LocalLibraryScanEngine(
           count = records.size,
           cacheBytes = written.bytes,
           checksum = written.checksum,
+          documentRevision = documentRevision,
+          coverValidatedAtMs = nowMs().coerceAtLeast(0L),
+          coverListFingerprint = LocalScanRevision.computeCoverList(finalCoverState.validCoverIds),
         ),
       )
     }
@@ -253,6 +384,14 @@ class LocalLibraryScanEngine(
       count = records.size,
       records = records,
     )
+  }
+
+  private fun isCoverValidationFresh(meta: LocalScanCacheMeta, now: Long): Boolean {
+    val validatedAt = meta.coverValidatedAtMs
+    if (validatedAt <= 0L || now < validatedAt) return false
+    if (!LocalScanRevision.isValidFingerprint(meta.coverListFingerprint)) return false
+    val elapsed = now - validatedAt
+    return elapsed < coverValidationTtlMs
   }
 
   private fun cachedCoverValid(

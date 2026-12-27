@@ -78,6 +78,7 @@ import {
   computeCrossStyleSlideFrame,
   computeHeroArtworkFrame,
   computeImmersiveFadeStops,
+  computeLyricSettingsFrame,
   computeLyricSettingsTargetHeight,
   computeMiniExpandProgress,
   computePredictiveCollapseProgress,
@@ -284,7 +285,7 @@ export function ExpandablePlayer(props: ExpandablePlayerProps) {
   const sleepMinutes = useSleepTimer();
   const theme = useTheme();
   const insets = useSafeAreaInsets();
-  const lyricSettingsBottomMargin = Math.max(insets.bottom + 8, 14) + PLAYER_NAV_BAR_HEIGHT + 10;
+  const lyricSettingsBottomMargin = Math.max(insets.bottom + 8, 14);
   const windowSize = useWindowSize();
   const blurredCover = useActiveBlurredCover();
 
@@ -382,6 +383,8 @@ export function ExpandablePlayer(props: ExpandablePlayerProps) {
   const lyricSettingsWrapperRef = useRef<NativeViewHandle | null>(null);
   const lyricSettingsCardRef = useRef<NativeViewHandle | null>(null);
   const lyricSettingsHostRef = useRef<NativeViewHandle | null>(null);
+  const subBottomFeatherRef = useRef<NativeViewHandle | null>(null);
+  const navBarWrapperRef = useRef<NativeViewHandle | null>(null);
 
   const progressRef = useRef(0);
   const subSurfaceProgressRef = useRef(0);
@@ -950,30 +953,43 @@ export function ExpandablePlayer(props: ExpandablePlayerProps) {
 
   const applyLyricSettingsVisuals = useCallback(
     (height: number, targetHeight: number, syncReactLayout = false) => {
-      const clamped = Math.max(0, Math.round(height));
-      const changed = clamped !== lyricSettingsHeightRef.current;
+      const frame = computeLyricSettingsFrame(height, targetHeight, lyricSettingsBottomMargin);
+      const changed = frame.height !== lyricSettingsHeightRef.current;
       const wrapper = lyricSettingsWrapperRef.current;
       const host = lyricSettingsHostRef.current;
       let nativeLayoutApplied = false;
       if (wrapper) {
-        wrapper.setHidden(clamped <= 0);
+        wrapper.setHidden(frame.height <= 0);
         if (changed && host !== null && hasNativeViewLayout()) {
-          const marginBottom = clamped > 0 ? lyricSettingsBottomMargin : 0;
-          nativeLayoutApplied = applyNativeViewLayoutHeight(wrapper, host, clamped, marginBottom);
+          nativeLayoutApplied = applyNativeViewLayoutHeight(
+            wrapper,
+            host,
+            frame.height,
+            frame.marginBottom,
+          );
         }
       }
       const card = lyricSettingsCardRef.current;
       if (card) {
-        const denom = Math.max(1, Math.min(96, targetHeight));
-        card.opacity = clampUnit(clamped / denom);
-        const slideY = Math.max(0, targetHeight - clamped) * 0.14;
-        card.setTranslation(0, slideY, 0);
+        card.opacity = frame.cardOpacity;
+        card.setTranslation(0, frame.cardTranslateY, 0);
+      }
+      const navBarWrapper = navBarWrapperRef.current;
+      if (navBarWrapper) {
+        navBarWrapper.setHidden(frame.navHidden);
+        navBarWrapper.opacity = frame.navOpacity;
+        navBarWrapper.setTranslation(0, frame.navTranslateY, 0);
+      }
+      const bottomFeather = subBottomFeatherRef.current;
+      if (bottomFeather) {
+        bottomFeather.setHidden(frame.navHidden);
+        bottomFeather.opacity = frame.navOpacity;
       }
       if (changed) {
-        lyricSettingsHeightRef.current = clamped;
+        lyricSettingsHeightRef.current = frame.height;
       }
       if (!nativeLayoutApplied || syncReactLayout) {
-        setLyricSettingsHeight(clamped);
+        setLyricSettingsHeight(frame.height);
       }
     },
     [lyricSettingsBottomMargin],
@@ -1642,7 +1658,31 @@ export function ExpandablePlayer(props: ExpandablePlayerProps) {
       coverLayerRef.current.setScale(subFrame.coverScale, subFrame.coverScale, 1);
     }
     if (tab === "lyrics" && stopLyricSettingsSpringRef.current === null) {
-      lyricSettingsWrapperRef.current?.setHidden(lyricSettingsHeightRef.current <= 0);
+      const frame = computeLyricSettingsFrame(
+        lyricSettingsHeightRef.current,
+        getLyricSettingsTargetHeight(),
+        lyricSettingsBottomMargin,
+      );
+      lyricSettingsWrapperRef.current?.setHidden(frame.height <= 0);
+      if (navBarWrapperRef.current) {
+        navBarWrapperRef.current.setHidden(frame.navHidden);
+        navBarWrapperRef.current.opacity = frame.navOpacity;
+        navBarWrapperRef.current.setTranslation(0, frame.navTranslateY, 0);
+      }
+      if (subBottomFeatherRef.current) {
+        subBottomFeatherRef.current.setHidden(frame.navHidden);
+        subBottomFeatherRef.current.opacity = frame.navOpacity;
+      }
+    } else if (tab !== "lyrics") {
+      if (navBarWrapperRef.current) {
+        navBarWrapperRef.current.setHidden(false);
+        navBarWrapperRef.current.opacity = 1;
+        navBarWrapperRef.current.setTranslation(0, 0, 0);
+      }
+      if (subBottomFeatherRef.current) {
+        subBottomFeatherRef.current.setHidden(false);
+        subBottomFeatherRef.current.opacity = 1;
+      }
     }
 
     if (
@@ -1679,6 +1719,8 @@ export function ExpandablePlayer(props: ExpandablePlayerProps) {
     resetPlayerCardTransform,
     resetSubSurfaceTransform,
     closeLyricSettingsImmediate,
+    getLyricSettingsTargetHeight,
+    lyricSettingsBottomMargin,
   ]);
 
   // oxlint-disable-next-line grace/no-unreasoned-state-sync -- clears tap-seek overlay when track changes or user leaves cover tab
@@ -3207,7 +3249,7 @@ export function ExpandablePlayer(props: ExpandablePlayerProps) {
                     />
                   ) : (
                     <View ref={lyricSettingsHostRef} layout={{ flex: 1 }}>
-                      <View layout={{ flex: 1, minHeight: 0 }}>
+                      <View layout={{ flex: 1, minHeight: 0, overflow: "hidden" }}>
                         <PlayerLyricsView
                           track={track}
                           bottomPadding={lyricSettingsOpen ? 16 : navFloatingClearance}
@@ -3225,7 +3267,14 @@ export function ExpandablePlayer(props: ExpandablePlayerProps) {
                         isUserInteractionEnabled={lyricSettingsOpen}
                         layout={{
                           height: lyricSettingsHeight,
-                          marginBottom: lyricSettingsHeight > 0 ? lyricSettingsBottomMargin : 0,
+                          marginBottom:
+                            lyricSettingsHeight > 0
+                              ? computeLyricSettingsFrame(
+                                  lyricSettingsHeight,
+                                  Math.max(lyricSettingsHeight, 240),
+                                  lyricSettingsBottomMargin,
+                                ).marginBottom
+                              : 0,
                           overflow: "hidden",
                         }}
                       >
@@ -3254,6 +3303,7 @@ export function ExpandablePlayer(props: ExpandablePlayerProps) {
 
                 {/* Soft bottom feather behind the floating pill toolbar so scrolling Queue/Lyrics content dissolves smoothly */}
                 <View
+                  ref={subBottomFeatherRef}
                   isUserInteractionEnabled={false}
                   layout={{
                     position: "absolute",
@@ -3281,28 +3331,9 @@ export function ExpandablePlayer(props: ExpandablePlayerProps) {
           </View>
 
           {/* Compact M3E floating pill toolbar positioned cleanly above Cover, Queue, and Lyrics content */}
-          <PlayerNavBar
-            items={playerNavItems}
-            selectedIndex={tab === "queue" ? 0 : tab === "lyrics" ? 1 : -1}
-            onSelect={(index) => {
-              triggerHaptic("selection");
-              if (index === 0) {
-                switchPlayerTab("queue");
-              } else if (index === 1) {
-                switchPlayerTab("lyrics");
-                void store.loadLyricsForTrack(track);
-              } else if (index === 2) {
-                props.onOpenPlaybackSettings();
-              }
-            }}
-            onReselect={(index) => {
-              triggerHaptic("selection");
-              if (index === 0) {
-                switchPlayerTab("cover");
-              } else if (index === 1) {
-                animateLyricSettings(!lyricSettingsOpenRef.current);
-              }
-            }}
+          <View
+            ref={navBarWrapperRef}
+            isUserInteractionEnabled={!lyricSettingsOpen}
             layout={{
               position: "absolute",
               bottom: navBottom,
@@ -3310,7 +3341,35 @@ export function ExpandablePlayer(props: ExpandablePlayerProps) {
               width: navBarWidth,
               height: PLAYER_NAV_BAR_HEIGHT,
             }}
-          />
+          >
+            <PlayerNavBar
+              items={playerNavItems}
+              selectedIndex={tab === "queue" ? 0 : tab === "lyrics" ? 1 : -1}
+              onSelect={(index) => {
+                triggerHaptic("selection");
+                if (index === 0) {
+                  switchPlayerTab("queue");
+                } else if (index === 1) {
+                  switchPlayerTab("lyrics");
+                  void store.loadLyricsForTrack(track);
+                } else if (index === 2) {
+                  props.onOpenPlaybackSettings();
+                }
+              }}
+              onReselect={(index) => {
+                triggerHaptic("selection");
+                if (index === 0) {
+                  switchPlayerTab("cover");
+                } else if (index === 1) {
+                  animateLyricSettings(!lyricSettingsOpenRef.current);
+                }
+              }}
+              layout={{
+                width: navBarWidth,
+                height: PLAYER_NAV_BAR_HEIGHT,
+              }}
+            />
+          </View>
         </GraceGlassScope>
       </GraceGlassScope>
 

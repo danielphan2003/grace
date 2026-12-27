@@ -49,6 +49,7 @@ import { M3TransportControls } from "../../ui/M3TransportControls.tsx";
 import { colorWithAlpha } from "../../ui/materialYou.logic.ts";
 import { MaterialIcon } from "../../ui/MaterialIcon.tsx";
 import { type NativeViewHandle, useEntranceSpring } from "../../ui/Motion.ts";
+import { applyNativeViewLayoutHeight, hasNativeViewLayout } from "../../ui/nativeLayout.ts";
 import {
   computePlayerNavBarWidth,
   PLAYER_NAV_BAR_HEIGHT,
@@ -283,6 +284,8 @@ export function ExpandablePlayer(props: ExpandablePlayerProps) {
   const sleepMinutes = useSleepTimer();
   const theme = useTheme();
   const insets = useSafeAreaInsets();
+  const lyricSettingsBottomMargin =
+    Math.max(insets.bottom + 8, 14) + PLAYER_NAV_BAR_HEIGHT + 10;
   const windowSize = useWindowSize();
   const blurredCover = useActiveBlurredCover();
 
@@ -379,6 +382,7 @@ export function ExpandablePlayer(props: ExpandablePlayerProps) {
   const tabBodyRef = useRef<NativeViewHandle | null>(null);
   const lyricSettingsWrapperRef = useRef<NativeViewHandle | null>(null);
   const lyricSettingsCardRef = useRef<NativeViewHandle | null>(null);
+  const lyricSettingsHostRef = useRef<NativeViewHandle | null>(null);
 
   const progressRef = useRef(0);
   const subSurfaceProgressRef = useRef(0);
@@ -947,9 +951,16 @@ export function ExpandablePlayer(props: ExpandablePlayerProps) {
 
   const applyLyricSettingsVisuals = useCallback((height: number, targetHeight: number) => {
     const clamped = Math.max(0, Math.round(height));
+    const changed = clamped !== lyricSettingsHeightRef.current;
     const wrapper = lyricSettingsWrapperRef.current;
+    const host = lyricSettingsHostRef.current;
+    let nativeLayoutApplied = false;
     if (wrapper) {
       wrapper.setHidden(clamped <= 0);
+      if (changed && host !== null && hasNativeViewLayout()) {
+        const marginBottom = clamped > 0 ? lyricSettingsBottomMargin : 0;
+        nativeLayoutApplied = applyNativeViewLayoutHeight(wrapper, host, clamped, marginBottom);
+      }
     }
     const card = lyricSettingsCardRef.current;
     if (card) {
@@ -958,11 +969,13 @@ export function ExpandablePlayer(props: ExpandablePlayerProps) {
       const slideY = Math.max(0, targetHeight - clamped) * 0.14;
       card.setTranslation(0, slideY, 0);
     }
-    if (clamped !== lyricSettingsHeightRef.current) {
+    if (changed) {
       lyricSettingsHeightRef.current = clamped;
-      setLyricSettingsHeight(clamped);
+      if (!nativeLayoutApplied) {
+        setLyricSettingsHeight(clamped);
+      }
     }
-  }, []);
+  }, [lyricSettingsBottomMargin]);
 
   const closeLyricSettingsImmediate = useCallback(() => {
     stopLyricSettingsSpring();
@@ -3191,7 +3204,7 @@ export function ExpandablePlayer(props: ExpandablePlayerProps) {
                       bottomPadding={navFloatingClearance}
                     />
                   ) : (
-                    <View layout={{ flex: 1 }}>
+                    <View ref={lyricSettingsHostRef} layout={{ flex: 1 }}>
                       <View layout={{ flex: 1, minHeight: 0 }}>
                         <PlayerLyricsView
                           track={track}
@@ -3209,8 +3222,7 @@ export function ExpandablePlayer(props: ExpandablePlayerProps) {
                         isUserInteractionEnabled={lyricSettingsOpen}
                         layout={{
                           height: lyricSettingsHeight,
-                          marginBottom:
-                            lyricSettingsHeight > 0 ? navBottom + PLAYER_NAV_BAR_HEIGHT + 10 : 0,
+                          marginBottom: lyricSettingsHeight > 0 ? lyricSettingsBottomMargin : 0,
                           overflow: "hidden",
                         }}
                       >

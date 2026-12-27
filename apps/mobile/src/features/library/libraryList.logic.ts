@@ -505,6 +505,7 @@ export function filterMemoriesByEnvironment(
 }
 
 const tracksByIdCache = new WeakMap<ReadonlyArray<Track>, ReadonlyMap<TrackId, Track>>();
+const tracksBySignatureCache = new WeakMap<ReadonlyArray<Track>, ReadonlyMap<string, Track>>();
 
 export function tracksByIdFor(tracks: ReadonlyArray<Track>): ReadonlyMap<TrackId, Track> {
   const cached = tracksByIdCache.get(tracks);
@@ -518,28 +519,30 @@ export function tracksByIdFor(tracks: ReadonlyArray<Track>): ReadonlyMap<TrackId
   return byId;
 }
 
+function tracksBySignatureFor(tracks: ReadonlyArray<Track>): ReadonlyMap<string, Track> {
+  const cached = tracksBySignatureCache.get(tracks);
+  if (cached !== undefined) return cached;
+  const bySignature = new Map<string, Track>();
+  for (let i = 0; i < tracks.length; i += 1) {
+    const track = tracks[i]!;
+    const sig = `${foldSearchText(track.title)}\0${foldSearchText(track.artist)}`;
+    if (!bySignature.has(sig)) bySignature.set(sig, track);
+  }
+  tracksBySignatureCache.set(tracks, bySignature);
+  return bySignature;
+}
+
 export function createMemoryTrackResolver(
   tracks: ReadonlyArray<Track>,
 ): (memory: MusicMemory) => Track | null {
   const byId = tracksByIdFor(tracks);
-  let bySignature: Map<string, Track> | null = null;
-  const ensureBySignature = (): Map<string, Track> => {
-    if (bySignature !== null) return bySignature;
-    bySignature = new Map<string, Track>();
-    for (let i = 0; i < tracks.length; i += 1) {
-      const track = tracks[i]!;
-      const sig = `${foldSearchText(track.title)}\0${foldSearchText(track.artist)}`;
-      if (!bySignature.has(sig)) bySignature.set(sig, track);
-    }
-    return bySignature;
-  };
   return (memory) => {
     if (memory.trackId !== undefined) {
       const direct = byId.get(memory.trackId);
       if (direct !== undefined) return direct;
     }
     const sig = `${foldSearchText(memory.recognizedTitle)}\0${foldSearchText(memory.recognizedArtist)}`;
-    return ensureBySignature().get(sig) ?? null;
+    return tracksBySignatureFor(tracks).get(sig) ?? null;
   };
 }
 

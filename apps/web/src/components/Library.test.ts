@@ -620,4 +620,92 @@ describe("libraryRows cache behavior", () => {
     expect(libraryRows(recentProps, true)).toEqual(recentFirst);
     expect(recentFirst).toEqual(referenceLibraryRows(recentProps, true));
   });
+
+  it("caches local search matches across async lyric arrivals and preserves ordering, folding, env filter, and dedup", () => {
+    let titleReads = 0;
+    const countedTracks = sampleTracks.map((track) => {
+      const { title } = track;
+      const copy = Object.assign({}, track);
+      Object.defineProperty(copy, "title", {
+        enumerable: true,
+        configurable: true,
+        get() {
+          titleReads += 1;
+          return title;
+        },
+      });
+      return copy;
+    });
+    const state = makeState({ environmentFilter: "env_a" }, countedTracks);
+    const baseProps = propsFor(state, {
+      tab: "Songs",
+      sort: "Title",
+      query: "cafe",
+      search: true,
+      lyricMatches: [],
+    });
+
+    const initial = libraryRows(baseProps, true);
+    expect(libraryRows(baseProps, true)).toBe(initial);
+    const readsAfterInitial = titleReads;
+
+    const paddedProps = propsFor(state, {
+      tab: "Songs",
+      sort: "Title",
+      query: "  cafe  ",
+      search: true,
+      lyricMatches: [],
+    });
+    expect(libraryRows(paddedProps, true)).toBe(initial);
+    expect(titleReads).toBe(readsAfterInitial);
+
+    const lyricExtra = makeTrack({
+      id: "lyric-extra",
+      title: "Alpha Lyric",
+      artist: "Zed",
+      album: "Outside",
+      updatedAtMs: 500,
+    });
+    const duplicateLocal = countedTracks.find((track) => track.id === tid("t01"))!;
+    const withLyricsProps = propsFor(state, {
+      tab: "Songs",
+      sort: "Title",
+      query: "cafe",
+      search: true,
+      lyricMatches: [duplicateLocal, lyricExtra, lyricExtra],
+    });
+    const withLyrics = libraryRows(withLyricsProps, true);
+    // Check titleReads only for libraryRows, before calling referenceLibraryRows.
+    const readsAfterLyricMerge = titleReads;
+    const expectedIdsWithLyrics = referenceLibraryRows(withLyricsProps, true).map((t) => t.id);
+    expect(withLyrics.map((track) => track.id)).toEqual(expectedIdsWithLyrics);
+    expect(withLyrics.filter((track) => track.id === lyricExtra.id)).toHaveLength(1);
+    expect(withLyrics.filter((track) => track.id === duplicateLocal.id)).toHaveLength(1);
+    expect(readsAfterLyricMerge).toBe(readsAfterInitial + 1);
+    expect(libraryRows(baseProps, true)).toEqual(referenceLibraryRows(baseProps, true));
+
+    const artistSortProps = propsFor(state, {
+      tab: "Songs",
+      sort: "Artist",
+      query: "cafe",
+      search: true,
+      lyricMatches: [lyricExtra],
+    });
+    expect(libraryRows(artistSortProps, true)).toEqual(referenceLibraryRows(artistSortProps, true));
+
+    const updatedIndex = new Map(state.searchIndex);
+    updatedIndex.set(tid("t08"), foldSearchText("cafe tokyo"));
+    const reindexedState = makeState(
+      { environmentFilter: "env_a", searchIndex: updatedIndex },
+      countedTracks,
+    );
+    const reindexedProps = propsFor(reindexedState, {
+      tab: "Songs",
+      sort: "Title",
+      query: "cafe",
+      search: true,
+    });
+    expect(libraryRows(reindexedProps, true)).toEqual(referenceLibraryRows(reindexedProps, true));
+    expect(libraryRows(reindexedProps, true).some((track) => track.id === tid("t08"))).toBe(true);
+  });
 });

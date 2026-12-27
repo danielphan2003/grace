@@ -17,7 +17,7 @@ import {
   type RelayConfig,
   type SeekbarStylePref,
 } from "@grace/client-runtime";
-import type { AudioCodec, Track, TrackId } from "@grace/contracts";
+import type { Track, TrackId } from "@grace/contracts";
 import type { ClockSubscriberDemand } from "@grace/domain";
 import type { ImageLoader } from "nitro-ui-renderer/hybrids";
 import { parseGracePairingUri } from "../features/pairing/pairing.logic.ts";
@@ -35,7 +35,15 @@ import { DEFAULT_GRACE_HUE, NEUTRAL_ARTWORK_HUE } from "../ui/materialYou.logic.
 import { useBlurredCoverLoader } from "../ui/RemoteImage.tsx";
 import type { GraceAppearancePref } from "../ui/theme.ts";
 import { applyAppearanceMode } from "../ui/uikit.ts";
-import { shouldSkipLocalTrackRefresh, type ScannedLocalTrackRecord } from "./localLibrary.logic.ts";
+import {
+  parseLocalScanFullRevision,
+  parseLocalScanRevision,
+  parseScannedLocalTracksJson,
+  planLocalScanRefresh,
+  resolveLocalScanForceFull,
+  shouldSkipLocalTrackRefresh,
+  type ScannedLocalTrackRecord,
+} from "./localLibrary.logic.ts";
 import {
   computeDesiredOfflineTrackIds,
   computeOfflinePolicySignature,
@@ -90,6 +98,8 @@ const PREF_AAC_OFFLOAD_KEY = "grace.playback.aac_offload.v1";
 const PREF_IGNORE_AUDIO_FOCUS_KEY = "grace.playback.ignore_audio_focus.v1";
 const PREF_VOLUME_LONG_PRESS_SKIP_KEY = "grace.playback.volume_long_press_skip.v1";
 const STORAGE_LOCAL_TRACKS_V1 = "grace.mobile.localTracks.v1";
+const STORAGE_LOCAL_SCAN_REVISION_V1 = "grace.mobile.localTracks.revision.v1";
+const STORAGE_LOCAL_SCAN_BYPASS_SENTINEL_V1 = "grace.mobile.localTracks.bypassSentinel.v1";
 
 export const DEFAULT_SERVER_URL = "https://grace.c-137.me";
 
@@ -98,6 +108,7 @@ const localAudioUris = new Map<TrackId, string>();
 const localCoverUris = new Map<TrackId, string>();
 let localScanSeq = 0;
 let lastAppliedLocalTrackRecords: ReadonlyArray<ScannedLocalTrackRecord> | null = null;
+let lastAppliedLocalScanRevision: string | null = null;
 
 let localModeDismissedState = false;
 const localModeDismissedListeners = new Set<() => void>();
@@ -116,68 +127,6 @@ export function setLocalModeDismissed(dismissed: boolean): void {
   if (dismissed === localModeDismissedState) return;
   localModeDismissedState = dismissed;
   for (const listener of localModeDismissedListeners) listener();
-}
-
-const VALID_CODECS = new Set<string>(["flac", "opus", "aac", "mp3", "alac", "wav"]);
-
-function parseScannedLocalTracksJson(rawJson: string): ReadonlyArray<ScannedLocalTrackRecord> {
-  if (!rawJson) return [];
-  let parsed: unknown;
-  try {
-    parsed = JSON.parse(rawJson);
-  } catch {
-    return [];
-  }
-  if (!Array.isArray(parsed)) return [];
-  const out: ScannedLocalTrackRecord[] = [];
-  for (const item of parsed) {
-    if (!item || typeof item !== "object") continue;
-    const obj = item as Record<string, unknown>;
-    const id = typeof obj.id === "string" ? obj.id.trim() : "";
-    const title = typeof obj.title === "string" ? obj.title.trim() : "";
-    const artist = typeof obj.artist === "string" ? obj.artist.trim() : "Unknown artist";
-    const album = typeof obj.album === "string" ? obj.album.trim() : "Singles";
-    const audioUri = typeof obj.audioUri === "string" ? obj.audioUri.trim() : "";
-    if (!id || !title || !audioUri) continue;
-    const rawCodec = typeof obj.codec === "string" ? obj.codec.toLowerCase() : "mp3";
-    const codec: AudioCodec = VALID_CODECS.has(rawCodec) ? (rawCodec as AudioCodec) : "mp3";
-    const trackNumber =
-      typeof obj.trackNumber === "number" &&
-      Number.isInteger(obj.trackNumber) &&
-      obj.trackNumber > 0
-        ? obj.trackNumber
-        : undefined;
-    const durationMs =
-      typeof obj.durationMs === "number" && Number.isFinite(obj.durationMs) && obj.durationMs >= 0
-        ? Math.round(obj.durationMs)
-        : 0;
-    const sizeBytes =
-      typeof obj.sizeBytes === "number" && Number.isFinite(obj.sizeBytes) && obj.sizeBytes >= 0
-        ? Math.round(obj.sizeBytes)
-        : 0;
-    const updatedAtMs =
-      typeof obj.updatedAtMs === "number" && Number.isFinite(obj.updatedAtMs)
-        ? Math.round(obj.updatedAtMs)
-        : Date.now();
-    const coverUri =
-      typeof obj.coverUri === "string" && obj.coverUri.trim().length > 0
-        ? obj.coverUri.trim()
-        : undefined;
-    out.push({
-      id,
-      title,
-      artist: artist || "Unknown artist",
-      album: album || "Singles",
-      ...(trackNumber !== undefined ? { trackNumber } : {}),
-      durationMs,
-      codec,
-      sizeBytes,
-      audioUri,
-      ...(coverUri ? { coverUri } : {}),
-      updatedAtMs,
-    });
-  }
-  return out;
 }
 
 function applyLocalTrackRecords(
@@ -211,22 +160,67 @@ function applyLocalTrackRecords(
   lastAppliedLocalTrackRecords = records;
 }
 
-export async function refreshLocalAudioLibrary(): Promise<number> {
+export interface RefreshLocalAudioLibraryOptions {
+  readonly forceFull?: boolean;
+}
+
+export async function refreshLocalAudioLibrary(
+  options: RefreshLocalAudioLibraryOptions = {},
+): Promise<number> {
   const store = getGraceStore();
   const seq = ++localScanSeq;
   const platform = gracePlatform();
+  const bypassSentinel = resolveLocalScanForceFull(
+    options.forceFull === true,
+    platform.getItem(STORAGE_LOCAL_SCAN_BYPASS_SENTINEL_V1),
+  );
   if (platform.listLocalAudioFolders().length === 0) {
     platform.removeItem(STORAGE_LOCAL_TRACKS_V1);
+    platform.removeItem(STORAGE_LOCAL_SCAN_REVISION_V1);
+    lastAppliedLocalScanRevision = null;
     if (!shouldSkipLocalTrackRefresh(lastAppliedLocalTrackRecords, [])) {
       applyLocalTrackRecords(store, []);
     }
     return 0;
   }
-  const rawJson = await platform.scanLocalAudioFolders();
+  let rawJson = await platform.scanLocalAudioFolders(
+    bypassSentinel ||
+      lastAppliedLocalTrackRecords === null ||
+      lastAppliedLocalScanRevision === null,
+  );
   if (seq !== localScanSeq) {
     return store.getSnapshot().localTrackCount;
   }
-  const records = parseScannedLocalTracksJson(rawJson);
+  let plan = planLocalScanRefresh(
+    rawJson,
+    lastAppliedLocalTrackRecords,
+    lastAppliedLocalScanRevision,
+  );
+  if (plan.kind === "retry-full") {
+    rawJson = await platform.scanLocalAudioFolders(true);
+    if (seq !== localScanSeq) {
+      return store.getSnapshot().localTrackCount;
+    }
+    plan = planLocalScanRefresh(
+      rawJson,
+      lastAppliedLocalTrackRecords,
+      lastAppliedLocalScanRevision,
+    );
+  }
+  if (plan.kind === "unchanged") {
+    return plan.count;
+  }
+  if (plan.kind === "retry-full") {
+    return lastAppliedLocalTrackRecords?.length ?? store.getSnapshot().localTrackCount;
+  }
+  const records = parseScannedLocalTracksJson(plan.rawJson);
+  const fullRevision = parseLocalScanFullRevision(plan.rawJson);
+  lastAppliedLocalScanRevision = fullRevision;
+  if (fullRevision !== null) {
+    platform.setItem(STORAGE_LOCAL_SCAN_REVISION_V1, fullRevision);
+  } else {
+    platform.removeItem(STORAGE_LOCAL_SCAN_REVISION_V1);
+  }
   if (shouldSkipLocalTrackRefresh(lastAppliedLocalTrackRecords, records)) {
     return records.length;
   }
@@ -811,11 +805,24 @@ export function getGraceStore(): GraceClientStore {
   });
 
   const cachedLocalJson = gracePlatform().getItem(STORAGE_LOCAL_TRACKS_V1);
+  const cachedRevision = parseLocalScanRevision(
+    gracePlatform().getItem(STORAGE_LOCAL_SCAN_REVISION_V1),
+  );
   if (cachedLocalJson) {
     const cachedRecords = parseScannedLocalTracksJson(cachedLocalJson);
     if (cachedRecords.length > 0) {
       applyLocalTrackRecords(store, cachedRecords);
+      lastAppliedLocalScanRevision = cachedRevision;
+      if (cachedRevision === null) {
+        gracePlatform().removeItem(STORAGE_LOCAL_SCAN_REVISION_V1);
+      }
+    } else {
+      gracePlatform().removeItem(STORAGE_LOCAL_TRACKS_V1);
+      gracePlatform().removeItem(STORAGE_LOCAL_SCAN_REVISION_V1);
+      lastAppliedLocalScanRevision = null;
     }
+  } else if (cachedRevision !== null) {
+    gracePlatform().removeItem(STORAGE_LOCAL_SCAN_REVISION_V1);
   }
 
   // Watch for end-of-song sleep timer, offline policy updates, and active artwork hue.

@@ -5,6 +5,7 @@ import * as NodeFSP from "node:fs/promises";
 import * as NodeHttp from "node:http";
 import * as NodePath from "node:path";
 import * as Predicate from "effect/Predicate";
+import * as Schema from "effect/Schema";
 
 import {
   AcoustIdProvider,
@@ -30,7 +31,7 @@ import {
   type YoutubeSearchResult,
 } from "@grace/providers/youtube";
 import { defaultGraceDataDir } from "../cli/NodeConfig.ts";
-import { asJsonRecord, readJsonBody } from "./LibraryImporter.ts";
+import { asJsonRecord, isRequestBodyTooLargeError, readJsonBody } from "./LibraryImporter.ts";
 import { isSafePeerUsername } from "./LibraryImporterResolve.ts";
 import {
   type LyricsLookupResult,
@@ -63,6 +64,87 @@ type CatalogSong = {
   readonly youtubeVideoId?: string;
 };
 
+class InvalidVideoIdError extends Schema.TaggedError<InvalidVideoIdError>()(
+  "InvalidVideoIdError",
+  { videoId: Schema.String },
+) {
+  override get message(): string {
+    return "invalid video id";
+  }
+}
+
+const CoverFetchFailureReason = Schema.Literals([
+  "disallowed_host",
+  "not_found",
+  "too_large",
+  "invalid_content_type",
+  "empty_body",
+  "upstream_failed",
+]);
+type CoverFetchFailureReason = typeof CoverFetchFailureReason.Type;
+
+class CoverFetchError extends Schema.TaggedError<CoverFetchError>()("CoverFetchError", {
+  reason: CoverFetchFailureReason,
+}) {
+  override get message(): string {
+    return this.reason;
+  }
+}
+
+const isInvalidVideoIdError = Schema.is(InvalidVideoIdError);
+const isCoverFetchError = Schema.is(CoverFetchError);
+
+const coverFetchErrorResponse = (
+  reason: CoverFetchFailureReason,
+): { readonly status: number; readonly error: string } => {
+  switch (reason) {
+    case "disallowed_host":
+      return { status: 400, error: "disallowed cover host" };
+    case "not_found":
+      return { status: 404, error: "cover not found" };
+    case "too_large":
+      return { status: 413, error: "cover too large" };
+    case "invalid_content_type":
+      return { status: 415, error: "invalid cover content type" };
+    case "empty_body":
+    case "upstream_failed":
+      return { status: 502, error: "provider unavailable" };
+  }
+};
+
+const respondForAcquisitionError = (response: NodeHttp.ServerResponse, error: unknown): void => {
+  if (error instanceof YoutubeVideoUnavailableError) {
+    response.writeHead(410, {
+      "content-type": "application/json; charset=utf-8",
+      "cache-control": "no-store",
+      "x-grace-youtube-unplayable": "1",
+      "x-content-type-options": "nosniff",
+    });
+    response.end(
+      JSON.stringify({
+        error: "video unavailable",
+        permanent: true,
+        reason: error.reason,
+      }),
+    );
+    return;
+  }
+  if (isInvalidVideoIdError(error)) {
+    json(response, { error: "invalid video id" }, 400);
+    return;
+  }
+  if (isCoverFetchError(error)) {
+    const mapped = coverFetchErrorResponse(error.reason);
+    json(response, { error: mapped.error }, mapped.status);
+    return;
+  }
+  if (isRequestBodyTooLargeError(error)) {
+    json(response, { error: "payload too large" }, 413);
+    return;
+  }
+  json(response, { error: "provider unavailable" }, 502);
+};
+
 const MAX_QUERY_LENGTH = 200;
 const MAX_OUTPUT_BYTES = 4 * 1024 * 1024;
 const MAX_AUDIO_BYTES = 64 * 1024 * 1024;
@@ -71,7 +153,7 @@ const MAX_DISK_AUDIO_CACHE_BYTES = 2 * 1024 * 1024 * 1024;
 const DISK_AUDIO_CACHE_TTL_MS = 30 * 24 * 60 * 60_000;
 const AUDIO_CACHE_TTL_MS = 15 * 60_000;
 const YOUTUBE_AUDIO_CACHE_CONTROL = "private, max-age=86400";
-const MAX_COVER_BYTES = 4 * 1024 * 1024;
+const MAX_COVER_BYTES = 8 * 1024 * 1024;
 const MAX_COVER_CACHE_BYTES = 32 * 1024 * 1024;
 const COVER_CACHE_TTL_MS = 60 * 60_000;
 const LYRICS_CACHE_TTL_MS = 30 * 60_000;
@@ -2242,7 +2324,7 @@ const downloadYoutubeAudio = async (
   cacheDir = config.youtubeCacheDir,
   formatId?: string,
 ): Promise<CachedAudio> => {
-  if (!YOUTUBE_ID.test(id)) throw new Error("invalid video id");
+  if (!YOUTUBE_ID.test(id)) throw new InvalidVideoIdError({ videoId: id });
   const now = Date.now();
   const formatMatches = (entry: { readonly itag?: string }): boolean =>
     formatId === undefined || entry.itag === formatId;
@@ -2344,7 +2426,7 @@ const fetchCoverImage = async (rawUrl: string): Promise<CachedCover> => {
     parsed.port !== "" ||
     !ALLOWED_COVER_HOSTS.some((pattern) => pattern.test(parsed.hostname))
   ) {
-    throw new Error("disallowed cover host");
+    throw new CoverFetchError({ reason: "disallowed_host" });
   }
   const href = parsed.href;
   const now = Date.now();
@@ -2361,14 +2443,31 @@ const fetchCoverImage = async (rawUrl: string): Promise<CachedCover> => {
       signal: AbortSignal.timeout(8_000),
       redirect: "error",
     });
-    if (!response.ok) throw new Error("cover fetch failed");
+    if (!response.ok) {
+      if (response.status === 404 || response.status === 410) {
+        throw new CoverFetchError({ reason: "not_found" });
+      }
+      throw new CoverFetchError({ reason: "upstream_failed" });
+    }
     const rawContentType = response.headers.get("content-type") ?? "";
     const mediaType = rawContentType.split(";")[0]?.trim().toLowerCase() ?? "";
-    if (!ALLOWED_COVER_MIME_TYPES.has(mediaType)) throw new Error("invalid cover content type");
+    if (!ALLOWED_COVER_MIME_TYPES.has(mediaType)) {
+      throw new CoverFetchError({ reason: "invalid_content_type" });
+    }
+    const contentLengthHeader = response.headers.get("content-length");
+    if (contentLengthHeader !== null) {
+      const declaredBytes = Number.parseInt(contentLengthHeader, 10);
+      if (Number.isFinite(declaredBytes) && declaredBytes > MAX_COVER_BYTES) {
+        throw new CoverFetchError({ reason: "too_large" });
+      }
+    }
     const contentType = mediaType === "image/jpg" ? "image/jpeg" : mediaType;
     const data = Buffer.from(await response.arrayBuffer());
-    if (data.byteLength === 0 || data.byteLength > MAX_COVER_BYTES) {
-      throw new Error("cover size out of bounds");
+    if (data.byteLength === 0) {
+      throw new CoverFetchError({ reason: "empty_body" });
+    }
+    if (data.byteLength > MAX_COVER_BYTES) {
+      throw new CoverFetchError({ reason: "too_large" });
     }
     const settledAt = Date.now();
     const entry: CachedCover = {
@@ -2493,12 +2592,11 @@ const handleAcquisitionRequest = async (
       try {
         rawBody = await readJsonBody(request, 7.5 * 1024 * 1024);
       } catch (err) {
-        const msg = err instanceof Error ? err.message : "";
-        json(
-          response,
-          { error: msg === "request too large" ? "payload too large" : "invalid json" },
-          msg === "request too large" ? 413 : 400,
-        );
+        if (isRequestBodyTooLargeError(err)) {
+          json(response, { error: "payload too large" }, 413);
+        } else {
+          json(response, { error: "invalid json" }, 400);
+        }
         return;
       }
       const body = asJsonRecord(rawBody);
@@ -2900,32 +2998,7 @@ const handleAcquisitionRequest = async (
     json(response, { error: "not found" }, 404);
   } catch (error) {
     if (!response.headersSent) {
-      if (error instanceof YoutubeVideoUnavailableError) {
-        response.writeHead(410, {
-          "content-type": "application/json; charset=utf-8",
-          "cache-control": "no-store",
-          "x-grace-youtube-unplayable": "1",
-          "x-content-type-options": "nosniff",
-        });
-        response.end(
-          JSON.stringify({
-            error: "video unavailable",
-            permanent: true,
-            reason: error.reason,
-          }),
-        );
-        return;
-      }
-      const message =
-        error instanceof Error &&
-        (error.message === "invalid video id" || error.message === "disallowed cover host")
-          ? error.message
-          : "provider unavailable";
-      json(
-        response,
-        { error: message },
-        message === "invalid video id" || message === "disallowed cover host" ? 400 : 502,
-      );
+      respondForAcquisitionError(response, error);
     } else {
       response.destroy();
     }

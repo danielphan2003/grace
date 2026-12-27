@@ -118,6 +118,7 @@ export class OperationBadGatewayError extends Schema.TaggedError<OperationBadGat
 export class OperationUpstreamResponseError extends Schema.TaggedError<OperationUpstreamResponseError>()(
   "GraceOperationUpstreamResponseError",
   {
+    // oxlint-disable-next-line grace/no-ad-hoc-errors -- Carries upstream acquisition HTTP status and payload to transport boundaries.
     status: Schema.Int,
     payload: Schema.Unknown,
   },

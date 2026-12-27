@@ -792,4 +792,205 @@ describe("@grace/server/acquisition/CoverUpgrader", () => {
         );
       }),
   );
+
+  it.effect(
+    "ignores high-res AVIF/WebP BPP false positives, excludes no_match from status, upgrades .m4a via DB, and falls back across candidates",
+    () =>
+      Effect.gen(function* () {
+        const highResPng = makePngHeader(1000, 1000);
+        const retagCalls: Array<string> = [];
+        const fetchedUrls: Array<string> = [];
+
+        const acquisitionServer: NodeHttp.Server = yield* Effect.promise(() =>
+          startLoopbackServer((req, res) => {
+            const url = new URL(req.url ?? "/", "http://127.0.0.1");
+            if (req.method === "POST" && url.pathname === "/metadata/candidates") {
+              let raw = "";
+              req.on("data", (chunk) => {
+                raw += String(chunk);
+              });
+              req.on("end", () => {
+                const body = JSON.parse(raw) as { title?: string };
+                if (body.title === "Permanent Miss") {
+                  res.writeHead(200, { "content-type": "application/json" });
+                  res.end(
+                    JSON.stringify({
+                      candidates: [
+                        {
+                          id: "itunes:miss1",
+                          source: "itunes",
+                          title: "Permanent Miss",
+                          artist: "Artist",
+                          album: "Album",
+                          score: 90,
+                          isCompilation: false,
+                          artworkUrl: "https://is1-ssl.mzstatic.com/image/thumb/miss/3000x3000bb.jpg",
+                        },
+                        {
+                          id: "deezer:miss2",
+                          source: "deezer",
+                          title: "Permanent Miss",
+                          artist: "Artist",
+                          album: "Album",
+                          score: 80,
+                          isCompilation: false,
+                          artworkUrl: "https://cdn-images.dzcdn.net/images/cover/miss/1000x1000-000000-80-0-0.jpg",
+                        },
+                      ],
+                    }),
+                  );
+                  return;
+                }
+                res.writeHead(200, { "content-type": "application/json" });
+                res.end(
+                  JSON.stringify({
+                    candidates: [
+                      {
+                        id: "itunes:big",
+                        source: "itunes",
+                        title: body.title ?? "Track",
+                        artist: "Artist",
+                        album: "Album",
+                        score: 95,
+                        isCompilation: false,
+                        artworkUrl: "https://is1-ssl.mzstatic.com/image/thumb/big/3000x3000bb.jpg",
+                      },
+                      {
+                        id: "deezer:ok",
+                        source: "deezer",
+                        title: body.title ?? "Track",
+                        artist: "Artist",
+                        album: "Album",
+                        score: 85,
+                        isCompilation: false,
+                        artworkUrl: "https://cdn-images.dzcdn.net/images/cover/ok/1000x1000-000000-80-0-0.jpg",
+                      },
+                    ],
+                  }),
+                );
+              });
+              return;
+            }
+            if (req.method === "GET" && url.pathname === "/cover") {
+              const target = url.searchParams.get("url") ?? "";
+              fetchedUrls.push(target);
+              if (target.includes("/big/")) {
+                res.writeHead(413, { "content-type": "application/json" });
+                res.end(JSON.stringify({ error: "cover too large" }));
+                return;
+              }
+              if (target.includes("/miss/")) {
+                res.writeHead(404, { "content-type": "application/json" });
+                res.end(JSON.stringify({ error: "cover not found" }));
+                return;
+              }
+              res.writeHead(200, { "content-type": "image/png" });
+              res.end(Buffer.from(highResPng));
+              return;
+            }
+            res.writeHead(404);
+            res.end();
+          }),
+        );
+
+        const importerServer: NodeHttp.Server = yield* Effect.promise(() =>
+          startLoopbackServer((req, res) => {
+            retagCalls.push(req.url ?? "");
+            res.writeHead(200, { "content-type": "application/json" });
+            res.end(JSON.stringify({ status: "retagged" }));
+          }),
+        );
+
+        const tempMusicDir = yield* Effect.promise(() =>
+          NodeFSP.mkdtemp(NodePath.join(NodeOS.tmpdir(), "grace-cover-robust-")),
+        );
+        const servicesLayer = makeTestServicesLayer({
+          musicDir: tempMusicDir,
+          acquisitionUrl: Option.some(serverUrl(acquisitionServer)),
+          importUrl: Option.some(serverUrl(importerServer)),
+        });
+
+        yield* Effect.gen(function* () {
+          const sql = yield* SqlClient.SqlClient;
+          const store = yield* LibraryStore.LibraryStore;
+          const upgrader = yield* CoverUpgrader.CoverUpgrader;
+          const now = yield* Clock.currentTimeMillis;
+
+          // High-res AVIF/WebP compressing under 0.02 B/px must NOT be flagged.
+          yield* sql`
+            INSERT INTO covers (hash, mime_type, data, size_bytes, width, height) VALUES
+              ('avif-hires', 'image/avif', X'00', 18000, 1024, 1024),
+              ('webp-hires', 'image/webp', X'00', 147612, 3000, 3000),
+              ('jpeg-soft', 'image/jpeg', X'00', 18000, 1024, 1024),
+              ('avif-small', 'image/avif', X'00', 18000, 500, 500),
+              ('m4a-small', 'image/jpeg', X'00', 12000, 500, 500),
+              ('nomatch-small', 'image/jpeg', X'00', 12000, 480, 360)
+          `;
+          yield* sql`
+            INSERT INTO tracks (
+              id, title, artist, artists_json, album, duration_ms, size_bytes, codec,
+              file_path, updated_at_ms, cover_hash
+            ) VALUES
+              ('trk_avif_hi', 'Crisp AVIF', 'Artist', '["Artist"]', 'Album', 180000, 1000, 'mp3', 'a.mp3', 1, 'avif-hires'),
+              ('trk_webp_hi', 'Crisp WebP', 'Artist', '["Artist"]', 'Album', 180000, 1000, 'flac', 'b.flac', 1, 'webp-hires'),
+              ('trk_jpeg_soft', 'Soft JPEG', 'Artist', '["Artist"]', 'Album', 180000, 1000, 'mp3', 'c.mp3', 1, 'jpeg-soft'),
+              ('trk_avif_sm', 'Permanent Miss', 'Artist', '["Artist"]', 'Album', 180000, 1000, 'flac', 'd.flac', 1, 'avif-small'),
+              ('trk_m4a_sm', 'M4A Fallback', 'Artist', '["Artist"]', 'Album', 180000, 1000, 'aac', 'e.m4a', 1, 'm4a-small'),
+              ('trk_nomatch', 'Already No Match', 'Artist', '["Artist"]', 'Album', 180000, 1000, 'opus', 'youtube://xxxxxxxxxxx', 1, 'nomatch-small')
+          `;
+          yield* sql`
+            INSERT INTO cover_upgrade_state (track_id, status, attempt_count, last_attempted_at)
+            VALUES ('trk_nomatch', 'no_match', 3, ${now})
+          `;
+
+          // Only trk_jpeg_soft, trk_avif_sm, and trk_m4a_sm count as actionable low-res.
+          const initialStatus = yield* upgrader.status();
+          expect(initialStatus.lowResCount).toBe(3);
+
+          const sweep = yield* upgrader.sweepLowResCovers(10, false);
+          expect(sweep.checked).toBe(3);
+          expect(sweep.upgraded).toBe(1);
+
+          // .m4a must update DB cover_hash directly without calling /retag.
+          const m4aTrack = Option.getOrThrow(yield* store.getTrack(TrackId.make("trk_m4a_sm")));
+          expect(m4aTrack.coverHash).not.toBe("m4a-small");
+          expect(retagCalls).toEqual([]);
+
+          // Candidate #1 returned 413 so fallback fetched candidate #2 (Deezer).
+          expect(fetchedUrls.some((u) => u.includes("/big/"))).toBe(true);
+          expect(fetchedUrls.some((u) => u.includes("/ok/"))).toBe(true);
+
+          // All-permanent 404 candidate set records no_match instead of failed.
+          const states = yield* sql<{ readonly track_id: string; readonly status: string }>`
+            SELECT track_id, status
+            FROM cover_upgrade_state
+            WHERE track_id IN ('trk_avif_sm', 'trk_m4a_sm', 'trk_jpeg_soft')
+            ORDER BY track_id
+          `;
+          expect(states).toEqual([
+            { track_id: "trk_avif_sm", status: "no_match" },
+            { track_id: "trk_jpeg_soft", status: "no_match" },
+            { track_id: "trk_m4a_sm", status: "upgraded" },
+          ]);
+
+          const afterStatus = yield* upgrader.status();
+          expect(afterStatus.lowResCount).toBe(0);
+          expect(afterStatus.upgradedCount).toBe(1);
+
+          // Automatic sweeps must skip no_match tracks even after max backoff expires.
+          yield* TestClock.adjust("8 days");
+          const afterExpiredBackoff = yield* upgrader.sweepLowResCovers(10, false);
+          expect(afterExpiredBackoff.checked).toBe(0);
+        }).pipe(
+          Effect.provide(servicesLayer),
+          Effect.ensuring(
+            Effect.promise(async () => {
+              await closeLoopbackServer(acquisitionServer);
+              await closeLoopbackServer(importerServer);
+              await NodeFSP.rm(tempMusicDir, { recursive: true, force: true });
+            }),
+          ),
+        );
+      }).pipe(Effect.provide(BunServices.layer)),
+  );
 });

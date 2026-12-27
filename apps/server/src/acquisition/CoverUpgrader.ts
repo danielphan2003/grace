@@ -12,6 +12,7 @@ import * as SqlClient from "effect/sql/SqlClient";
 import * as ServerConfig from "../config/ServerConfig.ts";
 import {
   artworkUrlResolutionPx,
+  LOW_QUALITY_BPP_EXCLUDED_MIME_TYPES,
   LOW_QUALITY_COVER_MAX_BYTES_PER_PIXEL,
   LOW_QUALITY_COVER_MIN_BYTES,
 } from "../library/artworkQuality.ts";
@@ -20,7 +21,7 @@ import * as CoverStorage from "../library/CoverStorage.ts";
 import * as LibraryStore from "../library/LibraryStore.ts";
 import * as LibraryScanner from "../scanner/LibraryScanner.ts";
 import * as SyncHub from "../sync/SyncHub.ts";
-import { fetchRemoteCover } from "./TrackMetadataService.ts";
+import { fetchRemoteCoverResult } from "./TrackMetadataService.ts";
 
 const DEFAULT_SWEEP_LIMIT = 10;
 const MANUAL_SWEEP_LIMIT = 100;
@@ -82,32 +83,42 @@ export class CoverUpgrader extends Context.Service<
 const isUpgradeablePath = (filePath: string): boolean => {
   if (filePath.startsWith("youtube://")) return true;
   const lower = filePath.toLowerCase();
-  return lower.endsWith(".flac") || lower.endsWith(".mp3");
+  return lower.endsWith(".flac") || lower.endsWith(".mp3") || lower.endsWith(".m4a");
 };
 
-const pickOfficialArtworkCandidate = (
+const rankOfficialArtworkCandidates = (
   candidates: ReadonlyArray<MetadataCandidate>,
-): MetadataCandidate | undefined => {
-  let best: MetadataCandidate | undefined;
-  let bestPx = -1;
+): ReadonlyArray<MetadataCandidate> => {
+  const seenUrls = new Set<string>();
+  const ranked: Array<{ readonly candidate: MetadataCandidate; readonly px: number }> = [];
   for (const candidate of candidates) {
     if (
       candidate.isCompilation ||
       candidate.score <= 0 ||
       (candidate.source !== "itunes" && candidate.source !== "deezer") ||
-      typeof candidate.artworkUrl !== "string" ||
-      candidate.artworkUrl.trim().length === 0
+      typeof candidate.artworkUrl !== "string"
     ) {
       continue;
     }
-    const px = artworkUrlResolutionPx(candidate.artworkUrl);
-    if (px > bestPx || (px === bestPx && (best === undefined || candidate.score > best.score))) {
-      best = candidate;
-      bestPx = px;
-    }
+    const url = candidate.artworkUrl.trim();
+    if (url.length === 0 || seenUrls.has(url)) continue;
+    seenUrls.add(url);
+    ranked.push({ candidate, px: artworkUrlResolutionPx(url) });
   }
-  return best;
+  ranked.sort((a, b) => b.px - a.px || b.candidate.score - a.candidate.score);
+  return ranked.map((entry) => entry.candidate);
 };
+
+const BPP_EXCLUDED_SQL = LOW_QUALITY_BPP_EXCLUDED_MIME_TYPES.map((mime) => `'${mime}'`).join(", ");
+const LOW_QUALITY_COVER_SQL = `c.width > 0 AND c.height > 0 AND (
+  c.width < ${CoverVariants.LOW_RES_COVER_MIN_PX}
+  OR c.height < ${CoverVariants.LOW_RES_COVER_MIN_PX}
+  OR (
+    lower(c.mime_type) NOT IN (${BPP_EXCLUDED_SQL})
+    AND c.size_bytes >= ${LOW_QUALITY_COVER_MIN_BYTES}
+    AND c.size_bytes * 100 < c.width * c.height * ${Math.round(LOW_QUALITY_COVER_MAX_BYTES_PER_PIXEL * 100)}
+  )
+)`;
 
 export const layer = Layer.effect(
   CoverUpgrader,
@@ -187,12 +198,9 @@ export const layer = Layer.effect(
           SELECT COUNT(*) AS count
           FROM tracks t
           JOIN covers c ON c.hash = t.cover_hash
-          WHERE c.width > 0 AND c.height > 0
-            AND (
-              c.width < ${sql.literal(String(CoverVariants.LOW_RES_COVER_MIN_PX))}
-              OR c.height < ${sql.literal(String(CoverVariants.LOW_RES_COVER_MIN_PX))}
-              OR (c.size_bytes >= ${LOW_QUALITY_COVER_MIN_BYTES} AND c.size_bytes * 100 < c.width * c.height * ${Math.round(LOW_QUALITY_COVER_MAX_BYTES_PER_PIXEL * 100)})
-            )
+          LEFT JOIN cover_upgrade_state s ON s.track_id = t.id
+          WHERE ${sql.literal(LOW_QUALITY_COVER_SQL)}
+            AND (s.status IS NULL OR s.status NOT IN ('upgraded', 'no_match'))
         `.pipe(
           Effect.flatMap(decodeCountRows),
           Effect.orElseSucceed(() => []),
@@ -239,7 +247,7 @@ export const layer = Layer.effect(
       const now = yield* Clock.currentTimeMillis;
       const currentMinPx = Math.min(candidate.cover_width, candidate.cover_height);
 
-      const candidatesPayload = yield* Effect.tryPromise({
+      const candidatesResult = yield* Effect.tryPromise({
         try: async () => {
           const res = await fetch(new URL("/metadata/candidates", acquisitionBaseUrl), {
             method: "POST",
@@ -254,44 +262,85 @@ export const layer = Layer.effect(
             redirect: "error",
             signal: AbortSignal.timeout(10_000),
           });
-          if (!res.ok) return null;
-          return (await res.json()) as { candidates?: ReadonlyArray<MetadataCandidate> };
+          if (!res.ok) {
+            return { ok: false as const, reason: `http ${res.status}` };
+          }
+          const payload = (await res.json()) as { candidates?: ReadonlyArray<MetadataCandidate> };
+          return { ok: true as const, payload };
         },
-        catch: () => null,
-      }).pipe(Effect.orElseSucceed(() => null));
-
-      if (candidatesPayload === null) {
-        yield* recordState(candidate.id, "failed", now);
-        return false;
-      }
-
-      const best = pickOfficialArtworkCandidate(candidatesPayload.candidates ?? []);
-      if (best?.artworkUrl === undefined) {
-        yield* recordState(candidate.id, "no_match", now);
-        return false;
-      }
-
-      const fetched = yield* Effect.promise(() =>
-        fetchRemoteCover(acquisitionBaseUrl, best.artworkUrl!, 10_000),
+        catch: (error) => ({
+          ok: false as const,
+          reason: error instanceof Error ? error.message : String(error),
+        }),
+      }).pipe(
+        Effect.catch((err) => Effect.succeed(err)),
       );
-      if (fetched === null) {
+
+      if (!candidatesResult.ok) {
+        yield* Effect.logWarning("Cover upgrade candidate lookup failed").pipe(
+          Effect.annotateLogs({
+            trackId: candidate.id,
+            stage: "candidates",
+            reason: candidatesResult.reason,
+          }),
+        );
         yield* recordState(candidate.id, "failed", now);
         return false;
       }
 
-      const nextDims = CoverVariants.readCoverDimensions(fetched.data);
-      const nextMinPx = nextDims !== undefined ? Math.min(nextDims.width, nextDims.height) : 0;
-      if (nextMinPx < CoverVariants.LOW_RES_COVER_MIN_PX || nextMinPx <= currentMinPx) {
+      const ranked = rankOfficialArtworkCandidates(candidatesResult.payload.candidates ?? []);
+      if (ranked.length === 0) {
         yield* recordState(candidate.id, "no_match", now);
         return false;
       }
 
-      if (!candidate.file_path.startsWith("youtube://")) {
+      let fetched: { readonly mimeType: string; readonly data: Uint8Array } | undefined;
+      let sawTransientFetchFailure = false;
+      for (const option of ranked) {
+        const artworkUrl = option.artworkUrl?.trim();
+        if (!artworkUrl) continue;
+        const result = yield* Effect.promise(() =>
+          fetchRemoteCoverResult(acquisitionBaseUrl, artworkUrl, 10_000),
+        );
+        if (!result.ok) {
+          if (!result.permanent) sawTransientFetchFailure = true;
+          yield* Effect.logWarning("Cover upgrade artwork fetch failed").pipe(
+            Effect.annotateLogs({
+              trackId: candidate.id,
+              stage: "fetch_cover",
+              source: option.source,
+              permanent: result.permanent,
+              reason: result.reason,
+            }),
+          );
+          continue;
+        }
+        const nextDims = CoverVariants.readCoverDimensions(result.data);
+        const nextMinPx = nextDims !== undefined ? Math.min(nextDims.width, nextDims.height) : 0;
+        if (nextMinPx < CoverVariants.LOW_RES_COVER_MIN_PX || nextMinPx <= currentMinPx) {
+          continue;
+        }
+        fetched = { mimeType: result.mimeType, data: result.data };
+        break;
+      }
+
+      if (fetched === undefined) {
+        yield* recordState(candidate.id, sawTransientFetchFailure ? "failed" : "no_match", now);
+        return false;
+      }
+
+      const lowerPath = candidate.file_path.toLowerCase();
+      const canAttemptRetag =
+        !candidate.file_path.startsWith("youtube://") && !lowerPath.endsWith(".m4a");
+      if (canAttemptRetag) {
         if (importBaseUrl === undefined) {
+          yield* Effect.logWarning("Cover upgrade skipped because importer is unavailable").pipe(
+            Effect.annotateLogs({ trackId: candidate.id, stage: "retag" }),
+          );
           yield* recordState(candidate.id, "failed", now);
           return false;
         }
-        const retagOk = yield* Effect.tryPromise({
+        const retagResult = yield* Effect.tryPromise({
           try: async () => {
             const res = await fetch(new URL("/retag", importBaseUrl), {
               method: "POST",
@@ -306,64 +355,99 @@ export const layer = Layer.effect(
               redirect: "error",
               signal: AbortSignal.timeout(20_000),
             });
-            if (!res.ok) return false;
+            if (!res.ok) {
+              return { status: "failed" as const, reason: `http ${res.status}` };
+            }
             const body = (await res.json()) as { status?: unknown };
-            return body.status === "retagged";
+            if (body.status === "retagged") return { status: "retagged" as const };
+            if (body.status === "unsupported_format") {
+              return { status: "unsupported_format" as const };
+            }
+            return {
+              status: "failed" as const,
+              reason: `unexpected status ${String(body.status)}`,
+            };
           },
-          catch: () => false,
-        }).pipe(Effect.orElseSucceed(() => false));
+          catch: (error) => ({
+            status: "failed" as const,
+            reason: error instanceof Error ? error.message : String(error),
+          }),
+        }).pipe(Effect.catch((err) => Effect.succeed(err)));
 
-        if (!retagOk) {
+        if (retagResult.status === "failed") {
+          yield* Effect.logWarning("Cover upgrade retag failed").pipe(
+            Effect.annotateLogs({
+              trackId: candidate.id,
+              stage: "retag",
+              reason: retagResult.reason,
+            }),
+          );
           yield* recordState(candidate.id, "failed", now);
           return false;
         }
 
-        const scanResult = yield* scanner.scanPaths([candidate.file_path]).pipe(Effect.option);
-        if (Option.isSome(scanResult)) {
-          yield* hub.publishLibrary(scanResult.value.summary.syncCursor);
-        }
-        // Scanner skips unchanged tracks in some cases; explicitly store and apply the
-        // fetched cover so a successful retag always updates the canonical artwork.
-        const trackId = TrackId.make(candidate.id);
-        const currentTrack = yield* store.getTrack(trackId).pipe(Effect.orElseSucceed(Option.none));
-        const currentCoverHash = Option.isSome(currentTrack)
-          ? currentTrack.value.coverHash
-          : undefined;
-        const currentMeta =
-          currentCoverHash !== undefined
-            ? yield* store.getCoverMeta(currentCoverHash).pipe(Effect.orElseSucceed(Option.none))
-            : Option.none();
-        if (
-          currentCoverHash === undefined ||
-          CoverVariants.shouldReplaceCanonicalCover(
-            Option.getOrUndefined(currentMeta),
-            fetched.data,
-          )
-        ) {
-          const hashOpt = yield* CoverStorage.storeCanonicalCoverFromSource(
-            store,
-            fetched.data,
-            fetched.mimeType,
-          ).pipe(Effect.option);
-          if (Option.isSome(hashOpt)) {
-            const cursorOpt = yield* store
-              .updateTrackCover(trackId, hashOpt.value, now)
-              .pipe(Effect.orElseSucceed(Option.none));
-            if (Option.isSome(cursorOpt)) {
-              yield* hub.publishLibrary(cursorOpt.value);
+        if (retagResult.status === "retagged") {
+          const scanResult = yield* scanner.scanPaths([candidate.file_path]).pipe(Effect.option);
+          if (Option.isSome(scanResult)) {
+            yield* hub.publishLibrary(scanResult.value.summary.syncCursor);
+          }
+          // Scanner skips unchanged tracks in some cases; explicitly store and apply the
+          // fetched cover so a successful retag always updates the canonical artwork.
+          const trackId = TrackId.make(candidate.id);
+          const currentTrack = yield* store
+            .getTrack(trackId)
+            .pipe(Effect.orElseSucceed(Option.none));
+          const currentCoverHash = Option.isSome(currentTrack)
+            ? currentTrack.value.coverHash
+            : undefined;
+          const currentMeta =
+            currentCoverHash !== undefined
+              ? yield* store.getCoverMeta(currentCoverHash).pipe(Effect.orElseSucceed(Option.none))
+              : Option.none();
+          if (
+            currentCoverHash === undefined ||
+            CoverVariants.shouldReplaceCanonicalCover(
+              Option.getOrUndefined(currentMeta),
+              fetched.data,
+            )
+          ) {
+            const hashOpt = yield* CoverStorage.storeCanonicalCoverFromSource(
+              store,
+              fetched.data,
+              fetched.mimeType,
+            ).pipe(Effect.option);
+            if (Option.isSome(hashOpt)) {
+              const cursorOpt = yield* store
+                .updateTrackCover(trackId, hashOpt.value, now)
+                .pipe(Effect.orElseSucceed(Option.none));
+              if (Option.isSome(cursorOpt)) {
+                yield* hub.publishLibrary(cursorOpt.value);
+              }
             }
           }
+          yield* recordState(candidate.id, "upgraded", now);
+          return true;
         }
-        yield* recordState(candidate.id, "upgraded", now);
-        return true;
       }
 
-      // Virtual YouTube track: store canonical cover and update only cover_hash.
+      // Virtual YouTube track or container format without tag rewriting (.m4a):
+      // store canonical cover in SQLite and update only cover_hash.
       const hash = yield* CoverStorage.storeCanonicalCoverFromSource(
         store,
         fetched.data,
         fetched.mimeType,
-      ).pipe(Effect.orElseSucceed(() => undefined));
+      ).pipe(
+        Effect.tapError((error) =>
+          Effect.logWarning("Cover upgrade failed to store canonical cover").pipe(
+            Effect.annotateLogs({
+              trackId: candidate.id,
+              stage: "store_cover",
+              reason: String(error),
+            }),
+          ),
+        ),
+        Effect.orElseSucceed(() => undefined),
+      );
       if (hash === undefined) {
         yield* recordState(candidate.id, "failed", now);
         return false;
@@ -400,17 +484,19 @@ export const layer = Layer.effect(
           FROM tracks t
           JOIN covers c ON c.hash = t.cover_hash
           LEFT JOIN cover_upgrade_state s ON s.track_id = t.id
-          WHERE c.width > 0 AND c.height > 0
+          WHERE ${sql.literal(LOW_QUALITY_COVER_SQL)}
             AND (
-              c.width < ${sql.literal(String(CoverVariants.LOW_RES_COVER_MIN_PX))}
-              OR c.height < ${sql.literal(String(CoverVariants.LOW_RES_COVER_MIN_PX))}
-              OR (c.size_bytes >= ${LOW_QUALITY_COVER_MIN_BYTES} AND c.size_bytes * 100 < c.width * c.height * ${Math.round(LOW_QUALITY_COVER_MAX_BYTES_PER_PIXEL * 100)})
+              s.status IS NULL
+              OR (
+                s.status <> 'upgraded'
+                AND (${ignoreBackoff ? 1 : 0} = 1 OR s.status <> 'no_match')
+              )
             )
-            AND (s.status IS NULL OR s.status <> 'upgraded')
             AND (
               substr(t.file_path, 1, 10) = 'youtube://'
               OR lower(t.file_path) LIKE '%.flac'
               OR lower(t.file_path) LIKE '%.mp3'
+              OR lower(t.file_path) LIKE '%.m4a'
             )
             AND (
               ${ignoreBackoff ? 1 : 0} = 1

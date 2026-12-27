@@ -5,6 +5,7 @@ import * as NodeFSP from "node:fs/promises";
 import * as NodeHttp from "node:http";
 import * as NodePath from "node:path";
 import * as Predicate from "effect/Predicate";
+import * as Schema from "effect/Schema";
 
 import { improvesQuality, inspectAudio } from "../scanner/AudioQuality.ts";
 import { retagAudioFile, type TrackTagPatch } from "./AudioTagger.ts";
@@ -48,17 +49,27 @@ const reply = (res: NodeHttp.ServerResponse, status: number, payload: unknown): 
   res.end(JSON.stringify(payload));
 };
 
+export class RequestBodyTooLargeError extends Schema.TaggedError<RequestBodyTooLargeError>()(
+  "RequestBodyTooLargeError",
+  { maxBytes: Schema.Int },
+) {
+  override get message(): string {
+    return `request body exceeds ${this.maxBytes} bytes`;
+  }
+}
+
+export const isRequestBodyTooLargeError = Schema.is(RequestBodyTooLargeError);
+
 export const readJsonBody = async (
   req: NodeHttp.IncomingMessage,
   maxBytes = 16 * 1024,
-  tooLargeMessage = "request too large",
 ): Promise<unknown> => {
   const chunks: Array<Uint8Array> = [];
   let bytes = 0;
   for await (const part of req) {
     const chunk = part as Uint8Array;
     bytes += chunk.byteLength;
-    if (bytes > maxBytes) throw new Error(tooLargeMessage);
+    if (bytes > maxBytes) throw new RequestBodyTooLargeError({ maxBytes });
     chunks.push(chunk);
   }
   return JSON.parse(Buffer.concat(chunks).toString("utf8"));
@@ -545,9 +556,16 @@ export const createLibraryImporterServer = (
         }
         throw error;
       }
-    } catch {
-      if (!res.headersSent) reply(res, 500, { error: "could not import audio" });
-      else res.destroy();
+    } catch (error) {
+      if (!res.headersSent) {
+        if (isRequestBodyTooLargeError(error)) {
+          reply(res, 413, { error: "payload too large" });
+        } else {
+          reply(res, 500, { error: "could not import audio" });
+        }
+      } else {
+        res.destroy();
+      }
     }
   });
 

@@ -71,7 +71,7 @@ const MAX_DISK_AUDIO_CACHE_BYTES = 2 * 1024 * 1024 * 1024;
 const DISK_AUDIO_CACHE_TTL_MS = 30 * 24 * 60 * 60_000;
 const AUDIO_CACHE_TTL_MS = 15 * 60_000;
 const YOUTUBE_AUDIO_CACHE_CONTROL = "private, max-age=86400";
-const MAX_COVER_BYTES = 4 * 1024 * 1024;
+const MAX_COVER_BYTES = 8 * 1024 * 1024;
 const MAX_COVER_CACHE_BYTES = 32 * 1024 * 1024;
 const COVER_CACHE_TTL_MS = 60 * 60_000;
 const LYRICS_CACHE_TTL_MS = 30 * 60_000;
@@ -2361,14 +2361,29 @@ const fetchCoverImage = async (rawUrl: string): Promise<CachedCover> => {
       signal: AbortSignal.timeout(8_000),
       redirect: "error",
     });
-    if (!response.ok) throw new Error("cover fetch failed");
+    if (!response.ok) {
+      if (response.status === 404 || response.status === 410) {
+        throw new Error("cover not found");
+      }
+      throw new Error("cover fetch failed");
+    }
     const rawContentType = response.headers.get("content-type") ?? "";
     const mediaType = rawContentType.split(";")[0]?.trim().toLowerCase() ?? "";
     if (!ALLOWED_COVER_MIME_TYPES.has(mediaType)) throw new Error("invalid cover content type");
+    const contentLengthHeader = response.headers.get("content-length");
+    if (contentLengthHeader !== null) {
+      const declaredBytes = Number.parseInt(contentLengthHeader, 10);
+      if (Number.isFinite(declaredBytes) && declaredBytes > MAX_COVER_BYTES) {
+        throw new Error("cover too large");
+      }
+    }
     const contentType = mediaType === "image/jpg" ? "image/jpeg" : mediaType;
     const data = Buffer.from(await response.arrayBuffer());
-    if (data.byteLength === 0 || data.byteLength > MAX_COVER_BYTES) {
+    if (data.byteLength === 0) {
       throw new Error("cover size out of bounds");
+    }
+    if (data.byteLength > MAX_COVER_BYTES) {
+      throw new Error("cover too large");
     }
     const settledAt = Date.now();
     const entry: CachedCover = {
@@ -2916,16 +2931,18 @@ const handleAcquisitionRequest = async (
         );
         return;
       }
-      const message =
-        error instanceof Error &&
-        (error.message === "invalid video id" || error.message === "disallowed cover host")
-          ? error.message
-          : "provider unavailable";
-      json(
-        response,
-        { error: message },
-        message === "invalid video id" || message === "disallowed cover host" ? 400 : 502,
-      );
+      const rawMessage = error instanceof Error ? error.message : "";
+      const mappedError: readonly [string, number] =
+        rawMessage === "invalid video id" || rawMessage === "disallowed cover host"
+          ? [rawMessage, 400]
+          : rawMessage === "cover not found"
+            ? [rawMessage, 404]
+            : rawMessage === "cover too large"
+              ? [rawMessage, 413]
+              : rawMessage === "invalid cover content type"
+                ? [rawMessage, 415]
+                : ["provider unavailable", 502];
+      json(response, { error: mappedError[0] }, mappedError[1]);
     } else {
       response.destroy();
     }

@@ -14,6 +14,8 @@ const DESKTOP_PCM_BYTE_BUDGET = 64 * 1024 * 1024;
 const LOOKAHEAD_PLAYBACK_THRESHOLD_MS = 15_000;
 const LOOKAHEAD_COMMIT_WINDOW_MS = 30_000;
 const STREAM_TICKET_REFRESH_MARGIN_MS = 5_000;
+const OPUS_SAMPLE_RATE = 48_000;
+const PUBLIC_LOOKAHEAD_DOWNLOAD_SAFETY_MS = 2_000;
 
 export interface AudioEngineSnapshot {
   readonly isPlaying: boolean;
@@ -292,6 +294,41 @@ export class WebAudioEngine {
       this.gainNode.connect(this.ctx.destination);
     }
     return this.ctx;
+  }
+
+  private primeAudioContextForGesture(): void {
+    if (typeof AudioContext === "undefined") return;
+    try {
+      const ctx = this.ensureContext();
+      if (ctx.state === "suspended") {
+        void ctx.resume().catch(() => undefined);
+      }
+    } catch {
+      // AudioContext may be unavailable or blocked before an unlockable gesture.
+    }
+  }
+
+  private decodeSampleRateFor(track: Track, contextSampleRate: number): number {
+    if (track.codec === "opus") return OPUS_SAMPLE_RATE;
+    if (track.sampleRateHz !== undefined && track.sampleRateHz > 0) return track.sampleRateHz;
+    return contextSampleRate;
+  }
+
+  private async decodeTrackAudio(
+    ctx: AudioContext,
+    track: Track,
+    raw: ArrayBuffer,
+  ): Promise<AudioBuffer> {
+    const decodeRate = this.decodeSampleRateFor(track, ctx.sampleRate);
+    if (decodeRate !== ctx.sampleRate && typeof OfflineAudioContext !== "undefined") {
+      try {
+        const offline = new OfflineAudioContext(2, 1, decodeRate);
+        return await offline.decodeAudioData(raw);
+      } catch {
+        // Fall back to the playback context when an offline decoder is unavailable or rejects.
+      }
+    }
+    return await ctx.decodeAudioData(raw);
   }
 
   private applyGain(): number {
@@ -796,6 +833,7 @@ export class WebAudioEngine {
 
   async loadAndPlay(track: Track, nextTrack?: Track, startPositionMs = 0): Promise<void> {
     const gen = ++this.playGeneration;
+    this.primeAudioContextForGesture();
     this.loadAbort?.abort();
     const loadController = new AbortController();
     this.loadAbort = loadController;
@@ -828,26 +866,7 @@ export class WebAudioEngine {
     this.updateMediaSession(track);
     this.emit();
 
-    const needsMediaFallbackForBudget = !armed && this.exceedsDecodedPcmBudget(track);
-    let uncachedColdStream = false;
-    if (
-      typeof Audio !== "undefined" &&
-      !needsMediaFallbackForBudget &&
-      armed === null &&
-      preloadedMedia === null &&
-      !this.isLocalAudioTrack(track)
-    ) {
-      const streamUrl = this.getStreamUrl(track);
-      uncachedColdStream = !(await this.cache.hasCachedTrack(track.id, streamUrl));
-      if (gen !== this.playGeneration) {
-        if (this.loadAbort === loadController) this.loadAbort = null;
-        return;
-      }
-    }
-    if (
-      typeof Audio !== "undefined" &&
-      (preloadedMedia !== null || needsMediaFallbackForBudget || uncachedColdStream)
-    ) {
+    if (typeof Audio !== "undefined" && armed === null) {
       await this.startMediaFallback(track, gen, preloadedMedia);
       if (this.loadAbort === loadController) this.loadAbort = null;
       return;
@@ -857,11 +876,6 @@ export class WebAudioEngine {
       const ctx = this.ensureContext();
       if (ctx.state === "suspended") {
         await ctx.resume();
-      }
-      if (!armed && typeof Audio !== "undefined" && this.exceedsDecodedPcmBudget(track)) {
-        await this.startMediaFallback(track, gen, null);
-        if (this.loadAbort === loadController) this.loadAbort = null;
-        return;
       }
 
       let decoded: AudioBuffer;
@@ -886,7 +900,7 @@ export class WebAudioEngine {
           );
         }
         if (gen !== this.playGeneration) return;
-        decoded = await ctx.decodeAudioData(raw);
+        decoded = await this.decodeTrackAudio(ctx, track, raw);
       }
 
       if (this.playGeneration !== gen) return;
@@ -914,10 +928,35 @@ export class WebAudioEngine {
     return Math.max(0, durationMs - this.getPositionMs());
   }
 
+  private isPublicSameOriginLookaheadTrack(track: Track | undefined): boolean {
+    if (track === undefined || isPrivateOrLocalOrigin()) return false;
+    if (getNetworkProfile() !== "lan-wifi") return false;
+    if (this.isLocalAudioTrack(track)) return false;
+    return !this.isRemoteStream(this.getStreamUrl(track));
+  }
+
+  private computePublicSameOriginLookaheadLeadMs(track: Track): number {
+    if (track.sizeBytes <= 0) return 0;
+    const nav =
+      typeof navigator === "undefined"
+        ? undefined
+        : (navigator as Navigator & { readonly connection?: { readonly downlink?: number } });
+    const downlinkMbps = nav?.connection?.downlink;
+    if (downlinkMbps === undefined || !Number.isFinite(downlinkMbps) || downlinkMbps <= 0) {
+      return 0;
+    }
+    const bytesPerSecond = (downlinkMbps * 1_000_000) / 8;
+    if (!Number.isFinite(bytesPerSecond) || bytesPerSecond <= 0) return 0;
+    const downloadMs = (track.sizeBytes / bytesPerSecond) * 1_000;
+    return Math.ceil(downloadMs + PUBLIC_LOOKAHEAD_DOWNLOAD_SAFETY_MS);
+  }
+
   private computeLookaheadDelayMs(): number {
     const rate = Math.max(0.5, this.playbackRate);
     const durationMs = this.getCurrentDurationMs();
+    const adaptivePublic = this.isPublicSameOriginLookaheadTrack(this.nextTrack);
     if (durationMs <= 0) {
+      if (adaptivePublic) return 0;
       return Math.round(
         (isPrivateOrLocalOrigin() ? LOOKAHEAD_PLAYBACK_THRESHOLD_MS : LOOKAHEAD_COMMIT_WINDOW_MS) /
           rate,
@@ -925,9 +964,16 @@ export class WebAudioEngine {
     }
     const posMs = this.getPositionMs();
     const remainingMs = Math.max(0, durationMs - posMs);
+    if (adaptivePublic && this.nextTrack !== undefined) {
+      const leadMs = this.computePublicSameOriginLookaheadLeadMs(this.nextTrack);
+      if (leadMs <= 0) return 0;
+      return Math.round(Math.max(0, remainingMs - leadMs) / rate);
+    }
     if (remainingMs <= LOOKAHEAD_COMMIT_WINDOW_MS) return 0;
     const untilCommitWindow = remainingMs - LOOKAHEAD_COMMIT_WINDOW_MS;
-    if (!isPrivateOrLocalOrigin()) {
+    const nextIsRemote =
+      this.nextTrack !== undefined && this.isRemoteStream(this.getStreamUrl(this.nextTrack));
+    if (!isPrivateOrLocalOrigin() || nextIsRemote) {
       return Math.round(untilCommitWindow / rate);
     }
     const untilThreshold = Math.max(0, LOOKAHEAD_PLAYBACK_THRESHOLD_MS - posMs);
@@ -1134,7 +1180,7 @@ export class WebAudioEngine {
           this.emit();
           return;
         }
-        const buffer = await ctx.decodeAudioData(raw);
+        const buffer = await this.decodeTrackAudio(ctx, track, raw);
         if (controller.signal.aborted) {
           this.scheduleIdleSuspend();
           return;

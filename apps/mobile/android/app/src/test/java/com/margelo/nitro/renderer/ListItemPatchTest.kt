@@ -2,7 +2,9 @@ package com.margelo.nitro.renderer
 
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNotSame
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertSame
 import org.junit.Test
 
@@ -94,5 +96,97 @@ class ListItemPatchTest {
     assertEquals(1, rows.indexOfFirst { it.anchor == "anchor" })
     assertSame(anchor, rows[1])
     assertEquals(listOf(1L, 2L, 3L), rows.map { it.stableId })
+  }
+
+  @Test
+  fun validatesPatchIndicesAndRowIdentities() {
+    val ids = arrayOf("a", "b", "c")
+    fun error(
+      indices: DoubleArray,
+      descriptors: Array<String>,
+    ): String? = listItemPatchError(ids.size, { ids[it] }, indices, descriptors)
+
+    assertNull(error(doubleArrayOf(0.0, 2.0), arrayOf("a", "c")))
+    assertNull(error(DoubleArray(0), emptyArray()))
+
+    assertNotNull(error(doubleArrayOf(0.0), emptyArray()))
+    assertNotNull(error(doubleArrayOf(Double.NaN), arrayOf("a")))
+    assertNotNull(error(doubleArrayOf(Double.POSITIVE_INFINITY), arrayOf("a")))
+    assertNotNull(error(doubleArrayOf(0.5), arrayOf("a")))
+    assertNotNull(error(doubleArrayOf(-1.0), arrayOf("a")))
+    assertNotNull(error(doubleArrayOf(3.0), arrayOf("a")))
+    assertNotNull(error(doubleArrayOf(1.0, 1.0), arrayOf("b", "b")))
+    assertNotNull(error(doubleArrayOf(0.0), arrayOf("b")))
+    assertNotNull(error(DoubleArray(0), arrayOf("a")))
+  }
+
+  @Test
+  fun ignoresInvalidPatchEntriesWithoutCorruptingRows() {
+    val rows = mutableListOf(
+      Row("a", 1.0, 1, 0, "anchor"),
+      Row("b", 2.0, 2, 1, "plain"),
+      Row("c", 3.0, 3, 2, "plain"),
+    )
+    val originalB = rows[1]
+    val changed = applyListItemPatch(
+      rows,
+      indices = doubleArrayOf(
+        Double.NaN,
+        Double.POSITIVE_INFINITY,
+        1.5,
+        -1.0,
+        3.0,
+        1.0,
+        2.0,
+      ),
+      descriptors = arrayOf(
+        Row("a", 9.0, 9, 9, "bad"),
+        Row("b", 9.0, 9, 9, "bad"),
+        Row("c", 9.0, 9, 9, "bad"),
+        Row("a", 9.0, 9, 9, "bad"),
+        Row("c", 9.0, 9, 9, "bad"),
+        Row("not-b", 4.0, 9, 9, "bad"),
+        Row("c", 5.0, 9, 9, "bad"),
+      ),
+      sameDescriptor = { row, descriptor -> row.id == descriptor.id && row.version == descriptor.version },
+      replace = { row, descriptor -> row.copy(version = descriptor.version) },
+      sameIdentity = { row, descriptor -> row.id == descriptor.id },
+    )
+    assertArrayEquals(intArrayOf(2), changed)
+    assertEquals(listOf("a", "b", "c"), rows.map { it.id })
+    assertSame(originalB, rows[1])
+    assertEquals(listOf(1.0, 2.0, 5.0), rows.map { it.version })
+    assertEquals(listOf(1L, 2L, 3L), rows.map { it.stableId })
+    assertEquals(listOf(0, 1, 2), rows.map { it.viewType })
+    assertEquals(listOf("anchor", "plain", "plain"), rows.map { it.anchor })
+  }
+
+  @Test
+  fun ignoresDescriptorsBeyondShorterIndexOrDescriptorArrays() {
+    val rows = mutableListOf(
+      Row("a", 1.0, 1, 0, "plain"),
+      Row("b", 2.0, 2, 0, "plain"),
+    )
+    val changed = applyListItemPatch(
+      rows,
+      indices = doubleArrayOf(0.0, 1.0, 0.0),
+      descriptors = arrayOf(Row("a", 4.0, 9, 9, "bad")),
+      sameDescriptor = { row, descriptor -> row.id == descriptor.id && row.version == descriptor.version },
+      replace = { row, descriptor -> row.copy(version = descriptor.version) },
+      sameIdentity = { row, descriptor -> row.id == descriptor.id },
+    )
+    assertArrayEquals(intArrayOf(0), changed)
+    assertEquals(listOf(4.0, 2.0), rows.map { it.version })
+    assertEquals(listOf(1L, 2L), rows.map { it.stableId })
+
+    val noCrash = applyListItemPatch(
+      rows,
+      indices = doubleArrayOf(0.0, 1.0),
+      descriptors = arrayOf(Row("a", 7.0, 9, 9, "bad")),
+      sameDescriptor = { row, descriptor -> row.id == descriptor.id && row.version == descriptor.version },
+      replace = { row, descriptor -> row.copy(version = descriptor.version) },
+      sameIdentity = { row, descriptor -> row.id == descriptor.id },
+    )
+    assertArrayEquals(intArrayOf(0), noCrash)
   }
 }

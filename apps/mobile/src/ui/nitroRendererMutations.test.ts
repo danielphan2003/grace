@@ -613,6 +613,40 @@ describe("nitro renderer ListDataSource updates", () => {
     dataSource.removeItem(0);
     expect(dataSource.getSnapshot().patch).toBeUndefined();
   });
+
+  it("deduplicates repeated indices in one batch and treats no-op updates as empty patches", async () => {
+    const { ListDataSource } = await import("nitro-ui-renderer");
+    const dataSource = new ListDataSource<TestListTypes>(testRowConfig);
+    dataSource.replaceData([row("a", "a0"), row("b", "b0"), row("c", "c0")]);
+    const snapshots: any[] = [];
+    dataSource.subscribe((snapshot: any) => {
+      snapshots.push(snapshot);
+    });
+    dataSource.updateItems([
+      { index: 2, item: row("c", "c1") },
+      { index: 0, item: row("a", "a1") },
+      { index: 2, item: row("c", "c2") },
+    ]);
+    expect(snapshots).toHaveLength(1);
+    const patched = snapshots[0];
+    expect(patched.patch?.indices).toEqual([0, 2]);
+    expect(patched.patch?.entries.map((entry: any) => entry.id)).toEqual([
+      patched.entries[0]!.id,
+      patched.entries[2]!.id,
+    ]);
+    expect(new Set(patched.patch?.indices).size).toBe(patched.patch?.indices.length);
+
+    const beforeEmpty = dataSource.getSnapshot();
+    dataSource.updateItems([]);
+    expect(dataSource.getSnapshot()).toBe(beforeEmpty);
+    expect(snapshots).toHaveLength(1);
+
+    const beforeNoop = dataSource.getSnapshot();
+    dataSource.updateItems([{ index: 1, item: row("b", "b0") }]);
+    expect(snapshots).toHaveLength(2);
+    expect(dataSource.getSnapshot().patch).toEqual({ indices: [], entries: [] });
+    expect(dataSource.getSnapshot().entries).toEqual(beforeNoop.entries);
+  });
 });
 
 describe("nitro renderer List patch updates", () => {
@@ -715,5 +749,159 @@ describe("nitro renderer List patch updates", () => {
     expect(list.snapshotItems.map((item: any) => item.version)).toEqual(
       finalEntries.map((entry: any) => entry.version),
     );
+  });
+
+  it("falls back to a full snapshot when native applyItemUpdates throws", async () => {
+    const { ListDataSource } = await import("nitro-ui-renderer");
+    const dataSource = new ListDataSource<TestListTypes>(testRowConfig);
+    const list = await mountList(dataSource);
+    dataSource.replaceData([row("a", "a0"), row("b", "b0"), row("c", "c0")]);
+    await flushMicrotasks();
+    const initialSnapshots = list.snapshotCalls;
+    const nativeApplyItemUpdates = list.applyItemUpdates;
+    let patchAttempts = 0;
+    list.applyItemUpdates = () => {
+      patchAttempts++;
+      throw new Error("native patch failed");
+    };
+
+    dataSource.updateItems([
+      { index: 0, item: row("a", "a1") },
+      { index: 2, item: row("c", "c1") },
+    ]);
+    await flushMicrotasks();
+    expect(patchAttempts).toBe(1);
+    expect(list.patchCalls).toHaveLength(0);
+    expect(list.snapshotCalls).toBe(initialSnapshots + 1);
+    const afterFallback = dataSource.getSnapshot().entries;
+    expect(list.snapshotItems.map((item: any) => [item.id, item.version])).toEqual(
+      afterFallback.map((entry: any) => [entry.id, entry.version]),
+    );
+
+    list.applyItemUpdates = nativeApplyItemUpdates;
+    dataSource.updateItems([{ index: 1, item: row("b", "b1") }]);
+    await flushMicrotasks();
+    expect(list.patchCalls).toHaveLength(1);
+    expect(list.patchCalls[0]?.indices).toEqual([1]);
+    expect(list.snapshotCalls).toBe(initialSnapshots + 1);
+    const afterRecovery = dataSource.getSnapshot().entries;
+    expect(list.snapshotItems.map((item: any) => [item.id, item.version])).toEqual(
+      afterRecovery.map((entry: any) => [entry.id, entry.version]),
+    );
+  });
+
+  it("falls back to a full snapshot when native applyItemUpdates is missing or not callable", async () => {
+    const { ListDataSource } = await import("nitro-ui-renderer");
+    const dataSource = new ListDataSource<TestListTypes>(testRowConfig);
+    const list = await mountList(dataSource);
+    dataSource.replaceData([row("a", "a0"), row("b", "b0"), row("c", "c0")]);
+    await flushMicrotasks();
+    const initialSnapshots = list.snapshotCalls;
+    list.applyItemUpdates = undefined as any;
+
+    dataSource.updateItems([{ index: 0, item: row("a", "a1") }]);
+    await flushMicrotasks();
+    expect(list.patchCalls).toHaveLength(0);
+    expect(list.snapshotCalls).toBe(initialSnapshots + 1);
+    expect(list.snapshotItems.map((item: any) => [item.id, item.version])).toEqual(
+      dataSource.getSnapshot().entries.map((entry: any) => [entry.id, entry.version]),
+    );
+
+    list.applyItemUpdates = null as any;
+    dataSource.updateItems([{ index: 2, item: row("c", "c2") }]);
+    await flushMicrotasks();
+    expect(list.snapshotCalls).toBe(initialSnapshots + 2);
+    expect(list.snapshotItems.map((item: any) => [item.id, item.version])).toEqual(
+      dataSource.getSnapshot().entries.map((entry: any) => [entry.id, entry.version]),
+    );
+  });
+
+  it("keeps patch and full-snapshot fallback results equivalent", async () => {
+    const { ListDataSource } = await import("nitro-ui-renderer");
+    const initial = [row("a", "a0"), row("b", "b0"), row("c", "c0"), row("d", "d0")];
+    async function run(forceFallback: boolean) {
+      const dataSource = new ListDataSource<TestListTypes>(testRowConfig);
+      const list = await mountList(dataSource);
+      if (forceFallback) {
+        list.applyItemUpdates = undefined as any;
+      }
+      dataSource.replaceData(initial);
+      await flushMicrotasks();
+      dataSource.updateItems([
+        { index: 2, item: row("c", "c1") },
+        { index: 1, item: row("b", "b1") },
+      ]);
+      await flushMicrotasks();
+      dataSource.replaceData([row("a", "a0"), row("b", "b2"), row("c", "c1"), row("d", "d0")]);
+      await flushMicrotasks();
+      dataSource.updateItems([]);
+      dataSource.updateItems([{ index: 0, item: row("a", "a0") }]);
+      await flushMicrotasks();
+      dataSource.updateItems([
+        { index: 3, item: row("d", "d1") },
+        { index: 0, item: row("a", "a1") },
+      ]);
+      await flushMicrotasks();
+      return {
+        descriptors: list.snapshotItems.map((item: any) => ({
+          id: item.id,
+          type: item.type,
+          version: item.version,
+          width: item.width,
+          height: item.height,
+        })),
+        entries: dataSource.getSnapshot().entries.map((entry: any) => ({
+          id: entry.id,
+          version: entry.version,
+          type: entry.item.type,
+        })),
+        patchCalls: list.patchCalls.length,
+        snapshotCalls: list.snapshotCalls,
+      };
+    }
+    const patched = await run(false);
+    const fallback = await run(true);
+    expect(patched.patchCalls).toBeGreaterThan(0);
+    expect(fallback.patchCalls).toBe(0);
+    expect(patched.descriptors).toEqual(fallback.descriptors);
+    expect(patched.entries).toEqual(fallback.entries);
+    expect(patched.entries.map((entry: any) => entry.version)).toEqual([9, 7, 5, 8]);
+  });
+
+  it("rejects duplicate row identities in a batch without notifying native", async () => {
+    const { ListDataSource } = await import("nitro-ui-renderer");
+    const dataSource = new ListDataSource<TestListTypes>();
+    const list = await mountList(dataSource);
+    dataSource.replaceData([row("a", "a0"), row("b", "b0"), row("c", "c0")]);
+    await flushMicrotasks();
+    const initialSnapshots = list.snapshotCalls;
+    const before = dataSource.getSnapshot();
+    expect(() =>
+      dataSource.updateItems([
+        { index: 0, item: row("a", "a1") },
+        { index: 2, item: row("a", "duplicate") },
+      ]),
+    ).toThrow(/duplicate/);
+    await flushMicrotasks();
+    expect(dataSource.getSnapshot()).toBe(before);
+    expect(list.snapshotCalls).toBe(initialSnapshots);
+    expect(list.patchCalls).toHaveLength(0);
+  });
+
+  it("does not call native for zero-length or no-op updates", async () => {
+    const { ListDataSource } = await import("nitro-ui-renderer");
+    const dataSource = new ListDataSource<TestListTypes>(testRowConfig);
+    const list = await mountList(dataSource);
+    dataSource.replaceData([row("a", "a0"), row("b", "b0")]);
+    await flushMicrotasks();
+    const initialSnapshots = list.snapshotCalls;
+    dataSource.updateItems([]);
+    await flushMicrotasks();
+    dataSource.updateItems([{ index: 0, item: row("a", "a0") }]);
+    await flushMicrotasks();
+    dataSource.updateItem(1, row("b", "b0"));
+    await flushMicrotasks();
+    expect(list.snapshotCalls).toBe(initialSnapshots);
+    expect(list.patchCalls).toHaveLength(0);
   });
 });

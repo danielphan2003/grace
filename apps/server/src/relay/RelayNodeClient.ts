@@ -99,6 +99,8 @@ const LARGE_HTTP_RESPONSE_WINDOW_FRAMES = 4;
 const MAX_WS_BUFFERED_AMOUNT = 8 * 1024 * 1024;
 const WS_DRAIN_POLL_INTERVAL_MS = 5;
 const WS_DRAIN_TIMEOUT_MS = 30_000;
+export const MAX_RELAY_REQUEST_FRAME_BYTES = 24 * 1024 * 1024;
+const MAX_RELAY_REQUEST_BASE64_CHARS = Math.ceil(MAX_RELAY_REQUEST_FRAME_BYTES / 3) * 4;
 const TUNNEL_GZIP_MIN_BYTES = 512;
 const INITIAL_RECONNECT_DELAY_MS = 1_000;
 const MAX_RECONNECT_DELAY_MS = 30_000;
@@ -215,6 +217,19 @@ interface HttpFlowState {
   readonly windowFrames: number;
   waiters: Array<() => void>;
 }
+
+export const creditHttpAck = (
+  flow: { readonly sent: number; acked: number },
+  frames: number,
+): boolean => {
+  if (!Number.isFinite(frames)) return false;
+  const credit = Math.floor(frames);
+  if (credit <= 0) return false;
+  const outstanding = flow.sent - flow.acked;
+  if (outstanding <= 0) return false;
+  flow.acked += Math.min(outstanding, credit);
+  return true;
+};
 
 const waitForFlowWindow = (flow: HttpFlowState, signal: AbortSignal): Promise<boolean> => {
   if (signal.aborted) return Promise.resolve(false);
@@ -358,6 +373,9 @@ export const gzipRelayBody = (bytes: Uint8Array, signal?: AbortSignal): Promise<
       total += chunk.byteLength;
     });
     gzip.on("error", fail);
+    gzip.on("close", () => {
+      if (!settled) fail(new Error("gzip closed before end"));
+    });
     gzip.on("end", () => {
       if (settled) return;
       settled = true;
@@ -371,7 +389,11 @@ export const gzipRelayBody = (bytes: Uint8Array, signal?: AbortSignal): Promise<
       resolve(out);
     });
     signal?.addEventListener("abort", onAbort, { once: true });
-    gzip.end(bytes);
+    try {
+      gzip.end(bytes);
+    } catch (err) {
+      fail(err);
+    }
   });
 
 function startRelayNodeClient(options: RelayNodeClientOptions): RelayNodeHandle {
@@ -406,6 +428,9 @@ function startRelayNodeClient(options: RelayNodeClientOptions): RelayNodeHandle 
   const cleanupActiveStreams = () => {
     for (const controller of inflightAbort.values()) {
       controller.abort();
+    }
+    for (const flow of inflightFlow.values()) {
+      flow.waiters = [];
     }
     inflightAbort.clear();
     inflightFlow.clear();
@@ -497,6 +522,10 @@ function startRelayNodeClient(options: RelayNodeClientOptions): RelayNodeHandle 
     reqId: string,
     frameBytes: Uint8Array,
   ): Promise<void> => {
+    if (inflightAbort.has(reqId)) {
+      sendJson(ws, { type: "http_err", reqId, message: "duplicate_request" });
+      return;
+    }
     const responseVersion: RelayFrameVersion =
       frameBytes[0] === RELAY_FRAME_VERSION_V2 ? RELAY_FRAME_VERSION_V2 : RELAY_FRAME_VERSION;
     let envelope: RelayHttpRequestEnvelope;
@@ -715,8 +744,12 @@ function startRelayNodeClient(options: RelayNodeClientOptions): RelayNodeHandle 
         sendJson(ws, { type: "http_err", reqId, message: "local_dispatch_failed" });
       }
     } finally {
-      inflightAbort.delete(reqId);
-      inflightFlow.delete(reqId);
+      if (inflightAbort.get(reqId) === controller) {
+        inflightAbort.delete(reqId);
+      }
+      if (inflightFlow.get(reqId) === flow) {
+        inflightFlow.delete(reqId);
+      }
       flow.waiters = [];
     }
   };
@@ -897,6 +930,14 @@ function startRelayNodeClient(options: RelayNodeClientOptions): RelayNodeHandle 
         const bytes = event.data instanceof Uint8Array ? event.data : new Uint8Array(event.data);
         const frame = decodeRelayBinaryFrame(bytes, BIN_OP_HTTP_REQ);
         if (frame !== undefined) {
+          if (frame.payload.byteLength > MAX_RELAY_REQUEST_FRAME_BYTES) {
+            sendJson(ws, {
+              type: "http_err",
+              reqId: frame.reqId,
+              message: "oversized_request_frame",
+            });
+            return;
+          }
           void handleHttpReq(ws, frame.reqId, frame.payload);
           return;
         }
@@ -929,16 +970,12 @@ function startRelayNodeClient(options: RelayNodeClientOptions): RelayNodeHandle 
           return;
         }
         case "http_ack": {
-          if (
-            typeof msg.reqId !== "string" ||
-            typeof msg.frames !== "number" ||
-            !Number.isFinite(msg.frames)
-          ) {
+          if (typeof msg.reqId !== "string" || typeof msg.frames !== "number") {
             return;
           }
           const flow = inflightFlow.get(msg.reqId);
           if (flow === undefined) return;
-          flow.acked += Math.max(0, Math.floor(msg.frames));
+          if (!creditHttpAck(flow, msg.frames)) return;
           const waiters = flow.waiters;
           flow.waiters = [];
           for (const wake of waiters) {
@@ -948,8 +985,25 @@ function startRelayNodeClient(options: RelayNodeClientOptions): RelayNodeHandle 
         }
         case "http_req": {
           if (typeof msg.reqId !== "string" || typeof msg.payloadBase64 !== "string") return;
+          if (msg.payloadBase64.length > MAX_RELAY_REQUEST_BASE64_CHARS) {
+            sendJson(ws, {
+              type: "http_err",
+              reqId: msg.reqId,
+              message: "oversized_request_frame",
+            });
+            return;
+          }
           try {
-            void handleHttpReq(ws, msg.reqId, base64ToBytes(msg.payloadBase64));
+            const payload = base64ToBytes(msg.payloadBase64);
+            if (payload.byteLength > MAX_RELAY_REQUEST_FRAME_BYTES) {
+              sendJson(ws, {
+                type: "http_err",
+                reqId: msg.reqId,
+                message: "oversized_request_frame",
+              });
+              return;
+            }
+            void handleHttpReq(ws, msg.reqId, payload);
           } catch {
             sendJson(ws, { type: "http_err", reqId: msg.reqId, message: "decryption_failed" });
           }

@@ -41,8 +41,8 @@ export interface GraceStorageHost {
   readonly getItem: (key: string) => string | null;
   readonly setItem: (key: string, value: string) => void;
   readonly removeItem: (key: string) => void;
-  // Optional key enumeration lets cleanup remove orphaned segment keys; hosts without it
-  // (Android SharedPreferences) still clean keys derivable from persisted metadata.
+  // Optional key enumeration lets cleanup remove orphaned base chunk and segment keys; hosts
+  // without it (Android SharedPreferences) still clean keys derivable from persisted metadata.
   readonly listKeys?: () => ReadonlyArray<string>;
 }
 

@@ -1,21 +1,25 @@
 // @effect-diagnostics globalDate:off -- catalog generations include a timestamp when crypto UUIDs are unavailable.
-// Mobile/web catalog persistence keeps the full catalog snapshot as the restorable base and appends
-// bounded, checksummed delta segments (manifest v3, segment v3) after small sync and metadata deltas.
+// Mobile/web catalog persistence keeps the restorable base snapshot in bounded, checksummed chunks
+// (snapshot manifest v3) and appends bounded, checksummed delta segments (manifest v3, segment v3)
+// after small sync and metadata deltas.
 //
-// Write order for a delta flush is: segment (a new key or the alternate slot of the last segment),
-// manifest, cursor key, cursor metadata. A power loss between any two writes leaves either the previous
-// manifest (previous slot still live) or a new manifest whose deltas derive the committed cursor, so
-// restore never applies a half-written segment. Every segment ref records the exact serialized length
-// and a deterministic checksum of the segment string, plus delta/item counts and monotonic cursors;
-// any mismatch falls back to the base snapshot and resyncs from its cursor.
+// Write order for a full snapshot or compaction is: stage metadata, base chunks under a fresh
+// generation, snapshot manifest (chunk refs), cursor key, cursor metadata, then cleanup of the
+// previous generation. A power loss before the manifest write leaves the previous manifest and its
+// chunks intact; a power loss after it leaves a complete new base whose cursor is baked into the
+// manifest, never a half-written snapshot. Write order for a delta flush is: segment (a new key or the
+// alternate slot of the last segment), manifest, cursor key, cursor metadata. Every chunk and segment
+// ref records the exact serialized length and a deterministic checksum, plus counts and monotonic
+// cursors; any mismatch falls back to the base snapshot or resyncs from zero when the base itself is
+// corrupt or missing.
 //
 // Android SharedPreferences commits individual keys asynchronously, so the ordering above is the only
 // atomicity available without native changes. Hosts that implement `listKeys` let cleanup remove every
-// segment key under the catalog prefix (web localStorage does). Android does not expose key enumeration,
-// so cleanup derives keys from the manifest, snapshot/cursor metadata, and the retired generation marker;
-// an orphan is only possible if the manifest and all metadata are corrupt at once, and it never affects
-// restored data. Quota failures on any segment/manifest write fall back to a full snapshot, or retain
-// pending changes for retry when the full snapshot also fails.
+// base chunk or segment key under the catalog prefix (web localStorage does). Android does not expose
+// key enumeration, so cleanup derives keys from the stage marker, snapshot/cursor metadata, manifest,
+// and retired generation markers; an orphan is only possible if all metadata is corrupt at once, and it
+// never affects restored data. Quota failures on any write clean staged keys and leave the previous
+// snapshot intact, or retain pending changes for retry when no snapshot was committed.
 import { isNonEmptyString, type Track, type TrackId } from "@grace/contracts";
 import * as Predicate from "effect/Predicate";
 import type { GraceStorageHost } from "./host.ts";
@@ -23,14 +27,19 @@ import { isSyncCursor, parseTrack } from "./parsers.ts";
 import { compareTrackTitles, parseCachedTracks } from "./storeSupport.ts";
 
 const CATALOG_SNAPSHOT_META_VERSION = 2;
+const CATALOG_CHUNKED_SNAPSHOT_META_VERSION = 3 as const;
+const CATALOG_BASE_STAGE_VERSION = 1 as const;
 const CATALOG_CURSOR_META_VERSION = 1;
 const CATALOG_DELTA_MANIFEST_VERSION = 3;
 const CATALOG_DELTA_SEGMENT_VERSION = 3;
 export const CATALOG_DELTA_MAX_COUNT = 4096;
 const CATALOG_DELTA_MAX_ITEMS = 50_000;
 const CATALOG_DELTA_MAX_BYTES = 8_000_000;
-// Keeps every segment below the Android KV blob cache threshold (512K chars).
+// Keeps every chunk and segment below the Android KV blob cache threshold (512K chars).
+export const CATALOG_SNAPSHOT_MAX_CHUNK_CHARS = 256_000;
 export const CATALOG_DELTA_MAX_SEGMENT_CHARS = 256_000;
+// Keeps the snapshot manifest itself under the chunk cap (about 2,048 refs).
+export const CATALOG_SNAPSHOT_MAX_CHUNKS = 2048;
 // Bounds manifest size (~32 refs) and segments whose writes are rewritten during coalescing.
 export const CATALOG_DELTA_MAX_SEGMENTS = 32;
 
@@ -43,6 +52,7 @@ interface CatalogStorageKeys {
   readonly catalogKey: string;
   readonly cursorKey: string;
   readonly snapshotMetaKey: string;
+  readonly snapshotStageKey: string;
   readonly cursorMetaKey: string;
   readonly deltaManifestKey: string;
 }
@@ -63,6 +73,12 @@ export interface PersistedCatalogDeltaSegmentRef {
   readonly checksum: string;
 }
 
+interface PersistedCatalogBaseChunkRef {
+  readonly index: number;
+  readonly byteCount: number;
+  readonly checksum: string;
+}
+
 interface PersistedCatalogDeltaManifest {
   readonly version: typeof CATALOG_DELTA_MANIFEST_VERSION;
   readonly generation: string;
@@ -75,12 +91,33 @@ interface PersistedCatalogDeltaSegment {
   readonly deltas: ReadonlyArray<PersistedCatalogDelta>;
 }
 
-interface PersistedCatalogSnapshotMeta {
+interface PersistedCatalogLegacySnapshotMeta {
   readonly version: typeof CATALOG_SNAPSHOT_META_VERSION;
   readonly generation: string;
   readonly cursor: number;
   readonly retiredGeneration?: string;
   readonly retiredSegmentCount?: number;
+}
+
+interface PersistedCatalogChunkedSnapshotMeta {
+  readonly version: typeof CATALOG_CHUNKED_SNAPSHOT_META_VERSION;
+  readonly generation: string;
+  readonly cursor: number;
+  readonly baseChunks: ReadonlyArray<PersistedCatalogBaseChunkRef>;
+  readonly retiredGeneration?: string;
+  readonly retiredSegmentCount?: number;
+  readonly retiredBaseGeneration?: string;
+  readonly retiredBaseChunkCount?: number;
+}
+
+type PersistedCatalogSnapshotMeta =
+  | PersistedCatalogLegacySnapshotMeta
+  | PersistedCatalogChunkedSnapshotMeta;
+
+interface PersistedCatalogBaseStage {
+  readonly version: typeof CATALOG_BASE_STAGE_VERSION;
+  readonly generation: string;
+  readonly chunkCount: number;
 }
 
 interface PersistedCatalogCursorMeta {
@@ -93,6 +130,7 @@ interface PersistedCatalogCursorMeta {
 interface PersistedCatalogState {
   readonly generation: string | null;
   readonly baseCursor: number;
+  readonly baseChunkCount: number;
   readonly segments: ReadonlyArray<PersistedCatalogDeltaSegmentRef>;
   readonly deltaCount: number;
   readonly itemCount: number;
@@ -169,9 +207,15 @@ const catalogStorageKeysFor = (catalogKey: string, cursorKey: string): CatalogSt
   catalogKey,
   cursorKey,
   snapshotMetaKey: `${catalogKey}.meta`,
+  snapshotStageKey: `${catalogKey}.baseStage`,
   cursorMetaKey: `${cursorKey}.meta`,
   deltaManifestKey: `${catalogKey}.delta`,
 });
+
+const baseChunkPrefixFor = (keys: CatalogStorageKeys): string => `${keys.catalogKey}.base.`;
+
+const baseChunkKeyFor = (keys: CatalogStorageKeys, generation: string, index: number): string =>
+  `${baseChunkPrefixFor(keys)}${encodeURIComponent(generation)}.${index}`;
 
 const deltaSegmentKeyFor = (
   keys: CatalogStorageKeys,
@@ -231,38 +275,131 @@ const readLegacyCursor = (storage: GraceStorageHost, key: string): number => {
   return Number.isInteger(parsed) && parsed >= 0 ? parsed : 0;
 };
 
+const parseBaseChunkRefs = (raw: unknown): Array<PersistedCatalogBaseChunkRef> | null => {
+  if (!Array.isArray(raw) || raw.length === 0 || raw.length > CATALOG_SNAPSHOT_MAX_CHUNKS) {
+    return null;
+  }
+  const refs = new Array<PersistedCatalogBaseChunkRef>(raw.length);
+  for (let index = 0; index < raw.length; index += 1) {
+    const entry = raw[index];
+    if (!Predicate.isObject(entry) || entry.index !== index) return null;
+    const byteCount = entry.byteCount;
+    const checksum = entry.checksum;
+    if (
+      typeof byteCount !== "number" ||
+      !Number.isInteger(byteCount) ||
+      byteCount <= 0 ||
+      byteCount > CATALOG_SNAPSHOT_MAX_CHUNK_CHARS ||
+      typeof checksum !== "string" ||
+      !/^[0-9a-f]{16}$/.test(checksum)
+    ) {
+      return null;
+    }
+    refs[index] = { index, byteCount, checksum };
+  }
+  return refs;
+};
+
 const parseSnapshotMeta = (raw: unknown): PersistedCatalogSnapshotMeta | null => {
   if (
     !Predicate.isObject(raw) ||
-    (raw.version !== 1 && raw.version !== CATALOG_SNAPSHOT_META_VERSION) ||
+    (raw.version !== 1 &&
+      raw.version !== CATALOG_SNAPSHOT_META_VERSION &&
+      raw.version !== CATALOG_CHUNKED_SNAPSHOT_META_VERSION) ||
     !isNonEmptyString(raw.generation) ||
     !isSyncCursor(raw.cursor)
   ) {
     return null;
   }
-  if (raw.retiredGeneration === undefined && raw.retiredSegmentCount === undefined) {
+  let retiredGeneration: string | undefined;
+  let retiredSegmentCount: number | undefined;
+  if (raw.retiredGeneration !== undefined || raw.retiredSegmentCount !== undefined) {
+    if (
+      !isNonEmptyString(raw.retiredGeneration) ||
+      typeof raw.retiredSegmentCount !== "number" ||
+      !Number.isInteger(raw.retiredSegmentCount) ||
+      raw.retiredSegmentCount < 0 ||
+      raw.retiredSegmentCount > CATALOG_DELTA_MAX_SEGMENTS
+    ) {
+      return null;
+    }
+    retiredGeneration = raw.retiredGeneration;
+    retiredSegmentCount = raw.retiredSegmentCount;
+  }
+  if (raw.version === CATALOG_CHUNKED_SNAPSHOT_META_VERSION) {
+    const baseChunks = parseBaseChunkRefs(raw.baseChunks);
+    if (baseChunks === null) return null;
+    let retiredBaseGeneration: string | undefined;
+    let retiredBaseChunkCount: number | undefined;
+    if (raw.retiredBaseGeneration !== undefined || raw.retiredBaseChunkCount !== undefined) {
+      if (
+        !isNonEmptyString(raw.retiredBaseGeneration) ||
+        typeof raw.retiredBaseChunkCount !== "number" ||
+        !Number.isInteger(raw.retiredBaseChunkCount) ||
+        raw.retiredBaseChunkCount <= 0 ||
+        raw.retiredBaseChunkCount > CATALOG_SNAPSHOT_MAX_CHUNKS
+      ) {
+        return null;
+      }
+      retiredBaseGeneration = raw.retiredBaseGeneration;
+      retiredBaseChunkCount = raw.retiredBaseChunkCount;
+    }
     return {
-      version: CATALOG_SNAPSHOT_META_VERSION,
+      version: CATALOG_CHUNKED_SNAPSHOT_META_VERSION,
       generation: raw.generation,
       cursor: raw.cursor,
+      baseChunks,
+      ...(retiredGeneration !== undefined && retiredSegmentCount !== undefined
+        ? { retiredGeneration, retiredSegmentCount }
+        : {}),
+      ...(retiredBaseGeneration !== undefined && retiredBaseChunkCount !== undefined
+        ? { retiredBaseGeneration, retiredBaseChunkCount }
+        : {}),
     };
-  }
-  if (
-    !isNonEmptyString(raw.retiredGeneration) ||
-    typeof raw.retiredSegmentCount !== "number" ||
-    !Number.isInteger(raw.retiredSegmentCount) ||
-    raw.retiredSegmentCount < 0 ||
-    raw.retiredSegmentCount > CATALOG_DELTA_MAX_SEGMENTS
-  ) {
-    return null;
   }
   return {
     version: CATALOG_SNAPSHOT_META_VERSION,
     generation: raw.generation,
     cursor: raw.cursor,
-    retiredGeneration: raw.retiredGeneration,
-    retiredSegmentCount: raw.retiredSegmentCount,
+    ...(retiredGeneration !== undefined && retiredSegmentCount !== undefined
+      ? { retiredGeneration, retiredSegmentCount }
+      : {}),
   };
+};
+
+const parseSnapshotStage = (raw: unknown): PersistedCatalogBaseStage | null => {
+  if (
+    !Predicate.isObject(raw) ||
+    raw.version !== CATALOG_BASE_STAGE_VERSION ||
+    !isNonEmptyString(raw.generation) ||
+    typeof raw.chunkCount !== "number" ||
+    !Number.isInteger(raw.chunkCount) ||
+    raw.chunkCount <= 0 ||
+    raw.chunkCount > CATALOG_SNAPSHOT_MAX_CHUNKS
+  ) {
+    return null;
+  }
+  return {
+    version: CATALOG_BASE_STAGE_VERSION,
+    generation: raw.generation,
+    chunkCount: raw.chunkCount,
+  };
+};
+
+const splitSnapshotChunks = (serialized: string): Array<string> => {
+  if (serialized.length === 0) return [""];
+  const chunks: Array<string> = [];
+  let start = 0;
+  while (start < serialized.length) {
+    let end = Math.min(start + CATALOG_SNAPSHOT_MAX_CHUNK_CHARS, serialized.length);
+    if (end < serialized.length) {
+      const lastCode = serialized.charCodeAt(end - 1);
+      if (lastCode >= 0xd800 && lastCode <= 0xdbff && end - 1 > start) end -= 1;
+    }
+    chunks.push(serialized.slice(start, end));
+    start = end;
+  }
+  return chunks;
 };
 
 const parseCursorMeta = (raw: unknown): PersistedCatalogCursorMeta | null => {
@@ -559,25 +696,198 @@ const cleanupDeltaStorage = (
   for (const key of keySet) safeRemoveItem(storage, key);
 };
 
-const clearRetiredGeneration = (
+const addBaseChunkKeysForGeneration = (
+  target: Set<string>,
+  keys: CatalogStorageKeys,
+  generation: string,
+  chunkCount: number,
+): void => {
+  const bound = Math.min(Math.max(chunkCount, 0), CATALOG_SNAPSHOT_MAX_CHUNKS);
+  for (let index = 0; index < bound; index += 1) {
+    target.add(baseChunkKeyFor(keys, generation, index));
+  }
+};
+
+const cleanupBaseGenerationChunks = (
   storage: GraceStorageHost,
   keys: CatalogStorageKeys,
-  meta: PersistedCatalogSnapshotMeta,
-): PersistedCatalogSnapshotMeta => {
-  if (meta.retiredGeneration === undefined) return meta;
-  cleanupGenerationSegments(
-    storage,
-    keys,
-    meta.retiredGeneration,
-    meta.retiredSegmentCount ?? CATALOG_DELTA_MAX_SEGMENTS,
-  );
-  const cleared: PersistedCatalogSnapshotMeta = {
-    version: CATALOG_SNAPSHOT_META_VERSION,
-    generation: meta.generation,
-    cursor: meta.cursor,
-  };
-  safeSetItem(storage, keys.snapshotMetaKey, JSON.stringify(cleared));
-  return cleared;
+  generation: string,
+  chunkCount: number,
+): void => {
+  const keySet = new Set<string>();
+  addBaseChunkKeysForGeneration(keySet, keys, generation, chunkCount);
+  for (const key of keySet) safeRemoveItem(storage, key);
+};
+
+const cleanupUnknownBaseChunks = (
+  storage: GraceStorageHost,
+  keys: CatalogStorageKeys,
+  keepGeneration: string | null,
+): void => {
+  if (storage.listKeys === undefined) return;
+  const prefix = baseChunkPrefixFor(keys);
+  const keepPrefix =
+    keepGeneration === null ? null : `${prefix}${encodeURIComponent(keepGeneration)}.`;
+  try {
+    for (const key of storage.listKeys()) {
+      if (!key.startsWith(prefix)) continue;
+      if (keepPrefix !== null && key.startsWith(keepPrefix)) continue;
+      safeRemoveItem(storage, key);
+    }
+  } catch {
+    // Optional host key listing is best effort.
+  }
+};
+
+const cleanupBaseStorage = (
+  storage: GraceStorageHost,
+  keys: CatalogStorageKeys,
+  known: ReadonlyArray<{ readonly generation: string; readonly chunkCount: number }> = [],
+): void => {
+  const keySet = new Set<string>();
+  for (const entry of known) {
+    addBaseChunkKeysForGeneration(keySet, keys, entry.generation, entry.chunkCount);
+  }
+  const parsedMeta = parseSnapshotMeta(readJsonValue(storage, keys.snapshotMetaKey));
+  if (parsedMeta !== null && parsedMeta.version === CATALOG_CHUNKED_SNAPSHOT_META_VERSION) {
+    addBaseChunkKeysForGeneration(
+      keySet,
+      keys,
+      parsedMeta.generation,
+      parsedMeta.baseChunks.length,
+    );
+    if (
+      parsedMeta.retiredBaseGeneration !== undefined &&
+      parsedMeta.retiredBaseChunkCount !== undefined
+    ) {
+      addBaseChunkKeysForGeneration(
+        keySet,
+        keys,
+        parsedMeta.retiredBaseGeneration,
+        parsedMeta.retiredBaseChunkCount,
+      );
+    }
+  }
+  const stage = parseSnapshotStage(readJsonValue(storage, keys.snapshotStageKey));
+  if (stage !== null) {
+    addBaseChunkKeysForGeneration(keySet, keys, stage.generation, stage.chunkCount);
+  }
+  if (storage.listKeys !== undefined) {
+    try {
+      const prefix = baseChunkPrefixFor(keys);
+      for (const key of storage.listKeys()) {
+        if (key.startsWith(prefix)) keySet.add(key);
+      }
+    } catch {
+      // Optional host key listing is best effort.
+    }
+  }
+  for (const key of keySet) safeRemoveItem(storage, key);
+  safeRemoveItem(storage, keys.snapshotStageKey);
+};
+
+const cleanupSnapshotStage = (
+  storage: GraceStorageHost,
+  keys: CatalogStorageKeys,
+  activeGeneration: string | null,
+): void => {
+  const rawStageText = safeGetItem(storage, keys.snapshotStageKey);
+  if (rawStageText === null) return;
+  let rawStage: unknown = null;
+  try {
+    rawStage = JSON.parse(rawStageText) as unknown;
+  } catch {
+    rawStage = null;
+  }
+  const stage = parseSnapshotStage(rawStage);
+  if (stage !== null && stage.generation !== activeGeneration) {
+    cleanupBaseGenerationChunks(storage, keys, stage.generation, stage.chunkCount);
+  }
+  safeRemoveItem(storage, keys.snapshotStageKey);
+};
+
+const parseCatalogBaseChunks = (
+  storage: GraceStorageHost,
+  keys: CatalogStorageKeys,
+  meta: PersistedCatalogChunkedSnapshotMeta,
+): Array<Track> | null => {
+  const parts = new Array<string>(meta.baseChunks.length);
+  for (const ref of meta.baseChunks) {
+    const raw = safeGetItem(storage, baseChunkKeyFor(keys, meta.generation, ref.index));
+    if (raw === null) return null;
+    if (textLength(raw) !== ref.byteCount) return null;
+    if (catalogSegmentChecksum(raw) !== ref.checksum) return null;
+    parts[ref.index] = raw;
+  }
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(parts.join("")) as unknown;
+  } catch {
+    return null;
+  }
+  if (!Array.isArray(parsed)) return null;
+  return parseCachedTracks(parsed);
+};
+
+const resetCatalogStorage = (
+  storage: GraceStorageHost,
+  keys: CatalogStorageKeys,
+  knownBase: ReadonlyArray<{ readonly generation: string; readonly chunkCount: number }> = [],
+  knownSegmentKeys: ReadonlySet<string> = new Set(),
+): void => {
+  cleanupDeltaStorage(storage, keys, knownSegmentKeys);
+  cleanupBaseStorage(storage, keys, knownBase);
+  safeRemoveItem(storage, keys.snapshotMetaKey);
+  safeRemoveItem(storage, keys.cursorMetaKey);
+  safeRemoveItem(storage, keys.catalogKey);
+  safeRemoveItem(storage, keys.cursorKey);
+};
+
+const clearRetiredGeneration = <T extends PersistedCatalogSnapshotMeta>(
+  storage: GraceStorageHost,
+  keys: CatalogStorageKeys,
+  meta: T,
+): T => {
+  const retiredGeneration = meta.retiredGeneration;
+  const retiredSegmentCount = meta.retiredSegmentCount;
+  const retiredBaseGeneration =
+    meta.version === CATALOG_CHUNKED_SNAPSHOT_META_VERSION ? meta.retiredBaseGeneration : undefined;
+  const retiredBaseChunkCount =
+    meta.version === CATALOG_CHUNKED_SNAPSHOT_META_VERSION ? meta.retiredBaseChunkCount : undefined;
+  if (retiredGeneration === undefined && retiredBaseGeneration === undefined) {
+    return meta;
+  }
+  if (retiredGeneration !== undefined) {
+    cleanupGenerationSegments(
+      storage,
+      keys,
+      retiredGeneration,
+      retiredSegmentCount ?? CATALOG_DELTA_MAX_SEGMENTS,
+    );
+  }
+  if (retiredBaseGeneration !== undefined) {
+    cleanupBaseGenerationChunks(
+      storage,
+      keys,
+      retiredBaseGeneration,
+      retiredBaseChunkCount ?? CATALOG_SNAPSHOT_MAX_CHUNKS,
+    );
+  }
+  const cleared: PersistedCatalogSnapshotMeta =
+    meta.version === CATALOG_CHUNKED_SNAPSHOT_META_VERSION
+      ? {
+          version: CATALOG_CHUNKED_SNAPSHOT_META_VERSION,
+          generation: meta.generation,
+          cursor: meta.cursor,
+          baseChunks: meta.baseChunks,
+        }
+      : {
+          version: CATALOG_SNAPSHOT_META_VERSION,
+          generation: meta.generation,
+          cursor: meta.cursor,
+        };
+  safeSetItem(storage, keys.snapshotMetaKey, serializeSnapshotMeta(cleared));
+  return cleared as T;
 };
 
 const cleanupStaleSegmentSlots = (
@@ -595,6 +905,7 @@ const cleanupStaleSegmentSlots = (
 const legacyCatalogState = (cursor: number): PersistedCatalogState => ({
   generation: null,
   baseCursor: cursor,
+  baseChunkCount: 0,
   segments: [],
   deltaCount: 0,
   itemCount: 0,
@@ -603,9 +914,14 @@ const legacyCatalogState = (cursor: number): PersistedCatalogState => ({
   lastSegmentDeltas: null,
 });
 
-const restoredBaseState = (generation: string, baseCursor: number): PersistedCatalogState => ({
+const restoredBaseState = (
+  generation: string,
+  baseCursor: number,
+  baseChunkCount = 0,
+): PersistedCatalogState => ({
   generation,
   baseCursor,
+  baseChunkCount,
   segments: [],
   deltaCount: 0,
   itemCount: 0,
@@ -614,91 +930,45 @@ const restoredBaseState = (generation: string, baseCursor: number): PersistedCat
   lastSegmentDeltas: null,
 });
 
-const restoreCatalogData = (
-  storage: GraceStorageHost,
-  keys: CatalogStorageKeys,
-  segmented: boolean,
-): RestoredCatalogData => {
-  const rawCatalog = safeGetItem(storage, keys.catalogKey);
-  if (rawCatalog === null) {
-    if (!segmented)
-      return { tracks: [], cursor: readLegacyCursor(storage, keys.cursorKey), state: null };
-    const rawManifest = safeGetItem(storage, keys.deltaManifestKey);
-    const meta = parseSnapshotMeta(readJsonValue(storage, keys.snapshotMetaKey));
-    if (rawManifest === null && meta === null) {
-      return { tracks: [], cursor: readLegacyCursor(storage, keys.cursorKey), state: null };
-    }
-    cleanupDeltaStorage(storage, keys, new Set());
-    safeRemoveItem(storage, keys.snapshotMetaKey);
-    safeRemoveItem(storage, keys.cursorMetaKey);
-    return { tracks: [], cursor: 0, state: null };
-  }
+const parseLegacyCatalogText = (rawCatalog: string): Array<Track> | null => {
   let parsedCatalog: unknown;
   try {
     parsedCatalog = JSON.parse(rawCatalog) as unknown;
   } catch {
-    if (segmented) {
-      cleanupDeltaStorage(storage, keys, new Set());
-      safeRemoveItem(storage, keys.snapshotMetaKey);
-      safeRemoveItem(storage, keys.cursorMetaKey);
-    }
-    return { tracks: [], cursor: 0, state: null };
+    return null;
   }
-  if (!Array.isArray(parsedCatalog)) {
-    if (segmented) {
-      cleanupDeltaStorage(storage, keys, new Set());
-      safeRemoveItem(storage, keys.snapshotMetaKey);
-      safeRemoveItem(storage, keys.cursorMetaKey);
-    }
-    return { tracks: [], cursor: 0, state: null };
-  }
-  const baseTracks = parseCachedTracks(parsedCatalog);
-  if (!segmented) {
-    return {
-      tracks: baseTracks,
-      cursor: readLegacyCursor(storage, keys.cursorKey),
-      state: null,
-    };
-  }
-  const rawSnapshotMeta = safeGetItem(storage, keys.snapshotMetaKey);
-  const parsedMeta = parseSnapshotMeta(readJsonValue(storage, keys.snapshotMetaKey));
-  if (parsedMeta === null) {
-    cleanupDeltaStorage(storage, keys, new Set());
-    safeRemoveItem(storage, keys.snapshotMetaKey);
-    safeRemoveItem(storage, keys.cursorMetaKey);
-    if (rawSnapshotMeta === null) {
-      const legacyCursor = readLegacyCursor(storage, keys.cursorKey);
-      return {
-        tracks: baseTracks,
-        cursor: legacyCursor,
-        state: legacyCatalogState(legacyCursor),
-      };
-    }
-    // Corrupt snapshot metadata leaves the base catalog at an unknown cursor; restart from zero.
-    safeRemoveItem(storage, keys.catalogKey);
-    return { tracks: [], cursor: 0, state: null };
-  }
-  const meta = clearRetiredGeneration(storage, keys, parsedMeta);
+  if (!Array.isArray(parsedCatalog)) return null;
+  return parseCachedTracks(parsedCatalog);
+};
+
+const restoreDeltaState = (
+  storage: GraceStorageHost,
+  keys: CatalogStorageKeys,
+  generation: string,
+  baseCursor: number,
+  baseChunkCount: number,
+  baseTracks: Array<Track>,
+): RestoredCatalogData => {
   const rawManifestText = safeGetItem(storage, keys.deltaManifestKey);
   if (rawManifestText === null) {
     const cursorMeta = parseCursorMeta(readJsonValue(storage, keys.cursorMetaKey));
     const baseMetadataCurrent =
       cursorMeta !== null &&
-      cursorMeta.generation === meta.generation &&
+      cursorMeta.generation === generation &&
       cursorMeta.deltaCount === 0 &&
-      cursorMeta.cursor >= meta.cursor;
+      cursorMeta.cursor >= baseCursor;
     if (baseMetadataCurrent) {
       // A crash between the first segment write and the manifest leaves only index 0 orphaned.
-      safeRemoveItem(storage, deltaSegmentKeyFor(keys, meta.generation, 0, 0));
-      safeRemoveItem(storage, deltaSegmentKeyFor(keys, meta.generation, 0, 1));
+      safeRemoveItem(storage, deltaSegmentKeyFor(keys, generation, 0, 0));
+      safeRemoveItem(storage, deltaSegmentKeyFor(keys, generation, 0, 1));
     } else {
-      cleanupGenerationSegments(storage, keys, meta.generation, CATALOG_DELTA_MAX_SEGMENTS);
+      cleanupGenerationSegments(storage, keys, generation, CATALOG_DELTA_MAX_SEGMENTS);
     }
-    const cursor = baseMetadataCurrent && cursorMeta !== null ? cursorMeta.cursor : meta.cursor;
+    const cursor = baseMetadataCurrent && cursorMeta !== null ? cursorMeta.cursor : baseCursor;
     return {
       tracks: baseTracks,
       cursor,
-      state: restoredBaseState(meta.generation, meta.cursor),
+      state: restoredBaseState(generation, baseCursor, baseChunkCount),
     };
   }
   let rawManifest: unknown;
@@ -707,37 +977,37 @@ const restoreCatalogData = (
   } catch {
     rawManifest = null;
   }
-  const manifest = parsePersistedDeltaManifest(rawManifest, meta.generation);
+  const manifest = parsePersistedDeltaManifest(rawManifest, generation);
   if (manifest === null) {
     cleanupDeltaStorage(storage, keys, new Set());
     safeRemoveItem(storage, keys.cursorMetaKey);
     return {
       tracks: baseTracks,
-      cursor: meta.cursor,
-      state: restoredBaseState(meta.generation, meta.cursor),
+      cursor: baseCursor,
+      state: restoredBaseState(generation, baseCursor, baseChunkCount),
     };
   }
   const parsedSegments = parsePersistedDeltaSegments(
     storage,
     keys,
     manifest,
-    meta.generation,
-    meta.cursor,
+    generation,
+    baseCursor,
   );
   if (parsedSegments === null) {
     cleanupDeltaStorage(storage, keys, new Set());
     safeRemoveItem(storage, keys.cursorMetaKey);
     return {
       tracks: baseTracks,
-      cursor: meta.cursor,
-      state: restoredBaseState(meta.generation, meta.cursor),
+      cursor: baseCursor,
+      state: restoredBaseState(generation, baseCursor, baseChunkCount),
     };
   }
-  cleanupStaleSegmentSlots(storage, keys, meta.generation, manifest.segments);
+  cleanupStaleSegmentSlots(storage, keys, generation, manifest.segments);
   const cursorMeta = parseCursorMeta(readJsonValue(storage, keys.cursorMetaKey));
   const restoredCursor =
     cursorMeta !== null &&
-    cursorMeta.generation === meta.generation &&
+    cursorMeta.generation === generation &&
     cursorMeta.deltaCount === manifest.deltaCount &&
     cursorMeta.cursor >= parsedSegments.lastCursor
       ? cursorMeta.cursor
@@ -746,8 +1016,9 @@ const restoreCatalogData = (
     tracks: applyCatalogDeltas(baseTracks, parsedSegments.deltas),
     cursor: restoredCursor,
     state: {
-      generation: meta.generation,
-      baseCursor: meta.cursor,
+      generation,
+      baseCursor,
+      baseChunkCount,
       segments: manifest.segments,
       deltaCount: manifest.deltaCount,
       itemCount: manifest.itemCount,
@@ -756,6 +1027,104 @@ const restoreCatalogData = (
       lastSegmentDeltas: parsedSegments.lastSegmentDeltas,
     },
   };
+};
+
+const restoreCatalogData = (
+  storage: GraceStorageHost,
+  keys: CatalogStorageKeys,
+  segmented: boolean,
+): RestoredCatalogData => {
+  if (!segmented) {
+    const rawCatalog = safeGetItem(storage, keys.catalogKey);
+    if (rawCatalog === null) {
+      return { tracks: [], cursor: readLegacyCursor(storage, keys.cursorKey), state: null };
+    }
+    const baseTracks = parseLegacyCatalogText(rawCatalog);
+    if (baseTracks === null) return { tracks: [], cursor: 0, state: null };
+    return {
+      tracks: baseTracks,
+      cursor: readLegacyCursor(storage, keys.cursorKey),
+      state: null,
+    };
+  }
+  const rawSnapshotMetaText = safeGetItem(storage, keys.snapshotMetaKey);
+  let rawSnapshotMetaValue: unknown = null;
+  if (rawSnapshotMetaText !== null) {
+    try {
+      rawSnapshotMetaValue = JSON.parse(rawSnapshotMetaText) as unknown;
+    } catch {
+      rawSnapshotMetaValue = null;
+    }
+  }
+  const parsedMeta = rawSnapshotMetaText === null ? null : parseSnapshotMeta(rawSnapshotMetaValue);
+  if (rawSnapshotMetaText !== null && parsedMeta === null) {
+    // Corrupt snapshot metadata leaves the base catalog at an unknown cursor; restart from zero.
+    resetCatalogStorage(storage, keys);
+    return { tracks: [], cursor: 0, state: null };
+  }
+  if (parsedMeta !== null && parsedMeta.version === CATALOG_CHUNKED_SNAPSHOT_META_VERSION) {
+    cleanupSnapshotStage(storage, keys, parsedMeta.generation);
+    const meta = clearRetiredGeneration(storage, keys, parsedMeta);
+    cleanupUnknownBaseChunks(storage, keys, meta.generation);
+    const baseTracks = parseCatalogBaseChunks(storage, keys, meta);
+    if (baseTracks === null) {
+      resetCatalogStorage(storage, keys, [
+        { generation: meta.generation, chunkCount: meta.baseChunks.length },
+      ]);
+      return { tracks: [], cursor: 0, state: null };
+    }
+    // A chunked manifest supersedes any stale legacy full snapshot left by a crash.
+    safeRemoveItem(storage, keys.catalogKey);
+    return restoreDeltaState(
+      storage,
+      keys,
+      meta.generation,
+      meta.cursor,
+      meta.baseChunks.length,
+      baseTracks,
+    );
+  }
+  if (parsedMeta !== null) {
+    cleanupSnapshotStage(storage, keys, null);
+    cleanupUnknownBaseChunks(storage, keys, null);
+    const rawCatalog = safeGetItem(storage, keys.catalogKey);
+    if (rawCatalog === null) {
+      resetCatalogStorage(storage, keys);
+      return { tracks: [], cursor: 0, state: null };
+    }
+    const baseTracks = parseLegacyCatalogText(rawCatalog);
+    if (baseTracks === null) {
+      resetCatalogStorage(storage, keys);
+      return { tracks: [], cursor: 0, state: null };
+    }
+    const meta = clearRetiredGeneration(storage, keys, parsedMeta);
+    return restoreDeltaState(storage, keys, meta.generation, meta.cursor, 0, baseTracks);
+  }
+  cleanupSnapshotStage(storage, keys, null);
+  cleanupUnknownBaseChunks(storage, keys, null);
+  const rawCatalog = safeGetItem(storage, keys.catalogKey);
+  if (rawCatalog !== null) {
+    const baseTracks = parseLegacyCatalogText(rawCatalog);
+    if (baseTracks === null) {
+      resetCatalogStorage(storage, keys);
+      return { tracks: [], cursor: 0, state: null };
+    }
+    cleanupDeltaStorage(storage, keys, new Set());
+    safeRemoveItem(storage, keys.snapshotMetaKey);
+    safeRemoveItem(storage, keys.cursorMetaKey);
+    const legacyCursor = readLegacyCursor(storage, keys.cursorKey);
+    return {
+      tracks: baseTracks,
+      cursor: legacyCursor,
+      state: legacyCatalogState(legacyCursor),
+    };
+  }
+  const rawManifest = safeGetItem(storage, keys.deltaManifestKey);
+  if (rawManifest === null && rawSnapshotMetaText === null) {
+    return { tracks: [], cursor: readLegacyCursor(storage, keys.cursorKey), state: null };
+  }
+  resetCatalogStorage(storage, keys);
+  return { tracks: [], cursor: 0, state: null };
 };
 
 const mergeDeltaHint = (draft: PendingCatalogDeltaDraft, hint: CatalogDeltaHint): void => {
@@ -915,13 +1284,22 @@ export class CatalogPersistence {
 
   removePersistedData(): void {
     const knownSegments = this.collectStateSegmentKeys();
-    cleanupDeltaStorage(this.storage, this.keys, knownSegments);
+    const knownBase =
+      this.state !== null && this.state.generation !== null
+        ? [
+            {
+              generation: this.state.generation,
+              chunkCount: this.state.baseChunkCount,
+            },
+          ]
+        : [];
     if (this.segmented) {
-      safeRemoveItem(this.storage, this.keys.snapshotMetaKey);
-      safeRemoveItem(this.storage, this.keys.cursorMetaKey);
+      resetCatalogStorage(this.storage, this.keys, knownBase, knownSegments);
+    } else {
+      cleanupDeltaStorage(this.storage, this.keys, knownSegments);
+      safeRemoveItem(this.storage, this.keys.catalogKey);
+      safeRemoveItem(this.storage, this.keys.cursorKey);
     }
-    safeRemoveItem(this.storage, this.keys.catalogKey);
-    safeRemoveItem(this.storage, this.keys.cursorKey);
     this.state = null;
     this.clearPending();
   }
@@ -987,38 +1365,83 @@ export class CatalogPersistence {
     const staleSegmentKeys = this.collectStateSegmentKeys();
     const previousGeneration = this.state?.generation ?? null;
     const previousSegmentCount = this.state?.segments.length ?? 0;
-    if (!safeRemoveItem(this.storage, this.keys.deltaManifestKey)) return false;
-    cleanupDeltaStorage(this.storage, this.keys, staleSegmentKeys);
+    const previousBaseChunkCount = this.state?.baseChunkCount ?? 0;
+    const chunkValues = splitSnapshotChunks(JSON.stringify(tracks));
+    if (chunkValues.length === 0 || chunkValues.length > CATALOG_SNAPSHOT_MAX_CHUNKS) return false;
+    const activeMeta = parseSnapshotMeta(readJsonValue(this.storage, this.keys.snapshotMetaKey));
+    cleanupSnapshotStage(
+      this.storage,
+      this.keys,
+      activeMeta !== null && activeMeta.version === CATALOG_CHUNKED_SNAPSHOT_META_VERSION
+        ? activeMeta.generation
+        : null,
+    );
     const generation = createCatalogGeneration();
-    if (!safeSetItem(this.storage, this.keys.catalogKey, JSON.stringify(tracks))) {
-      this.state = null;
-      return false;
+    const stage: PersistedCatalogBaseStage = {
+      version: CATALOG_BASE_STAGE_VERSION,
+      generation,
+      chunkCount: chunkValues.length,
+    };
+    if (!safeSetItem(this.storage, this.keys.snapshotStageKey, JSON.stringify(stage))) return false;
+    const chunkRefs = new Array<PersistedCatalogBaseChunkRef>(chunkValues.length);
+    for (let index = 0; index < chunkValues.length; index += 1) {
+      const value = chunkValues[index]!;
+      const chunkKey = baseChunkKeyFor(this.keys, generation, index);
+      if (!safeSetItem(this.storage, chunkKey, value)) {
+        cleanupBaseGenerationChunks(this.storage, this.keys, generation, chunkValues.length);
+        safeRemoveItem(this.storage, this.keys.snapshotStageKey);
+        return false;
+      }
+      chunkRefs[index] = {
+        index,
+        byteCount: textLength(value),
+        checksum: catalogSegmentChecksum(value),
+      };
     }
-    const meta: PersistedCatalogSnapshotMeta = {
-      version: CATALOG_SNAPSHOT_META_VERSION,
+    const meta: PersistedCatalogChunkedSnapshotMeta = {
+      version: CATALOG_CHUNKED_SNAPSHOT_META_VERSION,
       generation,
       cursor,
+      baseChunks: chunkRefs,
       ...(previousGeneration !== null
         ? { retiredGeneration: previousGeneration, retiredSegmentCount: previousSegmentCount }
         : {}),
+      ...(previousGeneration !== null && previousBaseChunkCount > 0
+        ? {
+            retiredBaseGeneration: previousGeneration,
+            retiredBaseChunkCount: previousBaseChunkCount,
+          }
+        : {}),
     };
     if (!safeSetItem(this.storage, this.keys.snapshotMetaKey, serializeSnapshotMeta(meta))) {
-      this.state = null;
+      cleanupBaseGenerationChunks(this.storage, this.keys, generation, chunkValues.length);
+      safeRemoveItem(this.storage, this.keys.snapshotStageKey);
       return false;
     }
     this.writeCursor(cursor, generation, 0);
-    if (previousGeneration !== null) {
-      safeSetItem(
+    safeRemoveItem(this.storage, this.keys.snapshotStageKey);
+    cleanupDeltaStorage(this.storage, this.keys, staleSegmentKeys);
+    if (previousGeneration !== null && previousBaseChunkCount > 0) {
+      cleanupBaseGenerationChunks(
         this.storage,
-        this.keys.snapshotMetaKey,
-        serializeSnapshotMeta({
-          version: CATALOG_SNAPSHOT_META_VERSION,
-          generation,
-          cursor,
-        }),
+        this.keys,
+        previousGeneration,
+        previousBaseChunkCount,
       );
     }
-    this.state = restoredBaseState(generation, cursor);
+    cleanupUnknownBaseChunks(this.storage, this.keys, generation);
+    safeRemoveItem(this.storage, this.keys.catalogKey);
+    safeSetItem(
+      this.storage,
+      this.keys.snapshotMetaKey,
+      serializeSnapshotMeta({
+        version: CATALOG_CHUNKED_SNAPSHOT_META_VERSION,
+        generation,
+        cursor,
+        baseChunks: chunkRefs,
+      } satisfies PersistedCatalogChunkedSnapshotMeta),
+    );
+    this.state = restoredBaseState(generation, cursor, chunkRefs.length);
     return true;
   }
 
@@ -1143,6 +1566,7 @@ export class CatalogPersistence {
     this.state = {
       generation,
       baseCursor: state.baseCursor,
+      baseChunkCount: state.baseChunkCount,
       segments,
       deltaCount: nextCount,
       itemCount: nextItems,

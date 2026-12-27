@@ -4,6 +4,8 @@ import {
   CATALOG_DELTA_MAX_COUNT,
   CATALOG_DELTA_MAX_SEGMENT_CHARS,
   CATALOG_DELTA_MAX_SEGMENTS,
+  CATALOG_SNAPSHOT_MAX_CHUNK_CHARS,
+  CATALOG_SNAPSHOT_MAX_CHUNKS,
   catalogSegmentChecksum,
   CatalogPersistence,
 } from "./catalogPersistence.ts";
@@ -28,6 +30,8 @@ const CATALOG_KEY = "grace.catalog.v1";
 const CURSOR_KEY = "grace.cursor.v1";
 const MANIFEST_KEY = `${CATALOG_KEY}.delta`;
 const SNAPSHOT_META_KEY = `${CATALOG_KEY}.meta`;
+const SNAPSHOT_STAGE_KEY = `${CATALOG_KEY}.baseStage`;
+const BASE_CHUNK_PREFIX = `${CATALOG_KEY}.base.`;
 const CURSOR_META_KEY = `${CURSOR_KEY}.meta`;
 
 const linkedEnv = (id: string, serverUrl: string): Record<string, unknown> => ({
@@ -147,6 +151,37 @@ const readCatalogIds = (storage: GraceStorageHost, key = CATALOG_KEY): Array<str
   return (JSON.parse(raw) as ReadonlyArray<{ readonly id: string }>).map((track) => track.id);
 };
 
+const baseChunkKeyFor = (generation: string, index: number, key = CATALOG_KEY): string =>
+  `${key}.base.${encodeURIComponent(generation)}.${index}`;
+
+const readPersistedBaseIds = (storage: GraceStorageHost, key = CATALOG_KEY): Array<string> => {
+  const metaRaw = storage.getItem(`${key}.meta`);
+  if (metaRaw !== null) {
+    const meta = JSON.parse(metaRaw) as {
+      readonly version?: number;
+      readonly generation?: string;
+      readonly baseChunks?: ReadonlyArray<{ readonly index: number }>;
+    };
+    if (
+      meta.version === 3 &&
+      typeof meta.generation === "string" &&
+      Array.isArray(meta.baseChunks)
+    ) {
+      const serialized = meta.baseChunks
+        .map((_, index) => {
+          const raw = storage.getItem(baseChunkKeyFor(meta.generation!, index, key));
+          if (raw === null) throw new Error(`Missing base chunk ${index}`);
+          return raw;
+        })
+        .join("");
+      return (JSON.parse(serialized) as ReadonlyArray<{ readonly id: string }>).map(
+        (track) => track.id,
+      );
+    }
+  }
+  return readCatalogIds(storage, key);
+};
+
 const readJson = <T>(storage: GraceStorageHost, key: string): T => {
   const raw = storage.getItem(key);
   if (raw === null) throw new Error(`Missing ${key}`);
@@ -174,6 +209,64 @@ const makeHint = (
   removedTrackIds: new Set(removedTrackIds),
 });
 
+const makeLargeTracks = (count: number, prefix = "trk_big"): Array<Track> =>
+  Array.from({ length: count }, (_, index) =>
+    makeTrack(`${prefix}_${String(index).padStart(6, "0")}`, {
+      title: `Track ${String(index).padStart(6, "0")}`,
+    }),
+  );
+
+interface StoredChunkedMeta {
+  readonly version: number;
+  readonly generation: string;
+  readonly cursor: number;
+  readonly baseChunks: ReadonlyArray<{
+    readonly index: number;
+    readonly byteCount: number;
+    readonly checksum: string;
+  }>;
+  readonly retiredGeneration?: string;
+  readonly retiredSegmentCount?: number;
+  readonly retiredBaseGeneration?: string;
+  readonly retiredBaseChunkCount?: number;
+}
+
+const readStoredChunkedMeta = (storage: GraceStorageHost): StoredChunkedMeta =>
+  readJson<StoredChunkedMeta>(storage, SNAPSHOT_META_KEY);
+
+const maxStorageValueChars = (storage: GraceStorageHost & { readonly data: Map<string, string> }) =>
+  Math.max(0, ...[...storage.data.values()].map((value) => value.length));
+
+const withoutListKeys = (
+  storage: GraceStorageHost & { readonly data: Map<string, string> },
+): GraceStorageHost & { readonly data: Map<string, string> } => ({
+  getItem: (key) => storage.getItem(key),
+  setItem: (key, value) => storage.setItem(key, value),
+  removeItem: (key) => storage.removeItem(key),
+  data: storage.data,
+});
+
+const seedChunkedBaseStorage = (count = 6_000) => {
+  const storage = makeStorage();
+  const persistence = CatalogPersistence.empty(storage, CATALOG_KEY, CURSOR_KEY, true);
+  const baseTracks = makeLargeTracks(count);
+  persistence.markCatalogChanged(1, makeHint(baseTracks));
+  if (!persistence.flush(sortTracks(baseTracks), 1)) throw new Error("base flush failed");
+  const deltaTrack = makeTrack("trk_chunk_delta", { title: "Track chunk delta" });
+  const combined = sortTracks([...baseTracks, deltaTrack]);
+  persistence.markCatalogChanged(2, makeHint([deltaTrack]));
+  if (!persistence.flush(combined, 2)) throw new Error("delta flush failed");
+  const meta = readStoredChunkedMeta(storage);
+  return {
+    storage,
+    baseTracks,
+    deltaTrack,
+    combined,
+    meta,
+    chunkKeys: meta.baseChunks.map((ref) => baseChunkKeyFor(meta.generation, ref.index)),
+  };
+};
+
 describe("GraceClientStore segmented catalog persistence", () => {
   it("coalesces a burst of deltas into one numbered segment without rewriting the base snapshot", async () => {
     vi.useFakeTimers();
@@ -191,7 +284,7 @@ describe("GraceClientStore segmented catalog persistence", () => {
       harness.setStep(0, 1, [a, b]);
       await store.syncEnvironment("env_test");
       store.flushPersistence();
-      expect(readCatalogIds(base)).toEqual([a.id, b.id]);
+      expect(readPersistedBaseIds(base)).toEqual([a.id, b.id]);
 
       writes.length = 0;
       harness.setStep(1, 2, [c]);
@@ -201,7 +294,7 @@ describe("GraceClientStore segmented catalog persistence", () => {
       expect(writes.some((write) => write.key === CATALOG_KEY)).toBe(false);
 
       store.flushPersistence();
-      expect(readCatalogIds(base)).toEqual([a.id, b.id]);
+      expect(readPersistedBaseIds(base)).toEqual([a.id, b.id]);
       const meta = readJson<{ readonly generation: string }>(base, SNAPSHOT_META_KEY);
       const manifest = readJson<{
         readonly version: number;
@@ -311,7 +404,9 @@ describe("GraceClientStore segmented catalog persistence", () => {
     cursor += 1;
     persistence.markCatalogChanged(cursor, makeHint([], [removedId]));
     expect(persistence.flush([seed], cursor)).toBe(true);
-    expect(writes.filter((write) => write.key === CATALOG_KEY)).toHaveLength(2);
+    expect(writes.filter((write) => write.key === CATALOG_KEY)).toHaveLength(0);
+    expect([...base.data.keys()].some((key) => key.startsWith(BASE_CHUNK_PREFIX))).toBe(true);
+    expect(base.getItem(SNAPSHOT_STAGE_KEY)).toBeNull();
     expect(base.getItem(MANIFEST_KEY)).toBeNull();
     expect([...base.data.keys()].some((key) => key.includes(".seg."))).toBe(false);
     const compactedGeneration = readJson<{ readonly generation: string }>(
@@ -517,12 +612,13 @@ describe("GraceClientStore segmented catalog persistence", () => {
       await store.syncEnvironment("env_test");
       store.flushPersistence();
       expect(base.getItem(CURSOR_KEY)).toBe("1");
-      expect(base.getItem(CATALOG_KEY)).not.toContain(b.id);
+      const duringFailure = CatalogPersistence.restore(base, CATALOG_KEY, CURSOR_KEY, true);
+      expect(duringFailure.tracks.map((track) => track.id)).toEqual([a.id]);
 
       failCatalogWrites = false;
       store.flushPersistence();
       expect(base.getItem(CURSOR_KEY)).toBe("2");
-      expect(readCatalogIds(base)).toEqual([a.id, b.id]);
+      expect(readPersistedBaseIds(base)).toEqual([a.id, b.id]);
       const restored = CatalogPersistence.restore(base, CATALOG_KEY, CURSOR_KEY, true);
       expect(restored.tracks.map((track) => track.id)).toEqual([a.id, b.id]);
       expect(restored.cursor).toBe(2);
@@ -557,7 +653,8 @@ describe("GraceClientStore segmented catalog persistence", () => {
       harness.setStep(1, 2, [b]);
       await store.syncEnvironment("env_test");
       store.flushPersistence();
-      expect(readCatalogIds(base)).toEqual([a.id, b.id]);
+      expect(readPersistedBaseIds(base)).toEqual([a.id, b.id]);
+      expect(base.getItem(CATALOG_KEY)).toBeNull();
       expect(base.getItem(MANIFEST_KEY)).toBeNull();
       expect([...base.data.keys()].some((key) => key.includes(".seg."))).toBe(false);
       expect(base.getItem(CURSOR_KEY)).toBe("2");
@@ -671,16 +768,24 @@ describe("GraceClientStore segmented catalog persistence", () => {
       await store.syncAll();
       store.flushPersistence();
 
-      expect(readCatalogIds(base, CATALOG_KEY)).toEqual([a1.id]);
+      expect(readPersistedBaseIds(base, CATALOG_KEY)).toEqual([a1.id]);
       const scopedCatalogKey = scopedStorageKey("env_b", "catalog.v1");
       expect(readCatalogIds(base, scopedCatalogKey)).toEqual([b1.id, b2.id]);
       expect(base.getItem(scopedStorageKey("env_b", "cursor.v1"))).toBe("2");
       expect(base.getItem(MANIFEST_KEY)).not.toBeNull();
+      const primaryBaseKeys = [...base.data.keys()].filter((key) =>
+        key.startsWith(BASE_CHUNK_PREFIX),
+      );
+      expect(primaryBaseKeys.length).toBeGreaterThan(0);
+      const primaryBaseValues = primaryBaseKeys.map((key) => [key, base.getItem(key)] as const);
       expect(
         [...base.data.keys()].some((key) => key.includes("env_b") && key.includes(".delta")),
       ).toBe(false);
       expect(
         [...base.data.keys()].some((key) => key.includes("env_b") && key.includes(".seg.")),
+      ).toBe(false);
+      expect(
+        [...base.data.keys()].some((key) => key.includes("env_b") && key.includes(".base.")),
       ).toBe(false);
       expect(
         [...base.data.keys()].some((key) => key.includes("env_b") && key.includes(".meta")),
@@ -698,6 +803,10 @@ describe("GraceClientStore segmented catalog persistence", () => {
       restoredStore.removeEnvironment("env_b");
       expect(base.getItem(scopedCatalogKey)).toBeNull();
       expect(base.getItem(MANIFEST_KEY)).not.toBeNull();
+      for (const [key, value] of primaryBaseValues) {
+        expect(base.getItem(key)).toBe(value);
+      }
+      expect(readPersistedBaseIds(base, CATALOG_KEY)).toEqual([a1.id]);
       expect(restoredStore.getSnapshot().tracks.map((track) => track.id)).toEqual([a1.id, a2.id]);
       restoredStore.dispose();
     } finally {
@@ -792,8 +901,9 @@ describe("GraceClientStore segmented catalog persistence", () => {
       harness.setStep(0, 1, baseTracks);
       await store.syncEnvironment("env_test");
       store.flushPersistence();
-      const fullSnapshotText = base.getItem(CATALOG_KEY) ?? "";
+      const fullSnapshotText = JSON.stringify(baseTracks);
       expect(fullSnapshotText.length).toBeGreaterThan(50_000);
+      expect(base.getItem(CATALOG_KEY)).toBeNull();
 
       stringifySpy.mockClear();
       writes.length = 0;
@@ -1136,7 +1246,8 @@ describe("GraceClientStore segmented catalog persistence", () => {
       expect((base.getItem(MANIFEST_KEY) ?? "").length).toBeLessThan(512);
       expect([...base.data.keys()].filter((key) => key.includes(".seg."))).toHaveLength(1);
     }
-    expect(writes.filter((write) => write.key === CATALOG_KEY)).toHaveLength(1);
+    expect(writes.filter((write) => write.key === CATALOG_KEY)).toHaveLength(0);
+    expect(writes.filter((write) => write.key.startsWith(BASE_CHUNK_PREFIX))).toHaveLength(1);
     const restored = CatalogPersistence.restore(base, CATALOG_KEY, CURSOR_KEY, true);
     expect(restored.tracks).toEqual(sortTracks([...expected.values()]));
     expect(restored.cursor).toBe(cursor);
@@ -1181,7 +1292,10 @@ describe("GraceClientStore segmented catalog persistence", () => {
     }
     expect(base.getItem(MANIFEST_KEY)).toBeNull();
     expect([...base.data.keys()].some((key) => key.includes(".seg."))).toBe(false);
-    expect(writes.filter((write) => write.key === CATALOG_KEY)).toHaveLength(2);
+    expect(writes.filter((write) => write.key === CATALOG_KEY)).toHaveLength(0);
+    expect(
+      writes.filter((write) => write.key.startsWith(BASE_CHUNK_PREFIX)).length,
+    ).toBeGreaterThan(1);
     const restored = CatalogPersistence.restore(base, CATALOG_KEY, CURSOR_KEY, true);
     expect(restored.tracks).toEqual(sortTracks([...expected.values()]));
     expect(restored.cursor).toBe(cursor);
@@ -1207,6 +1321,9 @@ describe("GraceClientStore segmented catalog persistence", () => {
     expect(
       [...storage.data.keys()].filter((key) => key.startsWith(`${MANIFEST_KEY}.seg.`)),
     ).toHaveLength(0);
+    expect(
+      [...storage.data.keys()].filter((key) => key.startsWith(BASE_CHUNK_PREFIX)),
+    ).toHaveLength(1);
     expect(storage.getItem(unrelatedKey)).toBe("keep");
   });
 
@@ -1239,9 +1356,16 @@ describe("GraceClientStore segmented catalog persistence", () => {
       expect(restored.tracks.map((track) => track.id)).toEqual([baseTrack.id, "trk_delta"]);
       expect(storage.getItem(retiredKey)).toBeNull();
       expect(readJson<Record<string, unknown>>(storage, SNAPSHOT_META_KEY)).toEqual({
-        version: 2,
+        version: 3,
         generation,
         cursor: 1,
+        baseChunks: [
+          expect.objectContaining({
+            index: 0,
+            byteCount: expect.any(Number),
+            checksum: expect.any(String),
+          }),
+        ],
       });
     }
     {
@@ -1263,5 +1387,437 @@ describe("GraceClientStore segmented catalog persistence", () => {
       expect(storage.getItem(SNAPSHOT_META_KEY)).toBeNull();
       expect([...storage.data.keys()].some((key) => key.includes(".seg."))).toBe(false);
     }
+  });
+
+  it("chunks a large base snapshot under the value cap with exact refs and restores parity", () => {
+    const { storage, base, writes } = makeInstrumentedStorage();
+    const tracks = makeLargeTracks(25_000);
+    const persistence = CatalogPersistence.empty(storage, CATALOG_KEY, CURSOR_KEY, true);
+    persistence.markCatalogChanged(1, makeHint(tracks));
+    expect(persistence.flush(sortTracks(tracks), 1)).toBe(true);
+    expect(base.getItem(CATALOG_KEY)).toBeNull();
+    expect(base.getItem(SNAPSHOT_STAGE_KEY)).toBeNull();
+    const meta = readStoredChunkedMeta(base);
+    expect(meta.version).toBe(3);
+    expect(meta.cursor).toBe(1);
+    expect(meta.baseChunks.length).toBeGreaterThan(4);
+    expect(meta.baseChunks.length).toBeLessThanOrEqual(CATALOG_SNAPSHOT_MAX_CHUNKS);
+    expect((base.getItem(SNAPSHOT_META_KEY) ?? "").length).toBeLessThanOrEqual(
+      CATALOG_SNAPSHOT_MAX_CHUNK_CHARS,
+    );
+    for (const ref of meta.baseChunks) {
+      const raw = base.getItem(baseChunkKeyFor(meta.generation, ref.index)) ?? "";
+      expect(raw.length).toBe(ref.byteCount);
+      expect(raw.length).toBeLessThanOrEqual(CATALOG_SNAPSHOT_MAX_CHUNK_CHARS);
+      expect(catalogSegmentChecksum(raw)).toBe(ref.checksum);
+    }
+    expect(maxStorageValueChars(base)).toBeLessThanOrEqual(CATALOG_SNAPSHOT_MAX_CHUNK_CHARS);
+    expect(Math.max(...writes.map((write) => write.value.length))).toBeLessThanOrEqual(
+      CATALOG_SNAPSHOT_MAX_CHUNK_CHARS,
+    );
+    expect(writes.some((write) => write.key === CATALOG_KEY)).toBe(false);
+    const stageIndex = writes.findIndex((write) => write.key === SNAPSHOT_STAGE_KEY);
+    const firstChunkIndex = writes.findIndex((write) => write.key.startsWith(BASE_CHUNK_PREFIX));
+    const metaIndex = writes.findIndex((write) => write.key === SNAPSHOT_META_KEY);
+    const cursorIndex = writes.findIndex((write) => write.key === CURSOR_KEY);
+    expect(stageIndex).toBeGreaterThanOrEqual(0);
+    expect(firstChunkIndex).toBeGreaterThan(stageIndex);
+    expect(metaIndex).toBeGreaterThan(firstChunkIndex);
+    expect(cursorIndex).toBeGreaterThan(metaIndex);
+    const restored = CatalogPersistence.restore(base, CATALOG_KEY, CURSOR_KEY, true);
+    expect(restored.tracks).toEqual(sortTracks(tracks));
+    expect(restored.cursor).toBe(1);
+    expect(base.getItem(SNAPSHOT_STAGE_KEY)).toBeNull();
+  });
+
+  it("keeps surrogate pairs intact at base chunk boundaries", () => {
+    const { storage, base } = makeInstrumentedStorage();
+    const title = `a${"😀".repeat(200_000)}`;
+    const track = makeTrack("trk_emoji", { title });
+    const persistence = CatalogPersistence.empty(storage, CATALOG_KEY, CURSOR_KEY, true);
+    persistence.markCatalogChanged(1, makeHint([track]));
+    expect(persistence.flush([track], 1)).toBe(true);
+    const meta = readStoredChunkedMeta(base);
+    expect(meta.baseChunks.length).toBeGreaterThan(1);
+    for (const ref of meta.baseChunks) {
+      const raw = base.getItem(baseChunkKeyFor(meta.generation, ref.index)) ?? "";
+      expect(raw.length).toBeLessThanOrEqual(CATALOG_SNAPSHOT_MAX_CHUNK_CHARS);
+      const firstCode = raw.charCodeAt(0);
+      const lastCode = raw.charCodeAt(raw.length - 1);
+      expect(firstCode >= 0xdc00 && firstCode <= 0xdfff).toBe(false);
+      expect(lastCode >= 0xd800 && lastCode <= 0xdbff).toBe(false);
+    }
+    const restored = CatalogPersistence.restore(base, CATALOG_KEY, CURSOR_KEY, true);
+    expect(restored.tracks).toEqual([track]);
+    expect(restored.tracks[0]!.title).toBe(title);
+  });
+
+  it("falls back to resync on missing, truncated, corrupt, or mismatched base chunks", () => {
+    const expectReset = (
+      mutate: (context: ReturnType<typeof seedChunkedBaseStorage>) => void,
+      useStorage: (
+        storage: ReturnType<typeof seedChunkedBaseStorage>["storage"],
+      ) => GraceStorageHost = (storage) => storage,
+    ): ReturnType<typeof seedChunkedBaseStorage> => {
+      const context = seedChunkedBaseStorage();
+      expect(context.chunkKeys.length).toBeGreaterThan(1);
+      mutate(context);
+      const restored = CatalogPersistence.restore(
+        useStorage(context.storage),
+        CATALOG_KEY,
+        CURSOR_KEY,
+        true,
+      );
+      expect(restored.tracks).toEqual([]);
+      expect(restored.cursor).toBe(0);
+      expect(context.storage.getItem(CATALOG_KEY)).toBeNull();
+      expect(context.storage.getItem(SNAPSHOT_META_KEY)).toBeNull();
+      expect(context.storage.getItem(SNAPSHOT_STAGE_KEY)).toBeNull();
+      expect(context.storage.getItem(MANIFEST_KEY)).toBeNull();
+      expect(context.storage.getItem(CURSOR_KEY)).toBeNull();
+      expect(context.storage.getItem(CURSOR_META_KEY)).toBeNull();
+      expect(
+        [...context.storage.data.keys()].filter((key) => key.startsWith(BASE_CHUNK_PREFIX)),
+      ).toEqual([]);
+      expect([...context.storage.data.keys()].filter((key) => key.includes(".seg."))).toHaveLength(
+        0,
+      );
+      return context;
+    };
+    expectReset(({ storage, chunkKeys }) => {
+      storage.removeItem(chunkKeys[1]!);
+    });
+    expectReset(
+      ({ storage, chunkKeys }) => {
+        storage.removeItem(chunkKeys[1]!);
+      },
+      (storage) => withoutListKeys(storage),
+    );
+    expectReset(({ storage, chunkKeys }) => {
+      const raw = storage.getItem(chunkKeys[0]!) ?? "";
+      storage.setItem(chunkKeys[0]!, raw.slice(0, raw.length - 1));
+    });
+    expectReset(({ storage, chunkKeys }) => {
+      const raw = storage.getItem(chunkKeys[1]!) ?? "";
+      const last = raw.endsWith("A") ? "B" : "A";
+      storage.setItem(chunkKeys[1]!, `${raw.slice(0, raw.length - 1)}${last}`);
+    });
+    expectReset(({ storage }) => {
+      const meta = readJson<Record<string, unknown>>(storage, SNAPSHOT_META_KEY);
+      const chunks = [...(meta.baseChunks as Array<Record<string, unknown>>)];
+      chunks[0] = { ...chunks[0], byteCount: Number(chunks[0]!.byteCount) + 1 };
+      storage.setItem(SNAPSHOT_META_KEY, JSON.stringify({ ...meta, baseChunks: chunks }));
+    });
+    expectReset(({ storage }) => {
+      const meta = readJson<Record<string, unknown>>(storage, SNAPSHOT_META_KEY);
+      const chunks = [...(meta.baseChunks as Array<Record<string, unknown>>)];
+      chunks[0] = { ...chunks[0], checksum: "0000000000000000" };
+      storage.setItem(SNAPSHOT_META_KEY, JSON.stringify({ ...meta, baseChunks: chunks }));
+    });
+    expectReset(({ storage }) => {
+      const meta = readJson<Record<string, unknown>>(storage, SNAPSHOT_META_KEY);
+      const chunks = [...(meta.baseChunks as Array<Record<string, unknown>>)].slice(0, -1);
+      storage.setItem(SNAPSHOT_META_KEY, JSON.stringify({ ...meta, baseChunks: chunks }));
+    });
+    expectReset(({ storage }) => {
+      const meta = readJson<Record<string, unknown>>(storage, SNAPSHOT_META_KEY);
+      const chunks = [...(meta.baseChunks as Array<Record<string, unknown>>)];
+      chunks[0] = { ...chunks[0], index: 1 };
+      storage.setItem(SNAPSHOT_META_KEY, JSON.stringify({ ...meta, baseChunks: chunks }));
+    });
+    expectReset(({ storage, chunkKeys }) => {
+      storage.removeItem(chunkKeys[0]!);
+      storage.setItem(CURSOR_KEY, "99");
+      storage.setItem(
+        CURSOR_META_KEY,
+        JSON.stringify({ version: 1, cursor: 99, generation: "stale", deltaCount: 1 }),
+      );
+    });
+
+    {
+      const context = seedChunkedBaseStorage();
+      context.storage.removeItem(context.chunkKeys[0]!);
+      const restored = CatalogPersistence.restore(context.storage, CATALOG_KEY, CURSOR_KEY, true);
+      expect(restored.tracks).toEqual([]);
+      expect(restored.cursor).toBe(0);
+      const resync = makeTrack("trk_resync", { title: "Track resync" });
+      restored.persistence.markCatalogChanged(1, makeHint([resync]));
+      expect(restored.persistence.flush([resync], 1)).toBe(true);
+      const recovered = CatalogPersistence.restore(context.storage, CATALOG_KEY, CURSOR_KEY, true);
+      expect(recovered.tracks).toEqual([resync]);
+      expect(recovered.cursor).toBe(1);
+    }
+  });
+
+  it("cleans staged, retired, and orphan base chunks with and without key listing", () => {
+    const { storage, combined, meta } = seedChunkedBaseStorage(6_000);
+    const androidLike = withoutListKeys(storage);
+    const stagedGeneration = "staged-base-generation";
+    storage.setItem(
+      SNAPSHOT_STAGE_KEY,
+      JSON.stringify({ version: 1, generation: stagedGeneration, chunkCount: 3 }),
+    );
+    for (let index = 0; index < 3; index += 1) {
+      storage.setItem(baseChunkKeyFor(stagedGeneration, index), `staged-${index}`);
+    }
+    const restoredStage = CatalogPersistence.restore(androidLike, CATALOG_KEY, CURSOR_KEY, true);
+    expect(restoredStage.tracks).toEqual(combined);
+    expect(storage.getItem(SNAPSHOT_STAGE_KEY)).toBeNull();
+    for (let index = 0; index < 3; index += 1) {
+      expect(storage.getItem(baseChunkKeyFor(stagedGeneration, index))).toBeNull();
+    }
+
+    const retiredBaseGeneration = "retired-base-generation";
+    const retiredSegmentGeneration = "retired-segment-generation";
+    for (let index = 0; index < 2; index += 1) {
+      storage.setItem(baseChunkKeyFor(retiredBaseGeneration, index), `retired-${index}`);
+    }
+    storage.setItem(segmentKeyFor(retiredSegmentGeneration, 0, 0), "retired");
+    storage.setItem(
+      SNAPSHOT_META_KEY,
+      JSON.stringify({
+        ...meta,
+        retiredGeneration: retiredSegmentGeneration,
+        retiredSegmentCount: 1,
+        retiredBaseGeneration,
+        retiredBaseChunkCount: 2,
+      }),
+    );
+    const restoredRetired = CatalogPersistence.restore(androidLike, CATALOG_KEY, CURSOR_KEY, true);
+    expect(restoredRetired.tracks).toEqual(combined);
+    expect(storage.getItem(baseChunkKeyFor(retiredBaseGeneration, 0))).toBeNull();
+    expect(storage.getItem(baseChunkKeyFor(retiredBaseGeneration, 1))).toBeNull();
+    expect(storage.getItem(segmentKeyFor(retiredSegmentGeneration, 0, 0))).toBeNull();
+    expect(readStoredChunkedMeta(storage)).toEqual({
+      version: 3,
+      generation: meta.generation,
+      cursor: meta.cursor,
+      baseChunks: meta.baseChunks,
+    });
+
+    const orphanKey = baseChunkKeyFor("unknown-base-generation", 9);
+    storage.setItem(orphanKey, "orphan");
+    const restoredOrphan = CatalogPersistence.restore(storage, CATALOG_KEY, CURSOR_KEY, true);
+    expect(restoredOrphan.tracks).toEqual(combined);
+    expect(storage.getItem(orphanKey)).toBeNull();
+
+    const livePersistence = CatalogPersistence.restore(
+      androidLike,
+      CATALOG_KEY,
+      CURSOR_KEY,
+      true,
+    ).persistence;
+    livePersistence.removePersistedData();
+    expect(
+      [...storage.data.keys()].filter(
+        (key) =>
+          key === CATALOG_KEY ||
+          key.startsWith(`${CATALOG_KEY}.`) ||
+          key === CURSOR_KEY ||
+          key === CURSOR_META_KEY,
+      ),
+    ).toEqual([]);
+    expect(maxStorageValueChars(storage)).toBeLessThanOrEqual(CATALOG_SNAPSHOT_MAX_CHUNK_CHARS);
+  });
+
+  it("migrates legacy full snapshots and delta segments into a chunked base on compaction", () => {
+    const legacyTracks = makeLargeTracks(6_000, "trk_legacy");
+    const storage = makeStorage({
+      [CATALOG_KEY]: JSON.stringify(legacyTracks),
+      [CURSOR_KEY]: "5",
+    });
+    const legacyRestored = CatalogPersistence.restore(storage, CATALOG_KEY, CURSOR_KEY, true);
+    expect(legacyRestored.tracks).toEqual(sortTracks(legacyTracks));
+    expect(legacyRestored.cursor).toBe(5);
+
+    const extra = makeTrack("trk_legacy_extra", { title: "Track ZZ extra" });
+    const withExtra = sortTracks([...legacyTracks, extra]);
+    legacyRestored.persistence.markCatalogChanged(6, makeHint([extra]));
+    expect(legacyRestored.persistence.flush(withExtra, 6)).toBe(true);
+    expect(storage.getItem(CATALOG_KEY)).not.toBeNull();
+    const legacyMeta = readJson<{ readonly version: number; readonly generation: string }>(
+      storage,
+      SNAPSHOT_META_KEY,
+    );
+    expect(legacyMeta.version).toBe(2);
+    expect(storage.getItem(segmentKeyFor(legacyMeta.generation, 0, 0))).not.toBeNull();
+    const beforeCompaction = CatalogPersistence.restore(storage, CATALOG_KEY, CURSOR_KEY, true);
+    expect(beforeCompaction.tracks).toEqual(withExtra);
+    expect(beforeCompaction.cursor).toBe(6);
+
+    beforeCompaction.persistence.markCatalogChanged(7);
+    expect(beforeCompaction.persistence.flush(withExtra, 7)).toBe(true);
+    expect(storage.getItem(CATALOG_KEY)).toBeNull();
+    expect(storage.getItem(MANIFEST_KEY)).toBeNull();
+    expect(storage.getItem(segmentKeyFor(legacyMeta.generation, 0, 0))).toBeNull();
+    expect(storage.getItem(segmentKeyFor(legacyMeta.generation, 0, 1))).toBeNull();
+    const meta = readStoredChunkedMeta(storage);
+    expect(meta.version).toBe(3);
+    expect(meta.cursor).toBe(7);
+    expect(meta.baseChunks.length).toBeGreaterThan(1);
+    expect(meta.retiredGeneration).toBeUndefined();
+    expect(meta.retiredBaseGeneration).toBeUndefined();
+    expect(maxStorageValueChars(storage)).toBeLessThanOrEqual(CATALOG_SNAPSHOT_MAX_CHUNK_CHARS);
+    const finalRestore = CatalogPersistence.restore(storage, CATALOG_KEY, CURSOR_KEY, true);
+    expect(finalRestore.tracks).toEqual(withExtra);
+    expect(finalRestore.cursor).toBe(7);
+  });
+
+  it("retains the previous chunked snapshot when a base chunk or manifest write fails", () => {
+    const runFailureCase = (failOn: (key: string, chunkWrites: number) => boolean): void => {
+      const { storage: seedStorage, combined, meta } = seedChunkedBaseStorage(6_000);
+      const nextTracks = sortTracks([
+        ...combined.filter((track) => track.id !== combined[0]!.id),
+        makeTrack("trk_after_failure", { title: "Track zz after failure" }),
+      ]);
+      const data = new Map(seedStorage.data);
+      let chunkWrites = 0;
+      let failed = false;
+      const storage: GraceStorageHost = {
+        getItem: (key) => data.get(key) ?? null,
+        setItem: (key, value) => {
+          if (key.startsWith(BASE_CHUNK_PREFIX)) chunkWrites += 1;
+          if (!failed && failOn(key, chunkWrites)) {
+            failed = true;
+            throw new Error("quota");
+          }
+          data.set(key, value);
+        },
+        removeItem: (key) => data.delete(key),
+        listKeys: () => [...data.keys()],
+      };
+      const restored = CatalogPersistence.restore(storage, CATALOG_KEY, CURSOR_KEY, true);
+      expect(restored.tracks).toEqual(combined);
+      restored.persistence.markCatalogChanged(9);
+      expect(restored.persistence.flush(nextTracks, 9)).toBe(false);
+      expect(data.get(SNAPSHOT_STAGE_KEY)).toBeUndefined();
+      expect(
+        [...data.keys()].filter(
+          (key) =>
+            key.startsWith(BASE_CHUNK_PREFIX) &&
+            !key.startsWith(`${BASE_CHUNK_PREFIX}${encodeURIComponent(meta.generation)}.`),
+        ),
+      ).toEqual([]);
+      const afterFailure = CatalogPersistence.restore(storage, CATALOG_KEY, CURSOR_KEY, true);
+      expect(afterFailure.tracks).toEqual(combined);
+      expect(afterFailure.cursor).toBe(2);
+      afterFailure.persistence.markCatalogChanged(9);
+      expect(afterFailure.persistence.flush(nextTracks, 9)).toBe(true);
+      const retried = CatalogPersistence.restore(storage, CATALOG_KEY, CURSOR_KEY, true);
+      expect(retried.tracks).toEqual(nextTracks);
+      expect(retried.cursor).toBe(9);
+      expect([...data.keys()].filter((key) => key.startsWith(BASE_CHUNK_PREFIX)).length).toBe(
+        readStoredChunkedMeta(storage).baseChunks.length,
+      );
+    };
+    runFailureCase((key, chunkWrites) => key.startsWith(BASE_CHUNK_PREFIX) && chunkWrites === 2);
+    runFailureCase((key) => key === SNAPSHOT_META_KEY);
+  });
+
+  it("recovers every crash point across staged base saves, deltas, and compaction", () => {
+    interface StorageOp {
+      readonly kind: "set" | "remove";
+      readonly key: string;
+      readonly value?: string;
+    }
+    const applyOps = (initial: ReadonlyMap<string, string>, ops: ReadonlyArray<StorageOp>) => {
+      const data = new Map(initial);
+      for (const op of ops) {
+        if (op.kind === "set") data.set(op.key, op.value ?? "");
+        else data.delete(op.key);
+      }
+      return makeStorage(Object.fromEntries(data));
+    };
+    const captureOps = (
+      initial: ReadonlyMap<string, string>,
+      run: (persistence: CatalogPersistence) => void,
+    ): Array<StorageOp> => {
+      const data = new Map(initial);
+      const ops: Array<StorageOp> = [];
+      const storage: GraceStorageHost = {
+        getItem: (key) => data.get(key) ?? null,
+        setItem: (key, value) => {
+          ops.push({ kind: "set", key, value });
+          data.set(key, value);
+        },
+        removeItem: (key) => {
+          ops.push({ kind: "remove", key });
+          data.delete(key);
+        },
+        listKeys: () => [...data.keys()],
+      };
+      const restored = CatalogPersistence.restore(storage, CATALOG_KEY, CURSOR_KEY, true);
+      ops.length = 0;
+      run(restored.persistence);
+      return ops;
+    };
+    const expectStableRestore = (
+      storage: GraceStorageHost,
+      oldTracks: ReadonlyArray<Track>,
+      oldCursor: number,
+      newTracks: ReadonlyArray<Track>,
+      newCursor: number,
+    ): void => {
+      const restored = CatalogPersistence.restore(storage, CATALOG_KEY, CURSOR_KEY, true);
+      if (restored.tracks.length === oldTracks.length && restored.cursor === oldCursor) {
+        expect(restored.tracks).toEqual(oldTracks);
+        expect(restored.cursor).toBe(oldCursor);
+      } else {
+        expect(restored.tracks).toEqual(newTracks);
+        expect(restored.cursor).toBe(newCursor);
+      }
+      const again = CatalogPersistence.restore(storage, CATALOG_KEY, CURSOR_KEY, true);
+      expect(again.tracks).toEqual(restored.tracks);
+      expect(again.cursor).toBe(restored.cursor);
+      expect(storage.getItem(SNAPSHOT_STAGE_KEY)).toBeNull();
+    };
+
+    const freshTracks = sortTracks(makeLargeTracks(2_500, "trk_fresh"));
+    const freshOps = captureOps(new Map(), (persistence) => {
+      persistence.markCatalogChanged(1, makeHint(freshTracks));
+      expect(persistence.flush(freshTracks, 1)).toBe(true);
+    });
+    expect(freshOps.length).toBeGreaterThan(4);
+    for (let index = 0; index <= freshOps.length; index += 1) {
+      const crashed = applyOps(new Map(), freshOps.slice(0, index));
+      expectStableRestore(crashed, [], 0, freshTracks, 1);
+      expect(maxStorageValueChars(crashed)).toBeLessThanOrEqual(CATALOG_SNAPSHOT_MAX_CHUNK_CHARS);
+    }
+
+    const deltaContext = seedChunkedBaseStorage(2_500);
+    const nextDelta = makeTrack("trk_crash_delta", { title: "Track zzz crash delta" });
+    const deltaTracks = sortTracks([...deltaContext.combined, nextDelta]);
+    const deltaOps = captureOps(new Map(deltaContext.storage.data), (persistence) => {
+      persistence.markCatalogChanged(3, makeHint([nextDelta]));
+      expect(persistence.flush(deltaTracks, 3)).toBe(true);
+    });
+    expect(deltaOps.some((op) => op.kind === "set" && op.key === MANIFEST_KEY)).toBe(true);
+    expect(deltaOps.some((op) => op.kind === "set" && op.key === CURSOR_KEY)).toBe(true);
+    for (let index = 0; index <= deltaOps.length; index += 1) {
+      const crashed = applyOps(new Map(deltaContext.storage.data), deltaOps.slice(0, index));
+      expectStableRestore(crashed, deltaContext.combined, 2, deltaTracks, 3);
+    }
+
+    const compactContext = seedChunkedBaseStorage(2_500);
+    const compactTracks = sortTracks([
+      ...compactContext.combined.filter((track) => track.id !== compactContext.deltaTrack.id),
+      ...makeLargeTracks(1_200, "trk_compacted"),
+    ]);
+    const compactOps = captureOps(new Map(compactContext.storage.data), (persistence) => {
+      persistence.markCatalogChanged(5);
+      expect(persistence.flush(compactTracks, 5)).toBe(true);
+    });
+    expect(compactOps.some((op) => op.kind === "set" && op.key === SNAPSHOT_META_KEY)).toBe(true);
+    expect(compactOps.some((op) => op.kind === "set" && op.key === CURSOR_KEY)).toBe(true);
+    for (let index = 0; index <= compactOps.length; index += 1) {
+      const crashed = applyOps(new Map(compactContext.storage.data), compactOps.slice(0, index));
+      expectStableRestore(crashed, compactContext.combined, 2, compactTracks, 5);
+      expect(maxStorageValueChars(crashed)).toBeLessThanOrEqual(CATALOG_SNAPSHOT_MAX_CHUNK_CHARS);
+    }
+    const compactedStorage = applyOps(new Map(compactContext.storage.data), compactOps.slice());
+    const compactedMeta = readStoredChunkedMeta(compactedStorage);
+    expect(
+      [...compactedStorage.data.keys()].filter((key) => key.startsWith(BASE_CHUNK_PREFIX)),
+    ).toHaveLength(compactedMeta.baseChunks.length);
   });
 });

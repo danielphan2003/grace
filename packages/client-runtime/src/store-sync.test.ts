@@ -1060,8 +1060,21 @@ describe("GraceClientStore sync", () => {
       expect(writeKeys.some((key) => key.includes("catalog"))).toBe(false);
       store.flushPersistence();
       expect(
-        JSON.parse(baseStorage.getItem("grace.catalog.v1") ?? "[]").map((t: Track) => t.id),
+        CatalogPersistence.restore(
+          baseStorage,
+          "grace.catalog.v1",
+          "grace.cursor.v1",
+          true,
+        ).tracks.map((track) => track.id),
       ).toEqual([trackA.id]);
+      expect(baseStorage.getItem("grace.catalog.v1")).toBeNull();
+      const baseStorageSnapshot = () =>
+        [...baseStorage.data.entries()]
+          .filter(
+            ([key]) => key.startsWith("grace.catalog.v1.base.") || key === "grace.catalog.v1.meta",
+          )
+          .sort(([left], [right]) => left.localeCompare(right));
+      const baseBeforeDelta = baseStorageSnapshot();
 
       writeKeys.length = 0;
       phase = 1;
@@ -1069,9 +1082,7 @@ describe("GraceClientStore sync", () => {
       expect(writeKeys.some((key) => key.includes("catalog"))).toBe(false);
       await vi.advanceTimersByTimeAsync(250);
       expect(writeKeys.some((key) => key.includes("catalog"))).toBe(true);
-      expect(
-        JSON.parse(baseStorage.getItem("grace.catalog.v1") ?? "[]").map((t: Track) => t.id),
-      ).toEqual([trackA.id]);
+      expect(baseStorageSnapshot()).toEqual(baseBeforeDelta);
       const manifest = JSON.parse(baseStorage.getItem("grace.catalog.v1.delta") ?? "null") as {
         readonly version: number;
         readonly segments: ReadonlyArray<{ readonly index: number }>;

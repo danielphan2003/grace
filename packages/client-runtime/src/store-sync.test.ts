@@ -20,6 +20,7 @@ import {
   type RelayHttpRequestEnvelope,
 } from "./index.ts";
 import type { GraceAudioHost } from "./host.ts";
+import { CatalogPersistence } from "./catalogPersistence.ts";
 import { decryptRelayFrameAsync } from "./relayCrypto.ts";
 import { GraceClientStore } from "./store.ts";
 import { makeStorage, makeTrack } from "./test-utils.ts";
@@ -1068,7 +1069,21 @@ describe("GraceClientStore sync", () => {
       expect(writeKeys.some((key) => key.includes("catalog"))).toBe(true);
       expect(
         JSON.parse(baseStorage.getItem("grace.catalog.v1") ?? "[]").map((t: Track) => t.id),
-      ).toEqual([trackA.id, trackB.id]);
+      ).toEqual([trackA.id]);
+      const manifest = JSON.parse(baseStorage.getItem("grace.catalog.v1.delta") ?? "null") as {
+        readonly version: number;
+        readonly segments: ReadonlyArray<{ readonly index: number }>;
+      } | null;
+      expect(manifest?.version).toBe(2);
+      expect(manifest?.segments.map((segment) => segment.index)).toEqual([0]);
+      const restored = CatalogPersistence.restore(
+        baseStorage,
+        "grace.catalog.v1",
+        "grace.cursor.v1",
+        true,
+      );
+      expect(restored.tracks.map((track) => track.id)).toEqual([trackA.id, trackB.id]);
+      expect(restored.cursor).toBe(2);
 
       writeKeys.length = 0;
       phase = 1;

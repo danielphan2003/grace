@@ -43,6 +43,7 @@ import {
   type TrackSuggestion,
 } from "@grace/domain";
 import { GraceApiClient, GraceHttpError, type SimilarTracksResponse } from "./api.ts";
+import { CatalogPersistence } from "./catalogPersistence.ts";
 import { isYoutubeDurationMismatch } from "./youtubeDuration.ts";
 import { createGraceRpcClient, type GraceRpcClient } from "./rpcClient.ts";
 import { PlaybackClock, type PlaybackClockSnapshot } from "./clock.ts";
@@ -155,7 +156,6 @@ import {
   normalizeGraceServerUrl,
   normalizeOnDemandId,
   onDemandUpgradeEntryFields,
-  parseCachedTracks,
   readFavoriteTimestampsByKey,
   readJson,
   sessionStorageKey,
@@ -301,6 +301,7 @@ export class GraceClientStore {
   private cachedPlaylistsPrimary: EnvironmentId | null = null;
   private cachedPlaylistsValue: readonly LibraryPlaylist[] | null = null;
   private pendingCatalogEnvIds = new Set<EnvironmentId>();
+  private catalogPersistences = new Map<EnvironmentId, CatalogPersistence>();
   private catalogFlushTimer: unknown = undefined;
   private pendingFavoritesPersistEnvIds = new Set<EnvironmentId>();
   private favoritesFlushTimer: unknown = undefined;
@@ -757,14 +758,15 @@ export class GraceClientStore {
     const cursorKey = sessionStorageKey(config.id, isPrimary, "cursor.v1");
     const favoritesKey = sessionStorageKey(config.id, isPrimary, "favorites.v1");
 
-    const savedTracks = parseCachedTracks(
-      readJson<ReadonlyArray<unknown>>(this.storage, catalogKey),
+    const restoredCatalog = CatalogPersistence.restore(
+      this.storage,
+      catalogKey,
+      cursorKey,
+      isPrimary,
     );
-    const savedCursor = readJson<number>(this.storage, cursorKey);
-    const syncCursor =
-      typeof savedCursor === "number" && Number.isInteger(savedCursor) && savedCursor >= 0
-        ? savedCursor
-        : 0;
+    const savedTracks = restoredCatalog.tracks;
+    const syncCursor = restoredCatalog.cursor;
+    this.catalogPersistences.set(config.id, restoredCatalog.persistence);
     const savedFavsRaw = readJson<unknown>(this.storage, favoritesKey);
     const savedFavIds: Array<TrackId> = Array.isArray(savedFavsRaw)
       ? savedFavsRaw.filter((id): id is TrackId => typeof id === "string" && id.length > 0)
@@ -863,15 +865,40 @@ export class GraceClientStore {
     envId: EnvironmentId,
     session: RemoteEnvSession,
     catalogChanged = true,
+    trackDelta?: TrackDeltaHint,
   ): void {
     const isPrimary = envId === this.primaryRemoteEnvId;
-    this.storage.setItem(
-      sessionStorageKey(envId, isPrimary, "cursor.v1"),
-      String(session.syncCursor),
-    );
-    if (catalogChanged) {
-      this.scheduleSessionCatalogPersist(envId);
+    let persistence = this.catalogPersistences.get(envId);
+    if (!persistence) {
+      persistence = CatalogPersistence.restore(
+        this.storage,
+        sessionStorageKey(envId, isPrimary, "catalog.v1"),
+        sessionStorageKey(envId, isPrimary, "cursor.v1"),
+        isPrimary,
+      ).persistence;
+      this.catalogPersistences.set(envId, persistence);
     }
+    if (!isPrimary) {
+      try {
+        this.storage.setItem(
+          sessionStorageKey(envId, false, "cursor.v1"),
+          String(session.syncCursor),
+        );
+      } catch {
+        // Ignore storage write failures in private browsing.
+      }
+      if (catalogChanged) {
+        persistence.markCatalogChanged(session.syncCursor);
+        this.scheduleSessionCatalogPersist(envId);
+      }
+      return;
+    }
+    if (catalogChanged) {
+      persistence.markCatalogChanged(session.syncCursor, trackDelta);
+      this.scheduleSessionCatalogPersist(envId);
+      return;
+    }
+    persistence.markCursorOnly(session.syncCursor);
   }
 
   private scheduleSessionCatalogPersist(envId: EnvironmentId): void {
@@ -888,17 +915,17 @@ export class GraceClientStore {
       clearTimeout(this.catalogFlushTimer);
       this.catalogFlushTimer = undefined;
     }
-    if (this.pendingCatalogEnvIds.size === 0) return;
-    const envIds = [...this.pendingCatalogEnvIds];
+    const envIds = new Set(this.pendingCatalogEnvIds);
     this.pendingCatalogEnvIds.clear();
+    for (const [envId, persistence] of this.catalogPersistences) {
+      if (persistence.hasPendingCatalogChanges()) envIds.add(envId);
+    }
+    if (envIds.size === 0) return;
     for (const envId of envIds) {
       const session = this.remoteSessions.get(envId);
-      if (!session) continue;
-      const isPrimary = envId === this.primaryRemoteEnvId;
-      this.storage.setItem(
-        sessionStorageKey(envId, isPrimary, "catalog.v1"),
-        JSON.stringify(session.tracks),
-      );
+      const persistence = this.catalogPersistences.get(envId);
+      if (!session || !persistence) continue;
+      persistence.flush(session.tracks, session.syncCursor);
     }
   }
 
@@ -908,6 +935,7 @@ export class GraceClientStore {
       this.catalogFlushTimer = undefined;
     }
     this.pendingCatalogEnvIds.clear();
+    for (const persistence of this.catalogPersistences.values()) persistence.clearPending();
   }
 
   private scheduleSessionFavoritesPersist(envId: EnvironmentId): void {
@@ -1650,6 +1678,19 @@ export class GraceClientStore {
       }
     }
 
+    const oldPersistence = this.catalogPersistences.get(oldId);
+    if (oldPersistence) {
+      this.catalogPersistences.delete(oldId);
+      if (!wasPrimary) {
+        oldPersistence.retarget(
+          sessionStorageKey(realId, false, "catalog.v1"),
+          sessionStorageKey(realId, false, "cursor.v1"),
+          false,
+        );
+      }
+      this.catalogPersistences.set(realId, oldPersistence);
+    }
+
     for (const [odId, envId] of this.onDemandOrigins) {
       if (envId === oldId) this.onDemandOrigins.set(odId, realId);
     }
@@ -2323,6 +2364,11 @@ export class GraceClientStore {
     }
     this.disconnectLiveForEnvironment(envId);
     this.remoteSessions.delete(envId);
+    const persistence = this.catalogPersistences.get(envId);
+    if (persistence) {
+      persistence.removePersistedData();
+      this.catalogPersistences.delete(envId);
+    }
     this.pendingCatalogEnvIds.delete(envId);
     this.pendingFavoritesPersistEnvIds.delete(envId);
     if (this.pendingCatalogEnvIds.size === 0 && this.catalogFlushTimer !== undefined) {
@@ -2346,6 +2392,15 @@ export class GraceClientStore {
       if (nextPrimary !== null) {
         const promoted = this.remoteSessions.get(nextPrimary);
         if (promoted) {
+          this.catalogPersistences.set(
+            nextPrimary,
+            CatalogPersistence.restore(
+              this.storage,
+              sessionStorageKey(nextPrimary, true, "catalog.v1"),
+              sessionStorageKey(nextPrimary, true, "cursor.v1"),
+              true,
+            ).persistence,
+          );
           this.persistSessionCatalogAndCursor(nextPrimary, promoted);
           this.flushPendingCatalogPersistence();
           this.persistSessionFavorites(nextPrimary, promoted);
@@ -2533,6 +2588,7 @@ export class GraceClientStore {
         void session.api.logout();
       }
       this.disconnectLiveForEnvironment(envId);
+      this.catalogPersistences.get(envId)?.removePersistedData();
       for (const suffix of SCOPED_REMOTE_STORAGE_SUFFIXES) {
         this.storage.removeItem(scopedStorageKey(envId, suffix));
       }
@@ -2549,6 +2605,7 @@ export class GraceClientStore {
     this.clearPendingCatalogPersistence();
     this.clearPendingFavoritesPersistence();
     this.remoteSessions.clear();
+    this.catalogPersistences.clear();
     this.syncingEnvIds.clear();
     this.onDemandOrigins.clear();
     this.primaryRemoteEnvId = null;
@@ -2837,7 +2894,10 @@ export class GraceClientStore {
     if (response.cursor > session.syncCursor) {
       session.syncCursor = response.cursor;
     }
-    this.persistSessionCatalogAndCursor(origin.environmentId, session);
+    this.persistSessionCatalogAndCursor(origin.environmentId, session, true, {
+      upsertedTracks: new Map<TrackId, Track>([[updatedRaw.id, updatedRaw]]),
+      removedTrackIds: new Set<TrackId>(),
+    });
 
     if (this.offline && this.state.pinnedTrackIds.has(scopedTrack.id) && this.offline.pinCover) {
       const remoteCover = this.getRemoteCoverUrl(scopedTrack, 1024);
@@ -3874,7 +3934,12 @@ export class GraceClientStore {
       session.error = null;
 
       if (catalogChanged || cursor !== prevCursor) {
-        this.persistSessionCatalogAndCursor(activeEnvId, session, catalogChanged);
+        this.persistSessionCatalogAndCursor(
+          activeEnvId,
+          session,
+          catalogChanged,
+          trackDelta ?? undefined,
+        );
       }
 
       const recentIds = isPrimary ? history.entries.map((e) => e.trackId) : [];

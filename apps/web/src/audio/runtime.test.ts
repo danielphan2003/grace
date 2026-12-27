@@ -864,7 +864,10 @@ describe("WebAudioEngine streaming TTFA", () => {
     const fetchMock = vi.fn(async () => new Response(new ArrayBuffer(4)));
     vi.stubGlobal("fetch", fetchMock);
     const fetchStream = vi.fn(async () => new Response(new Uint8Array([1, 2, 3, 4])));
-    const issueStreamTicket = vi.fn(async () => "st_ticket_123");
+    const issueStreamTicket = vi.fn(async () => ({
+      ticket: "st_ticket_123",
+      expiresAtMs: 4_102_444_800_000,
+    }));
     const cache = new OpfsAudioCache();
     const fetchAndCacheSpy = vi.spyOn(cache, "fetchAndCache");
     const remoteTrack: Track = {
@@ -958,7 +961,10 @@ describe("WebAudioEngine streaming TTFA", () => {
     ]);
     try {
       const fetchStream = vi.fn(async () => new Response(new Uint8Array([1, 2, 3, 4])));
-      const issueStreamTicket = vi.fn(async () => "should-not-be-used");
+      const issueStreamTicket = vi.fn(async () => ({
+        ticket: "should-not-be-used",
+        expiresAtMs: 4_102_444_800_000,
+      }));
       const coldTrack: Track = {
         ...track,
         id: tid("relative-cold"),
@@ -990,7 +996,10 @@ describe("WebAudioEngine streaming TTFA", () => {
     vi.stubGlobal("location", { href: "https://grace.test/", origin: "https://grace.test" });
     const { MockAudio, instances } = createStreamAudioClass();
     vi.stubGlobal("Audio", MockAudio);
-    const issueStreamTicket = vi.fn(async () => "st_preload");
+    const issueStreamTicket = vi.fn(async () => ({
+      ticket: "st_preload",
+      expiresAtMs: 4_102_444_800_000,
+    }));
     const nextTrack: Track = {
       ...track,
       id: tid("remote-next"),
@@ -1121,7 +1130,10 @@ describe("WebAudioEngine streaming TTFA", () => {
       }
     }
     vi.stubGlobal("Audio", StreamingMockAudio);
-    const issueStreamTicket = vi.fn(async () => "st_stream");
+    const issueStreamTicket = vi.fn(async () => ({
+      ticket: "st_stream",
+      expiresAtMs: 4_102_444_800_000,
+    }));
     const remoteTrack: Track = {
       ...track,
       id: tid("remote-first-byte"),
@@ -1144,6 +1156,193 @@ describe("WebAudioEngine streaming TTFA", () => {
     releaseBody();
     await drained;
     expect(bodyClosed).toBe(true);
+  });
+
+  it("refreshes an expired remote stream ticket once after a media error and resumes at position", async () => {
+    const flushMicrotasks = async () => {
+      for (let i = 0; i < 16; i += 1) await Promise.resolve();
+    };
+    const decodeSpy = vi.fn(async () => ({ duration: 120, length: 4, numberOfChannels: 2 }));
+    vi.stubGlobal("AudioContext", createDecodeContext(decodeSpy));
+    vi.stubGlobal("navigator", { maxTouchPoints: 0 });
+    vi.stubGlobal("location", { href: "https://grace.test/", origin: "https://grace.test" });
+    const { MockAudio, instances } = createStreamAudioClass();
+    vi.stubGlobal("Audio", MockAudio);
+    const issueStreamTicket = vi
+      .fn()
+      .mockResolvedValueOnce({ ticket: "st_expired", expiresAtMs: 0 })
+      .mockResolvedValueOnce({ ticket: "st_fresh", expiresAtMs: 4_102_444_800_000 });
+    const remoteTrack: Track = {
+      ...track,
+      id: tid("remote-ticket-refresh"),
+      durationMs: 120_000,
+      sizeBytes: 4_000_000,
+    };
+    const streamUrl = `https://remote.example/api/tracks/${remoteTrack.id}/stream`;
+    const engine = new WebAudioEngine(
+      new OpfsAudioCache(),
+      vi.fn(),
+      vi.fn(),
+      () => streamUrl,
+      undefined,
+      { issueStreamTicket },
+    );
+    await engine.loadAndPlay(remoteTrack);
+    const audio = instances[0]!;
+    expect(audio.src).toBe(`${streamUrl}?ticket=st_expired`);
+    expect(audio.play).toHaveBeenCalledTimes(1);
+    audio.currentTime = 42;
+
+    audio.dispatch("error");
+    await flushMicrotasks();
+
+    expect(issueStreamTicket).toHaveBeenCalledTimes(2);
+    expect(issueStreamTicket).toHaveBeenNthCalledWith(2, remoteTrack, streamUrl);
+    expect(instances).toHaveLength(1);
+    expect(audio.src).toBe(`${streamUrl}?ticket=st_fresh`);
+    expect(audio.currentTime).toBe(42);
+    expect(audio.play).toHaveBeenCalledTimes(2);
+    expect(engine.getSnapshot().isPlaying).toBe(true);
+    expect(engine.getSnapshot().isLoading).toBe(false);
+    expect(engine.getSnapshot().errorMessage).toBeNull();
+  });
+
+  it("surfaces an error after one bounded ticket refresh when the refreshed stream fails again", async () => {
+    const flushMicrotasks = async () => {
+      for (let i = 0; i < 16; i += 1) await Promise.resolve();
+    };
+    const decodeSpy = vi.fn(async () => ({ duration: 120, length: 4, numberOfChannels: 2 }));
+    vi.stubGlobal("AudioContext", createDecodeContext(decodeSpy));
+    vi.stubGlobal("navigator", { maxTouchPoints: 0 });
+    vi.stubGlobal("location", { href: "https://grace.test/", origin: "https://grace.test" });
+    const { MockAudio, instances } = createStreamAudioClass();
+    vi.stubGlobal("Audio", MockAudio);
+    const issueStreamTicket = vi
+      .fn()
+      .mockResolvedValueOnce({ ticket: "st_expired", expiresAtMs: 0 })
+      .mockResolvedValueOnce({ ticket: "st_still_expired", expiresAtMs: 0 })
+      .mockResolvedValue({ ticket: "st_should_not_be_issued", expiresAtMs: 0 });
+    const remoteTrack: Track = {
+      ...track,
+      id: tid("remote-ticket-refresh-fail"),
+      durationMs: 120_000,
+      sizeBytes: 4_000_000,
+    };
+    const streamUrl = `https://remote.example/api/tracks/${remoteTrack.id}/stream`;
+    const engine = new WebAudioEngine(
+      new OpfsAudioCache(),
+      vi.fn(),
+      vi.fn(),
+      () => streamUrl,
+      undefined,
+      { issueStreamTicket },
+    );
+    await engine.loadAndPlay(remoteTrack);
+    const audio = instances[0]!;
+    audio.currentTime = 10;
+    audio.dispatch("error");
+    await flushMicrotasks();
+    expect(issueStreamTicket).toHaveBeenCalledTimes(2);
+    expect(audio.src).toBe(`${streamUrl}?ticket=st_still_expired`);
+    expect(engine.getSnapshot().isPlaying).toBe(true);
+
+    audio.dispatch("error");
+    await flushMicrotasks();
+    expect(issueStreamTicket).toHaveBeenCalledTimes(2);
+    expect(engine.getSnapshot().isPlaying).toBe(false);
+    expect(engine.getSnapshot().isLoading).toBe(false);
+    expect(engine.getSnapshot().errorMessage).toBe("Could not play audio stream.");
+    expect(audio.pause).toHaveBeenCalled();
+    expect(engine.getLoadedTrackId()).toBeNull();
+  });
+
+  it("surfaces an error when refreshing an expired ticket fails during playback", async () => {
+    const flushMicrotasks = async () => {
+      for (let i = 0; i < 16; i += 1) await Promise.resolve();
+    };
+    const decodeSpy = vi.fn(async () => ({ duration: 120, length: 4, numberOfChannels: 2 }));
+    vi.stubGlobal("AudioContext", createDecodeContext(decodeSpy));
+    vi.stubGlobal("navigator", { maxTouchPoints: 0 });
+    vi.stubGlobal("location", { href: "https://grace.test/", origin: "https://grace.test" });
+    const { MockAudio, instances } = createStreamAudioClass();
+    vi.stubGlobal("Audio", MockAudio);
+    const issueStreamTicket = vi
+      .fn()
+      .mockResolvedValueOnce({ ticket: "st_expired", expiresAtMs: 0 })
+      .mockResolvedValueOnce(null);
+    const remoteTrack: Track = {
+      ...track,
+      id: tid("remote-ticket-refresh-null"),
+      durationMs: 120_000,
+      sizeBytes: 4_000_000,
+    };
+    const streamUrl = `https://remote.example/api/tracks/${remoteTrack.id}/stream`;
+    const engine = new WebAudioEngine(
+      new OpfsAudioCache(),
+      vi.fn(),
+      vi.fn(),
+      () => streamUrl,
+      undefined,
+      { issueStreamTicket },
+    );
+    await engine.loadAndPlay(remoteTrack);
+    const audio = instances[0]!;
+    audio.dispatch("error");
+    await flushMicrotasks();
+    expect(issueStreamTicket).toHaveBeenCalledTimes(2);
+    expect(engine.getSnapshot().isPlaying).toBe(false);
+    expect(engine.getSnapshot().errorMessage).toBe("Could not play audio stream.");
+  });
+
+  it("refreshes an expired stream ticket before a late seek and keeps normal seeks untouched", async () => {
+    const flushMicrotasks = async () => {
+      for (let i = 0; i < 16; i += 1) await Promise.resolve();
+    };
+    const decodeSpy = vi.fn(async () => ({ duration: 120, length: 4, numberOfChannels: 2 }));
+    vi.stubGlobal("AudioContext", createDecodeContext(decodeSpy));
+    vi.stubGlobal("navigator", { maxTouchPoints: 0 });
+    vi.stubGlobal("location", { href: "https://grace.test/", origin: "https://grace.test" });
+    const { MockAudio, instances } = createStreamAudioClass();
+    vi.stubGlobal("Audio", MockAudio);
+    const issueStreamTicket = vi
+      .fn()
+      .mockResolvedValueOnce({ ticket: "st_expired", expiresAtMs: 0 })
+      .mockResolvedValueOnce({ ticket: "st_fresh", expiresAtMs: 4_102_444_800_000 });
+    const remoteTrack: Track = {
+      ...track,
+      id: tid("remote-ticket-late-seek"),
+      durationMs: 120_000,
+      sizeBytes: 4_000_000,
+    };
+    const streamUrl = `https://remote.example/api/tracks/${remoteTrack.id}/stream`;
+    const engine = new WebAudioEngine(
+      new OpfsAudioCache(),
+      vi.fn(),
+      vi.fn(),
+      () => streamUrl,
+      undefined,
+      { issueStreamTicket },
+    );
+    await engine.loadAndPlay(remoteTrack);
+    const audio = instances[0]!;
+    expect(audio.src).toBe(`${streamUrl}?ticket=st_expired`);
+    audio.currentTime = 30;
+
+    engine.seekTo(90_000);
+    await flushMicrotasks();
+
+    expect(issueStreamTicket).toHaveBeenCalledTimes(2);
+    expect(audio.src).toBe(`${streamUrl}?ticket=st_fresh`);
+    expect(audio.currentTime).toBe(90);
+    expect(audio.play).toHaveBeenCalledTimes(2);
+    expect(engine.getSnapshot().isPlaying).toBe(true);
+    expect(engine.getSnapshot().errorMessage).toBeNull();
+
+    engine.seekTo(45_000);
+    await flushMicrotasks();
+    expect(issueStreamTicket).toHaveBeenCalledTimes(2);
+    expect(audio.src).toBe(`${streamUrl}?ticket=st_fresh`);
+    expect(audio.currentTime).toBe(45);
   });
 
   it("binds local fetchers returned by getFetchForEnv so detached calls work", async () => {

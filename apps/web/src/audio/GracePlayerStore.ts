@@ -881,7 +881,9 @@ export class GracePlayerStore {
             });
             if (!res.ok) return null;
             const raw: unknown = await res.json();
-            return isRecord(raw) && isNonEmptyString(raw.ticket) ? raw.ticket : null;
+            return isRecord(raw) && isNonEmptyString(raw.ticket) && isInt(raw.expiresAtMs)
+              ? { ticket: raw.ticket, expiresAtMs: raw.expiresAtMs }
+              : null;
           } catch {
             return null;
           }

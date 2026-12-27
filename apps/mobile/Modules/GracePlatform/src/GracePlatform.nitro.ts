@@ -70,5 +70,5 @@ export declare class GracePlatform extends HybridObject {
   pickLocalAudioFolder(): Promise<string>;
   listLocalAudioFolders(): string[];
   removeLocalAudioFolder(treeUri: string): void;
-  scanLocalAudioFolders(): Promise<string>;
+  scanLocalAudioFolders(forceFull: boolean): Promise<string>;
 }

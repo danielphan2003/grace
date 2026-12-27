@@ -304,6 +304,11 @@ kt_jvm_library(
 )
 
 kt_jvm_library(
+    name = "local_library_scan_lib",
+    srcs = ["//:apps/mobile/Modules/GracePlatform/android/src/main/java/com/margelo/nitro/app/graceplatform/LocalLibraryScan.kt"],
+)
+
+kt_jvm_library(
     name = "queue_diff_planner_lib",
     srcs = ["//:apps/mobile/Modules/GraceAudio/android/src/main/java/com/margelo/nitro/app/graceaudio/QueueDiffPlanner.kt"],
 )
@@ -330,6 +335,17 @@ kt_jvm_test(
     test_class = "com.margelo.nitro.app.graceplatform.ArtworkHueExtractorTest",
     deps = [
         ":artwork_hue_extractor_lib",
+        "@maven//:junit_junit",
+    ],
+)
+
+kt_jvm_test(
+    name = "local_library_scan_test",
+    size = "small",
+    srcs = ["app/src/test/java/com/margelo/nitro/app/graceplatform/LocalLibraryScanTest.kt"],
+    test_class = "com.margelo.nitro.app.graceplatform.LocalLibraryScanTest",
+    deps = [
+        ":local_library_scan_lib",
         "@maven//:junit_junit",
     ],
 )
@@ -382,6 +398,7 @@ test_suite(
     name = "unit_tests",
     tests = [
         ":artwork_hue_extractor_test",
+        ":local_library_scan_test",
         ":queue_diff_planner_test",
         ":recognize_audio_engine_test",
         ":track_index_cache_test",

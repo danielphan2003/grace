@@ -17,7 +17,7 @@ import {
   type RelayConfig,
   type SeekbarStylePref,
 } from "@grace/client-runtime";
-import type { AudioCodec, Track, TrackId } from "@grace/contracts";
+import type { Track, TrackId } from "@grace/contracts";
 import type { ClockSubscriberDemand } from "@grace/domain";
 import type { ImageLoader } from "nitro-ui-renderer/hybrids";
 import { parseGracePairingUri } from "../features/pairing/pairing.logic.ts";
@@ -35,7 +35,12 @@ import { DEFAULT_GRACE_HUE, NEUTRAL_ARTWORK_HUE } from "../ui/materialYou.logic.
 import { useBlurredCoverLoader } from "../ui/RemoteImage.tsx";
 import type { GraceAppearancePref } from "../ui/theme.ts";
 import { applyAppearanceMode } from "../ui/uikit.ts";
-import { shouldSkipLocalTrackRefresh, type ScannedLocalTrackRecord } from "./localLibrary.logic.ts";
+import {
+  parseScannedLocalTracksJson,
+  planLocalScanRefresh,
+  shouldSkipLocalTrackRefresh,
+  type ScannedLocalTrackRecord,
+} from "./localLibrary.logic.ts";
 import {
   computeDesiredOfflineTrackIds,
   computeOfflinePolicySignature,
@@ -118,68 +123,6 @@ export function setLocalModeDismissed(dismissed: boolean): void {
   for (const listener of localModeDismissedListeners) listener();
 }
 
-const VALID_CODECS = new Set<string>(["flac", "opus", "aac", "mp3", "alac", "wav"]);
-
-function parseScannedLocalTracksJson(rawJson: string): ReadonlyArray<ScannedLocalTrackRecord> {
-  if (!rawJson) return [];
-  let parsed: unknown;
-  try {
-    parsed = JSON.parse(rawJson);
-  } catch {
-    return [];
-  }
-  if (!Array.isArray(parsed)) return [];
-  const out: ScannedLocalTrackRecord[] = [];
-  for (const item of parsed) {
-    if (!item || typeof item !== "object") continue;
-    const obj = item as Record<string, unknown>;
-    const id = typeof obj.id === "string" ? obj.id.trim() : "";
-    const title = typeof obj.title === "string" ? obj.title.trim() : "";
-    const artist = typeof obj.artist === "string" ? obj.artist.trim() : "Unknown artist";
-    const album = typeof obj.album === "string" ? obj.album.trim() : "Singles";
-    const audioUri = typeof obj.audioUri === "string" ? obj.audioUri.trim() : "";
-    if (!id || !title || !audioUri) continue;
-    const rawCodec = typeof obj.codec === "string" ? obj.codec.toLowerCase() : "mp3";
-    const codec: AudioCodec = VALID_CODECS.has(rawCodec) ? (rawCodec as AudioCodec) : "mp3";
-    const trackNumber =
-      typeof obj.trackNumber === "number" &&
-      Number.isInteger(obj.trackNumber) &&
-      obj.trackNumber > 0
-        ? obj.trackNumber
-        : undefined;
-    const durationMs =
-      typeof obj.durationMs === "number" && Number.isFinite(obj.durationMs) && obj.durationMs >= 0
-        ? Math.round(obj.durationMs)
-        : 0;
-    const sizeBytes =
-      typeof obj.sizeBytes === "number" && Number.isFinite(obj.sizeBytes) && obj.sizeBytes >= 0
-        ? Math.round(obj.sizeBytes)
-        : 0;
-    const updatedAtMs =
-      typeof obj.updatedAtMs === "number" && Number.isFinite(obj.updatedAtMs)
-        ? Math.round(obj.updatedAtMs)
-        : Date.now();
-    const coverUri =
-      typeof obj.coverUri === "string" && obj.coverUri.trim().length > 0
-        ? obj.coverUri.trim()
-        : undefined;
-    out.push({
-      id,
-      title,
-      artist: artist || "Unknown artist",
-      album: album || "Singles",
-      ...(trackNumber !== undefined ? { trackNumber } : {}),
-      durationMs,
-      codec,
-      sizeBytes,
-      audioUri,
-      ...(coverUri ? { coverUri } : {}),
-      updatedAtMs,
-    });
-  }
-  return out;
-}
-
 function applyLocalTrackRecords(
   store: GraceClientStore,
   records: ReadonlyArray<ScannedLocalTrackRecord>,
@@ -222,11 +165,25 @@ export async function refreshLocalAudioLibrary(): Promise<number> {
     }
     return 0;
   }
-  const rawJson = await platform.scanLocalAudioFolders();
+  let rawJson = await platform.scanLocalAudioFolders(lastAppliedLocalTrackRecords === null);
   if (seq !== localScanSeq) {
     return store.getSnapshot().localTrackCount;
   }
-  const records = parseScannedLocalTracksJson(rawJson);
+  let plan = planLocalScanRefresh(rawJson, lastAppliedLocalTrackRecords);
+  if (plan.kind === "retry-full") {
+    rawJson = await platform.scanLocalAudioFolders(true);
+    if (seq !== localScanSeq) {
+      return store.getSnapshot().localTrackCount;
+    }
+    plan = planLocalScanRefresh(rawJson, lastAppliedLocalTrackRecords);
+  }
+  if (plan.kind === "unchanged") {
+    return plan.count;
+  }
+  if (plan.kind === "retry-full") {
+    return lastAppliedLocalTrackRecords?.length ?? store.getSnapshot().localTrackCount;
+  }
+  const records = parseScannedLocalTracksJson(plan.rawJson);
   if (shouldSkipLocalTrackRefresh(lastAppliedLocalTrackRecords, records)) {
     return records.length;
   }

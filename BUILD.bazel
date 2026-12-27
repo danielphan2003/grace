@@ -1,6 +1,7 @@
 # Standalone Bazel workspace for Grace (generated from factory).
 load("@rules_kotlin//kotlin:core.bzl", "define_kt_toolchain")
-load("//tools/bazel:js_rules.bzl", "js_binary", "js_dist_dir", "js_node_modules_tree", "js_test")
+load("//tools/bazel:js_rules.bzl", "js_binary", "js_dist_dir", "js_test")
+load("//tools/bazel:js_rules_android.bzl", "js_node_modules_tree_android")
 
 define_kt_toolchain(
     name = "kotlin_toolchain",
@@ -254,7 +255,7 @@ filegroup(
     visibility = ["//apps/mobile/android:__pkg__"],
 )
 
-js_node_modules_tree(
+js_node_modules_tree_android(
     name = "node_modules",
     src = "@grace_deps//:node_modules.tar",
     visibility = ["//apps/mobile/android:__pkg__"],

@@ -454,8 +454,12 @@ interface StaticAssetCacheEntry {
   readonly size: number;
   readonly bytes: Uint8Array;
   readonly gzipBytes: Uint8Array | undefined;
+  readonly zstdBytes: Uint8Array | undefined;
   readonly etag: string;
 }
+
+const staticAssetCacheEntryCost = (entry: StaticAssetCacheEntry): number =>
+  entry.bytes.byteLength + (entry.gzipBytes?.byteLength ?? 0) + (entry.zstdBytes?.byteLength ?? 0);
 
 interface BunLikeFile {
   stream(): ReadableStream<Uint8Array>;
@@ -472,6 +476,19 @@ const getBunGlobal = (): BunLikeGlobal | undefined => {
     return candidate as BunLikeGlobal;
   }
   return undefined;
+};
+
+const pipeWithCompression = (
+  stream: ReadableStream<Uint8Array>,
+  encoding: "zstd" | "gzip",
+): ReadableStream<Uint8Array> | undefined => {
+  try {
+    return stream.pipeThrough(
+      new CompressionStream(encoding) as unknown as ReadableWritablePair<Uint8Array, Uint8Array>,
+    );
+  } catch {
+    return undefined;
+  }
 };
 
 interface ConditionalJsonPayload {
@@ -780,7 +797,11 @@ const apiRoutes = Effect.gen(function* () {
     );
   const statsPayloadCache = createBoundedPayloadCache(128, 4 * 1024 * 1024);
   const listeningStatsPayloadCache = createBoundedPayloadCache(256, 8 * 1024 * 1024);
-  const mlPriorsEtagCache = createBoundedEntryCache<CachedEtagEntry>(64);
+  const historyPayloadCache = createBoundedPayloadCache(256, 4 * 1024 * 1024);
+  const mlPriorsPayloadCache = createBoundedPayloadCache(64, 4 * 1024 * 1024);
+  const favoritesPayloadCache = createBoundedPayloadCache(128, 4 * 1024 * 1024);
+  const queuePayloadCache = createBoundedPayloadCache(256, 4 * 1024 * 1024);
+  const memoriesPayloadCache = createBoundedPayloadCache(256, 4 * 1024 * 1024);
   const syncDeltaEtagCache = createBoundedEntryCache<CachedSyncEtagEntry>(256);
   const syncEventsEtagCache = createBoundedEntryCache<CachedSyncEtagEntry>(256);
 
@@ -1292,12 +1313,19 @@ const apiRoutes = Effect.gen(function* () {
     const url = requestUrl(request);
     const limitParam = Number.parseInt(url.searchParams.get("limit") ?? "24", 10);
     const limit = Number.isFinite(limitParam) ? limitParam : 24;
+    const generation = yield* store.getStatsGeneration();
+    const cacheKey = `${user.id}\0${limit}\0${generation}`;
+    const cached = historyPayloadCache.get(cacheKey);
+    if (cached !== undefined) {
+      return yield* respondWithConditionalJsonPayload(request, cached);
+    }
     const entries = yield* store.listHistory(user.id, limit);
-    return yield* conditionalJson(
-      request,
+    const jsonPayload = buildConditionalJsonPayload(
       ListeningHistoryResponse.make({ entries }),
       `history-${user.id}-${limit}`,
     );
+    historyPayloadCache.set(cacheKey, jsonPayload);
+    return yield* respondWithConditionalJsonPayload(request, jsonPayload);
   }).pipe(
     Effect.catchTags({
       UnauthorizedError: () => Effect.succeed(httpUnauthorized("unauthorized")),
@@ -1387,26 +1415,16 @@ const apiRoutes = Effect.gen(function* () {
     const generation = yield* store.getStatsGeneration();
     const maxPlayEventId = yield* store.getMaxPlayEventId();
     const cacheKey = `${user.id}\0${tzOffsetMin}\0${generation}\0${maxPlayEventId}`;
-    const cached = mlPriorsEtagCache.get(cacheKey);
-    if (
-      cached !== undefined &&
-      HttpConditional.matchesIfNoneMatch(
-        HttpConditional.readHeaderValue(request.headers, "if-none-match"),
-        cached.etag,
-      )
-    ) {
-      return HttpConditional.notModifiedResponse(
-        cached.etag,
-        HttpConditional.NO_CACHE_CONTROL,
-        cached.vary,
-      );
+    const cached = mlPriorsPayloadCache.get(cacheKey);
+    if (cached !== undefined) {
+      return yield* respondWithConditionalJsonPayload(request, cached);
     }
     const priors = yield* store.getHistoryMlPriors(user.id, tzOffsetMin);
     const jsonPayload = buildConditionalJsonPayload(
       priors,
       `history-ml-priors-${user.id}-${tzOffsetMin}`,
     );
-    mlPriorsEtagCache.set(cacheKey, { etag: jsonPayload.etag, vary: jsonPayload.vary });
+    mlPriorsPayloadCache.set(cacheKey, jsonPayload);
     return yield* respondWithConditionalJsonPayload(request, jsonPayload);
   }).pipe(
     Effect.catchTags({
@@ -1835,8 +1853,15 @@ const apiRoutes = Effect.gen(function* () {
   const getQueue = Effect.gen(function* () {
     const request = yield* HttpServerRequest.HttpServerRequest;
     const user = yield* auth.authenticateRequest(request);
+    const cacheKey = `${user.id}\0${store.getQueueGeneration()}`;
+    const cached = queuePayloadCache.get(cacheKey);
+    if (cached !== undefined) {
+      return yield* respondWithConditionalJsonPayload(request, cached);
+    }
     const queue = yield* GraceOperations.getPlaybackQueue(user.id);
-    return yield* conditionalJson(request, queue, `queue-${user.id}-${queue.revision}`);
+    const jsonPayload = buildConditionalJsonPayload(queue, `queue-${user.id}-${queue.revision}`);
+    queuePayloadCache.set(cacheKey, jsonPayload);
+    return yield* respondWithConditionalJsonPayload(request, jsonPayload);
   }).pipe(
     catchHttpFailures({
       libraryUnavailable: "queue unavailable",
@@ -2001,10 +2026,20 @@ const apiRoutes = Effect.gen(function* () {
   const getFavorites = Effect.gen(function* () {
     const request = yield* HttpServerRequest.HttpServerRequest;
     const user = yield* auth.authenticateRequest(request);
+    const cacheKey = `${user.id}\0${store.getFavoritesGeneration()}`;
+    const cached = favoritesPayloadCache.get(cacheKey);
+    if (cached !== undefined) {
+      return yield* respondWithConditionalJsonPayload(request, cached);
+    }
     const entries = yield* store.listFavoriteEntries(user.id);
     const trackIds = entries.map((entry) => entry.trackId);
     const favoritedAtMs = GraceOperations.buildFavoritedAtMs(entries);
-    return yield* conditionalJson(request, { trackIds, favoritedAtMs }, `favorites-${user.id}`);
+    const jsonPayload = buildConditionalJsonPayload(
+      { trackIds, favoritedAtMs },
+      `favorites-${user.id}`,
+    );
+    favoritesPayloadCache.set(cacheKey, jsonPayload);
+    return yield* respondWithConditionalJsonPayload(request, jsonPayload);
   }).pipe(
     catchHttpFailures({
       libraryUnavailable: "favorites unavailable",
@@ -2404,8 +2439,15 @@ const apiRoutes = Effect.gen(function* () {
   const listMemories = Effect.gen(function* () {
     const request = yield* HttpServerRequest.HttpServerRequest;
     const user = yield* auth.authenticateRequest(request);
+    const cacheKey = `${user.id}\0${store.getMemoryGeneration()}`;
+    const cached = memoriesPayloadCache.get(cacheKey);
+    if (cached !== undefined) {
+      return yield* respondWithConditionalJsonPayload(request, cached);
+    }
     const response = yield* GraceOperations.listMemories(user.id);
-    return yield* conditionalJson(request, response, `memories-${user.id}`);
+    const jsonPayload = buildConditionalJsonPayload(response, `memories-${user.id}`);
+    memoriesPayloadCache.set(cacheKey, jsonPayload);
+    return yield* respondWithConditionalJsonPayload(request, jsonPayload);
   }).pipe(
     catchHttpFailures({
       libraryUnavailable: "memories unavailable",
@@ -2625,7 +2667,7 @@ const apiRoutes = Effect.gen(function* () {
         const removed = staticCache.get(oldestKey);
         staticCache.delete(oldestKey);
         if (removed !== undefined) {
-          staticCacheBytes -= removed.bytes.byteLength + (removed.gzipBytes?.byteLength ?? 0);
+          staticCacheBytes -= staticAssetCacheEntryCost(removed);
         }
       }
     };
@@ -2676,16 +2718,16 @@ const apiRoutes = Effect.gen(function* () {
         } else {
           if (existing !== undefined) {
             staticCache.delete(targetPath);
-            staticCacheBytes -= existing.bytes.byteLength + (existing.gzipBytes?.byteLength ?? 0);
+            staticCacheBytes -= staticAssetCacheEntryCost(existing);
           }
           const bytes = yield* fs.readFile(targetPath);
           const etag = `static-${HttpConditional.sha256Prefix(bytes)}`;
-          const gzipBytes =
-            HttpConditional.isCompressibleContentType(contentType) && bytes.byteLength >= 512
-              ? yield* HttpConditional.gzipBytes(bytes)
-              : undefined;
-          entry = { mtimeMs, size, bytes, gzipBytes, etag };
-          const entryCost = bytes.byteLength + (gzipBytes?.byteLength ?? 0);
+          const compressible =
+            HttpConditional.isCompressibleContentType(contentType) && bytes.byteLength >= 512;
+          const gzipBytes = compressible ? yield* HttpConditional.gzipBytes(bytes) : undefined;
+          const zstdBytes = compressible ? yield* HttpConditional.zstdBytes(bytes) : undefined;
+          entry = { mtimeMs, size, bytes, gzipBytes, zstdBytes, etag };
+          const entryCost = staticAssetCacheEntryCost(entry);
           evictStaticCacheIfNeeded(entryCost);
           staticCache.set(targetPath, entry);
           staticCacheBytes += entryCost;
@@ -2694,6 +2736,7 @@ const apiRoutes = Effect.gen(function* () {
         return yield* HttpConditional.respondWithConditionalBytes(request, {
           data: entry.bytes,
           precompressedGzip: entry.gzipBytes,
+          precompressedZstd: entry.zstdBytes,
           contentType,
           etag: entry.etag,
           cacheControl,
@@ -2701,13 +2744,17 @@ const apiRoutes = Effect.gen(function* () {
       }
 
       const largeEtag = `static-${size}-${mtimeMs}`;
+      const largeCompressible =
+        HttpConditional.isCompressibleContentType(contentType) &&
+        size >= HttpConditional.GZIP_MIN_BYTES;
+      const largeVary = largeCompressible ? "Accept-Encoding" : undefined;
       if (
         HttpConditional.matchesIfNoneMatch(
           HttpConditional.readHeaderValue(request.headers, "if-none-match"),
           largeEtag,
         )
       ) {
-        return HttpConditional.notModifiedResponse(largeEtag, cacheControl);
+        return HttpConditional.notModifiedResponse(largeEtag, cacheControl, largeVary);
       }
       if (request.method === "HEAD") {
         return HttpServerResponse.empty({
@@ -2717,11 +2764,36 @@ const apiRoutes = Effect.gen(function* () {
             "content-length": String(size),
             etag: HttpConditional.formatEtag(largeEtag),
             "cache-control": cacheControl,
+            ...(largeVary !== undefined ? { vary: largeVary } : {}),
           },
         });
       }
       const bun = getBunGlobal();
       if (bun !== undefined) {
+        const acceptEncoding = HttpConditional.readHeaderValue(request.headers, "accept-encoding");
+        const wantsZstd = HttpConditional.acceptsHeaderValue(acceptEncoding, "zstd", false);
+        const wantsGzip = HttpConditional.acceptsHeaderValue(acceptEncoding, "gzip", true);
+        const encoding =
+          largeCompressible && wantsZstd && HttpConditional.supportsZstdCompression()
+            ? "zstd"
+            : largeCompressible && wantsGzip
+              ? "gzip"
+              : undefined;
+        if (encoding !== undefined) {
+          const stream = pipeWithCompression(bun.file(targetPath).stream(), encoding);
+          if (stream !== undefined) {
+            return HttpServerResponse.raw(stream, {
+              status: 200,
+              headers: {
+                "content-type": contentType,
+                "content-encoding": encoding,
+                etag: HttpConditional.formatEtag(largeEtag),
+                "cache-control": cacheControl,
+                ...(largeVary !== undefined ? { vary: largeVary } : {}),
+              },
+            });
+          }
+        }
         return HttpServerResponse.raw(bun.file(targetPath).stream(), {
           status: 200,
           headers: {
@@ -2729,6 +2801,7 @@ const apiRoutes = Effect.gen(function* () {
             "content-length": String(size),
             etag: HttpConditional.formatEtag(largeEtag),
             "cache-control": cacheControl,
+            ...(largeVary !== undefined ? { vary: largeVary } : {}),
           },
         });
       }

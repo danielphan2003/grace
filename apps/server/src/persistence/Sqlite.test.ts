@@ -630,4 +630,258 @@ describe("@grace/server/persistence/Sqlite", () => {
         }).pipe(Effect.provide(sqliteLayer));
       }).pipe(Effect.provide(baseLayer)),
   );
+
+  it.effect(
+    "migration 30 skips unchanged credits, batches changed rows, and preserves exact summaries",
+    () =>
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const dir = yield* fs.makeTempDirectoryScoped({ prefix: "grace-m30-idempotent-" });
+        const dbPath = path.join(dir, "grace.sqlite");
+        const sqliteLayer = Sqlite.makeLayer(bunDriver, {
+          filename: dbPath,
+          backgroundMaintenance: false,
+        }).pipe(Layer.provide(baseLayer));
+
+        yield* Effect.gen(function* () {
+          const writer = yield* SqlClient.SqlClient;
+          yield* writer`
+            INSERT INTO tracks (
+              id, title, artist, artists_json, album, duration_ms, size_bytes, codec,
+              has_lyrics, file_path, updated_at_ms, cover_hash
+            ) VALUES
+              ('t_known_a', 'A', 'tlinh', '["tlinh"]', 'A', 1000, 100, 'flac', 0, 'a.flac', 1, 'c1'),
+              ('t_known_b', 'B', '2pillz', '["2pillz"]', 'B', 2000, 100, 'flac', 0, 'b.flac', 1, 'c2'),
+              ('t_collab', 'C', 'tlinh & 2pillz', '["tlinh & 2pillz"]', 'C', 3000, 100, 'flac', 0, 'c.flac', 1, 'c3'),
+              ('t_band', 'D', 'Selena Gomez & The Scene', '["Selena Gomez & The Scene"]', 'D', 4000, 100, 'flac', 0, 'd.flac', 1, NULL),
+              ('t_already_split', 'E', 'tlinh, 2pillz', '["tlinh","2pillz"]', 'E', 5000, 100, 'flac', 0, 'e.flac', 1, 'c5'),
+              ('t_single', 'F', 'Solo', '["Solo"]', 'F', 6000, 100, 'flac', 0, 'f.flac', 1, 'c6')
+          `;
+          yield* writer`
+            INSERT INTO track_artists (track_id, artist, position) VALUES
+              ('t_known_a', 'tlinh', 0),
+              ('t_known_b', '2pillz', 0),
+              ('t_collab', 'tlinh & 2pillz', 0),
+              ('t_band', 'Selena Gomez & The Scene', 0),
+              ('t_already_split', 'tlinh', 0),
+              ('t_already_split', '2pillz', 1),
+              ('t_single', 'Solo', 0)
+          `;
+
+          yield* Migration0030;
+
+          const trackRows = yield* writer<{
+            readonly id: string;
+            readonly artist: string;
+            readonly artists_json: string | null;
+          }>`
+            SELECT id, artist, artists_json FROM tracks ORDER BY id
+          `;
+          expect(trackRows).toEqual([
+            { id: "t_already_split", artist: "tlinh, 2pillz", artists_json: '["tlinh","2pillz"]' },
+            {
+              id: "t_band",
+              artist: "Selena Gomez & The Scene",
+              artists_json: '["Selena Gomez & The Scene"]',
+            },
+            { id: "t_collab", artist: "tlinh, 2pillz", artists_json: '["tlinh","2pillz"]' },
+            { id: "t_known_a", artist: "tlinh", artists_json: '["tlinh"]' },
+            { id: "t_known_b", artist: "2pillz", artists_json: '["2pillz"]' },
+            { id: "t_single", artist: "Solo", artists_json: '["Solo"]' },
+          ]);
+          const trackArtistRows = yield* writer<{
+            readonly track_id: string;
+            readonly artist: string;
+            readonly position: number;
+          }>`
+            SELECT track_id, artist, position
+            FROM track_artists
+            ORDER BY track_id, position
+          `;
+          expect(trackArtistRows).toEqual([
+            { track_id: "t_already_split", artist: "tlinh", position: 0 },
+            { track_id: "t_already_split", artist: "2pillz", position: 1 },
+            { track_id: "t_band", artist: "Selena Gomez & The Scene", position: 0 },
+            { track_id: "t_collab", artist: "tlinh", position: 0 },
+            { track_id: "t_collab", artist: "2pillz", position: 1 },
+            { track_id: "t_known_a", artist: "tlinh", position: 0 },
+            { track_id: "t_known_b", artist: "2pillz", position: 0 },
+            { track_id: "t_single", artist: "Solo", position: 0 },
+          ]);
+          const albumSummary = yield* writer<{
+            readonly artist: string;
+            readonly album: string;
+            readonly track_count: number;
+            readonly duration_ms: number;
+            readonly cover_hash: string | null;
+          }>`
+            SELECT artist, album, track_count, duration_ms, cover_hash
+            FROM album_summary
+            ORDER BY artist, album
+          `;
+          expect(albumSummary).toEqual([
+            { artist: "2pillz", album: "B", track_count: 1, duration_ms: 2000, cover_hash: "c2" },
+            {
+              artist: "Selena Gomez & The Scene",
+              album: "D",
+              track_count: 1,
+              duration_ms: 4000,
+              cover_hash: null,
+            },
+            { artist: "Solo", album: "F", track_count: 1, duration_ms: 6000, cover_hash: "c6" },
+            { artist: "tlinh", album: "A", track_count: 1, duration_ms: 1000, cover_hash: "c1" },
+            {
+              artist: "tlinh, 2pillz",
+              album: "C",
+              track_count: 1,
+              duration_ms: 3000,
+              cover_hash: "c3",
+            },
+            {
+              artist: "tlinh, 2pillz",
+              album: "E",
+              track_count: 1,
+              duration_ms: 5000,
+              cover_hash: "c5",
+            },
+          ]);
+          const artistSummary = yield* writer<{
+            readonly artist: string;
+            readonly album_count: number;
+            readonly track_count: number;
+            readonly cover_hash: string | null;
+          }>`
+            SELECT artist, album_count, track_count, cover_hash
+            FROM artist_summary
+            ORDER BY artist
+          `;
+          expect(artistSummary).toEqual([
+            { artist: "2pillz", album_count: 3, track_count: 3, cover_hash: "c2" },
+            {
+              artist: "Selena Gomez & The Scene",
+              album_count: 1,
+              track_count: 1,
+              cover_hash: null,
+            },
+            { artist: "Solo", album_count: 1, track_count: 1, cover_hash: "c6" },
+            { artist: "tlinh", album_count: 3, track_count: 3, cover_hash: "c1" },
+          ]);
+          const syncEvents = yield* writer<{ readonly entity_id: string }>`
+            SELECT entity_id FROM sync_events WHERE event_tag = 'TrackUpserted'
+          `;
+          expect(syncEvents).toEqual([{ entity_id: "t_collab" }]);
+
+          yield* Migration0030;
+          const tracksAfterRerun = yield* writer<{
+            readonly id: string;
+            readonly artist: string;
+            readonly artists_json: string | null;
+          }>`
+            SELECT id, artist, artists_json FROM tracks ORDER BY id
+          `;
+          expect(tracksAfterRerun).toEqual(trackRows);
+          const trackArtistsAfterRerun = yield* writer<{
+            readonly track_id: string;
+            readonly artist: string;
+            readonly position: number;
+          }>`
+            SELECT track_id, artist, position
+            FROM track_artists
+            ORDER BY track_id, position
+          `;
+          expect(trackArtistsAfterRerun).toEqual(trackArtistRows);
+          const albumSummaryAfterRerun = yield* writer<{
+            readonly artist: string;
+            readonly album: string;
+            readonly track_count: number;
+            readonly duration_ms: number;
+            readonly cover_hash: string | null;
+          }>`
+            SELECT artist, album, track_count, duration_ms, cover_hash
+            FROM album_summary
+            ORDER BY artist, album
+          `;
+          expect(albumSummaryAfterRerun).toEqual(albumSummary);
+          const artistSummaryAfterRerun = yield* writer<{
+            readonly artist: string;
+            readonly album_count: number;
+            readonly track_count: number;
+            readonly cover_hash: string | null;
+          }>`
+            SELECT artist, album_count, track_count, cover_hash
+            FROM artist_summary
+            ORDER BY artist
+          `;
+          expect(artistSummaryAfterRerun).toEqual(artistSummary);
+          const syncEventsAfterRerun = yield* writer<{ readonly entity_id: string }>`
+            SELECT entity_id FROM sync_events WHERE event_tag = 'TrackUpserted'
+          `;
+          expect(syncEventsAfterRerun).toEqual(syncEvents);
+        }).pipe(Effect.provide(sqliteLayer));
+      }).pipe(Effect.provide(baseLayer)),
+  );
+
+  it.effect("migration 30 updates collaboration credits across update chunk boundaries", () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const dir = yield* fs.makeTempDirectoryScoped({ prefix: "grace-m30-chunks-" });
+      const dbPath = path.join(dir, "grace.sqlite");
+      const sqliteLayer = Sqlite.makeLayer(bunDriver, {
+        filename: dbPath,
+        backgroundMaintenance: false,
+      }).pipe(Layer.provide(baseLayer));
+
+      yield* Effect.gen(function* () {
+        const writer = yield* SqlClient.SqlClient;
+        yield* writer`
+            INSERT INTO tracks (
+              id, title, artist, artists_json, album, duration_ms, size_bytes, codec,
+              has_lyrics, file_path, updated_at_ms
+            ) VALUES
+              ('t_known_a', 'A', 'tlinh', '["tlinh"]', 'A', 1000, 100, 'flac', 0, 'a.flac', 1),
+              ('t_known_b', 'B', '2pillz', '["2pillz"]', 'B', 2000, 100, 'flac', 0, 'b.flac', 1)
+          `;
+        yield* writer`
+            INSERT INTO track_artists (track_id, artist, position) VALUES
+              ('t_known_a', 'tlinh', 0),
+              ('t_known_b', '2pillz', 0)
+          `;
+        yield* writer`
+            WITH RECURSIVE seq(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM seq WHERE n < 450)
+            INSERT INTO tracks (
+              id, title, artist, artists_json, album, duration_ms, size_bytes, codec,
+              has_lyrics, file_path, updated_at_ms
+            )
+            SELECT
+              printf('t_collab_%03d', n), printf('C %03d', n), 'tlinh & 2pillz',
+              '["tlinh & 2pillz"]', 'C', 3000, 100, 'flac', 0,
+              printf('c_%03d.flac', n), 1
+            FROM seq
+          `;
+        yield* writer`
+            INSERT INTO track_artists (track_id, artist, position)
+            SELECT id, artist, 0 FROM tracks WHERE id LIKE 't_collab_%'
+          `;
+
+        yield* Migration0030;
+
+        const updated = yield* writer<{ readonly count: number }>`
+            SELECT COUNT(*) AS count
+            FROM tracks
+            WHERE id LIKE 't_collab_%'
+              AND artist = 'tlinh, 2pillz'
+              AND artists_json = '["tlinh","2pillz"]'
+          `;
+        expect(updated[0]?.count).toBe(450);
+        const indexed = yield* writer<{ readonly count: number }>`
+            SELECT COUNT(*) AS count
+            FROM track_artists
+            WHERE track_id LIKE 't_collab_%'
+          `;
+        expect(indexed[0]?.count).toBe(900);
+      }).pipe(Effect.provide(sqliteLayer));
+    }).pipe(Effect.provide(baseLayer)),
+  );
 });

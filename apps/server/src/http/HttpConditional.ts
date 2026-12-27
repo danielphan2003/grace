@@ -123,11 +123,22 @@ interface BunCompressionRuntime {
 const getBunCompression = (): BunCompressionRuntime | undefined =>
   (globalThis as { readonly Bun?: BunCompressionRuntime }).Bun;
 
-const zstdBytes = (
+const zstdBytesWith = (
   compress: NonNullable<BunCompressionRuntime["zstdCompress"]>,
   data: Uint8Array,
 ): Effect.Effect<Uint8Array | undefined> =>
   Effect.promise(() => compress(data, { level: 3 }).catch(() => undefined));
+
+const NO_COMPRESSED_BYTES: Uint8Array | undefined = undefined;
+
+export const supportsZstdCompression = (): boolean =>
+  typeof getBunCompression()?.zstdCompress === "function";
+
+export const zstdBytes = (data: Uint8Array): Effect.Effect<Uint8Array | undefined> => {
+  const zstdCompress = getBunCompression()?.zstdCompress;
+  if (typeof zstdCompress !== "function") return Effect.succeed(NO_COMPRESSED_BYTES);
+  return zstdBytesWith(zstdCompress, data);
+};
 
 const mergeVaryHeader = (existing: string | undefined, token: string): string => {
   const items: Array<string> = [];
@@ -222,6 +233,7 @@ const compressBytesResponse = Effect.fnUntraced(function* (
     readonly headers?: Readonly<Record<string, string>> | undefined;
     readonly etag?: string | undefined;
     readonly precompressedGzip?: Uint8Array | undefined;
+    readonly precompressedZstd?: Uint8Array | undefined;
   },
 ) {
   const status = options.status ?? 200;
@@ -282,14 +294,17 @@ const compressBytesResponse = Effect.fnUntraced(function* (
     const cacheKey = options.etag !== undefined ? formatEtag(options.etag) : undefined;
     const zstdCompress = getBunCompression()?.zstdCompress;
     if (
-      options.precompressedGzip === undefined &&
-      typeof zstdCompress === "function" &&
-      acceptsEncoding(request, "zstd")
+      acceptsEncoding(request, "zstd") &&
+      (options.precompressedZstd !== undefined || typeof zstdCompress === "function")
     ) {
       const response = yield* tryCompressedResponse(
         "zstd",
         cacheKey !== undefined ? `zstd:${cacheKey}` : undefined,
-        () => zstdBytes(zstdCompress, options.data),
+        () =>
+          typeof zstdCompress === "function"
+            ? zstdBytesWith(zstdCompress, options.data)
+            : Effect.succeed(NO_COMPRESSED_BYTES),
+        options.precompressedZstd,
       );
       if (response !== undefined) return response;
     }
@@ -336,6 +351,7 @@ export const respondWithConditionalBytes = (
     readonly cacheControl: string;
     readonly vary?: string | undefined;
     readonly precompressedGzip?: Uint8Array | undefined;
+    readonly precompressedZstd?: Uint8Array | undefined;
   },
 ): Effect.Effect<HttpServerResponse.HttpServerResponse> => {
   const compressible =
@@ -356,5 +372,6 @@ export const respondWithConditionalBytes = (
       ...(vary !== undefined && vary.length > 0 ? { vary } : {}),
     },
     precompressedGzip: options.precompressedGzip,
+    precompressedZstd: options.precompressedZstd,
   });
 };

@@ -11,14 +11,80 @@ import {
   decodeSyncEventsResponse,
   decodeTrackSearchResponse,
 } from "@grace/contracts";
+import * as BunServices from "@effect/platform-bun/BunServices";
+import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
+import * as Reactivity from "effect/reactivity/Reactivity";
 import * as HttpRouter from "effect/http/HttpRouter";
-import { FIXTURES_TRACKS_DIR, makeTestHttpLayer } from "../testing/app.testkit.ts";
+import * as HttpServer from "effect/http/HttpServer";
+import * as SqlClient from "effect/sql/SqlClient";
+import * as Main from "../Main.ts";
+import * as Sqlite from "../persistence/Sqlite.ts";
+import {
+  bunSqliteDriver,
+  FIXTURES_TRACKS_DIR,
+  makeTestConfigLayer,
+  makeTestHttpLayer,
+} from "../testing/app.testkit.ts";
 import { describe, expect, it } from "../testing/effectTest.ts";
 import * as LibraryStore from "../library/LibraryStore.ts";
 
 type WebHandler = Pick<ReturnType<typeof HttpRouter.toWebHandler>, "handler">;
+
+const makeSpySqlClient = (base: SqlClient.SqlClient, queries: string[]): SqlClient.SqlClient => {
+  const recordTemplate = (strings: TemplateStringsArray) => {
+    queries.push(strings.join("?").replace(/\s+/gu, " ").trim());
+  };
+  return new Proxy(base, {
+    apply(target, thisArg, argArray) {
+      if (Array.isArray(argArray[0]) && "raw" in argArray[0]) {
+        recordTemplate(argArray[0] as TemplateStringsArray);
+      }
+      return Reflect.apply(target, thisArg, argArray);
+    },
+    get(target, prop, receiver) {
+      if (prop === "unsafe") {
+        return (sql: string, params?: ReadonlyArray<unknown>) => {
+          queries.push(sql.replace(/\s+/gu, " ").trim());
+          return target.unsafe(sql, params as ReadonlyArray<never>);
+        };
+      }
+      return Reflect.get(target, prop, receiver);
+    },
+  });
+};
+
+const makeSpiedHttpLayer = (
+  queries: string[],
+  options?: Parameters<typeof makeTestConfigLayer>[0],
+) => {
+  const baseSqlite = Sqlite.makeLayer(bunSqliteDriver, {
+    filename: ":memory:",
+    backgroundMaintenance: false,
+  });
+  const spySqlite = Layer.effectContext(
+    Effect.gen(function* () {
+      const db = yield* Sqlite.Database;
+      const baseWriter = yield* SqlClient.SqlClient;
+      const baseReader = yield* Sqlite.ReadOnlySql;
+      return Context.empty().pipe(
+        Context.add(Sqlite.Database, db),
+        Context.add(SqlClient.SqlClient, makeSpySqlClient(baseWriter, queries)),
+        Context.add(Sqlite.ReadOnlySql, makeSpySqlClient(baseReader, queries)),
+      );
+    }),
+  ).pipe(Layer.provide(baseSqlite));
+  return Main.router.pipe(
+    Layer.provideMerge(spySqlite),
+    Layer.provideMerge(Reactivity.layer),
+    Layer.provideMerge(makeTestConfigLayer(options)),
+    Layer.provideMerge(Layer.merge(HttpServer.layerServices, BunServices.layer)),
+  );
+};
+
+const countMatching = (queries: readonly string[], needle: string) =>
+  queries.filter((query) => query.includes(needle)).length;
 
 const webRequest = (
   webHandler: WebHandler,
@@ -374,6 +440,374 @@ describe("Conditional JSON response caches", () => {
                 headers: { ...kattHeaders, "if-none-match": kattEventsEtag },
               })).status,
             ).toBe(304);
+          }),
+        ({ dir, webHandler }) =>
+          Effect.promise(() => webHandler.dispose()).pipe(
+            Effect.ensuring(
+              Effect.sync(() => NodeFS.rmSync(dir, { recursive: true, force: true })),
+            ),
+          ),
+      ),
+  );
+
+  it.effect(
+    "caches favorites, queue, memories, history, ml-priors, and Subsonic catalog payloads with 304 parity and invalidation",
+    () =>
+      Effect.acquireUseRelease(
+        Effect.sync(() => {
+          const dir = NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "grace-payload-cache-"));
+          for (const name of NodeFS.readdirSync(FIXTURES_TRACKS_DIR)) {
+            const source = NodePath.join(FIXTURES_TRACKS_DIR, name);
+            if (NodeFS.statSync(source).isFile()) {
+              NodeFS.copyFileSync(source, NodePath.join(dir, name));
+            }
+          }
+          const queries: string[] = [];
+          const webHandler = HttpRouter.toWebHandler(
+            makeSpiedHttpLayer(queries, { musicDir: dir }),
+          );
+          return { dir, queries, webHandler };
+        }),
+        ({ dir, queries, webHandler }) =>
+          Effect.gen(function* () {
+            const drain = (response: Response) => Effect.promise(() => response.arrayBuffer());
+            const scanRes = yield* webRequest(webHandler, "/api/scan", { method: "POST" });
+            expect(scanRes.status).toBe(200);
+            yield* drain(scanRes);
+            const tracksRes = yield* webRequest(webHandler, "/api/tracks");
+            const tracks = yield* decodeTrackSearchResponse(yield* responseJson(tracksRes));
+            const track = tracks.tracks[0]!;
+
+            // Favorites: warm hit, 304 parity, favorite mutation, cross-user isolation.
+            queries.length = 0;
+            const favWarm = yield* webRequest(webHandler, "/api/favorites");
+            expect(favWarm.status).toBe(200);
+            const favEtag = favWarm.headers.get("etag") ?? "";
+            expect(favEtag).toContain("favorites-");
+            yield* drain(favWarm);
+            expect(countMatching(queries, "FROM favorite_tracks")).toBe(1);
+            const favHit = yield* webRequest(webHandler, "/api/favorites");
+            expect(favHit.status).toBe(200);
+            expect(favHit.headers.get("etag")).toBe(favEtag);
+            yield* drain(favHit);
+            expect(countMatching(queries, "FROM favorite_tracks")).toBe(1);
+            const fav304 = yield* webRequest(webHandler, "/api/favorites", {
+              headers: { "if-none-match": favEtag },
+            });
+            expect(fav304.status).toBe(304);
+            expect(fav304.headers.get("etag")).toBe(favEtag);
+            expect((yield* drain(fav304)).byteLength).toBe(0);
+            expect(countMatching(queries, "FROM favorite_tracks")).toBe(1);
+
+            const putFav = yield* webRequest(webHandler, `/api/tracks/${track.id}/favorite`, {
+              method: "PUT",
+            });
+            expect(putFav.status).toBe(200);
+            yield* drain(putFav);
+            queries.length = 0;
+            const favAfter = yield* webRequest(webHandler, "/api/favorites", {
+              headers: { "if-none-match": favEtag },
+            });
+            expect(favAfter.status).toBe(200);
+            const favAfterEtag = favAfter.headers.get("etag") ?? "";
+            expect(favAfterEtag).not.toBe(favEtag);
+            expect(
+              ((yield* responseJson(favAfter)) as { readonly trackIds: ReadonlyArray<string> })
+                .trackIds,
+            ).toContain(track.id);
+            expect(countMatching(queries, "FROM favorite_tracks")).toBe(1);
+            const favAfter304 = yield* webRequest(webHandler, "/api/favorites", {
+              headers: { "if-none-match": favAfterEtag },
+            });
+            expect(favAfter304.status).toBe(304);
+            yield* drain(favAfter304);
+
+            queries.length = 0;
+            const kattFav = yield* webRequest(webHandler, "/api/favorites", {
+              headers: kattHeaders,
+            });
+            expect(kattFav.status).toBe(200);
+            const kattFavEtag = kattFav.headers.get("etag") ?? "";
+            expect(kattFavEtag).not.toBe(favAfterEtag);
+            expect(
+              ((yield* responseJson(kattFav)) as { readonly trackIds: ReadonlyArray<string> })
+                .trackIds,
+            ).toEqual([]);
+            expect(countMatching(queries, "FROM favorite_tracks")).toBe(1);
+            queries.length = 0;
+            const danieFavHit = yield* webRequest(webHandler, "/api/favorites");
+            expect(danieFavHit.headers.get("etag")).toBe(favAfterEtag);
+            yield* drain(danieFavHit);
+            expect(countMatching(queries, "FROM favorite_tracks")).toBe(0);
+
+            // Queue: warm hit, 304 parity, queue mutation, cross-user isolation.
+            queries.length = 0;
+            const queueWarm = yield* webRequest(webHandler, "/api/queue");
+            expect(queueWarm.status).toBe(200);
+            const queueEtag = queueWarm.headers.get("etag") ?? "";
+            yield* drain(queueWarm);
+            expect(countMatching(queries, "FROM playback_queues")).toBe(1);
+            const queueHit = yield* webRequest(webHandler, "/api/queue");
+            expect(queueHit.status).toBe(200);
+            expect(queueHit.headers.get("etag")).toBe(queueEtag);
+            yield* drain(queueHit);
+            expect(countMatching(queries, "FROM playback_queues")).toBe(1);
+            const queue304 = yield* webRequest(webHandler, "/api/queue", {
+              headers: { "if-none-match": queueEtag },
+            });
+            expect(queue304.status).toBe(304);
+            yield* drain(queue304);
+            expect(countMatching(queries, "FROM playback_queues")).toBe(1);
+
+            const putQueue = yield* webRequest(webHandler, "/api/queue", {
+              method: "PUT",
+              headers: { "content-type": "application/json" },
+              body: JSON.stringify({
+                trackIds: [track.id],
+                currentIndex: 0,
+                positionMs: 1_000,
+                isPlaying: true,
+              }),
+            });
+            expect(putQueue.status).toBe(200);
+            yield* drain(putQueue);
+            queries.length = 0;
+            const queueAfter = yield* webRequest(webHandler, "/api/queue", {
+              headers: { "if-none-match": queueEtag },
+            });
+            expect(queueAfter.status).toBe(200);
+            const queueAfterEtag = queueAfter.headers.get("etag") ?? "";
+            expect(queueAfterEtag).not.toBe(queueEtag);
+            yield* drain(queueAfter);
+            expect(countMatching(queries, "FROM playback_queues")).toBe(1);
+            queries.length = 0;
+            const kattQueue = yield* webRequest(webHandler, "/api/queue", {
+              headers: kattHeaders,
+            });
+            expect(kattQueue.status).toBe(200);
+            expect(kattQueue.headers.get("etag")).not.toBe(queueAfterEtag);
+            yield* drain(kattQueue);
+            expect(countMatching(queries, "FROM playback_queues")).toBe(1);
+
+            // Memories: warm hit, 304 parity, create/delete invalidation.
+            queries.length = 0;
+            const memWarm = yield* webRequest(webHandler, "/api/memories");
+            expect(memWarm.status).toBe(200);
+            const memEtag = memWarm.headers.get("etag") ?? "";
+            yield* drain(memWarm);
+            expect(countMatching(queries, "FROM music_memories")).toBe(1);
+            const memHit = yield* webRequest(webHandler, "/api/memories");
+            expect(memHit.status).toBe(200);
+            expect(memHit.headers.get("etag")).toBe(memEtag);
+            yield* drain(memHit);
+            expect(countMatching(queries, "FROM music_memories")).toBe(1);
+            const mem304 = yield* webRequest(webHandler, "/api/memories", {
+              headers: { "if-none-match": memEtag },
+            });
+            expect(mem304.status).toBe(304);
+            yield* drain(mem304);
+            expect(countMatching(queries, "FROM music_memories")).toBe(1);
+
+            const createMem = yield* webRequest(webHandler, "/api/memories", {
+              method: "POST",
+              headers: { "content-type": "application/json" },
+              body: JSON.stringify({
+                recognizedTitle: "Grace Note",
+                recognizedArtist: "Erid Ensemble",
+                placeLabel: "Cache test",
+              }),
+            });
+            expect(createMem.status).toBe(201);
+            const createdMem = (yield* responseJson(createMem)) as { readonly id: string };
+            queries.length = 0;
+            const memAfter = yield* webRequest(webHandler, "/api/memories", {
+              headers: { "if-none-match": memEtag },
+            });
+            expect(memAfter.status).toBe(200);
+            const memAfterEtag = memAfter.headers.get("etag") ?? "";
+            expect(memAfterEtag).not.toBe(memEtag);
+            expect(
+              ((yield* responseJson(memAfter)) as { readonly memories: ReadonlyArray<unknown> })
+                .memories,
+            ).toHaveLength(1);
+            expect(countMatching(queries, "FROM music_memories")).toBe(1);
+            const deleteMem = yield* webRequest(webHandler, `/api/memories/${createdMem.id}`, {
+              method: "DELETE",
+            });
+            expect(deleteMem.status).toBe(204);
+            yield* drain(deleteMem);
+            queries.length = 0;
+            const memAfterDelete = yield* webRequest(webHandler, "/api/memories", {
+              headers: { "if-none-match": memAfterEtag },
+            });
+            expect(memAfterDelete.status).toBe(200);
+            expect(memAfterDelete.headers.get("etag")).not.toBe(memAfterEtag);
+            expect(
+              (
+                (yield* responseJson(memAfterDelete)) as {
+                  readonly memories: ReadonlyArray<unknown>;
+                }
+              ).memories,
+            ).toHaveLength(0);
+            expect(countMatching(queries, "FROM music_memories")).toBe(1);
+
+            // History list: limit key separation and 304 parity.
+            queries.length = 0;
+            const histWarm = yield* webRequest(webHandler, "/api/history?limit=1");
+            expect(histWarm.status).toBe(200);
+            const histEtag = histWarm.headers.get("etag") ?? "";
+            yield* drain(histWarm);
+            expect(countMatching(queries, "FROM listening_history")).toBe(1);
+            const histHit = yield* webRequest(webHandler, "/api/history?limit=1");
+            expect(histHit.status).toBe(200);
+            expect(histHit.headers.get("etag")).toBe(histEtag);
+            yield* drain(histHit);
+            expect(countMatching(queries, "FROM listening_history")).toBe(1);
+            const hist304 = yield* webRequest(webHandler, "/api/history?limit=1", {
+              headers: { "if-none-match": histEtag },
+            });
+            expect(hist304.status).toBe(304);
+            yield* drain(hist304);
+            expect(countMatching(queries, "FROM listening_history")).toBe(1);
+            const histLimit10 = yield* webRequest(webHandler, "/api/history?limit=10");
+            expect(histLimit10.status).toBe(200);
+            expect(histLimit10.headers.get("etag")).not.toBe(histEtag);
+            yield* drain(histLimit10);
+            expect(countMatching(queries, "FROM listening_history")).toBe(2);
+
+            // ML priors: payload cache hit, 304 parity, tz key separation, play invalidation.
+            const priorsPath = "/api/history/ml-priors?tzOffsetMin=0";
+            queries.length = 0;
+            const priorsWarm = yield* webRequest(webHandler, priorsPath);
+            expect(priorsWarm.status).toBe(200);
+            const priorsEtag = priorsWarm.headers.get("etag") ?? "";
+            yield* drain(priorsWarm);
+            expect(countMatching(queries, "FROM play_events p")).toBe(1);
+            const priorsHit = yield* webRequest(webHandler, priorsPath);
+            expect(priorsHit.status).toBe(200);
+            expect(priorsHit.headers.get("etag")).toBe(priorsEtag);
+            yield* drain(priorsHit);
+            expect(countMatching(queries, "FROM play_events p")).toBe(1);
+            const priors304 = yield* webRequest(webHandler, priorsPath, {
+              headers: { "if-none-match": priorsEtag },
+            });
+            expect(priors304.status).toBe(304);
+            yield* drain(priors304);
+            expect(countMatching(queries, "FROM play_events p")).toBe(1);
+            queries.length = 0;
+            const priorsTz = yield* webRequest(webHandler, "/api/history/ml-priors?tzOffsetMin=60");
+            expect(priorsTz.status).toBe(200);
+            const priorsTzEtag = priorsTz.headers.get("etag") ?? "";
+            expect(priorsTzEtag).not.toBe(priorsEtag);
+            yield* drain(priorsTz);
+            expect(countMatching(queries, "FROM play_events p")).toBe(1);
+            const priorsTzHit = yield* webRequest(
+              webHandler,
+              "/api/history/ml-priors?tzOffsetMin=60",
+            );
+            expect(priorsTzHit.headers.get("etag")).toBe(priorsTzEtag);
+            yield* drain(priorsTzHit);
+            expect(countMatching(queries, "FROM play_events p")).toBe(1);
+
+            const playRes = yield* webRequest(webHandler, "/api/history/play", {
+              method: "POST",
+              headers: { "content-type": "application/json" },
+              body: JSON.stringify({ trackId: track.id, positionMs: 0 }),
+            });
+            expect(playRes.status).toBe(200);
+            yield* drain(playRes);
+            queries.length = 0;
+            const priorsAfterPlay = yield* webRequest(webHandler, priorsPath, {
+              headers: { "if-none-match": priorsEtag },
+            });
+            expect(priorsAfterPlay.status).toBe(200);
+            expect(priorsAfterPlay.headers.get("etag")).not.toBe(priorsEtag);
+            yield* drain(priorsAfterPlay);
+            expect(countMatching(queries, "FROM play_events p")).toBe(1);
+            const histAfterPlay = yield* webRequest(webHandler, "/api/history?limit=1", {
+              headers: { "if-none-match": histEtag },
+            });
+            expect(histAfterPlay.status).toBe(200);
+            expect(histAfterPlay.headers.get("etag")).not.toBe(histEtag);
+            yield* drain(histAfterPlay);
+            expect(countMatching(queries, "FROM listening_history")).toBe(1);
+
+            // Subsonic getArtists: cached payload, 304 parity, format key separation.
+            queries.length = 0;
+            const artistsWarm = yield* webRequest(webHandler, "/rest/getArtists?f=json");
+            expect(artistsWarm.status).toBe(200);
+            const artistsEtag = artistsWarm.headers.get("etag") ?? "";
+            yield* drain(artistsWarm);
+            expect(countMatching(queries, "FROM artist_summary")).toBe(1);
+            const artistsHit = yield* webRequest(webHandler, "/rest/getArtists?f=json");
+            expect(artistsHit.status).toBe(200);
+            expect(artistsHit.headers.get("etag")).toBe(artistsEtag);
+            yield* drain(artistsHit);
+            expect(countMatching(queries, "FROM artist_summary")).toBe(1);
+            const artists304 = yield* webRequest(webHandler, "/rest/getArtists?f=json", {
+              headers: { "if-none-match": artistsEtag },
+            });
+            expect(artists304.status).toBe(304);
+            yield* drain(artists304);
+            expect(countMatching(queries, "FROM artist_summary")).toBe(1);
+            queries.length = 0;
+            const artistsXml = yield* webRequest(webHandler, "/rest/getArtists?f=xml");
+            expect(artistsXml.status).toBe(200);
+            expect(artistsXml.headers.get("etag")).not.toBe(artistsEtag);
+            yield* drain(artistsXml);
+            expect(countMatching(queries, "FROM artist_summary")).toBe(1);
+
+            // Subsonic getAlbumList2: cached payload, 304 parity, size/offset key separation.
+            const albumPath = "/rest/getAlbumList2?f=json&size=1&offset=0";
+            queries.length = 0;
+            const albumWarm = yield* webRequest(webHandler, albumPath);
+            expect(albumWarm.status).toBe(200);
+            const albumEtag = albumWarm.headers.get("etag") ?? "";
+            yield* drain(albumWarm);
+            expect(countMatching(queries, "FROM album_summary")).toBe(1);
+            const albumHit = yield* webRequest(webHandler, albumPath);
+            expect(albumHit.status).toBe(200);
+            expect(albumHit.headers.get("etag")).toBe(albumEtag);
+            yield* drain(albumHit);
+            expect(countMatching(queries, "FROM album_summary")).toBe(1);
+            const album304 = yield* webRequest(webHandler, albumPath, {
+              headers: { "if-none-match": albumEtag },
+            });
+            expect(album304.status).toBe(304);
+            yield* drain(album304);
+            expect(countMatching(queries, "FROM album_summary")).toBe(1);
+            queries.length = 0;
+            const albumOther = yield* webRequest(
+              webHandler,
+              "/rest/getAlbumList2?f=json&size=2&offset=0",
+            );
+            expect(albumOther.status).toBe(200);
+            yield* drain(albumOther);
+            expect(countMatching(queries, "FROM album_summary")).toBe(1);
+            const albumOtherHit = yield* webRequest(
+              webHandler,
+              "/rest/getAlbumList2?f=json&size=2&offset=0",
+            );
+            expect(albumOtherHit.status).toBe(200);
+            yield* drain(albumOtherHit);
+            expect(countMatching(queries, "FROM album_summary")).toBe(1);
+
+            // Track mutation (rescan) invalidates catalog-derived artist and album caches.
+            const flacPath = NodePath.join(dir, "01-grace-note.flac");
+            const touchedSec = 2_000_000_000;
+            NodeFS.utimesSync(flacPath, touchedSec, touchedSec);
+            const rescanRes = yield* webRequest(webHandler, "/api/scan", { method: "POST" });
+            expect(rescanRes.status).toBe(200);
+            yield* drain(rescanRes);
+            queries.length = 0;
+            const artistsAfter = yield* webRequest(webHandler, "/rest/getArtists?f=json");
+            expect(artistsAfter.status).toBe(200);
+            yield* drain(artistsAfter);
+            expect(countMatching(queries, "FROM artist_summary")).toBe(1);
+            const albumsAfter = yield* webRequest(webHandler, albumPath);
+            expect(albumsAfter.status).toBe(200);
+            yield* drain(albumsAfter);
+            expect(countMatching(queries, "FROM album_summary")).toBe(1);
           }),
         ({ dir, webHandler }) =>
           Effect.promise(() => webHandler.dispose()).pipe(

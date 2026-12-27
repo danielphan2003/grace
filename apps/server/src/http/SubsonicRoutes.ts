@@ -78,11 +78,50 @@ export const serializeXmlPayload = (payload: Record<string, unknown>): string =>
   return parts.join("");
 };
 
-const subsonicOk = (
-  request: HttpServerRequest.HttpServerRequest,
+interface CachedSubsonicPayload {
+  readonly bytes: Uint8Array;
+  readonly etag: string;
+  readonly contentType: string;
+}
+
+const createBoundedSubsonicPayloadCache = (maxEntries: number, maxBytes: number) => {
+  const entries = new Map<string, CachedSubsonicPayload>();
+  let totalBytes = 0;
+  return {
+    get: (key: string): CachedSubsonicPayload | undefined => {
+      const hit = entries.get(key);
+      if (hit === undefined) return undefined;
+      entries.delete(key);
+      entries.set(key, hit);
+      return hit;
+    },
+    set: (key: string, value: CachedSubsonicPayload): void => {
+      const existing = entries.get(key);
+      if (existing !== undefined) {
+        entries.delete(key);
+        totalBytes = Math.max(0, totalBytes - existing.bytes.byteLength);
+      }
+      const bytes = value.bytes.byteLength;
+      if (bytes > maxBytes) return;
+      while (entries.size > 0 && (entries.size >= maxEntries || totalBytes + bytes > maxBytes)) {
+        const oldest = entries.keys().next().value;
+        if (oldest === undefined) break;
+        const evicted = entries.get(oldest);
+        entries.delete(oldest);
+        if (evicted !== undefined) {
+          totalBytes = Math.max(0, totalBytes - evicted.bytes.byteLength);
+        }
+      }
+      entries.set(key, value);
+      totalBytes += bytes;
+    },
+  };
+};
+
+const buildSubsonicOkPayload = (
   payload: Record<string, unknown>,
   format: string,
-) => {
+): CachedSubsonicPayload => {
   if (format === "xml") {
     const body = serializeXmlPayload(payload);
     const rootAttrs = `xmlns="http://subsonic.org/restapi" status="ok" version="${SUBSONIC_VERSION}" type="${SERVER_NAME}" serverVersion="${SERVER_VERSION}" openSubsonic="true"`;
@@ -91,12 +130,11 @@ const subsonicOk = (
         ? `<?xml version="1.0" encoding="UTF-8"?><subsonic-response ${rootAttrs}/>`
         : `<?xml version="1.0" encoding="UTF-8"?><subsonic-response ${rootAttrs}>${body}</subsonic-response>`;
     const bytes = HttpConditional.textEncoder.encode(xml);
-    return HttpConditional.respondWithConditionalBytes(request, {
-      data: bytes,
+    return {
+      bytes,
       contentType: "application/xml; charset=utf-8",
       etag: `subsonic-xml-${HttpConditional.sha256Prefix(bytes)}`,
-      cacheControl: SUBSONIC_RESPONSE_CACHE_CONTROL,
-    });
+    };
   }
   const bytes = HttpConditional.textEncoder.encode(
     JSON.stringify({
@@ -110,13 +148,29 @@ const subsonicOk = (
       },
     }),
   );
-  return HttpConditional.respondWithConditionalBytes(request, {
-    data: bytes,
+  return {
+    bytes,
     contentType: "application/json; charset=utf-8",
     etag: `subsonic-json-${HttpConditional.sha256Prefix(bytes)}`,
+  };
+};
+
+const respondSubsonicOkPayload = (
+  request: HttpServerRequest.HttpServerRequest,
+  payload: CachedSubsonicPayload,
+) =>
+  HttpConditional.respondWithConditionalBytes(request, {
+    data: payload.bytes,
+    contentType: payload.contentType,
+    etag: payload.etag,
     cacheControl: SUBSONIC_RESPONSE_CACHE_CONTROL,
   });
-};
+
+const subsonicOk = (
+  request: HttpServerRequest.HttpServerRequest,
+  payload: Record<string, unknown>,
+  format: string,
+) => respondSubsonicOkPayload(request, buildSubsonicOkPayload(payload, format));
 
 const subsonicError = (
   request: HttpServerRequest.HttpServerRequest,
@@ -268,6 +322,8 @@ const subsonicRoutes = Effect.gen(function* () {
   const media = yield* MediaFiles.MediaFiles;
   const hub = yield* SyncHub.SyncHub;
   const acquisitionBaseUrl = Option.getOrUndefined(config.acquisitionUrl ?? Option.none());
+  const artistsPayloadCache = createBoundedSubsonicPayloadCache(64, 8 * 1024 * 1024);
+  const albumListPayloadCache = createBoundedSubsonicPayloadCache(256, 8 * 1024 * 1024);
 
   const handle = Effect.fn("SubsonicRoutes.handle")(function* (
     method: string,
@@ -343,9 +399,13 @@ const subsonicRoutes = Effect.gen(function* () {
   const artists = handle("getArtists", (params, request, format) =>
     Effect.gen(function* () {
       yield* auth.authenticateSubsonicParams(params);
+      const cacheKey = `${format}\0${store.getCatalogGeneration()}`;
+      const cached = artistsPayloadCache.get(cacheKey);
+      if (cached !== undefined) {
+        return yield* respondSubsonicOkPayload(request, cached);
+      }
       const list = yield* store.listArtists();
-      return yield* subsonicOk(
-        request,
+      const payload = buildSubsonicOkPayload(
         {
           artists: {
             index: [
@@ -358,21 +418,25 @@ const subsonicRoutes = Effect.gen(function* () {
         },
         format,
       );
+      artistsPayloadCache.set(cacheKey, payload);
+      return yield* respondSubsonicOkPayload(request, payload);
     }),
   );
 
   const albumList2 = handle("getAlbumList2", (params, request, format) =>
     Effect.gen(function* () {
       yield* auth.authenticateSubsonicParams(params);
-      const size = Number.parseInt(params.get("size") ?? "50", 10);
-      const offset = Number.parseInt(params.get("offset") ?? "0", 10);
-      const albums = yield* store.listAlbums(
-        undefined,
-        Number.isFinite(size) ? size : 50,
-        Number.isFinite(offset) ? offset : 0,
-      );
-      return yield* subsonicOk(
-        request,
+      const parsedSize = Number.parseInt(params.get("size") ?? "50", 10);
+      const parsedOffset = Number.parseInt(params.get("offset") ?? "0", 10);
+      const size = Number.isFinite(parsedSize) ? parsedSize : 50;
+      const offset = Number.isFinite(parsedOffset) ? parsedOffset : 0;
+      const cacheKey = `${format}\0${store.getCatalogGeneration()}\0${size}\0${offset}`;
+      const cached = albumListPayloadCache.get(cacheKey);
+      if (cached !== undefined) {
+        return yield* respondSubsonicOkPayload(request, cached);
+      }
+      const albums = yield* store.listAlbums(undefined, size, offset);
+      const payload = buildSubsonicOkPayload(
         {
           albumList2: {
             album: albums.map(toSubsonicAlbum),
@@ -380,6 +444,8 @@ const subsonicRoutes = Effect.gen(function* () {
         },
         format,
       );
+      albumListPayloadCache.set(cacheKey, payload);
+      return yield* respondSubsonicOkPayload(request, payload);
     }),
   );
 

@@ -45,6 +45,7 @@ import {
 } from "./ArtistAlbumMetadata.ts";
 import {
   inferItunesCountries,
+  type MetadataLookupResult,
   rankItunesCatalogResults,
   resolveMetadataCandidates,
 } from "./MetadataResolver.ts";
@@ -201,6 +202,20 @@ const youtubeSearchCache = new Map<
   string,
   { readonly results: ReadonlyArray<YoutubeSearchResult>; readonly expiresAt: number }
 >();
+const CATALOG_SEARCH_CACHE_TTL_MS = 10 * 60_000;
+const METADATA_CANDIDATES_CACHE_TTL_MS = 10 * 60_000;
+const MAX_CATALOG_SEARCH_CACHE_ENTRIES = 128;
+const MAX_METADATA_CANDIDATES_CACHE_ENTRIES = 128;
+const catalogSearchCache = new Map<
+  string,
+  { readonly results: ReadonlyArray<CatalogSong>; readonly expiresAt: number }
+>();
+const catalogSearchInflight = new Map<string, Promise<ReadonlyArray<CatalogSong>>>();
+const metadataCandidatesCache = new Map<
+  string,
+  { readonly result: MetadataLookupResult; readonly expiresAt: number }
+>();
+const metadataCandidatesInflight = new Map<string, Promise<MetadataLookupResult>>();
 const coverCache = new Map<string, CachedCover>();
 let coverCacheBytes = 0;
 
@@ -960,7 +975,17 @@ const lookupYoutubeVideoById = async (id: string): Promise<YoutubeSearchResult |
   }
 };
 
-const searchCatalog = async (query: string): Promise<ReadonlyArray<CatalogSong>> => {
+const deepFreeze = <T>(value: T): T => {
+  if (value !== null && typeof value === "object" && !Object.isFrozen(value)) {
+    Object.freeze(value);
+    for (const child of Object.values(value as Record<string, unknown>)) {
+      deepFreeze(child);
+    }
+  }
+  return value;
+};
+
+const fetchCatalogSearch = async (query: string): Promise<ReadonlyArray<CatalogSong>> => {
   const videoId = parseYoutubeVideoQuery(query);
   if (videoId !== null) {
     const video = await lookupYoutubeVideoById(videoId);
@@ -987,6 +1012,137 @@ const searchCatalog = async (query: string): Promise<ReadonlyArray<CatalogSong>>
     }
   }
   return rankCatalogSongs(songs, query).slice(0, 12);
+};
+
+const searchCatalog = async (query: string): Promise<ReadonlyArray<CatalogSong>> => {
+  const cacheKey = query;
+  const now = Date.now();
+  const cached = catalogSearchCache.get(cacheKey);
+  if (cached !== undefined && cached.expiresAt > now) {
+    return cached.results;
+  }
+  return runSingleFlight(catalogSearchInflight, cacheKey, async () => {
+    const innerNow = Date.now();
+    const innerCached = catalogSearchCache.get(cacheKey);
+    if (innerCached !== undefined && innerCached.expiresAt > innerNow) {
+      return innerCached.results;
+    }
+    const results = deepFreeze(await fetchCatalogSearch(query));
+    const finishedAt = Date.now();
+    setBoundedTtlEntry(
+      catalogSearchCache,
+      cacheKey,
+      { results, expiresAt: finishedAt + CATALOG_SEARCH_CACHE_TTL_MS },
+      finishedAt,
+      MAX_CATALOG_SEARCH_CACHE_ENTRIES,
+    );
+    return results;
+  });
+};
+
+type MetadataCandidatesRequest = {
+  readonly title: string;
+  readonly artist: string;
+  readonly album: string;
+  readonly albumArtist: string;
+  readonly durationMs: number | undefined;
+  readonly query: string;
+  readonly limit: number | undefined;
+};
+
+const augmentMetadataCandidatesWithYoutube = async (
+  input: MetadataCandidatesRequest,
+  result: MetadataLookupResult,
+): Promise<MetadataLookupResult> => {
+  const hasArtworkCandidate = result.candidates.some((c) => Boolean(c.artworkUrl));
+  if (hasArtworkCandidate || result.query.length === 0) return result;
+  const ytLimit = Math.max(1, Math.min(input.limit ?? 5, 5));
+  const ytResults = await searchYoutube(result.query, ytLimit).catch(() => []);
+  const existingIds = new Set(result.candidates.map((c) => c.id));
+  const ytCandidates = [];
+  for (const item of ytResults) {
+    if (!YOUTUBE_ID.test(item.id) || existingIds.has(`youtube:${item.id}`)) continue;
+    const cleanChannel =
+      item.channel.replace(/\s+-\s+Topic$/iu, "").trim() || input.artist || "YouTube";
+    const thumb = `https://i.ytimg.com/vi/${item.id}/hqdefault.jpg`;
+    const score = Math.max(0.1, 0.5 - ytCandidates.length * 0.05);
+    ytCandidates.push({
+      id: `youtube:${item.id}`,
+      source: "youtube" as const,
+      title: item.title.trim() || input.title || result.query,
+      artist: cleanChannel,
+      album: input.album || item.title.trim() || input.title || result.query,
+      albumArtist: cleanChannel,
+      ...(Number.isFinite(item.durationMs) && item.durationMs > 0
+        ? { durationMs: Math.round(item.durationMs) }
+        : {}),
+      releaseType: "single" as const,
+      isCompilation: false,
+      isDeluxe: false,
+      artworkUrl: thumb,
+      artworkThumbUrl: thumb,
+      score,
+    });
+  }
+  if (ytCandidates.length === 0) return result;
+  const maxLimit = Math.max(1, Math.min(input.limit ?? 12, 25));
+  return {
+    ...result,
+    candidates: [...result.candidates, ...ytCandidates].slice(0, maxLimit),
+  };
+};
+
+const lookupMetadataCandidates = async (
+  input: MetadataCandidatesRequest,
+): Promise<MetadataLookupResult> => {
+  const cacheKey = JSON.stringify([
+    input.title,
+    input.artist,
+    input.album,
+    input.albumArtist,
+    input.durationMs ?? null,
+    input.query,
+    input.limit ?? null,
+  ]);
+  const now = Date.now();
+  const cached = metadataCandidatesCache.get(cacheKey);
+  if (cached !== undefined && cached.expiresAt > now) {
+    return cached.result;
+  }
+  return runSingleFlight(metadataCandidatesInflight, cacheKey, async () => {
+    const innerNow = Date.now();
+    const innerCached = metadataCandidatesCache.get(cacheKey);
+    if (innerCached !== undefined && innerCached.expiresAt > innerNow) {
+      return innerCached.result;
+    }
+    const resolved = await resolveMetadataCandidates({
+      ...(input.title ? { title: input.title } : {}),
+      ...(input.artist ? { artist: input.artist } : {}),
+      ...(input.album ? { album: input.album } : {}),
+      ...(input.albumArtist ? { albumArtist: input.albumArtist } : {}),
+      ...(input.durationMs !== undefined ? { durationMs: input.durationMs } : {}),
+      ...(input.query ? { query: input.query } : {}),
+      ...(input.limit !== undefined ? { limit: input.limit } : {}),
+    });
+    const result = deepFreeze(await augmentMetadataCandidatesWithYoutube(input, resolved));
+    const finishedAt = Date.now();
+    setBoundedTtlEntry(
+      metadataCandidatesCache,
+      cacheKey,
+      { result, expiresAt: finishedAt + METADATA_CANDIDATES_CACHE_TTL_MS },
+      finishedAt,
+      MAX_METADATA_CANDIDATES_CACHE_ENTRIES,
+    );
+    return result;
+  });
+};
+
+export const resetAcquisitionSearchCachesForTest = (): void => {
+  catalogSearchCache.clear();
+  catalogSearchInflight.clear();
+  metadataCandidatesCache.clear();
+  metadataCandidatesInflight.clear();
+  youtubeSearchCache.clear();
 };
 
 const searchYoutube = async (
@@ -2416,54 +2572,15 @@ const handleAcquisitionRequest = async (
         json(response, { error: "invalid metadata query" }, 400);
         return;
       }
-      const result = await resolveMetadataCandidates({
-        ...(title ? { title } : {}),
-        ...(artist ? { artist } : {}),
-        ...(album ? { album } : {}),
-        ...(albumArtist ? { albumArtist } : {}),
-        ...(durationMs !== undefined ? { durationMs } : {}),
-        ...(query ? { query } : {}),
-        ...(limit !== undefined ? { limit } : {}),
+      const result = await lookupMetadataCandidates({
+        title,
+        artist,
+        album,
+        albumArtist,
+        durationMs,
+        query,
+        limit,
       });
-      const hasArtworkCandidate = result.candidates.some((c) => Boolean(c.artworkUrl));
-      if (!hasArtworkCandidate && result.query.length > 0) {
-        const ytLimit = Math.max(1, Math.min(limit ?? 5, 5));
-        const ytResults = await searchYoutube(result.query, ytLimit).catch(() => []);
-        const existingIds = new Set(result.candidates.map((c) => c.id));
-        const ytCandidates = [];
-        for (const item of ytResults) {
-          if (!YOUTUBE_ID.test(item.id) || existingIds.has(`youtube:${item.id}`)) continue;
-          const cleanChannel =
-            item.channel.replace(/\s+-\s+Topic$/iu, "").trim() || artist || "YouTube";
-          const thumb = `https://i.ytimg.com/vi/${item.id}/hqdefault.jpg`;
-          const score = Math.max(0.1, 0.5 - ytCandidates.length * 0.05);
-          ytCandidates.push({
-            id: `youtube:${item.id}`,
-            source: "youtube" as const,
-            title: item.title.trim() || title || result.query,
-            artist: cleanChannel,
-            album: album || item.title.trim() || title || result.query,
-            albumArtist: cleanChannel,
-            ...(Number.isFinite(item.durationMs) && item.durationMs > 0
-              ? { durationMs: Math.round(item.durationMs) }
-              : {}),
-            releaseType: "single" as const,
-            isCompilation: false,
-            isDeluxe: false,
-            artworkUrl: thumb,
-            artworkThumbUrl: thumb,
-            score,
-          });
-        }
-        if (ytCandidates.length > 0) {
-          const maxLimit = Math.max(1, Math.min(limit ?? 12, 25));
-          json(response, {
-            ...result,
-            candidates: [...result.candidates, ...ytCandidates].slice(0, maxLimit),
-          });
-          return;
-        }
-      }
       json(response, result);
       return;
     }

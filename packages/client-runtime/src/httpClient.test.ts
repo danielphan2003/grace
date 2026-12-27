@@ -777,6 +777,208 @@ describe("Grace Effect HttpClient adapter", () => {
     }),
   );
 
+  it.effect(
+    "caches favorites with ETag capture, conditional revalidation, 304 reuse, 200 replacement, and legacy parity",
+    () =>
+      Effect.gen(function* () {
+        const requests: Array<{
+          readonly url: string;
+          readonly headers: Record<string, string>;
+          readonly signal: GraceAbortSignal | undefined;
+        }> = [];
+        let etag = '"fav-1"';
+        let payload: unknown = {
+          trackIds: ["trk_1", "trk_2"],
+          favoritedAtMs: { trk_1: 1_700_000_000_000 },
+        };
+        const host: GraceHttpHost = {
+          getConnection: () => ({ serverUrl: "https://grace.c-137.me", token: "tok_fav_cache" }),
+          fetch: async (url, init) => {
+            requests.push({
+              url,
+              headers: { ...init?.headers },
+              signal: init?.signal,
+            });
+            if (init?.headers?.["If-None-Match"] === etag) {
+              return makeResponse(undefined, 304, { ETag: etag });
+            }
+            return makeResponse(payload, 200, {
+              ETag: etag,
+              "content-type": "application/json",
+            });
+          },
+        };
+        const api = new GraceApiClient(host);
+        const signal: GraceAbortSignal = { aborted: false };
+
+        const first = yield* Effect.promise(() => api.getFavoritesWithTimestamps(signal));
+        expect(first.trackIds).toEqual(["trk_1", "trk_2"]);
+        expect(first.favoritedAtMs).toEqual({ trk_1: 1_700_000_000_000 });
+        expect(requests[0]?.url).toBe("https://grace.c-137.me/api/favorites");
+        expect(requests[0]?.headers.Authorization).toBe("Bearer tok_fav_cache");
+        expect(requests[0]?.headers["If-None-Match"]).toBeUndefined();
+        expect(requests[0]?.signal).toBeDefined();
+        expect(requests[0]?.signal?.aborted).toBe(false);
+
+        const second = yield* Effect.promise(() => api.getFavoritesWithTimestamps());
+        expect(second).toBe(first);
+        expect(requests[1]?.headers["If-None-Match"]).toBe('"fav-1"');
+
+        etag = '"fav-2"';
+        payload = {
+          trackIds: ["trk_1", "trk_3"],
+          favoritedAtMs: { trk_1: 1_700_000_000_000, trk_3: 1_700_000_002_000 },
+        };
+        const third = yield* Effect.promise(() => api.getFavoritesWithTimestamps());
+        expect(third.trackIds).toEqual(["trk_1", "trk_3"]);
+        expect(third.favoritedAtMs).toEqual({
+          trk_1: 1_700_000_000_000,
+          trk_3: 1_700_000_002_000,
+        });
+        expect(requests[2]?.headers["If-None-Match"]).toBe('"fav-1"');
+
+        const fourth = yield* Effect.promise(() => api.getFavoritesWithTimestamps());
+        expect(fourth).toBe(third);
+        expect(requests[3]?.headers["If-None-Match"]).toBe('"fav-2"');
+
+        etag = '"fav-legacy"';
+        payload = { trackIds: ["trk_legacy"] };
+        const legacy = yield* Effect.promise(() => api.getFavoritesWithTimestamps());
+        expect(legacy.trackIds).toEqual(["trk_legacy"]);
+        expect(legacy.favoritedAtMs).toEqual({});
+        expect(requests[4]?.headers["If-None-Match"]).toBe('"fav-2"');
+
+        const legacyCached = yield* Effect.promise(() => api.getFavoritesWithTimestamps());
+        expect(legacyCached).toBe(legacy);
+        expect(requests[5]?.headers["If-None-Match"]).toBe('"fav-legacy"');
+      }),
+  );
+
+  it.effect(
+    "retries favorites unconditionally when a server returns 304 without a cached body",
+    () =>
+      Effect.gen(function* () {
+        const requests: Array<{ readonly headers: Record<string, string> }> = [];
+        let favoriteFetches = 0;
+        const host: GraceHttpHost = {
+          getConnection: () => ({ serverUrl: "https://grace.c-137.me", token: "tok_fav_empty" }),
+          fetch: async (url, init) => {
+            if (!url.includes("/api/favorites")) return makeResponse({ error: "not found" }, 404);
+            requests.push({ headers: { ...init?.headers } });
+            favoriteFetches += 1;
+            if (favoriteFetches === 1) {
+              return makeResponse(undefined, 304, { ETag: '"fav-orphan"' });
+            }
+            if (init?.headers?.["If-None-Match"] === '"fav-fallback"') {
+              return makeResponse(undefined, 304, { ETag: '"fav-fallback"' });
+            }
+            return makeResponse(
+              { trackIds: ["trk_fallback"], favoritedAtMs: { trk_fallback: 1_700_000_003_000 } },
+              200,
+              { ETag: '"fav-fallback"' },
+            );
+          },
+        };
+        const api = new GraceApiClient(host);
+        const favorites = yield* Effect.promise(() => api.getFavoritesWithTimestamps());
+        expect(favorites.trackIds).toEqual(["trk_fallback"]);
+        expect(favorites.favoritedAtMs).toEqual({ trk_fallback: 1_700_000_003_000 });
+        expect(favoriteFetches).toBe(2);
+        expect(requests[0]?.headers["If-None-Match"]).toBeUndefined();
+        expect(requests[1]?.headers["If-None-Match"]).toBeUndefined();
+
+        const cached = yield* Effect.promise(() => api.getFavoritesWithTimestamps());
+        expect(cached).toBe(favorites);
+        expect(requests[2]?.headers["If-None-Match"]).toBe('"fav-fallback"');
+      }),
+  );
+
+  it.effect("isolates favorites cache by token, server, logout, and client instance", () =>
+    Effect.gen(function* () {
+      const requests: Array<{
+        readonly url: string;
+        readonly headers: Record<string, string>;
+      }> = [];
+      let connection = { serverUrl: "https://a.example", token: "tok_a" };
+      let etag = '"a-1"';
+      let payload: unknown = { trackIds: ["trk_a"], favoritedAtMs: { trk_a: 1 } };
+      let unauthorized = false;
+      const host: GraceHttpHost = {
+        getConnection: () => connection,
+        fetch: async (url, init) => {
+          requests.push({ url, headers: { ...init?.headers } });
+          if (unauthorized) return makeResponse({ error: "unauthorized" }, 401);
+          if (init?.headers?.["If-None-Match"] === etag) {
+            return makeResponse(undefined, 304, { ETag: etag });
+          }
+          return makeResponse(payload, 200, { ETag: etag });
+        },
+      };
+      const api = new GraceApiClient(host);
+
+      const first = yield* Effect.promise(() => api.getFavoritesWithTimestamps());
+      expect(first.trackIds).toEqual(["trk_a"]);
+      expect(requests[0]?.headers.Authorization).toBe("Bearer tok_a");
+      expect(requests[0]?.headers["If-None-Match"]).toBeUndefined();
+
+      connection = { serverUrl: "https://a.example", token: "tok_b" };
+      etag = '"b-1"';
+      payload = { trackIds: ["trk_b"], favoritedAtMs: { trk_b: 2 } };
+      const second = yield* Effect.promise(() => api.getFavoritesWithTimestamps());
+      expect(second.trackIds).toEqual(["trk_b"]);
+      expect(requests[1]?.headers.Authorization).toBe("Bearer tok_b");
+      expect(requests[1]?.headers["If-None-Match"]).toBeUndefined();
+
+      connection = { serverUrl: "https://b.example", token: "tok_b" };
+      etag = '"srv-1"';
+      payload = { trackIds: ["trk_srv"], favoritedAtMs: { trk_srv: 3 } };
+      const third = yield* Effect.promise(() => api.getFavoritesWithTimestamps());
+      expect(third.trackIds).toEqual(["trk_srv"]);
+      expect(requests[2]?.url).toBe("https://b.example/api/favorites");
+      expect(requests[2]?.headers.Authorization).toBe("Bearer tok_b");
+      expect(requests[2]?.headers["If-None-Match"]).toBeUndefined();
+
+      connection = { serverUrl: "https://b.example", token: "" };
+      unauthorized = true;
+      const authError = yield* Effect.promise(() =>
+        api.getFavoritesWithTimestamps().then(
+          () => null,
+          (error: unknown) => error,
+        ),
+      );
+      expect(authError).toBeInstanceOf(GraceHttpError);
+      if (authError instanceof GraceHttpError) {
+        expect(authError.status).toBe(401);
+      }
+      expect(requests[3]?.headers.Authorization).toBeUndefined();
+      expect(requests[3]?.headers["If-None-Match"]).toBeUndefined();
+
+      connection = { serverUrl: "https://b.example", token: "tok_c" };
+      unauthorized = false;
+      etag = '"c-1"';
+      payload = { trackIds: ["trk_c"], favoritedAtMs: { trk_c: 4 } };
+      const fourth = yield* Effect.promise(() => api.getFavoritesWithTimestamps());
+      expect(fourth.trackIds).toEqual(["trk_c"]);
+      expect(requests[4]?.headers["If-None-Match"]).toBeUndefined();
+
+      const otherRequests: Array<Record<string, string>> = [];
+      const otherApi = new GraceApiClient({
+        getConnection: () => ({ serverUrl: "https://b.example", token: "tok_c" }),
+        fetch: async (_url, init) => {
+          otherRequests.push({ ...init?.headers });
+          return makeResponse({ trackIds: ["trk_other"], favoritedAtMs: {} }, 200, {
+            ETag: '"other-1"',
+          });
+        },
+      });
+      const other = yield* Effect.promise(() => otherApi.getFavoritesWithTimestamps());
+      expect(other.trackIds).toEqual(["trk_other"]);
+      expect(otherRequests[0]?.Authorization).toBe("Bearer tok_c");
+      expect(otherRequests[0]?.["If-None-Match"]).toBeUndefined();
+      expect(requests[4]?.headers.Authorization).toBe("Bearer tok_c");
+    }),
+  );
+
   it("fast-paths on-demand and ws URLs with exact contract URL builder parity", async () => {
     const { getGraceHttpApiUrlBuilder } = await import("./httpClient.ts");
     const bases = [

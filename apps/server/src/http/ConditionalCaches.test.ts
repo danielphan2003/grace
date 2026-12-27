@@ -962,6 +962,161 @@ describe("Conditional JSON response caches", () => {
   );
 
   it.effect(
+    "caches >4MB favorites payloads across warm requests and 304s with toggle invalidation",
+    () =>
+      Effect.acquireUseRelease(
+        Effect.sync(() => {
+          const queries: string[] = [];
+          const trackCount = 100_000;
+          const seed = Effect.gen(function* () {
+            const store = yield* LibraryStore.LibraryStore;
+            const sql = yield* SqlClient.SqlClient;
+            const user = yield* store.upsertUser({
+              username: "danie",
+              displayName: "danie",
+              role: "admin",
+            });
+            const chunkSize = 1_000;
+            for (let offset = 0; offset < trackCount; offset += chunkSize) {
+              const start = offset;
+              const end = offset + chunkSize - 1;
+              yield* sql`
+                WITH RECURSIVE n(i) AS (
+                  SELECT ${start}
+                  UNION ALL
+                  SELECT i + 1 FROM n WHERE i < ${end}
+                )
+                INSERT INTO tracks (
+                  id, title, artist, album, duration_ms, size_bytes, codec,
+                  has_lyrics, file_path, updated_at_ms, mtime_ms
+                )
+                SELECT
+                  'trk_bulk_' || i,
+                  'Bulk Title ' || i,
+                  'Bulk Artist',
+                  'Bulk Album',
+                  180000,
+                  1000000,
+                  'flac',
+                  0,
+                  '/bulk/' || i || '.flac',
+                  1,
+                  0
+                FROM n
+              `;
+            }
+            yield* sql`
+              INSERT OR IGNORE INTO favorite_tracks (user_id, track_id, created_at_ms)
+              SELECT ${user.id}, id, 1796880000000 + CAST(substr(id, 10) AS INTEGER)
+              FROM tracks
+              WHERE id LIKE 'trk_bulk_%'
+            `;
+          }).pipe(Effect.orDie);
+          const webHandler = HttpRouter.toWebHandler(makeSpiedHttpLayer(queries, {}, seed));
+          return { queries, webHandler };
+        }),
+        ({ queries, webHandler }) =>
+          Effect.gen(function* () {
+            const originalStringify = JSON.stringify;
+            let stringifyCalls = 0;
+            JSON.stringify = ((...args: Parameters<typeof JSON.stringify>) => {
+              stringifyCalls += 1;
+              return originalStringify(...args);
+            }) as typeof JSON.stringify;
+            yield* Effect.addFinalizer(() =>
+              Effect.sync(() => {
+                JSON.stringify = originalStringify;
+              }),
+            );
+            const drain = (response: Response) =>
+              Effect.promise(async () => new Uint8Array(await response.arrayBuffer()));
+            const minBytes = 4 * 1024 * 1024;
+
+            queries.length = 0;
+            stringifyCalls = 0;
+            const cold = yield* webRequest(webHandler, "/api/favorites");
+            expect(cold.status).toBe(200);
+            const coldEtag = cold.headers.get("etag") ?? "";
+            expect(coldEtag).toContain("favorites-");
+            const coldBytes = yield* drain(cold);
+            expect(coldBytes.byteLength).toBeGreaterThan(minBytes);
+            expect(countMatching(queries, "FROM favorite_tracks")).toBe(1);
+            expect(stringifyCalls).toBeGreaterThan(0);
+
+            queries.length = 0;
+            stringifyCalls = 0;
+            const warm = yield* webRequest(webHandler, "/api/favorites");
+            expect(warm.status).toBe(200);
+            expect(warm.headers.get("etag")).toBe(coldEtag);
+            const warmBytes = yield* drain(warm);
+            expect(warmBytes).toEqual(coldBytes);
+            expect(countMatching(queries, "FROM favorite_tracks")).toBe(0);
+            expect(stringifyCalls).toBe(0);
+
+            queries.length = 0;
+            stringifyCalls = 0;
+            const notMod = yield* webRequest(webHandler, "/api/favorites", {
+              headers: { "if-none-match": coldEtag },
+            });
+            expect(notMod.status).toBe(304);
+            expect(notMod.headers.get("etag")).toBe(coldEtag);
+            expect((yield* drain(notMod)).byteLength).toBe(0);
+            expect(countMatching(queries, "FROM favorite_tracks")).toBe(0);
+            expect(stringifyCalls).toBe(0);
+
+            const toggleRes = yield* webRequest(
+              webHandler,
+              "/api/tracks/trk_bulk_0/favorite?delta=1",
+              { method: "DELETE" },
+            );
+            expect(toggleRes.status).toBe(200);
+            yield* drain(toggleRes);
+
+            queries.length = 0;
+            stringifyCalls = 0;
+            const afterToggle = yield* webRequest(webHandler, "/api/favorites", {
+              headers: { "if-none-match": coldEtag },
+            });
+            expect(afterToggle.status).toBe(200);
+            const afterEtag = afterToggle.headers.get("etag") ?? "";
+            expect(afterEtag).not.toBe(coldEtag);
+            const afterBytes = yield* drain(afterToggle);
+            expect(afterBytes.byteLength).toBeGreaterThan(minBytes);
+            expect(countMatching(queries, "FROM favorite_tracks")).toBe(1);
+            expect(stringifyCalls).toBeGreaterThan(0);
+            const body = JSON.parse(new TextDecoder().decode(afterBytes)) as {
+              readonly trackIds: ReadonlyArray<string>;
+              readonly favoritedAtMs: Readonly<Record<string, number>>;
+            };
+            expect(body.trackIds).toHaveLength(99_999);
+            expect(body.trackIds).not.toContain("trk_bulk_0");
+            expect(body.trackIds).toContain("trk_bulk_1");
+
+            queries.length = 0;
+            stringifyCalls = 0;
+            const afterWarm = yield* webRequest(webHandler, "/api/favorites");
+            expect(afterWarm.status).toBe(200);
+            expect(afterWarm.headers.get("etag")).toBe(afterEtag);
+            yield* drain(afterWarm);
+            expect(countMatching(queries, "FROM favorite_tracks")).toBe(0);
+            expect(stringifyCalls).toBe(0);
+
+            queries.length = 0;
+            stringifyCalls = 0;
+            const after304 = yield* webRequest(webHandler, "/api/favorites", {
+              headers: { "if-none-match": afterEtag },
+            });
+            expect(after304.status).toBe(304);
+            expect(after304.headers.get("etag")).toBe(afterEtag);
+            expect((yield* drain(after304)).byteLength).toBe(0);
+            expect(countMatching(queries, "FROM favorite_tracks")).toBe(0);
+            expect(stringifyCalls).toBe(0);
+          }),
+        ({ webHandler }) => Effect.promise(() => webHandler.dispose()),
+      ),
+  );
+
+  it.effect(
     "serves 304 for cached failed-transcode cover fallback without rerunning ffmpeg",
     () => {
       const hash = "fallbackcacherevalidate0001";

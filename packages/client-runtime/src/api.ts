@@ -69,6 +69,7 @@ import {
   type OnDemandUpgradeStatus,
   type OnDemandYoutubeCandidate,
   parseFavoriteMutationResponse,
+  parseFavoritesWithTimestamps,
   parseHistoryMlPriorsResponse,
 } from "./parsers.ts";
 import {
@@ -337,6 +338,11 @@ export class GraceApiClient {
     number,
     { readonly etag: string; readonly priors: HistoryMlPriorsResponse }
   >();
+  private favoritesCache: {
+    readonly identity: string;
+    readonly etag: string;
+    readonly favorites: FavoritesResponse;
+  } | null = null;
   private directUrlBaseCache: { readonly base: string; readonly usable: boolean } | null = null;
 
   private directUrlBase(): string | null {
@@ -676,12 +682,50 @@ export class GraceApiClient {
     return (await this.getFavoritesWithTimestamps()).trackIds;
   }
 
+  private favoritesIdentity(): string {
+    const conn = this.host.getConnection();
+    return `${trimTrailingSlashes(conn?.serverUrl ?? "")}\0${conn?.token ?? ""}`;
+  }
+
   async getFavoritesWithTimestamps(signal?: GraceAbortSignal): Promise<FavoritesResponse> {
-    const { library } = this.clients();
-    return this.runWithSignal(library.favorites(), signal, {
+    const identity = this.favoritesIdentity();
+    if (this.favoritesCache !== null && this.favoritesCache.identity !== identity) {
+      this.favoritesCache = null;
+    }
+    const cached = this.favoritesCache;
+    const path = getGraceHttpApiUrlBuilder("").library.favorites();
+    const url = `${INTERNAL_BASE_URL}${path}`;
+    const context: GraceApiErrorContext = {
       label: "Could not load favorites",
       invalidMessage: "Invalid favorites response",
-    });
+    };
+    const request = (ifNoneMatch?: string) =>
+      requestGraceConditionalJson({
+        host: this.host,
+        url,
+        ...(ifNoneMatch !== undefined ? { ifNoneMatch } : {}),
+        ...(signal !== undefined ? { signal } : {}),
+        parse: parseFavoritesWithTimestamps,
+        context,
+      });
+    let result = await request(cached?.etag);
+    if (result.status === 304) {
+      if (cached !== null && this.favoritesIdentity() === identity) {
+        return cached.favorites;
+      }
+      result = await request(undefined);
+    }
+    if (result.value === null) {
+      throw new Error("Could not load favorites");
+    }
+    if (this.favoritesIdentity() === identity) {
+      if (result.etag !== null && result.etag.length > 0) {
+        this.favoritesCache = { identity, etag: result.etag, favorites: result.value };
+      } else {
+        this.favoritesCache = null;
+      }
+    }
+    return result.value;
   }
 
   async setFavorite(trackId: TrackId, favorite: boolean): Promise<FavoriteMutationResult | null> {

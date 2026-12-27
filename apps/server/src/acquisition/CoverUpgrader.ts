@@ -485,7 +485,13 @@ export const layer = Layer.effect(
           JOIN covers c ON c.hash = t.cover_hash
           LEFT JOIN cover_upgrade_state s ON s.track_id = t.id
           WHERE ${sql.literal(LOW_QUALITY_COVER_SQL)}
-            AND (s.status IS NULL OR s.status <> 'upgraded')
+            AND (
+              s.status IS NULL
+              OR (
+                s.status <> 'upgraded'
+                AND (${ignoreBackoff ? 1 : 0} = 1 OR s.status <> 'no_match')
+              )
+            )
             AND (
               substr(t.file_path, 1, 10) = 'youtube://'
               OR lower(t.file_path) LIKE '%.flac'

@@ -976,6 +976,11 @@ describe("@grace/server/acquisition/CoverUpgrader", () => {
           const afterStatus = yield* upgrader.status();
           expect(afterStatus.lowResCount).toBe(0);
           expect(afterStatus.upgradedCount).toBe(1);
+
+          // Automatic sweeps must skip no_match tracks even after max backoff expires.
+          yield* TestClock.adjust("8 days");
+          const afterExpiredBackoff = yield* upgrader.sweepLowResCovers(10, false);
+          expect(afterExpiredBackoff.checked).toBe(0);
         }).pipe(
           Effect.provide(servicesLayer),
           Effect.ensuring(

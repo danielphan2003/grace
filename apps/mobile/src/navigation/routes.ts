@@ -10,6 +10,7 @@ export type RootStackParamList = {
   Search: { readonly initialQuery?: string } | undefined;
   AlbumDetail: { readonly album: string; readonly artist: string; readonly seedTrackId: string };
   ArtistDetail: { readonly artist: string };
+  ArtistChooser: { readonly artists: ReadonlyArray<string> };
   ArtistDiscography: {
     readonly artist: string;
     readonly initialFilter?: DiscographyFilter;

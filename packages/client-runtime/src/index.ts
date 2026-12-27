@@ -233,3 +233,4 @@ export {
 } from "./telemetry.ts";
 export type { ProviderEnvironmentUpdate, ProviderSettingsResponse } from "@grace/contracts";
 export { generateWaveformBars } from "./waveform.ts";
+export { isYoutubeDurationMismatch } from "./youtubeDuration.ts";

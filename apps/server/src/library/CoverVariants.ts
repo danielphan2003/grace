@@ -7,6 +7,8 @@ import * as NodePath from "node:path";
 
 import * as Clock from "effect/Clock";
 import * as Effect from "effect/Effect";
+
+import { LOW_RES_COVER_MIN_PX } from "./artworkQuality.ts";
 import * as Exit from "effect/Exit";
 import * as Option from "effect/Option";
 
@@ -20,7 +22,7 @@ export const COVER_VARIANT_MEMORY_CACHE_MAX_BYTES = 64 * 1024 * 1024;
 const COVER_VARIANT_TOUCH_THROTTLE_MS = 5 * 60 * 1_000;
 export const CANONICAL_COVER_OPTIMIZE_MIN_BYTES = 16 * 1024;
 export const CANONICAL_COVER_MAX_WIDTH = 1024 as const;
-export const LOW_RES_COVER_MIN_PX = 600 as const;
+export { LOW_RES_COVER_MIN_PX };
 
 export interface CoverDimensions {
   readonly width: number;

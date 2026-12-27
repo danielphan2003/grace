@@ -147,7 +147,7 @@ interface ExpandablePlayerProps {
   readonly collapseRef?: RefObject<(() => void) | null>;
   readonly onOpaqueCoverChange?: (opaque: boolean) => void;
   readonly onNavigateAlbum: (album: string, artist: string, seedTrackId: string) => void;
-  readonly onNavigateArtist: (artist: string) => void;
+  readonly onNavigateArtist: (artist: string, artists?: ReadonlyArray<string>) => void;
   readonly onOpenPlaybackSettings: () => void;
   readonly onOpenSaveMemory: (trackId: string) => void;
   readonly onOpenAudioSource: (trackId: string) => void;
@@ -949,7 +949,7 @@ export function ExpandablePlayer(props: ExpandablePlayerProps) {
   }, []);
 
   const applyLyricSettingsVisuals = useCallback(
-    (height: number, targetHeight: number) => {
+    (height: number, targetHeight: number, syncReactLayout = false) => {
       const clamped = Math.max(0, Math.round(height));
       const changed = clamped !== lyricSettingsHeightRef.current;
       const wrapper = lyricSettingsWrapperRef.current;
@@ -971,9 +971,9 @@ export function ExpandablePlayer(props: ExpandablePlayerProps) {
       }
       if (changed) {
         lyricSettingsHeightRef.current = clamped;
-        if (!nativeLayoutApplied) {
-          setLyricSettingsHeight(clamped);
-        }
+      }
+      if (!nativeLayoutApplied || syncReactLayout) {
+        setLyricSettingsHeight(clamped);
       }
     },
     [lyricSettingsBottomMargin],
@@ -983,7 +983,7 @@ export function ExpandablePlayer(props: ExpandablePlayerProps) {
     stopLyricSettingsSpring();
     lyricSettingsOpenRef.current = false;
     setLyricSettingsOpen(false);
-    applyLyricSettingsVisuals(0, 240);
+    applyLyricSettingsVisuals(0, 240, true);
   }, [stopLyricSettingsSpring, applyLyricSettingsVisuals]);
 
   const switchPlayerTab = useCallback(
@@ -1063,7 +1063,7 @@ export function ExpandablePlayer(props: ExpandablePlayerProps) {
       const from = lyricSettingsHeightRef.current;
 
       if (!areAnimatorsEnabled() || Math.abs(target - from) < 1) {
-        applyLyricSettingsVisuals(target, referenceTarget);
+        applyLyricSettingsVisuals(target, referenceTarget, true);
         return;
       }
 
@@ -1079,7 +1079,7 @@ export function ExpandablePlayer(props: ExpandablePlayerProps) {
         },
         onComplete: () => {
           stopLyricSettingsSpringRef.current = null;
-          applyLyricSettingsVisuals(target, referenceTarget);
+          applyLyricSettingsVisuals(target, referenceTarget, true);
         },
       });
     },
@@ -2320,7 +2320,7 @@ export function ExpandablePlayer(props: ExpandablePlayerProps) {
     else if (actionId === "album") {
       navigateAfterCollapse(() => props.onNavigateAlbum(track.album, track.artist, track.id));
     } else if (actionId === "artist") {
-      navigateAfterCollapse(() => props.onNavigateArtist(track.artist));
+      navigateAfterCollapse(() => props.onNavigateArtist(track.artist, track.artists));
     }
   };
 
@@ -2506,7 +2506,7 @@ export function ExpandablePlayer(props: ExpandablePlayerProps) {
             disabled={!track.artist.trim()}
             onPress={() => {
               triggerHaptic("selection");
-              navigateAfterCollapse(() => props.onNavigateArtist(track.artist));
+              navigateAfterCollapse(() => props.onNavigateArtist(track.artist, track.artists));
             }}
             onLongPress={() => {
               triggerHaptic("confirm");
@@ -3212,6 +3212,7 @@ export function ExpandablePlayer(props: ExpandablePlayerProps) {
                           track={track}
                           bottomPadding={lyricSettingsOpen ? 16 : navFloatingClearance}
                           compact={lyricSettingsOpen}
+                          viewportRevision={lyricSettingsHeight}
                           onSearchLyrics={
                             !isLocalTrack && state.connected
                               ? () => props.onOpenLyricsSearch(track.id)

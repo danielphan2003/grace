@@ -2,6 +2,7 @@ import { memo, useCallback, type ComponentRef, useEffect, useRef, useState } fro
 import { NavigationContainer } from "nitro-ui-navigation";
 import { View } from "nitro-ui-renderer";
 import { AlbumDetailScreen } from "./features/library/AlbumDetailScreen.tsx";
+import { ArtistChooserScreen } from "./features/library/ArtistChooserScreen.tsx";
 import { ArtistDetailScreen } from "./features/library/ArtistDetailScreen.tsx";
 import { ArtistDiscographyScreen } from "./features/library/ArtistDiscographyScreen.tsx";
 import { buildAlbumSharedKey } from "./features/library/libraryList.logic.ts";
@@ -86,6 +87,7 @@ const ConnectedNavigator = memo(function ConnectedNavigator() {
     activeRouteName === "Search" ||
     activeRouteName === "AlbumDetail" ||
     activeRouteName === "ArtistDetail" ||
+    activeRouteName === "ArtistChooser" ||
     activeRouteName === "ArtistDiscography" ||
     activeRouteName === "MemoryDetail";
 
@@ -155,6 +157,15 @@ const ConnectedNavigator = memo(function ConnectedNavigator() {
             >
               {({ navigation, route }) => (
                 <ArtistDetailScreen navigation={navigation} artist={route.params.artist} />
+              )}
+            </RootStack.Screen>
+
+            <RootStack.Screen
+              name="ArtistChooser"
+              options={{ headerShown: true, title: "Artists" }}
+            >
+              {({ navigation, route }) => (
+                <ArtistChooserScreen navigation={navigation} artists={route.params.artists} />
               )}
             </RootStack.Screen>
 
@@ -361,8 +372,12 @@ const ConnectedNavigator = memo(function ConnectedNavigator() {
         onNavigateAlbum={(album, artist, seedTrackId) => {
           navigateTo("AlbumDetail", { album, artist, seedTrackId });
         }}
-        onNavigateArtist={(artist) => {
-          navigateTo("ArtistDetail", { artist });
+        onNavigateArtist={(artist, artists) => {
+          if (artists !== undefined && artists.length > 1) {
+            navigateTo("ArtistChooser", { artists });
+          } else {
+            navigateTo("ArtistDetail", { artist: artists?.[0] ?? artist });
+          }
         }}
         onOpenPlaybackSettings={() => {
           navigateTo("PlaybackSettings");

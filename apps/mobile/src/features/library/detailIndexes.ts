@@ -54,12 +54,19 @@ export function getArtistTracksIndex(tracks: ReadonlyArray<Track>): ArtistTracks
   if (cached) return cached;
   const index = new Map<string, Track[]>();
   for (const track of tracks) {
-    const key = artistKey(track.artist);
-    const bucket = index.get(key);
-    if (bucket) {
-      bucket.push(track);
-    } else {
-      index.set(key, [track]);
+    const keys = new Set<string>([artistKey(track.artist)]);
+    for (const artist of track.artists ?? []) {
+      const key = artistKey(artist);
+      if (key.length > 0) keys.add(key);
+    }
+    for (const key of keys) {
+      if (key.length === 0) continue;
+      const bucket = index.get(key);
+      if (bucket) {
+        if (!bucket.includes(track)) bucket.push(track);
+      } else {
+        index.set(key, [track]);
+      }
     }
   }
   artistTracksIndexCache.set(tracks, index);

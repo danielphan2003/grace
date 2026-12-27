@@ -31,6 +31,7 @@ import Migration0026 from "./Migrations/026_CoverDimensionsAndUpgradeState.ts";
 import Migration0027 from "./Migrations/027_TrackUpgradeState.ts";
 import Migration0028 from "./Migrations/028_ArtistLookupIndexes.ts";
 import Migration0029 from "./Migrations/029_UpgraderAndCoverIndexes.ts";
+import Migration0030 from "./Migrations/030_NormalizeArtistCredits.ts";
 
 const migrationEntries = [
   [1, "InitialLibrary", Migration0001],
@@ -62,6 +63,7 @@ const migrationEntries = [
   [27, "TrackUpgradeState", Migration0027],
   [28, "ArtistLookupIndexes", Migration0028],
   [29, "UpgraderAndCoverIndexes", Migration0029],
+  [30, "NormalizeArtistCredits", Migration0030],
 ] as const;
 
 export const migrationManifest = migrationEntries.map(([id, name]) => [id, name] as const);

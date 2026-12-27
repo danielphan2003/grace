@@ -1,5 +1,7 @@
 // @effect-diagnostics globalFetch:off globalConsole:off -- Pure TypeScript metadata resolver querying public iTunes, Deezer, and MusicBrainz APIs via standard fetch and logging provider failures.
 
+import { artworkUrlResolutionPx } from "../library/artworkQuality.ts";
+
 export type MetadataReleaseType = "album" | "ep" | "single" | "soundtrack" | "compilation";
 export type MetadataCandidateSource = "itunes" | "deezer" | "musicbrainz" | "youtube";
 
@@ -343,6 +345,7 @@ const computeCandidateScore = (
     readonly title: string;
     readonly artist: string;
     readonly query: string;
+    readonly album?: string | undefined;
     readonly customQuery?: string | undefined;
     readonly hintTitle?: string | undefined;
     readonly hintArtist?: string | undefined;
@@ -375,7 +378,11 @@ const computeCandidateScore = (
     if (normCandTitle === normQueryTitle) {
       score += 220;
     } else if (isSameName(candidate.title, input.title)) {
-      score += 170;
+      const hanOverlap = hanCharacterOverlap(
+        normalizeWords(candidate.title).join(""),
+        normalizeWords(input.title).join(""),
+      );
+      score += hanOverlap >= 0.6 ? 220 : 170;
     } else if (normCandTitle.includes(normQueryTitle) || normQueryTitle.includes(normCandTitle)) {
       score += 90;
     } else {
@@ -402,6 +409,22 @@ const computeCandidateScore = (
       score += 110;
     } else {
       score -= 220;
+    }
+  }
+
+  if (input.album && input.album.trim().length > 0 && candidate.album.trim().length > 0) {
+    const queryAlbum = normalizeText(input.album);
+    const candidateAlbum = normalizeText(candidate.album);
+    if (queryAlbum === candidateAlbum) {
+      score += 40;
+    } else {
+      const hanOverlap = hanCharacterOverlap(
+        normalizeWords(candidate.album).join(""),
+        normalizeWords(input.album).join(""),
+      );
+      if (isSameName(candidate.album, input.album) || hanOverlap >= 0.45) {
+        score += 25;
+      }
     }
   }
 
@@ -535,9 +558,12 @@ const computeCandidateScore = (
     score += Math.max(0, Math.min(25, Math.round((2030 - candidate.releaseYear) * 0.4)));
   }
 
-  // Official high-res artwork bonus
+  // Official artwork bonus, preferring providers that can supply a genuinely high-res source.
   if (candidate.artworkUrl !== undefined) {
     score += 35;
+    const artworkPx = artworkUrlResolutionPx(candidate.artworkUrl);
+    if (artworkPx >= 2000) score += 30;
+    else if (artworkPx >= 1000) score += 10;
   }
 
   // Slight preference for iTunes/Deezer over MusicBrainz (MB lacks direct official artwork here)
@@ -1256,6 +1282,7 @@ export const resolveMetadataCandidates = async (
       title: customQuery.length > 0 ? "" : cleanTitle,
       artist: customQuery.length > 0 ? "" : cleanArtist,
       query: effectiveQuery,
+      ...(customQuery.length > 0 ? {} : { album: input.album }),
       ...(customQuery.length > 0
         ? { customQuery, hintTitle: cleanTitle, hintArtist: cleanArtist }
         : {}),

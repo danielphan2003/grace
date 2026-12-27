@@ -690,6 +690,7 @@ export function PlayerLyricsView(props: {
   readonly track: Track;
   readonly bottomPadding: number;
   readonly compact?: boolean;
+  readonly viewportRevision?: number;
   readonly onSearchLyrics?: () => void;
 }) {
   const store = getGraceStore();
@@ -706,11 +707,17 @@ export function PlayerLyricsView(props: {
   }, [store]);
 
   const [prevTrackId, setPrevTrackId] = useState(props.track.id);
+  const [prevCompact, setPrevCompact] = useState(props.compact === true);
   const [manualBrowse, setManualBrowse] = useState(false);
   const [resumeNonce, setResumeNonce] = useState(0);
   if (prevTrackId !== props.track.id) {
     setPrevTrackId(props.track.id);
     if (manualBrowse) setManualBrowse(false);
+  }
+  if (prevCompact !== (props.compact === true)) {
+    setPrevCompact(props.compact === true);
+    if (manualBrowse) setManualBrowse(false);
+    setResumeNonce((n) => n + 1);
   }
 
   const lyrics = state.lyrics;
@@ -1025,7 +1032,11 @@ export function PlayerLyricsView(props: {
       ? {
           type: "line" as const,
           key: scrollAnchorKey,
-          alignment: 0.42 + (resumeNonce % 2) * 0.0001,
+          alignment:
+            0.42 +
+            (resumeNonce % 2) * 0.0001 +
+            (props.compact ? 0.0002 : 0) +
+            (props.viewportRevision ?? 0) * 0.000001,
         }
       : undefined;
 

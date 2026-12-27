@@ -12,6 +12,7 @@ import { describe, expect, it } from "../testing/effectTest.ts";
 import {
   buildYoutubeMatchQueries,
   createAcquisitionServer,
+  isYoutubeDurationMismatch,
   matchYoutubeForSongWithSearch,
   primaryArtistCredit,
   proxyDirectYoutubeStream,
@@ -327,6 +328,54 @@ describe("@grace/server/acquisition/AcquisitionServer YouTube disk cache", () =>
       0,
     );
     expect(rightSongNonTopic).toBeGreaterThan(wrongSongTopic);
+  });
+
+  it("rejects implausibly short YouTube clips and selects the full-length result", async () => {
+    const short = {
+      id: "SHORTVID001",
+      title: "Indelible - Use of indelible pencil",
+      channel: "DreAw - Topic",
+      durationMs: 15_000,
+      webpageUrl: "https://www.youtube.com/watch?v=SHORTVID001",
+    };
+    const full = {
+      id: "FULLVID0001",
+      title: "Indelible",
+      channel: "DreAw - Topic",
+      durationMs: 193_000,
+      webpageUrl: "https://www.youtube.com/watch?v=FULLVID0001",
+    };
+    expect(isYoutubeDurationMismatch(short.durationMs, 193_000)).toBe(true);
+    expect(isYoutubeDurationMismatch(full.durationMs, 193_000)).toBe(false);
+
+    const seenQueries: string[] = [];
+    const matched = await matchYoutubeForSongWithSearch(
+      "DreAw, FiGDee",
+      "Indelible",
+      193_000,
+      async (query) => {
+        seenQueries.push(query);
+        return query.includes("DreAw, FiGDee") ? [short] : [short, full];
+      },
+    );
+    expect(seenQueries.length).toBeGreaterThanOrEqual(2);
+    expect(matched.best?.id).toBe(full.id);
+    expect(matched.candidates.map((candidate) => candidate.id)).toEqual([full.id, short.id]);
+  });
+
+  it("returns no automatic match when only duration-mismatched YouTube clips exist", async () => {
+    const short = {
+      id: "SHORTVID002",
+      title: "Indelible",
+      channel: "DreAw - Topic",
+      durationMs: 15_000,
+      webpageUrl: "https://www.youtube.com/watch?v=SHORTVID002",
+    };
+    const matched = await matchYoutubeForSongWithSearch("DreAw", "Indelible", 193_000, async () => [
+      short,
+    ]);
+    expect(matched.best).toBeNull();
+    expect(matched.candidates.map((candidate) => candidate.id)).toEqual([short.id]);
   });
 });
 

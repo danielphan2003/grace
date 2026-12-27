@@ -11,6 +11,7 @@ import { describe, expect, it } from "../testing/effectTest.ts";
 import * as Migrations from "./Migrations.ts";
 import Migration0025 from "./Migrations/025_CoverOptimizeAttemptedAndPartialIndexes.ts";
 import Migration0029 from "./Migrations/029_UpgraderAndCoverIndexes.ts";
+import Migration0030 from "./Migrations/030_NormalizeArtistCredits.ts";
 import * as Sqlite from "./Sqlite.ts";
 
 const bunDriver: Sqlite.SqliteDriver = {
@@ -556,6 +557,75 @@ describe("@grace/server/persistence/Sqlite", () => {
             .map((row) => row.detail)
             .join("\n");
           expect(upgradedPlan).toContain("idx_cover_upgrade_state_upgraded");
+        }).pipe(Effect.provide(sqliteLayer));
+      }).pipe(Effect.provide(baseLayer)),
+  );
+
+  it.effect(
+    "migration 30 splits known collaboration credits and preserves compound band names",
+    () =>
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const dir = yield* fs.makeTempDirectoryScoped({ prefix: "grace-m30-test-" });
+        const dbPath = path.join(dir, "grace.sqlite");
+        const sqliteLayer = Sqlite.makeLayer(bunDriver, {
+          filename: dbPath,
+          backgroundMaintenance: false,
+        }).pipe(Layer.provide(baseLayer));
+
+        yield* Effect.gen(function* () {
+          const writer = yield* SqlClient.SqlClient;
+          yield* writer`
+            INSERT INTO tracks (
+              id, title, artist, artists_json, album, duration_ms, size_bytes, codec,
+              has_lyrics, file_path, updated_at_ms
+            ) VALUES
+              ('t_known_a', 'A', 'tlinh', '["tlinh"]', 'Album', 1000, 100, 'flac', 0, 'a.flac', 1),
+              ('t_known_b', 'B', '2pillz', '["2pillz"]', 'Album', 1000, 100, 'flac', 0, 'b.flac', 1),
+              ('t_collab', 'C', 'tlinh & 2pillz', '["tlinh & 2pillz"]', 'Album', 1000, 100, 'flac', 0, 'c.flac', 1),
+              ('t_band', 'D', 'Selena Gomez & The Scene', '["Selena Gomez & The Scene"]', 'Album', 1000, 100, 'flac', 0, 'd.flac', 1)
+          `;
+          yield* writer`
+            INSERT INTO track_artists (track_id, artist, position) VALUES
+              ('t_known_a', 'tlinh', 0),
+              ('t_known_b', '2pillz', 0),
+              ('t_collab', 'tlinh & 2pillz', 0),
+              ('t_band', 'Selena Gomez & The Scene', 0)
+          `;
+          yield* writer`
+            INSERT INTO artist_summary (artist, album_count, track_count, cover_hash) VALUES
+              ('tlinh', 1, 1, NULL),
+              ('2pillz', 1, 1, NULL),
+              ('tlinh & 2pillz', 1, 1, NULL),
+              ('Selena Gomez & The Scene', 1, 1, NULL)
+          `;
+
+          yield* Migration0030;
+
+          const collab = yield* writer<{ readonly artist: string; readonly artists_json: string }>`
+            SELECT artist, artists_json FROM tracks WHERE id = 't_collab'
+          `;
+          expect(collab).toEqual([
+            { artist: "tlinh, 2pillz", artists_json: '["tlinh","2pillz"]' },
+          ]);
+          const collaborators = yield* writer<{ readonly artist: string }>`
+            SELECT artist FROM track_artists WHERE track_id = 't_collab' ORDER BY position
+          `;
+          expect(collaborators.map((row) => row.artist)).toEqual(["tlinh", "2pillz"]);
+
+          const band = yield* writer<{ readonly artist: string }>`
+            SELECT artist FROM tracks WHERE id = 't_band'
+          `;
+          expect(band[0]?.artist).toBe("Selena Gomez & The Scene");
+
+          const summaries = yield* writer<{ readonly artist: string; readonly track_count: number }>`
+            SELECT artist, track_count FROM artist_summary ORDER BY artist
+          `;
+          expect(summaries).toContainEqual({ artist: "tlinh", track_count: 2 });
+          expect(summaries).toContainEqual({ artist: "2pillz", track_count: 2 });
+          expect(summaries.some((row) => row.artist === "tlinh & 2pillz")).toBe(false);
+          expect(summaries).toContainEqual({ artist: "Selena Gomez & The Scene", track_count: 1 });
         }).pipe(Effect.provide(sqliteLayer));
       }).pipe(Effect.provide(baseLayer)),
   );

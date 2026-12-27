@@ -1803,12 +1803,44 @@ const make = Effect.gen(function* () {
     return latest;
   });
 
-  const resolveTrackArtists = (artist: string, artists: ReadonlyArray<string> | undefined) => {
+  const normalizeArtistLookupKey = (value: string): string => value.trim().toLowerCase();
+
+  const addPlainArtistNames = (target: Set<string>, values: ReadonlyArray<string>) => {
+    for (const raw of values) {
+      for (const part of raw.split(";")) {
+        const trimmed = part.trim();
+        if (trimmed.length === 0) continue;
+        if (/[&,]/u.test(trimmed) || /\b(?:feat\.?|ft\.?|featuring)\b/iu.test(trimmed)) continue;
+        target.add(normalizeArtistLookupKey(trimmed));
+      }
+    }
+  };
+
+  const loadKnownArtistNames = Effect.fnUntraced(function* () {
+    const rows = yield* reader`
+      SELECT DISTINCT artist FROM track_artists
+    `.pipe(
+      Effect.flatMap(decodeTrackArtistNameRows),
+      Effect.orElseSucceed(() => []),
+    );
+    return new Set(rows.map((row) => normalizeArtistLookupKey(row.artist)).filter(Boolean));
+  });
+
+  const resolveTrackArtists = (
+    artist: string,
+    artists: ReadonlyArray<string> | undefined,
+    knownArtists?: ReadonlySet<string>,
+  ) => {
     const normalized = normalizeArtists(
       artists !== undefined && artists.length > 0 ? artists : [artist],
+      knownArtists !== undefined ? { knownArtists } : undefined,
     );
     const trackArtistList = normalized.length > 0 ? normalized : [artist];
-    return { trackArtistList, artistsJson: encodeStringArrayJson(trackArtistList) };
+    return {
+      trackArtistList,
+      artistsJson: encodeStringArrayJson(trackArtistList),
+      displayArtist: trackArtistList.join(", "),
+    };
   };
 
   // Untraced helper: called inside upsertTrackBatch and applyTrackMetadataUpdate writer transactions.
@@ -1993,6 +2025,12 @@ const make = Effect.gen(function* () {
       dedupedItems.delete(id);
       dedupedItems.set(id, item);
     }
+    const knownArtists = yield* loadKnownArtistNames();
+    for (const item of dedupedItems.values()) {
+      const { track } = item.input;
+      addPlainArtistNames(knownArtists, track.artists ?? []);
+      addPlainArtistNames(knownArtists, [track.artist]);
+    }
     const prepared = yield* Effect.forEach([...dedupedItems.values()], (item) =>
       Effect.gen(function* () {
         const lyrics = item.lyrics;
@@ -2005,15 +2043,20 @@ const make = Effect.gen(function* () {
             ? SearchText.foldSearchText(LyricsCodec.searchableLyricsText(lyrics.doc))
             : undefined;
         const { track } = item.input;
-        const { trackArtistList, artistsJson } = resolveTrackArtists(track.artist, track.artists);
+        const { trackArtistList, artistsJson, displayArtist } = resolveTrackArtists(
+          track.artist,
+          track.artists,
+          knownArtists,
+        );
         return {
           input: item.input,
           lyrics,
           lyricsBlob,
           lyricsText,
-          searchText: SearchText.foldSearchText(`${track.title} ${track.artist} ${track.album}`),
+          searchText: SearchText.foldSearchText(`${track.title} ${displayArtist} ${track.album}`),
           trackArtistList,
           artistsJson,
+          displayArtist,
         };
       }),
     );
@@ -2054,7 +2097,7 @@ const make = Effect.gen(function* () {
           return {
             id: track.id,
             title: track.title,
-            artist: track.artist,
+            artist: entry.displayArtist,
             artists_json: entry.artistsJson,
             album: track.album,
             track_number: track.trackNumber ?? null,
@@ -2200,13 +2243,19 @@ const make = Effect.gen(function* () {
           const { track } = entry.input;
           const prev = prevTracks.get(track.id);
           const prevArtistRows = prevArtistsByTrack.get(track.id) ?? [];
-          dirtyAlbums.set(`${track.artist}\0${track.album}`, [track.artist, track.album]);
+          dirtyAlbums.set(`${entry.displayArtist}\0${track.album}`, [
+            entry.displayArtist,
+            track.album,
+          ]);
           for (const artist of entry.trackArtistList) dirtyArtists.add(artist);
-          if (prev !== undefined && (prev.artist !== track.artist || prev.album !== track.album)) {
+          if (
+            prev !== undefined &&
+            (prev.artist !== entry.displayArtist || prev.album !== track.album)
+          ) {
             dirtyAlbums.set(`${prev.artist}\0${prev.album}`, [prev.artist, prev.album]);
           }
           for (const prevArtist of prevArtistRows) dirtyArtists.add(prevArtist);
-          if (prev !== undefined && prev.artist !== track.artist) {
+          if (prev !== undefined && prev.artist !== entry.displayArtist) {
             dirtyArtists.add(prev.artist);
           }
         }
@@ -2364,8 +2413,15 @@ const make = Effect.gen(function* () {
   const applyTrackMetadataUpdate = Effect.fn("LibraryStore.applyTrackMetadataUpdate")(function* (
     input: ApplyTrackMetadataUpdateInput,
   ) {
-    const { trackArtistList, artistsJson } = resolveTrackArtists(input.artist, input.artists);
-    const searchText = SearchText.foldSearchText(`${input.title} ${input.artist} ${input.album}`);
+    const knownArtists = yield* loadKnownArtistNames();
+    addPlainArtistNames(knownArtists, input.artists ?? []);
+    addPlainArtistNames(knownArtists, [input.artist]);
+    const { trackArtistList, artistsJson, displayArtist } = resolveTrackArtists(
+      input.artist,
+      input.artists,
+      knownArtists,
+    );
+    const searchText = SearchText.foldSearchText(`${input.title} ${displayArtist} ${input.album}`);
     const now = yield* Clock.currentTimeMillis;
 
     const result = yield* writer.withTransaction(
@@ -2385,7 +2441,7 @@ const make = Effect.gen(function* () {
           yield* writer`
             UPDATE tracks
             SET title = ${input.title},
-                artist = ${input.artist},
+                artist = ${displayArtist},
                 artists_json = ${artistsJson},
                 album = ${input.album},
                 track_number = COALESCE(${input.trackNumber ?? null}, track_number),
@@ -2402,7 +2458,7 @@ const make = Effect.gen(function* () {
           yield* writer`
             UPDATE tracks
             SET title = ${input.title},
-                artist = ${input.artist},
+                artist = ${displayArtist},
                 artists_json = ${artistsJson},
                 album = ${input.album},
                 track_number = COALESCE(${input.trackNumber ?? null}, track_number),
@@ -2417,8 +2473,8 @@ const make = Effect.gen(function* () {
 
         yield* replaceTrackArtists(input.id, trackArtistList);
 
-        yield* refreshAlbumSummary(input.artist, input.album);
-        if (prev.artist !== input.artist || prev.album !== input.album) {
+        yield* refreshAlbumSummary(displayArtist, input.album);
+        if (prev.artist !== displayArtist || prev.album !== input.album) {
           yield* refreshAlbumSummary(prev.artist, prev.album);
         }
         const dirtyArtists = new Set<string>(trackArtistList);

@@ -1037,6 +1037,24 @@ export const buildYoutubeMatchQueries = (artist: string, title: string): Readonl
   return queries;
 };
 
+export const isYoutubeDurationMismatch = (
+  candidateDurationMs: number,
+  expectedDurationMs: number,
+): boolean => {
+  if (candidateDurationMs <= 0 || expectedDurationMs <= 0) return false;
+  if (
+    expectedDurationMs >= 60_000 &&
+    candidateDurationMs < expectedDurationMs * 0.35 &&
+    expectedDurationMs - candidateDurationMs >= 30_000
+  ) {
+    return true;
+  }
+  return (
+    expectedDurationMs >= 60_000 &&
+    candidateDurationMs > expectedDurationMs * 2 + 120_000
+  );
+};
+
 export const scoreYoutubeCandidate = (
   candidate: YoutubeSearchResult,
   artist: string,
@@ -1100,12 +1118,18 @@ export const scoreYoutubeCandidate = (
   }
 
   if (durationMs > 0 && candidate.durationMs > 0) {
-    const diffSec = Math.abs(candidate.durationMs - durationMs) / 1000;
-    if (diffSec <= 4) score += 40;
-    else if (diffSec <= 10) score += 25;
-    else if (diffSec <= 20) score += 10;
-    else if (diffSec > 60) score -= 50;
-    else if (diffSec > 30) score -= 25;
+    if (isYoutubeDurationMismatch(candidate.durationMs, durationMs)) {
+      score -= 250;
+    } else {
+      const diffSec = Math.abs(candidate.durationMs - durationMs) / 1000;
+      if (diffSec <= 4) score += 40;
+      else if (diffSec <= 10) score += 25;
+      else if (diffSec <= 20) score += 10;
+      else if (diffSec > 60) score -= 50;
+      else if (diffSec > 30) score -= 25;
+    }
+  } else if (durationMs > 0) {
+    score -= 15;
   }
 
   return score;
@@ -1122,7 +1146,8 @@ export const matchYoutubeForSongWithSearch = async (
 }> => {
   const queries = buildYoutubeMatchQueries(artist, title);
   const byId = new Map<string, YoutubeSearchResult>();
-  let bestScore = Number.NEGATIVE_INFINITY;
+  let bestPlausibleScore = Number.NEGATIVE_INFINITY;
+  const earlyStopThreshold = durationMs > 0 ? 150 : 85;
 
   for (const query of queries) {
     const results = await searchFn(query, 8);
@@ -1130,13 +1155,14 @@ export const matchYoutubeForSongWithSearch = async (
       if (!byId.has(candidate.id)) {
         byId.set(candidate.id, candidate);
       }
+      if (isYoutubeDurationMismatch(candidate.durationMs, durationMs)) continue;
       const candidateScore = scoreYoutubeCandidate(candidate, artist, title, durationMs);
-      if (candidateScore > bestScore) {
-        bestScore = candidateScore;
+      if (candidateScore > bestPlausibleScore) {
+        bestPlausibleScore = candidateScore;
       }
     }
-    // Stop early once we have a strong title + artist match (or Topic match).
-    if (bestScore >= 85) break;
+    // Stop early only after a strong, duration-plausible title + artist match.
+    if (bestPlausibleScore >= earlyStopThreshold) break;
   }
 
   const ranked = [...byId.values()].sort(
@@ -1144,7 +1170,10 @@ export const matchYoutubeForSongWithSearch = async (
       scoreYoutubeCandidate(b, artist, title, durationMs) -
       scoreYoutubeCandidate(a, artist, title, durationMs),
   );
-  return { best: ranked[0] ?? null, candidates: ranked };
+  const plausible = ranked.filter(
+    (candidate) => !isYoutubeDurationMismatch(candidate.durationMs, durationMs),
+  );
+  return { best: plausible[0] ?? null, candidates: ranked };
 };
 
 const matchYoutubeForSong = async (

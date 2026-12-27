@@ -42,6 +42,7 @@ import {
   type TrackSuggestion,
 } from "@grace/domain";
 import { GraceApiClient, GraceHttpError, type SimilarTracksResponse } from "./api.ts";
+import { isYoutubeDurationMismatch } from "./youtubeDuration.ts";
 import { createGraceRpcClient, type GraceRpcClient } from "./rpcClient.ts";
 import { PlaybackClock, type PlaybackClockSnapshot } from "./clock.ts";
 import {
@@ -5905,21 +5906,29 @@ export class GraceClientStore {
     const queueTrack =
       this.state.queue.find((t) => t.id === trackId) ??
       this.state.tracks.find((t) => t.id === trackId);
+    const expectedDurationMs =
+      (existing?.durationMs ?? 0) > 0 ? (existing?.durationMs ?? 0) : (queueTrack?.durationMs ?? 0);
+    if (candidate && isYoutubeDurationMismatch(candidate.durationMs, expectedDurationMs)) {
+      return "This video's duration does not match the track.";
+    }
+    const nextDurationMs =
+      expectedDurationMs > 0
+        ? expectedDurationMs
+        : candidate && candidate.durationMs > 0
+          ? candidate.durationMs
+          : 0;
     const updatedEntry: OnDemandEntry = existing
       ? {
           ...existing,
           youtubeVideoId: videoId,
-          ...(candidate && candidate.durationMs > 0 ? { durationMs: candidate.durationMs } : {}),
+          durationMs: nextDurationMs,
         }
       : {
           trackId,
           artist: queueTrack?.artist ?? "",
           title: queueTrack?.title ?? "",
           album: queueTrack?.album ?? "",
-          durationMs:
-            candidate && candidate.durationMs > 0
-              ? candidate.durationMs
-              : (queueTrack?.durationMs ?? 0),
+          durationMs: nextDurationMs,
           ...(queueTrack?.coverHash ? { artworkUrl: queueTrack.coverHash } : {}),
           youtubeVideoId: videoId,
           youtubeCandidates: [],

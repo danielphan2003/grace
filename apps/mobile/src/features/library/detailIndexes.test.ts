@@ -119,6 +119,20 @@ describe("detailIndexes", () => {
     expect(getAlbumTracksIndex(tracks)).toBe(getAlbumTracksIndex(tracks));
   });
 
+  it("indexes split credited artists as well as the display credit", () => {
+    const splitTrack = makeTrack({
+      id: "t7",
+      title: "Collaboration",
+      artist: "tlinh, 2pillz",
+      artists: ["tlinh", "2pillz"],
+    });
+    const rows = [...tracks, splitTrack];
+    expect(artistTracksFor(rows, "tlinh").map((t) => t.id)).toContain("t7");
+    expect(artistTracksFor(rows, "2pillz").map((t) => t.id)).toContain("t7");
+    expect(artistTracksFor(rows, "tlinh, 2pillz").map((t) => t.id)).toContain("t7");
+    expect(artistTracksFor(rows, "Tlinh").map((t) => t.id)).toContain("t7");
+  });
+
   it("matches artist linear scans across case, whitespace, and multi-artist names", () => {
     const queries = ["Björk", " björk ", "Björk & Thom", "", "   ", "Unknown artist", "Nobody"];
     for (const artist of queries) {

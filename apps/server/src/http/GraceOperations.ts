@@ -1122,6 +1122,7 @@ const ExternalArtistCachePayload = Schema.Struct({
     }),
   ),
   fetchedAtMs: Schema.optionalKey(Schema.Int),
+  cacheVersion: Schema.optionalKey(Schema.Int),
 });
 type ExternalArtistCachePayload = typeof ExternalArtistCachePayload.Type;
 const decodeExternalArtistPayload = Schema.decodeUnknownOption(ExternalArtistCachePayload);
@@ -1146,6 +1147,10 @@ const parseJsonOption = (raw: string): Option.Option<unknown> => {
   }
 };
 
+// Bump whenever artist metadata derivation rules change so stale cached payloads
+// (for example the old blind Wikipedia fallback) are ignored and refreshed.
+const ARTIST_METADATA_CACHE_VERSION = 2;
+
 const fetchAndCacheArtistMetadata = Effect.fn("GraceOperations.fetchAndCacheArtistMetadata")(
   function* (cacheKey: string, artistName: string) {
     const store = yield* LibraryStore.LibraryStore;
@@ -1164,6 +1169,7 @@ const fetchAndCacheArtistMetadata = Effect.fn("GraceOperations.fetchAndCacheArti
     const payload: ExternalArtistCachePayload = {
       ...decoded.value,
       fetchedAtMs: decoded.value.fetchedAtMs ?? now,
+      cacheVersion: ARTIST_METADATA_CACHE_VERSION,
     };
     yield* store
       .setArtistMetadataCache({
@@ -1230,7 +1236,7 @@ export const getArtistDetail = Effect.fn("GraceOperations.getArtistDetail")(func
     const parsed = parseJsonOption(cachedOpt.value.payloadJson).pipe(
       Option.flatMap(decodeExternalArtistPayload),
     );
-    if (Option.isSome(parsed)) {
+    if (Option.isSome(parsed) && parsed.value.cacheVersion === ARTIST_METADATA_CACHE_VERSION) {
       external = parsed.value;
       fetchedAtMs = cachedOpt.value.fetchedAtMs;
       if (now >= cachedOpt.value.expiresAtMs && !inflightArtistRefreshes.has(cacheKey)) {

@@ -10,6 +10,7 @@ import {
   Text,
   View,
 } from "nitro-ui-renderer";
+import { openArtistForTrack } from "../../navigation/artistNavigation.ts";
 import type { RootNavigationProp } from "../../navigation/routes.ts";
 import { gracePlatform } from "../../platform/native.ts";
 import { useAppPrefs } from "../../state/appPrefs.tsx";
@@ -688,9 +689,8 @@ export function LibraryScreen(props: { readonly navigation: RootNavigationProp }
               });
             }}
             onOpenArtist={() => {
-              navigationRef.current.navigate("ArtistDetail", {
-                artist: track.artist,
-              });
+              const navigation = navigationRef.current;
+              if (navigation !== null) openArtistForTrack(navigation, track);
             }}
             onSaveMemory={() =>
               navigationRef.current.navigate("SaveMemory", {
@@ -796,7 +796,8 @@ export function LibraryScreen(props: { readonly navigation: RootNavigationProp }
               seedTrackId: linkedTrack.id,
             });
           } else if (actionId === "artist" && linkedTrack) {
-            navigationRef.current.navigate("ArtistDetail", { artist: linkedTrack.artist });
+            const navigation = navigationRef.current;
+            if (navigation !== null) openArtistForTrack(navigation, linkedTrack);
           } else if (actionId === "search") {
             navigationRef.current.navigate("Search", {
               initialQuery: `${memory.recognizedTitle} ${memory.recognizedArtist}`.trim(),

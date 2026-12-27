@@ -11,6 +11,11 @@ import * as Schema from "effect/Schema";
 import * as SqlClient from "effect/sql/SqlClient";
 
 import * as ServerConfig from "../config/ServerConfig.ts";
+import {
+  artworkUrlResolutionPx,
+  LOW_QUALITY_COVER_MAX_BYTES_PER_PIXEL,
+  LOW_QUALITY_COVER_MIN_BYTES,
+} from "../library/artworkQuality.ts";
 import * as CoverVariants from "../library/CoverVariants.ts";
 import * as LibraryStore from "../library/LibraryStore.ts";
 import * as LibraryScanner from "../scanner/LibraryScanner.ts";
@@ -82,15 +87,27 @@ const isUpgradeablePath = (filePath: string): boolean => {
 
 const pickOfficialArtworkCandidate = (
   candidates: ReadonlyArray<MetadataCandidate>,
-): MetadataCandidate | undefined =>
-  candidates.find(
-    (c) =>
-      !c.isCompilation &&
-      c.score > 0 &&
-      (c.source === "itunes" || c.source === "deezer") &&
-      typeof c.artworkUrl === "string" &&
-      c.artworkUrl.trim().length > 0,
-  );
+): MetadataCandidate | undefined => {
+  let best: MetadataCandidate | undefined;
+  let bestPx = -1;
+  for (const candidate of candidates) {
+    if (
+      candidate.isCompilation ||
+      candidate.score <= 0 ||
+      (candidate.source !== "itunes" && candidate.source !== "deezer") ||
+      typeof candidate.artworkUrl !== "string" ||
+      candidate.artworkUrl.trim().length === 0
+    ) {
+      continue;
+    }
+    const px = artworkUrlResolutionPx(candidate.artworkUrl);
+    if (px > bestPx || (px === bestPx && (best === undefined || candidate.score > best.score))) {
+      best = candidate;
+      bestPx = px;
+    }
+  }
+  return best;
+};
 
 export const layer = Layer.effect(
   CoverUpgrader,
@@ -174,6 +191,7 @@ export const layer = Layer.effect(
             AND (
               c.width < ${sql.literal(String(CoverVariants.LOW_RES_COVER_MIN_PX))}
               OR c.height < ${sql.literal(String(CoverVariants.LOW_RES_COVER_MIN_PX))}
+              OR (c.size_bytes >= ${LOW_QUALITY_COVER_MIN_BYTES} AND c.size_bytes * 100 < c.width * c.height * ${Math.round(LOW_QUALITY_COVER_MAX_BYTES_PER_PIXEL * 100)})
             )
         `.pipe(
           Effect.flatMap(decodeCountRows),
@@ -360,6 +378,7 @@ export const layer = Layer.effect(
             AND (
               c.width < ${sql.literal(String(CoverVariants.LOW_RES_COVER_MIN_PX))}
               OR c.height < ${sql.literal(String(CoverVariants.LOW_RES_COVER_MIN_PX))}
+              OR (c.size_bytes >= ${LOW_QUALITY_COVER_MIN_BYTES} AND c.size_bytes * 100 < c.width * c.height * ${Math.round(LOW_QUALITY_COVER_MAX_BYTES_PER_PIXEL * 100)})
             )
             AND (s.status IS NULL OR s.status <> 'upgraded')
           ORDER BY CASE WHEN c.width < c.height THEN c.width ELSE c.height END ASC, COALESCE(s.last_attempted_at, 0) ASC

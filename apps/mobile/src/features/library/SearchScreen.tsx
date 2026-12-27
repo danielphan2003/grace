@@ -16,6 +16,7 @@ import {
   useKeyboardInset,
   View,
 } from "nitro-ui-renderer";
+import { openArtistForTrack } from "../../navigation/artistNavigation.ts";
 import type { RootNavigationProp } from "../../navigation/routes.ts";
 import { useAppPrefs } from "../../state/appPrefs.tsx";
 import {
@@ -475,9 +476,7 @@ export function SearchScreen(props: {
           }}
           onOpenArtist={() => {
             dismissKeyboard();
-            props.navigation.navigate("ArtistDetail", {
-              artist: track.artist,
-            });
+            openArtistForTrack(props.navigation, track);
           }}
           onSaveMemory={() =>
             props.navigation.navigate("SaveMemory", {

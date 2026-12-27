@@ -118,22 +118,54 @@ const parseStreamInfo = (
   return { sampleRateHz, bitDepth, channels, durationMs };
 };
 
+const EXPLICIT_ARTIST_SPLIT_RE = /\s*;\s*|\s+(?:feat\.?|ft\.?|featuring)\s+/iu;
+const AMBIGUOUS_ARTIST_SPLIT_RE = /\s*(?:&|,)\s*/u;
+
+export interface NormalizeArtistsOptions {
+  /** Existing artist names (lower-cased) used to safely split credits like "A & B". */
+  readonly knownArtists?: ReadonlySet<string>;
+}
+
 /**
- * Split semicolon-delimited multi-artist values (and repeated tag entries) into
- * ordered, case-insensitively deduplicated artist names without splitting literal
- * commas inside names like "Tyler, The Creator".
+ * Splits explicit multi-artist delimiters and repeated tag entries into ordered,
+ * case-insensitively deduplicated artist names. Ambiguous credits using `&` or
+ * commas are split only when every resulting name is already known in the
+ * library, preserving compound band names such as "Tyler, The Creator" and
+ * "Selena Gomez & The Scene" unless their parts are independently established.
  */
-export const normalizeArtists = (values: ReadonlyArray<string>): ReadonlyArray<string> => {
+export const normalizeArtists = (
+  values: ReadonlyArray<string>,
+  options: NormalizeArtistsOptions = {},
+): ReadonlyArray<string> => {
   const out: Array<string> = [];
   const seen = new Set<string>();
+  const pushArtist = (raw: string) => {
+    const trimmed = raw.trim();
+    if (trimmed.length === 0) return;
+    const key = trimmed.toLowerCase();
+    if (seen.has(key)) return;
+    seen.add(key);
+    out.push(trimmed);
+  };
+  const known = options.knownArtists;
   for (const raw of values) {
-    for (const part of raw.split(";")) {
-      const trimmed = part.trim();
+    for (const explicitPart of raw.split(EXPLICIT_ARTIST_SPLIT_RE)) {
+      const trimmed = explicitPart.trim();
       if (trimmed.length === 0) continue;
-      const key = trimmed.toLowerCase();
-      if (seen.has(key)) continue;
-      seen.add(key);
-      out.push(trimmed);
+      if (known !== undefined && AMBIGUOUS_ARTIST_SPLIT_RE.test(trimmed)) {
+        const parts = trimmed
+          .split(AMBIGUOUS_ARTIST_SPLIT_RE)
+          .map((piece) => piece.trim())
+          .filter((piece) => piece.length > 0);
+        if (
+          parts.length > 1 &&
+          parts.every((piece) => known.has(piece.toLowerCase()))
+        ) {
+          for (const piece of parts) pushArtist(piece);
+          continue;
+        }
+      }
+      pushArtist(trimmed);
     }
   }
   return out;

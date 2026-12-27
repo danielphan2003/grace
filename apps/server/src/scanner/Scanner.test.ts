@@ -1202,6 +1202,17 @@ describe("@grace/server/scanner", () => {
           "The Weeknd",
           "Ariana Grande",
         ]);
+        expect(
+          FlacParser.normalizeArtists(["tlinh & 2pillz"], {
+            knownArtists: new Set(["tlinh", "2pillz"]),
+          }),
+        ).toEqual(["tlinh", "2pillz"]);
+        expect(
+          FlacParser.normalizeArtists(["Selena Gomez & The Scene"], {
+            knownArtists: new Set(["selena gomez"]),
+          }),
+        ).toEqual(["Selena Gomez & The Scene"]);
+        expect(FlacParser.normalizeArtists(["A feat. B"])).toEqual(["A", "B"]);
 
         const fs = yield* FileSystem.FileSystem;
         const path = yield* Path.Path;

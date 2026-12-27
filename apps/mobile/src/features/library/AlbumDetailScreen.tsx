@@ -2,6 +2,7 @@ import { useEffect, useMemo, useState } from "react";
 import type { AlbumMetadataResponse, Track } from "@grace/contracts";
 import { SharedElement } from "nitro-ui-navigation";
 import { Image, Text, View } from "nitro-ui-renderer";
+import { openArtistForTrack } from "../../navigation/artistNavigation.ts";
 import type { RootNavigationProp } from "../../navigation/routes.ts";
 import { gracePlatform } from "../../platform/native.ts";
 import { getGraceStore, shallowEqualRecord, useGraceSelector } from "../../state/graceStore.ts";
@@ -404,9 +405,7 @@ export function AlbumDetailScreen(props: {
                       onPress={() => {
                         void store.playQueue(albumTracks, queueIdx);
                       }}
-                      onOpenArtist={() =>
-                        props.navigation.navigate("ArtistDetail", { artist: track.artist })
-                      }
+                      onOpenArtist={() => openArtistForTrack(props.navigation, track)}
                       onSaveMemory={() =>
                         props.navigation.navigate("SaveMemory", { trackId: track.id })
                       }

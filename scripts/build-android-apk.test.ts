@@ -77,10 +77,7 @@ const withTempClassesFile = (classes: ReadonlyArray<string>, run: (path: string)
 
 describe("scripts/build-android-apk Bazel build configuration", () => {
   it("uses a stable output base and disk cache and raises the default Ninja job cap", () => {
-    const config = resolveAndroidBazelBuildConfig(
-      {},
-      { homedir: "/home/test", cpuCount: 32 },
-    );
+    const config = resolveAndroidBazelBuildConfig({}, { homedir: "/home/test", cpuCount: 32 });
     expect(config.outputBase).toBe("/home/test/.cache/grace/android-bazel");
     expect(config.diskCache).toBe("/home/test/.cache/grace/bazel-disk-cache");
     expect(config.ninjaJobs).toBe(16);

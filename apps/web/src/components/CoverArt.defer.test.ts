@@ -1,3 +1,4 @@
+import * as clientRuntime from "@grace/client-runtime";
 import { LOCAL_ENVIRONMENT_ID } from "@grace/client-runtime";
 import type { Track } from "@grace/contracts";
 import { afterEach, describe, expect, it, vi } from "vite-plus/test";
@@ -49,9 +50,11 @@ describe("CoverArt defer", () => {
       },
     });
     const resolveSpy = vi.spyOn(webHost, "resolveCoverArtSrc");
+    const discoverySpy = vi.spyOn(webHost, "resolveDiscoveryCoverSrc");
+    const fallbackSpy = vi.spyOn(clientRuntime, "renderCoverArtSvg");
     const html = renderToStaticMarkup(
       createElement(CoverArt, {
-        track,
+        track: { ...track, album: "Deferred Fallback Album" },
         large: true,
         defer: true,
         envId: LOCAL_ENVIRONMENT_ID,
@@ -59,9 +62,13 @@ describe("CoverArt defer", () => {
     );
 
     expect(html).toContain('class="grace-thumb"');
+    expect(html).toContain("<img");
     expect(html).not.toContain(" src=");
+    expect(html).not.toContain("style=");
     expect(html).not.toContain("background-image");
     expect(resolveSpy).not.toHaveBeenCalled();
+    expect(discoverySpy).not.toHaveBeenCalled();
+    expect(fallbackSpy).not.toHaveBeenCalled();
   });
 
   it("mounts the large cover source once defer is cleared", () => {
@@ -85,5 +92,7 @@ describe("CoverArt defer", () => {
     );
 
     expect(html).toContain('src="/api/covers/cover-defer-1?w=1024"');
+    expect(html).toContain('loading="eager"');
+    expect(html.toLowerCase()).toContain('fetchpriority="high"');
   });
 });

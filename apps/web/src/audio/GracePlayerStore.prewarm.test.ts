@@ -1,4 +1,8 @@
-import { LOCAL_ENVIRONMENT_ID, type EnvironmentId } from "@grace/client-runtime";
+import {
+  LOCAL_ENVIRONMENT_ID,
+  STORAGE_KEY_LINKED_ENVIRONMENTS,
+  type EnvironmentId,
+} from "@grace/client-runtime";
 import type { Track, TrackId } from "@grace/contracts";
 import { afterEach, describe, expect, it, vi } from "vite-plus/test";
 import { GracePlayerStore } from "./GracePlayerStore.ts";
@@ -61,8 +65,28 @@ const createStore = (queue: ReadonlyArray<Track>) => {
   return internals;
 };
 
-const stubLocalStorage = () => {
+const stubLocalStorage = (
+  linkedEnvironments?: ReadonlyArray<{
+    readonly id: string;
+    readonly name?: string;
+    readonly serverUrl: string;
+  }>,
+) => {
   const store = new Map<string, string>();
+  if (linkedEnvironments !== undefined) {
+    store.set(
+      STORAGE_KEY_LINKED_ENVIRONMENTS,
+      JSON.stringify(
+        linkedEnvironments.map((environment) => ({
+          id: environment.id,
+          name: environment.name ?? environment.id,
+          serverUrl: environment.serverUrl,
+          authKind: "bearer",
+          addedAtMs: 1,
+        })),
+      ),
+    );
+  }
   vi.stubGlobal("localStorage", {
     getItem: (key: string) => store.get(key) ?? null,
     setItem: (key: string, value: string) => {
@@ -150,5 +174,127 @@ describe("prewarmAdjacentMedia cover prefetch", () => {
     internals.prewarmAdjacentMedia(0);
 
     expect(sources).toEqual([]);
+  });
+
+  it("skips cover and audio prefetch on cellular with saveData", () => {
+    stubLocalStorage();
+    const sources = stubImage();
+    vi.stubGlobal("navigator", {
+      onLine: true,
+      connection: { type: "cellular", saveData: true },
+    });
+    const queue = [makeTrack("cur", "cover-cur"), makeTrack("next", "cover-next")];
+    const internals = createStore(queue);
+    const prewarmTrack = vi.fn(async () => {});
+    internals.sessions.set(LOCAL_ENVIRONMENT_ID, { api: { prewarmTrack } });
+
+    internals.prewarmAdjacentMedia(0);
+
+    expect(sources).toEqual([]);
+    expect(prewarmTrack).not.toHaveBeenCalled();
+  });
+
+  it("skips all prefetch when offline", () => {
+    stubLocalStorage();
+    const sources = stubImage();
+    vi.stubGlobal("navigator", { onLine: false, connection: { type: "wifi" } });
+    const queue = [makeTrack("cur", "cover-cur"), makeTrack("next", "cover-next")];
+    const internals = createStore(queue);
+    const prewarmTrack = vi.fn(async () => {});
+    internals.sessions.set(LOCAL_ENVIRONMENT_ID, { api: { prewarmTrack } });
+
+    internals.prewarmAdjacentMedia(0);
+
+    expect(sources).toEqual([]);
+    expect(prewarmTrack).not.toHaveBeenCalled();
+  });
+
+  it("skips prefetch at the end of a non-repeating queue", () => {
+    stubLocalStorage();
+    const sources = stubImage();
+    vi.stubGlobal("navigator", { onLine: true, connection: { type: "cellular" } });
+    const queue = [makeTrack("cur", "cover-cur"), makeTrack("last", "cover-last")];
+    const internals = createStore(queue);
+    const prewarmTrack = vi.fn(async () => {});
+    internals.sessions.set(LOCAL_ENVIRONMENT_ID, { api: { prewarmTrack } });
+
+    internals.prewarmAdjacentMedia(1);
+
+    expect(sources).toEqual([]);
+    expect(prewarmTrack).not.toHaveBeenCalled();
+  });
+
+  it("wraps to the first queued track when repeat-all prefetch reaches the end", () => {
+    stubLocalStorage();
+    const sources = stubImage();
+    vi.stubGlobal("navigator", { onLine: true, connection: { type: "wifi" } });
+    const queue = [makeTrack("first", "cover-first"), makeTrack("cur", "cover-cur")];
+    const internals = createStore(queue);
+    internals.state.repeatMode = "all";
+
+    internals.prewarmAdjacentMedia(1);
+
+    expect(sources).toEqual(["/api/covers/cover-first?w=1024"]);
+  });
+
+  it("skips prefetch when repeat-one keeps the current track playing", () => {
+    stubLocalStorage();
+    const sources = stubImage();
+    vi.stubGlobal("navigator", { onLine: true, connection: { type: "cellular" } });
+    const queue = [makeTrack("cur", "cover-cur"), makeTrack("next", "cover-next")];
+    const internals = createStore(queue);
+    internals.state.repeatMode = "one";
+    const prewarmTrack = vi.fn(async () => {});
+    internals.sessions.set(LOCAL_ENVIRONMENT_ID, { api: { prewarmTrack } });
+
+    internals.prewarmAdjacentMedia(0);
+
+    expect(sources).toEqual([]);
+    expect(prewarmTrack).not.toHaveBeenCalled();
+  });
+
+  it("skips local and missing covers while keeping remote next-track cover prefetch", () => {
+    stubLocalStorage();
+    const sources = stubImage();
+    vi.stubGlobal("navigator", { onLine: true, connection: { type: "wifi" } });
+    const localQueue = [makeTrack("cur", "cover-cur"), makeTrack("next", "local_cov_abc")];
+    const localInternals = createStore(localQueue);
+    localInternals.prewarmAdjacentMedia(0);
+    expect(sources).toEqual([]);
+
+    const missingQueue = [
+      makeTrack("cur", "cover-cur"),
+      { ...makeTrack("next", "unused"), coverHash: undefined },
+    ];
+    const missingInternals = createStore(missingQueue);
+    missingInternals.prewarmAdjacentMedia(0);
+    expect(sources).toEqual([]);
+  });
+
+  it("prefetches the next cover through its remote environment connection", () => {
+    stubLocalStorage([{ id: "env_remote", name: "Remote", serverUrl: "https://remote.c-137.me" }]);
+    const sources = stubImage();
+    const fetchMock = vi.fn(
+      async () =>
+        ({
+          ok: true,
+          status: 200,
+          blob: async () => new Blob([new Uint8Array([1, 2, 3])]),
+        }) as unknown as Response,
+    );
+    vi.stubGlobal("fetch", fetchMock);
+    vi.stubGlobal("URL", {
+      createObjectURL: vi.fn(() => "blob:remote-1"),
+      revokeObjectURL: vi.fn(),
+    });
+    vi.stubGlobal("navigator", { onLine: true, connection: { type: "wifi" } });
+    const queue = [makeTrack("cur", "cover-cur"), makeTrack("next", "cover-next")];
+    const internals = createStore(queue);
+    internals.state.trackEnvironments.set(tid("next"), "env_remote" as EnvironmentId);
+
+    internals.prewarmAdjacentMedia(0);
+
+    expect(sources).toEqual([]);
+    expect(fetchMock).toHaveBeenCalledWith("https://remote.c-137.me/api/covers/cover-next?w=1024");
   });
 });

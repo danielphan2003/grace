@@ -43,6 +43,7 @@ export function resolveCoverImage({
   resolvedRemoteOrLocal,
   onDemandUrl,
   compact = true,
+  defer = false,
 }: {
   track: Pick<Track, "album" | "artist" | "title"> | undefined;
   hash: string | undefined;
@@ -51,9 +52,11 @@ export function resolveCoverImage({
   resolvedRemoteOrLocal: string | undefined;
   onDemandUrl: string | undefined;
   compact?: boolean;
+  defer?: boolean;
 }) {
   const coverKey = hash ?? onDemandArtwork;
   const original = Boolean(coverKey && coverKey !== failed);
+  if (defer) return { src: undefined, original, coverKey };
   const fallback = () => fallbackCoverSrc(track, compact);
   const src =
     original && hash
@@ -116,6 +119,7 @@ export function CoverArt({
     resolvedRemoteOrLocal,
     onDemandUrl,
     compact: !large,
+    defer,
   });
   const thumbFallback =
     large && original && resolvedThumb

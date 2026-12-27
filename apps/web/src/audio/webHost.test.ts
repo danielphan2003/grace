@@ -1,4 +1,4 @@
-import { STORAGE_KEY_LINKED_ENVIRONMENTS } from "@grace/client-runtime";
+import { STORAGE_KEY_LINKED_ENVIRONMENTS, type EnvironmentId } from "@grace/client-runtime";
 import { afterEach, describe, expect, it, vi } from "vite-plus/test";
 import { disconnectRemote } from "./webAuth.ts";
 import { resolveCoverArtSrc, resolveCoverArtSrcForMediaSession } from "./webHost.ts";
@@ -30,19 +30,27 @@ const flushMicrotasks = async (rounds = 8): Promise<void> => {
 
 const setupRemoteCoverEnv = (options?: {
   readonly fetchImpl?: (url: string) => Promise<Response>;
+  readonly linkedEnvironments?: ReadonlyArray<{
+    readonly id: string;
+    readonly serverUrl: string;
+    readonly name?: string;
+  }>;
 }) => {
   const store = new Map<string, string>();
+  const environments = options?.linkedEnvironments ?? [
+    { id: "env_cover", serverUrl: "https://cover.c-137.me", name: "Cover" },
+  ];
   store.set(
     STORAGE_KEY_LINKED_ENVIRONMENTS,
-    JSON.stringify([
-      {
-        id: "env_cover",
-        name: "Cover",
-        serverUrl: "https://cover.c-137.me",
+    JSON.stringify(
+      environments.map((environment) => ({
+        id: environment.id,
+        name: environment.name ?? environment.id,
+        serverUrl: environment.serverUrl,
         authKind: "bearer",
         addedAtMs: 1,
-      },
-    ]),
+      })),
+    ),
   );
   vi.stubGlobal("localStorage", {
     getItem: (key: string) => store.get(key) ?? null,
@@ -175,5 +183,120 @@ describe("webHost remote cover cache", () => {
     expect(fetchMock.mock.calls[1]?.[0]).toBe(
       "https://cover.c-137.me/api/covers/cover-session-large?w=1024",
     );
+  });
+
+  it("does not reuse stale wifi 1024 history after switching to cellular", async () => {
+    const fetchImpl = vi.fn(async (url: string) =>
+      url.includes("w=1024") ? errorResponse(500) : okResponse(new Uint8Array([1, 2, 3, 4])),
+    );
+    const { fetchMock } = setupRemoteCoverEnv({ fetchImpl });
+    vi.stubGlobal("navigator", { onLine: true, connection: { type: "wifi" } });
+
+    expect(resolveCoverArtSrc("cover-stale-history", 1024)).toBeUndefined();
+    await flushMicrotasks();
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    expect(fetchMock.mock.calls[0]?.[0]).toBe(
+      "https://cover.c-137.me/api/covers/cover-stale-history?w=1024",
+    );
+
+    vi.stubGlobal("navigator", {
+      onLine: true,
+      connection: { type: "cellular", effectiveType: "4g", downlink: 10, saveData: false },
+    });
+    expect(resolveCoverArtSrcForMediaSession("cover-stale-history")).toBeUndefined();
+    await flushMicrotasks();
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+    expect(fetchMock.mock.calls[1]?.[0]).toBe(
+      "https://cover.c-137.me/api/covers/cover-stale-history?w=512",
+    );
+  });
+
+  it("reuses a compatible cellular 1024 request without starting a duplicate 512 fetch", async () => {
+    const { fetchMock } = setupRemoteCoverEnv();
+    vi.stubGlobal("navigator", {
+      onLine: true,
+      connection: { type: "cellular", effectiveType: "4g", downlink: 10, saveData: false },
+    });
+
+    expect(resolveCoverArtSrc("cover-constrained-reuse", 1024)).toBeUndefined();
+    expect(resolveCoverArtSrcForMediaSession("cover-constrained-reuse")).toBeUndefined();
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    expect(fetchMock.mock.calls[0]?.[0]).toBe(
+      "https://cover.c-137.me/api/covers/cover-constrained-reuse?w=1024",
+    );
+
+    await flushMicrotasks();
+    expect(resolveCoverArtSrcForMediaSession("cover-constrained-reuse")).toBe("blob:remote-1");
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+  });
+
+  it("treats effectiveType, downlink, and saveData changes as incompatible on constrained networks", async () => {
+    const fetchImpl = vi.fn(async (url: string) =>
+      url.includes("w=1024") ? errorResponse(500) : okResponse(new Uint8Array([1, 2, 3, 4])),
+    );
+    const { fetchMock } = setupRemoteCoverEnv({ fetchImpl });
+    const baseConnection = { type: "cellular", effectiveType: "4g", downlink: 10, saveData: false };
+
+    for (const [hash, nextConnection] of [
+      ["cover-context-effective", { ...baseConnection, effectiveType: "3g" }],
+      ["cover-context-downlink", { ...baseConnection, downlink: 2 }],
+      ["cover-context-savedata", { ...baseConnection, saveData: true }],
+    ] as const) {
+      vi.stubGlobal("navigator", { onLine: true, connection: { ...baseConnection } });
+      expect(resolveCoverArtSrc(hash, 1024)).toBeUndefined();
+      await flushMicrotasks();
+      expect(fetchMock).toHaveBeenLastCalledWith(
+        `https://cover.c-137.me/api/covers/${hash}?w=1024`,
+      );
+
+      vi.stubGlobal("navigator", { onLine: true, connection: nextConnection });
+      expect(resolveCoverArtSrcForMediaSession(hash)).toBeUndefined();
+      await flushMicrotasks();
+      expect(fetchMock).toHaveBeenLastCalledWith(`https://cover.c-137.me/api/covers/${hash}?w=512`);
+    }
+  });
+
+  it("reuses cached wifi 1024 artwork on cellular without another request", async () => {
+    const { fetchMock } = setupRemoteCoverEnv();
+    vi.stubGlobal("navigator", { onLine: true, connection: { type: "wifi" } });
+
+    expect(resolveCoverArtSrc("cover-cached-switch", 1024)).toBeUndefined();
+    await flushMicrotasks();
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+
+    vi.stubGlobal("navigator", {
+      onLine: true,
+      connection: { type: "cellular", effectiveType: "3g", downlink: 1, saveData: true },
+    });
+    expect(resolveCoverArtSrcForMediaSession("cover-cached-switch")).toBe("blob:remote-1");
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+  });
+
+  it("partitions 1024 request history by environment", async () => {
+    const envA = "env_cover_a" as EnvironmentId;
+    const envB = "env_cover_b" as EnvironmentId;
+    const { fetchMock } = setupRemoteCoverEnv({
+      linkedEnvironments: [
+        { id: "env_cover_a", serverUrl: "https://cover-a.c-137.me" },
+        { id: "env_cover_b", serverUrl: "https://cover-b.c-137.me" },
+      ],
+    });
+    vi.stubGlobal("navigator", { onLine: true, connection: { type: "wifi" } });
+
+    expect(resolveCoverArtSrc("cover-shared-hash", 1024, envA)).toBeUndefined();
+    await flushMicrotasks();
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    expect(fetchMock.mock.calls[0]?.[0]).toBe(
+      "https://cover-a.c-137.me/api/covers/cover-shared-hash?w=1024",
+    );
+
+    expect(resolveCoverArtSrcForMediaSession("cover-shared-hash", envB)).toBeUndefined();
+    await flushMicrotasks();
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+    expect(fetchMock.mock.calls[1]?.[0]).toBe(
+      "https://cover-b.c-137.me/api/covers/cover-shared-hash?w=512",
+    );
+    expect(resolveCoverArtSrcForMediaSession("cover-shared-hash", envA)).toBe("blob:remote-1");
+    expect(fetchMock).toHaveBeenCalledTimes(2);
   });
 });

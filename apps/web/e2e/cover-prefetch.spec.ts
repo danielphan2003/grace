@@ -89,11 +89,15 @@ describe.skipIf(!artifactsReady)(
 
         expect(coverUrls.size).toBe(1);
         expect(new Set(coverWidths)).toEqual(new Set([512]));
-        const deferredSrc = await page
-          .locator(".artwork img.grace-thumb")
-          .first()
-          .getAttribute("src");
+        const frameThumb = page.locator(".artwork-frame img.grace-thumb").first();
+        const deferredSrc = await frameThumb.getAttribute("src");
         expect(deferredSrc).toBeNull();
+        expect(await frameThumb.getAttribute("style")).toBeNull();
+        await frameThumb.evaluate((node) => node.setAttribute("data-dom-marker", "same-node"));
+        const miniArtwork = await page.evaluate(
+          () => navigator.mediaSession?.metadata?.artwork?.[0]?.src ?? null,
+        );
+        expect(miniArtwork).toContain("w=512");
 
         await page.locator(".mini .open").click();
         await page
@@ -101,11 +105,21 @@ describe.skipIf(!artifactsReady)(
           .waitFor({ state: "visible", timeout: 10_000 });
         await page.waitForTimeout(400);
         expect(coverWidths).toContain(1024);
-        const mountedSrc = await page
-          .locator(".artwork img.grace-thumb")
-          .first()
-          .getAttribute("src");
+        expect(coverWidths).not.toContain(512);
+        const mountedSrc = await frameThumb.getAttribute("src");
         expect(mountedSrc).not.toBeNull();
+        expect(await frameThumb.getAttribute("data-dom-marker")).toBe("same-node");
+        const expandedArtwork = await page.evaluate(
+          () => navigator.mediaSession?.metadata?.artwork?.[0]?.src ?? null,
+        );
+        expect(expandedArtwork).toContain("w=1024");
+
+        await page.locator('.player-head button[aria-label="Minimize player"]').click();
+        await page.locator(".mini").waitFor({ state: "visible", timeout: 10_000 });
+        await page.waitForTimeout(400);
+        expect(await frameThumb.getAttribute("data-dom-marker")).toBe("same-node");
+        expect(await frameThumb.getAttribute("src")).toBeNull();
+        expect(coverWidths).not.toContain(512);
       } finally {
         await context.close();
       }

@@ -159,7 +159,7 @@ import {
 } from "@grace/domain";
 
 import { LruCache } from "../lib/lruCache.ts";
-import { getNetworkProfile, OpfsAudioCache } from "./OpfsCache.ts";
+import { getNetworkContext, getNetworkProfile, OpfsAudioCache } from "./OpfsCache.ts";
 import { type AudioEngineSnapshot, type ReplayGainMode, WebAudioEngine } from "./WebAudioEngine.ts";
 
 type SleepTimerMode = "off" | "end-of-track" | "countdown";
@@ -1846,6 +1846,10 @@ export class GracePlayerStore {
   clearError(): void {
     this.engine.clearError();
     this.setState({ statusMessage: null });
+  }
+
+  refreshMediaSessionArtwork(): void {
+    this.engine.refreshMediaSession();
   }
 
   subscribe = (listener: () => void): (() => void) => {
@@ -3753,26 +3757,22 @@ export class GracePlayerStore {
   private prewarmAdjacentMedia(index: number): void {
     const queue = this.state.queue;
     const current = queue[index];
-    const nextOne = this.queueTrackAtOffset(queue, index, 1);
+    const nextOne = this.getNextUpcomingTrack(queue, index);
+    if (nextOne === undefined) return;
     const neighbors = [
       nextOne,
       this.queueTrackAtOffset(queue, index, 2),
       this.queueTrackAtOffset(queue, index, 3),
       this.queueTrackAtOffset(queue, index, -1),
     ];
-    const connection =
-      typeof navigator !== "undefined"
-        ? (
-            navigator as Navigator & {
-              readonly connection?: { readonly saveData?: boolean };
-            }
-          ).connection
-        : undefined;
+    const network = getNetworkContext();
     if (
       typeof Image !== "undefined" &&
-      getNetworkProfile() === "lan-wifi" &&
-      connection?.saveData !== true &&
-      nextOne?.coverHash &&
+      typeof navigator !== "undefined" &&
+      navigator.onLine !== false &&
+      network.profile === "lan-wifi" &&
+      !network.saveData &&
+      nextOne.coverHash &&
       !isLocalCoverHash(nextOne.coverHash)
     ) {
       const neighborEnvId = this.getTrackEnvironmentId(nextOne.id);
@@ -3787,7 +3787,8 @@ export class GracePlayerStore {
       !this.remoteExplicitlyUnlinked &&
       typeof navigator !== "undefined" &&
       navigator.onLine !== false &&
-      getNetworkProfile() === "cellular" &&
+      network.profile === "cellular" &&
+      !network.saveData &&
       !this.state.cellularLossless
     ) {
       for (const next of neighbors.slice(0, 2)) {

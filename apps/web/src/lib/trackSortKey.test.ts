@@ -152,6 +152,7 @@ describe("trackSortKey", () => {
       "Dzs",
       "DZS",
       "a".repeat(256),
+      "a".repeat(512),
     ];
     const singleRows = trickyValues.map((title, index) => makeRow(index, title));
     expectFullSortParity(singleRows, titleCompare, (row) => keys.single(row.title));
@@ -320,13 +321,36 @@ describe("trackSortKey", () => {
     ];
     const rows = [...asciiRows, ...mixedRows, ...specialRows];
     const keys = createAsciiSortKeys(enCollator);
+    expect(keys.enabled).toBe(true);
     expect(asciiRows.every((row) => keys.single(row.title) !== null)).toBe(true);
     expect(asciiRows.every((row) => keys.pair(row.artist, row.title) !== null)).toBe(true);
+    expect(keys.single("123456789012345")).not.toBeNull();
     expect(keys.single("1234567890123456")).toBeNull();
     expect(keys.single("東京")).toBeNull();
 
     expectFullSortParity(rows, titleCompare, (row) => keys.single(row.title));
     expectFullSortParity(rows, artistCompare, (row) => keys.pair(row.artist, row.title));
+    const titleFallback = {
+      keyFor: (row: SortRow) => keys.singlePrefilter(row.title),
+      compareKeys: keys.comparePrefilter,
+    };
+    const artistFallback = {
+      keyFor: (row: SortRow) => keys.pairPrefilter(row.artist, row.title),
+      compareKeys: keys.comparePrefilter,
+    };
+    expect(
+      sortRowsByKey([...rows], titleCompare, (row) => keys.single(row.title), titleFallback).map(
+        (row) => row.id,
+      ),
+    ).toEqual([...rows].sort(titleCompare).map((row) => row.id));
+    expect(
+      sortRowsByKey(
+        [...rows],
+        artistCompare,
+        (row) => keys.pair(row.artist, row.title),
+        artistFallback,
+      ).map((row) => row.id),
+    ).toEqual([...rows].sort(artistCompare).map((row) => row.id));
   });
 
   it("falls back to exact reference sorting when forced, unverified, or inverted", () => {
@@ -345,6 +369,7 @@ describe("trackSortKey", () => {
     ];
 
     const forced = createAsciiSortKeys(enCollator, { forceCollator: true });
+    expect(forced.enabled).toBe(false);
     expect(forced.single("Track 2")).toBeNull();
     expect(forced.pair("Band 2", "Track 2")).toBeNull();
     expectFullSortParity(rows, titleCompare, (row) => forced.single(row.title));
@@ -357,6 +382,7 @@ describe("trackSortKey", () => {
     const nonNumericCompare = (a: SortRow, b: SortRow) =>
       nonNumericCollator.compare(a.title, b.title) || idCompare(a, b);
     const nonNumericKeys = createAsciiSortKeys(nonNumericCollator);
+    expect(nonNumericKeys.enabled).toBe(false);
     expect(nonNumericKeys.single("Track 2")).toBeNull();
     expectFullSortParity(rows, nonNumericCompare, (row) => nonNumericKeys.single(row.title));
 
@@ -369,6 +395,7 @@ describe("trackSortKey", () => {
     const contractionCompare = (a: SortRow, b: SortRow) =>
       contractingCollator.compare(a.title, b.title) || idCompare(a, b);
     const contractionKeys = createAsciiSortKeys(contractingCollator);
+    expect(contractionKeys.enabled).toBe(false);
     expect(contractionKeys.single("ch")).toBeNull();
     const contractionRows = [
       makeRow(0, "ch", "A"),
@@ -385,6 +412,7 @@ describe("trackSortKey", () => {
     const czechCollator = new Intl.Collator("cs", { numeric: true, sensitivity: "base" });
     if (czechCollator.compare("ch", "h") > 0) {
       const czechKeys = createAsciiSortKeys(czechCollator);
+      expect(czechKeys.enabled).toBe(false);
       expect(czechKeys.single("ch")).toBeNull();
       const czechCompare = (a: SortRow, b: SortRow) =>
         czechCollator.compare(a.title, b.title) || idCompare(a, b);
@@ -404,6 +432,7 @@ describe("trackSortKey", () => {
 
   it("keys only bounded ASCII values and rejects long, control, or non-ASCII values", () => {
     const keys = createAsciiSortKeys(enCollator);
+    expect(keys.enabled).toBe(true);
     expect(keys.single("a".repeat(256))).not.toBeNull();
     expect(keys.single("a".repeat(257))).toBeNull();
     expect(keys.single("123456789012345")).not.toBeNull();
@@ -417,6 +446,18 @@ describe("trackSortKey", () => {
     expect(keys.single("010")).toBe(keys.single("10"));
     expect(keys.single("000000000000001")).toBe(keys.single("1"));
     expect(keys.single("Cafe")).toBe(keys.single("cafe"));
+    expect(keys.singlePrefilter("Café")).not.toBeNull();
+    expect(keys.singlePrefilter("Café")).toBe(keys.singlePrefilter("CAFÉ"));
+    expect(keys.singlePrefilter("東京")).toBeNull();
+    expect(keys.singlePrefilter("1234567890123456")).toBeNull();
+    expect(keys.singlePrefilter("Track 00001 1234567890123456")).toBeNull();
+    expect(keys.singlePrefilter("a".repeat(520))).toBeNull();
+    expect(keys.singlePrefilter("Long Title Café")).not.toBeNull();
+    expect(keys.singlePrefilter("Item 120 Café")).toBe(keys.singlePrefilter("Item 120 CAFÉ"));
+    expect(keys.pairPrefilter("Band 2", "Café")).toBe(keys.pairPrefilter("Band 2", "CAFÉ"));
+    expect(keys.pairPrefilter("Band 2 Élodie", "Café")).toBe(
+      keys.pairPrefilter("Band 2 ÉLODIE", "Other"),
+    );
 
     const rows = [
       makeRow(0, "01", "Band 01"),
@@ -489,5 +530,189 @@ describe("trackSortKey", () => {
       expect(first.pair(inner.artist, inner.title)).not.toBeNull();
       return second.pair(row.artist, row.title);
     });
+  });
+
+  it("verifies the table once and keeps key encoding off the collator", () => {
+    let comparisons = 0;
+    const countingCollator = {
+      compare(first: string, second: string) {
+        comparisons += 1;
+        return enCollator.compare(first, second);
+      },
+    } as unknown as Intl.Collator;
+    const keys = createAsciiSortKeys(countingCollator);
+    expect(keys.enabled).toBe(true);
+    const afterInitialization = comparisons;
+    expect(afterInitialization).toBeGreaterThan(0);
+    expect(afterInitialization).toBeLessThan(20000);
+    for (let index = 0; index < 400; index += 1) {
+      expect(keys.single(`Track ${index}`)).not.toBeNull();
+      expect(keys.pair(`Artist ${index}`, `Title ${index}`)).not.toBeNull();
+    }
+    expect(keys.single("Café")).toBeNull();
+    expect(keys.pair("Artíst", "Title")).toBeNull();
+    expect(comparisons).toBe(afterInitialization);
+  });
+
+  it("partitions fallback rows and bounds reference comparisons deterministically", () => {
+    const keys = createAsciiSortKeys(enCollator);
+    expect(keys.enabled).toBe(true);
+    const rows = Array.from({ length: 900 }, (_, index) => {
+      const suffix = String(index).padStart(5, "0");
+      switch (index % 6) {
+        case 0:
+          return makeRow(index, `Track ${index % 37} ${suffix}`, `Artist ${index % 19} ${suffix}`);
+        case 1:
+          return makeRow(
+            index,
+            `${String(index % 97).padStart(3, "0")} ${"9".repeat(15)} ${suffix}`,
+            `Band ${index % 13} ${suffix}`,
+          );
+        case 2:
+          return makeRow(index, `${"A".repeat(230)}${suffix}`, `Long ${index % 11} ${suffix}`);
+        case 3:
+          return makeRow(index, `Track ${suffix} Café`, `Band ${index % 13} ${suffix} Élodie`);
+        case 4:
+          return makeRow(
+            index,
+            `${suffix} Élodie ${"B".repeat(520)}`,
+            `Overlong ${index % 7} ${suffix}`,
+          );
+        default:
+          return makeRow(
+            index,
+            `${suffix} Café ${"8".repeat(16)}`,
+            `Digits ${index % 5} ${suffix}`,
+          );
+      }
+    });
+    const configs = [
+      {
+        compare: titleCompare,
+        keyFor: (row: SortRow, keyer: ReturnType<typeof createAsciiSortKeys>) =>
+          keyer.single(row.title),
+        prefilterKeyFor: (row: SortRow, keyer: ReturnType<typeof createAsciiSortKeys>) =>
+          keyer.singlePrefilter(row.title),
+      },
+      {
+        compare: artistCompare,
+        keyFor: (row: SortRow, keyer: ReturnType<typeof createAsciiSortKeys>) =>
+          keyer.pair(row.artist, row.title),
+        prefilterKeyFor: (row: SortRow, keyer: ReturnType<typeof createAsciiSortKeys>) =>
+          keyer.pairPrefilter(row.artist, row.title),
+      },
+    ];
+    for (const config of configs) {
+      let baselineCalls = 0;
+      const baseline = [...rows].sort((first, second) => {
+        baselineCalls += 1;
+        return config.compare(first, second);
+      });
+      const fallbackCount = rows.filter((row) => config.keyFor(row, keys) === null).length;
+      let actualCalls = 0;
+      let keyCalls = 0;
+      let prefilterCalls = 0;
+      const actual = sortRowsByKey(
+        [...rows],
+        (first, second) => {
+          actualCalls += 1;
+          return config.compare(first, second);
+        },
+        (row) => {
+          keyCalls += 1;
+          return config.keyFor(row, keys);
+        },
+        {
+          keyFor: (row) => {
+            prefilterCalls += 1;
+            return config.prefilterKeyFor(row, keys);
+          },
+          compareKeys: keys.comparePrefilter,
+        },
+      );
+      expect(actual.map((row) => row.id)).toEqual(baseline.map((row) => row.id));
+      expect(keyCalls).toBe(rows.length);
+      expect(prefilterCalls).toBe(fallbackCount);
+      expect(actualCalls).toBeLessThan(baselineCalls);
+      expect(actualCalls).toBeLessThanOrEqual(Math.ceil(baselineCalls * 0.6));
+
+      const fallbackRows = rows.filter((_, index) => index % 6 >= 3);
+      expect(fallbackRows.every((row) => config.keyFor(row, keys) === null)).toBe(true);
+      expect(fallbackRows.every((row) => config.prefilterKeyFor(row, keys) !== null)).toBe(true);
+      let fallbackBaselineCalls = 0;
+      const fallbackBaseline = [...fallbackRows].sort((first, second) => {
+        fallbackBaselineCalls += 1;
+        return config.compare(first, second);
+      });
+      let fallbackActualCalls = 0;
+      let fallbackKeyCalls = 0;
+      let fallbackPrefilterCalls = 0;
+      const fallbackActual = sortRowsByKey(
+        [...fallbackRows],
+        (first, second) => {
+          fallbackActualCalls += 1;
+          return config.compare(first, second);
+        },
+        (row) => {
+          fallbackKeyCalls += 1;
+          return config.keyFor(row, keys);
+        },
+        {
+          keyFor: (row) => {
+            fallbackPrefilterCalls += 1;
+            return config.prefilterKeyFor(row, keys);
+          },
+          compareKeys: keys.comparePrefilter,
+        },
+      );
+      expect(fallbackActual.map((row) => row.id)).toEqual(fallbackBaseline.map((row) => row.id));
+      expect(fallbackKeyCalls).toBe(fallbackRows.length);
+      expect(fallbackPrefilterCalls).toBe(fallbackRows.length);
+      expect(fallbackActualCalls).toBeLessThan(fallbackBaselineCalls);
+      expect(fallbackActualCalls).toBeLessThanOrEqual(Math.ceil(fallbackBaselineCalls * 0.35));
+
+      const opaqueRows = Array.from({ length: 120 }, (_, index) =>
+        makeRow(index, `東京 ${index}`, `大阪 ${index}`),
+      );
+      let opaqueBaselineCalls = 0;
+      const opaqueBaseline = [...opaqueRows].sort((first, second) => {
+        opaqueBaselineCalls += 1;
+        return config.compare(first, second);
+      });
+      let opaqueActualCalls = 0;
+      let opaquePrefilterCalls = 0;
+      const opaqueActual = sortRowsByKey(
+        [...opaqueRows],
+        (first, second) => {
+          opaqueActualCalls += 1;
+          return config.compare(first, second);
+        },
+        (row) => config.keyFor(row, keys),
+        {
+          keyFor: (row) => {
+            opaquePrefilterCalls += 1;
+            return config.prefilterKeyFor(row, keys);
+          },
+          compareKeys: keys.comparePrefilter,
+        },
+      );
+      expect(opaqueActual.map((row) => row.id)).toEqual(opaqueBaseline.map((row) => row.id));
+      expect(opaquePrefilterCalls).toBe(opaqueRows.length);
+      expect(opaqueActualCalls).toBe(opaqueBaselineCalls);
+    }
+  });
+
+  it("recomputes keys after row mutations and repeated sorts", () => {
+    const keys = createAsciiSortKeys(enCollator);
+    const rows: SortRow[] = [
+      { id: "row00000", title: "Beta", artist: "B" },
+      { id: "row00001", title: "Alpha", artist: "A" },
+    ];
+    const first = sortRowsByKey(rows, titleCompare, (row) => keys.single(row.title));
+    expect(first.map((row) => row.id)).toEqual(["row00001", "row00000"]);
+    Object.assign(first[0]!, { title: "Zulu" });
+    const second = sortRowsByKey(first, titleCompare, (row) => keys.single(row.title));
+    expect(second.map((row) => row.id)).toEqual(["row00000", "row00001"]);
+    expect(second.map((row) => row.title)).toEqual(["Beta", "Zulu"]);
   });
 });

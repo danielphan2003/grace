@@ -716,6 +716,35 @@ describe("libraryRows differential equivalence", () => {
       );
     }
   });
+
+  it("matches reference when every row takes the collator fallback path", () => {
+    const tracks: Track[] = Array.from({ length: 90 }, (_, index) => {
+      const suffix = String(index).padStart(4, "0");
+      const title =
+        index % 4 === 0
+          ? `東京 ${suffix}`
+          : index % 4 === 1
+            ? `${"A".repeat(520)}${suffix}`
+            : index % 4 === 2
+              ? `${"8".repeat(16)}-${suffix}`
+              : `Track ${suffix} Café`;
+      const artist =
+        index % 3 === 0
+          ? `Élodie ${suffix}`
+          : index % 3 === 1
+            ? `${"B".repeat(300)}${suffix}`
+            : `Band ${suffix} Élodie`;
+      const album = index % 2 === 0 ? `夜 ${suffix}` : `${"C".repeat(300)}${suffix}`;
+      return makeTrack({ id: `fallback-${suffix}`, title, artist, album });
+    });
+    const state = makeState({ favoriteIds: new Set(tracks.map((track) => track.id)) }, tracks);
+    for (const sort of ["Title", "Artist"] as const) {
+      for (const tab of ["Songs", "Albums", "Favorites"] as const) {
+        expectEquivalent(propsFor(state, { sort, tab }), false);
+      }
+      expectEquivalent(propsFor(state, { sort, query: "track", search: true }), true);
+    }
+  });
 });
 
 describe("libraryRows cache behavior", () => {

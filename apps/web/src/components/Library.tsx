@@ -247,13 +247,26 @@ const sortTrackRows = (
   favoriteOrder: ReadonlyMap<TrackId, number> | null,
 ) => {
   const compare = trackComparator(sort, albums, favoriteOrder);
-  if (sort !== "Title" && sort !== "Artist") return rows.sort(compare);
+  if ((sort !== "Title" && sort !== "Artist") || !sortKeys.enabled) return rows.sort(compare);
   const titleField = albums ? "album" : "title";
-  return sortRowsByKey(rows, compare, (track) =>
+  const keyFor = (track: Track) =>
     sort === "Artist"
       ? sortKeys.pair(track.artist, track[titleField])
-      : sortKeys.single(track[titleField]),
-  );
+      : sortKeys.single(track[titleField]);
+  const sampleCount = Math.min(rows.length, 32);
+  let sampledKeyed = 0;
+  for (let index = 0; index < sampleCount; index += 1) {
+    const track = rows[Math.floor((index * rows.length) / sampleCount)]!;
+    if (keyFor(track) !== null) sampledKeyed += 1;
+  }
+  if (sampledKeyed * 8 < sampleCount) return rows.sort(compare);
+  return sortRowsByKey(rows, compare, keyFor, {
+    keyFor: (track) =>
+      sort === "Artist"
+        ? sortKeys.pairPrefilter(track.artist, track[titleField])
+        : sortKeys.singlePrefilter(track[titleField]),
+    compareKeys: sortKeys.comparePrefilter,
+  });
 };
 function sortedEnvironmentTracks(state: GracePlayerState, sort: Sort): Track[] {
   return cachedByKey(sortedEnvRowsCache, state.tracks, [...environmentCacheKey(state), sort], () =>

@@ -4,6 +4,8 @@ const ZERO_CODE = 48;
 const NINE_CODE = 57;
 const MAX_KEYED_LENGTH = 256;
 const MAX_KEYED_DIGIT_RUN = 15;
+const MAX_PREFILTER_KEY_LENGTH = 16;
+const MAX_PREFILTER_ARTIST_KEY_LENGTH = 64;
 const FIELD_SEPARATOR_CODE = 0;
 const LOWERCASE_ALPHABET = "abcdefghijklmnopqrstuvwxyz";
 
@@ -72,6 +74,63 @@ function appendAsciiKey(value: string, out: number[], table: AsciiSortKeyTable):
     }
   }
   return true;
+}
+
+function appendAsciiPrefix(
+  value: string,
+  out: number[],
+  table: AsciiSortKeyTable,
+  maxCount: number,
+  startCount = 0,
+): number {
+  const length = value.length;
+  let count = startCount;
+  let index = 0;
+  while (index < length && count < maxCount) {
+    const code = value.charCodeAt(index);
+    if (code < PRINTABLE_ASCII_MIN || code > PRINTABLE_ASCII_MAX) return ~count;
+    if (code >= ZERO_CODE && code <= NINE_CODE) {
+      let end = index + 1;
+      while (end < length && end - index <= MAX_KEYED_DIGIT_RUN) {
+        const next = value.charCodeAt(end);
+        if (next < ZERO_CODE || next > NINE_CODE) break;
+        end += 1;
+      }
+      if (end - index > MAX_KEYED_DIGIT_RUN) break;
+      let start = index;
+      while (start < end - 1 && value.charCodeAt(start) === ZERO_CODE) start += 1;
+      const significant = end - start;
+      if (count + 2 + significant > maxCount) break;
+      out[count] = table.numericMarker;
+      count += 1;
+      out[count] = significant;
+      count += 1;
+      for (let digit = start; digit < end; digit += 1) {
+        out[count] = value.charCodeAt(digit);
+        count += 1;
+      }
+      index = end;
+    } else {
+      out[count] = table.charCodes[code]!;
+      count += 1;
+      index += 1;
+    }
+  }
+  if (index < length && count >= maxCount) {
+    const code = value.charCodeAt(index);
+    if (code < PRINTABLE_ASCII_MIN || code > PRINTABLE_ASCII_MAX) return ~count;
+  }
+  return count;
+}
+
+function comparePrefilterKeys(first: string, second: string): number | null {
+  if (first === second) return null;
+  if (first.length < second.length) {
+    if (second.startsWith(first)) return null;
+  } else if (first.startsWith(second)) {
+    return null;
+  }
+  return first < second ? -1 : 1;
 }
 
 function encodeAsciiKey(value: string, table: AsciiSortKeyTable): number[] | null {
@@ -255,38 +314,167 @@ function verifyAsciiSortKeyTable(collator: Intl.Collator, table: AsciiSortKeyTab
 
 interface KeyedSortEntry<T> {
   readonly item: T;
-  readonly key: string | null;
+  readonly key: string;
+  readonly index: number;
+}
+
+interface UnkeyedSortEntry<T> {
+  readonly item: T;
+  readonly prefilter: string | null;
+  readonly index: number;
+}
+
+interface IndexedItem<T> {
+  readonly item: T;
+  readonly index: number;
+}
+
+interface FallbackKeyOptions<T> {
+  readonly keyFor: (item: T) => string | null;
+  readonly compareKeys: (first: string, second: string) => number | null;
+}
+
+function hasInversion<T>(
+  entries: ReadonlyArray<IndexedItem<T>>,
+  compare: (a: T, b: T) => number,
+): boolean {
+  for (let index = 1; index < entries.length; index += 1) {
+    const previous = entries[index - 1]!;
+    const current = entries[index]!;
+    const result = compare(previous.item, current.item);
+    if (result > 0 || (result === 0 && previous.index > current.index)) return true;
+  }
+  return false;
 }
 
 export function sortRowsByKey<T>(
   rows: T[],
   compare: (a: T, b: T) => number,
   keyFor: (item: T) => string | null,
+  fallback?: FallbackKeyOptions<T>,
 ): T[] {
   const length = rows.length;
   if (length < 2) return rows;
-  const entries = new Array<KeyedSortEntry<T>>(length);
+  let keyed: KeyedSortEntry<T>[] | null = null;
+  const unkeyedIndices: number[] = [];
+  const prefilterIndices: number[] = [];
+  const prefilterKeys: string[] = [];
   let keyedCount = 0;
+  let unkeyedPrefixLength = 0;
+  let sawKeyed = false;
+  let hasPrefilter = false;
   for (let index = 0; index < length; index += 1) {
     const item = rows[index]!;
     const key = keyFor(item);
-    if (key !== null) keyedCount += 1;
-    entries[index] = { item, key };
-  }
-  if (keyedCount === 0) return rows.sort(compare);
-  entries.sort((a, b) => {
-    if (a.key !== null && b.key !== null && a.key !== b.key) {
-      return a.key < b.key ? -1 : 1;
+    if (key === null) {
+      if (fallback !== undefined) {
+        const prefilter = fallback.keyFor(item);
+        if (prefilter !== null) {
+          hasPrefilter = true;
+          prefilterIndices.push(index);
+          prefilterKeys.push(prefilter);
+        }
+      }
+      if (sawKeyed) unkeyedIndices.push(index);
+      else unkeyedPrefixLength += 1;
+    } else {
+      if (!sawKeyed) {
+        sawKeyed = true;
+        keyed = new Array<KeyedSortEntry<T>>(length);
+        for (let prefixIndex = 0; prefixIndex < unkeyedPrefixLength; prefixIndex += 1) {
+          unkeyedIndices.push(prefixIndex);
+        }
+      }
+      keyed![keyedCount] = { item, key, index };
+      keyedCount += 1;
     }
-    return compare(a.item, b.item);
+  }
+  if (!sawKeyed) {
+    if (fallback === undefined || !hasPrefilter) return rows.sort(compare);
+    for (let index = 0; index < length; index += 1) unkeyedIndices.push(index);
+  } else {
+    const keyedEntries = keyed!;
+    keyedEntries.length = keyedCount;
+    keyedEntries.sort((a, b) => {
+      if (a.key !== b.key) return a.key < b.key ? -1 : 1;
+      return compare(a.item, b.item);
+    });
+    if (unkeyedIndices.length === 0) {
+      for (let index = 1; index < keyedCount; index += 1) {
+        if (compare(keyedEntries[index - 1]!.item, keyedEntries[index]!.item) > 0) {
+          return rows.sort(compare);
+        }
+      }
+      for (let index = 0; index < length; index += 1) rows[index] = keyedEntries[index]!.item;
+      return rows;
+    }
+    for (let index = 1; index < keyedCount; index += 1) {
+      const previous = keyedEntries[index - 1]!;
+      const current = keyedEntries[index]!;
+      const result = compare(previous.item, current.item);
+      if (result > 0 || (result === 0 && previous.index > current.index)) {
+        return rows.sort(compare);
+      }
+    }
+  }
+  const unkeyed = new Array<UnkeyedSortEntry<T>>(unkeyedIndices.length);
+  let prefilterCursor = 0;
+  for (let index = 0; index < unkeyedIndices.length; index += 1) {
+    const rowIndex = unkeyedIndices[index]!;
+    let prefilter: string | null = null;
+    if (
+      prefilterCursor < prefilterIndices.length &&
+      prefilterIndices[prefilterCursor] === rowIndex
+    ) {
+      prefilter = prefilterKeys[prefilterCursor]!;
+      prefilterCursor += 1;
+    }
+    unkeyed[index] = { item: rows[rowIndex]!, prefilter, index: rowIndex };
+  }
+  let usedPrefilter = false;
+  unkeyed.sort((a, b) => {
+    if (fallback !== undefined && a.prefilter !== null && b.prefilter !== null) {
+      const order = fallback.compareKeys(a.prefilter, b.prefilter);
+      if (order !== null && order !== 0) {
+        usedPrefilter = true;
+        return order;
+      }
+    }
+    const result = compare(a.item, b.item);
+    return result !== 0 ? result : a.index - b.index;
   });
-  for (let index = 1; index < length; index += 1) {
-    if (compare(entries[index - 1]!.item, entries[index]!.item) > 0) {
-      return rows.sort(compare);
+  if (usedPrefilter && hasInversion(unkeyed, compare)) return rows.sort(compare);
+  if (!sawKeyed) {
+    for (let index = 0; index < length; index += 1) rows[index] = unkeyed[index]!.item;
+    return rows;
+  }
+  const keyedEntries = keyed!;
+  let keyedIndex = 0;
+  let unkeyedIndex = 0;
+  let outputIndex = 0;
+  while (keyedIndex < keyedEntries.length && unkeyedIndex < unkeyed.length) {
+    const keyedEntry = keyedEntries[keyedIndex]!;
+    const unkeyedEntry = unkeyed[unkeyedIndex]!;
+    const result = compare(keyedEntry.item, unkeyedEntry.item);
+    if (result < 0 || (result === 0 && keyedEntry.index < unkeyedEntry.index)) {
+      rows[outputIndex] = keyedEntry.item;
+      outputIndex += 1;
+      keyedIndex += 1;
+    } else {
+      rows[outputIndex] = unkeyedEntry.item;
+      outputIndex += 1;
+      unkeyedIndex += 1;
     }
   }
-  for (let index = 0; index < length; index += 1) {
-    rows[index] = entries[index]!.item;
+  while (keyedIndex < keyedEntries.length) {
+    rows[outputIndex] = keyedEntries[keyedIndex]!.item;
+    outputIndex += 1;
+    keyedIndex += 1;
+  }
+  while (unkeyedIndex < unkeyed.length) {
+    rows[outputIndex] = unkeyed[unkeyedIndex]!.item;
+    outputIndex += 1;
+    unkeyedIndex += 1;
   }
   return rows;
 }
@@ -323,5 +511,52 @@ export function createAsciiSortKeys(
     if (!appendAsciiKey(second, out, activeTable)) return null;
     return String.fromCharCode.apply(null, out);
   };
-  return { single, pair };
+  const singlePrefilter = (value: string): string | null => {
+    const activeTable = tableFor();
+    if (activeTable === null) return null;
+    const out: number[] = [];
+    const raw = appendAsciiPrefix(value, out, activeTable, MAX_PREFILTER_KEY_LENGTH);
+    if (raw >= 0) return null;
+    const count = ~raw;
+    if (count === 0) return null;
+    out.length = count;
+    return String.fromCharCode.apply(null, out);
+  };
+  const pairPrefilter = (first: string, second: string): string | null => {
+    const activeTable = tableFor();
+    if (activeTable === null) return null;
+    const out: number[] = [];
+    if (appendAsciiKey(first, out, activeTable)) {
+      const artistCount = out.length;
+      if (artistCount <= MAX_PREFILTER_ARTIST_KEY_LENGTH) {
+        out.push(FIELD_SEPARATOR_CODE);
+        const titleRaw = appendAsciiPrefix(
+          second,
+          out,
+          activeTable,
+          artistCount + 1 + MAX_PREFILTER_KEY_LENGTH,
+          artistCount + 1,
+        );
+        const total = titleRaw < 0 ? ~titleRaw : artistCount + 1;
+        out.length = total;
+        return String.fromCharCode.apply(null, out);
+      }
+    }
+    const artistRaw = appendAsciiPrefix(first, out, activeTable, MAX_PREFILTER_KEY_LENGTH);
+    if (artistRaw >= 0) return null;
+    const prefixCount = ~artistRaw;
+    if (prefixCount === 0) return null;
+    out.length = prefixCount;
+    return String.fromCharCode.apply(null, out);
+  };
+  return {
+    single,
+    pair,
+    singlePrefilter,
+    pairPrefilter,
+    comparePrefilter: comparePrefilterKeys,
+    get enabled(): boolean {
+      return tableFor() !== null;
+    },
+  };
 }

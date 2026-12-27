@@ -73,6 +73,17 @@ pnpm build:web
 pnpm build:server
 ```
 
+## Web playback
+
+Cold local and cached tracks start through an HTML media element. Decoded next-track lookahead stays on Web Audio, primed only from explicit play gestures, and media-to-buffer handoff pre-rolls with a 120 ms gain-ramped crossfade. Public same-origin Wi-Fi lookahead uses conservative downlink utilization, high-RTT throttling, effective-type caps, configurable safety margins, and immediate media preload under severe congestion. Pre-roll pauses when the active media buffer is starved, and unadopted pre-roll sources stop after a short grace period.
+
+Automated coverage runs against headless Chromium and deterministic Web Audio mocks. The following still need manual device QA before being treated as verified:
+
+- iOS Safari after AudioContext suspension, audio-session interruption, backgrounding, or lock-screen transitions, including resume and media-to-buffer handoff behavior.
+- Physical iOS and Android browsers for autoplay policy differences, Media Session controls, and codec decoder behavior.
+- Severe congestion where actual throughput drops below the conservative downlink estimate can still leave a gap; media preload and pre-roll fallback reduce it but cannot guarantee gapless playback.
+- Natural-end pre-roll starts 120 ms before the end and is an intentional audible crossfade. Auto-skip decisions made after the ended event can briefly overlap the pre-rolled next track before it is cancelled.
+
 Build the container image locally:
 
 ```sh

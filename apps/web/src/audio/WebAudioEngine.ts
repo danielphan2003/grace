@@ -15,8 +15,11 @@ const LOOKAHEAD_PLAYBACK_THRESHOLD_MS = 15_000;
 const LOOKAHEAD_COMMIT_WINDOW_MS = 30_000;
 const STREAM_TICKET_REFRESH_MARGIN_MS = 5_000;
 const OPUS_SAMPLE_RATE = 48_000;
-const PUBLIC_LOOKAHEAD_DOWNLINK_UTILIZATION = 0.4;
+const PUBLIC_LOOKAHEAD_DOWNLINK_UTILIZATION = 0.25;
 const PUBLIC_LOOKAHEAD_DOWNLOAD_SAFETY_MS = 6_000;
+const PUBLIC_LOOKAHEAD_HIGH_RTT_MS = 300;
+const PUBLIC_LOOKAHEAD_HIGH_RTT_UTILIZATION_FACTOR = 0.5;
+const PUBLIC_LOOKAHEAD_MIN_DOWNLINK_UTILIZATION = 0.1;
 const PUBLIC_LOOKAHEAD_EFFECTIVE_TYPE_CAPS_MBPS: Readonly<Record<string, number>> = {
   "slow-2g": 0.05,
   "2g": 0.25,
@@ -25,6 +28,8 @@ const PUBLIC_LOOKAHEAD_EFFECTIVE_TYPE_CAPS_MBPS: Readonly<Record<string, number>
 const MEDIA_HANDOFF_WAKE_LEAD_MS = 500;
 const MEDIA_HANDOFF_PREROLL_MS = 120;
 const MEDIA_HANDOFF_FADE_MS = 120;
+const MEDIA_HANDOFF_MIN_BUFFER_AHEAD_SEC = 0.2;
+const MEDIA_HANDOFF_ADOPT_GRACE_MS = 500;
 const MEDIA_TRANSITION_RESUME_TIMEOUT_MS = 150;
 const MEDIA_GESTURE_PRIME_TIMEOUT_MS = 250;
 const MEDIA_END_EPSILON_SEC = 0.02;
@@ -142,6 +147,7 @@ export class WebAudioEngine {
   private lookaheadTimer: ReturnType<typeof setTimeout> | null = null;
   private mediaCommitTimer: ReturnType<typeof setTimeout> | null = null;
   private mediaHandoffTimer: ReturnType<typeof setTimeout> | null = null;
+  private mediaAdoptTimer: ReturnType<typeof setTimeout> | null = null;
   private mediaHandoffResumeToken = 0;
   private contextResumeBlocked = false;
   private contextResumeAttemptToken = 0;
@@ -219,10 +225,7 @@ export class WebAudioEngine {
     }
   }
 
-  private unschedule() {
-    const scheduled = this.scheduled;
-    if (!scheduled) return;
-    this.scheduled = null;
+  private disposeScheduledSource(scheduled: NonNullable<WebAudioEngine["scheduled"]>): void {
     try {
       scheduled.source.stop();
     } catch {
@@ -240,6 +243,12 @@ export class WebAudioEngine {
         // Gain node may already be disconnected.
       }
     }
+  }
+  private unschedule() {
+    const scheduled = this.scheduled;
+    if (!scheduled) return;
+    this.scheduled = null;
+    this.disposeScheduledSource(scheduled);
   }
   private scheduleTransition() {
     this.unschedule();
@@ -261,8 +270,50 @@ export class WebAudioEngine {
     }
     this.mediaHandoffResumeToken += 1;
   }
+  private clearMediaAdoptTimer(): void {
+    if (this.mediaAdoptTimer !== null) {
+      clearTimeout(this.mediaAdoptTimer);
+      this.mediaAdoptTimer = null;
+    }
+  }
+  private armMediaAdoptWatchdog(scheduled: NonNullable<WebAudioEngine["scheduled"]>): void {
+    this.clearMediaAdoptTimer();
+    const gen = this.playGeneration;
+    this.mediaAdoptTimer = setTimeout(() => {
+      this.mediaAdoptTimer = null;
+      if (this.playGeneration !== gen) return;
+      if (this.scheduled !== scheduled) return;
+      this.unschedule();
+    }, MEDIA_HANDOFF_ADOPT_GRACE_MS);
+  }
   private hasMediaHandoffCandidate(): boolean {
     return this.isPlaying && this.activeMedia !== null && this.nextBuffer !== null;
+  }
+  private isActiveMediaBufferHealthy(): boolean {
+    const audio = this.activeMedia?.audio;
+    if (audio === null || audio === undefined) return false;
+    const currentSec = Number.isFinite(audio.currentTime) ? audio.currentTime : 0;
+    const durationSec =
+      Number.isFinite(audio.duration) && audio.duration > 0 ? audio.duration : undefined;
+    if (durationSec !== undefined && durationSec - currentSec <= MEDIA_END_EPSILON_SEC) return true;
+    const buffered = (audio as HTMLAudioElement & { readonly buffered?: TimeRanges }).buffered;
+    if (buffered === undefined || buffered === null) return true;
+    if (buffered.length <= 0) return false;
+    let bufferedEnd = 0;
+    for (let i = 0; i < buffered.length; i += 1) {
+      const start = buffered.start(i);
+      const end = buffered.end(i);
+      if (start <= currentSec + 0.05 && end >= currentSec - 0.05) {
+        bufferedEnd = Math.max(bufferedEnd, end);
+      }
+    }
+    if (bufferedEnd <= 0) return false;
+    const timeToEndSec =
+      durationSec === undefined
+        ? MEDIA_HANDOFF_MIN_BUFFER_AHEAD_SEC
+        : Math.max(0, durationSec - currentSec);
+    const neededAheadSec = Math.min(MEDIA_HANDOFF_MIN_BUFFER_AHEAD_SEC, timeToEndSec);
+    return bufferedEnd - currentSec >= neededAheadSec - 0.01;
   }
   private armMediaHandoffTimer(
     delayMs: number,
@@ -288,6 +339,7 @@ export class WebAudioEngine {
     this.clearMediaHandoffTimer();
     if (!this.hasMediaHandoffCandidate()) return;
     this.unschedule();
+    if (!this.isActiveMediaBufferHealthy()) return;
     if (this.ctx !== null && this.ctx.state !== "running" && this.contextResumeBlocked) return;
     const remainingMs = this.computeRemainingTrackMs();
     if (remainingMs === null) return;
@@ -302,6 +354,7 @@ export class WebAudioEngine {
   private async prepareMediaHandoff(trackId: TrackId, gen: number, token: number): Promise<void> {
     if (!this.hasMediaHandoffCandidate()) return;
     if (this.nextBuffer?.trackId !== trackId || this.scheduled !== null) return;
+    if (!this.isActiveMediaBufferHealthy()) return;
     if (this.activeMedia?.isEnded?.() === true) {
       this.activeMedia.resync?.();
       return;
@@ -315,6 +368,7 @@ export class WebAudioEngine {
       if (!resumed) return;
       if (this.playGeneration !== gen || !this.hasMediaHandoffCandidate()) return;
       if (this.nextBuffer?.trackId !== trackId || this.scheduled !== null) return;
+      if (!this.isActiveMediaBufferHealthy()) return;
       if (this.activeMedia?.isEnded?.() === true) {
         this.activeMedia.resync?.();
         return;
@@ -338,6 +392,7 @@ export class WebAudioEngine {
     if (token !== this.mediaHandoffResumeToken) return;
     if (!this.hasMediaHandoffCandidate() || this.scheduled !== null) return;
     if (this.nextBuffer?.trackId !== trackId) return;
+    if (!this.isActiveMediaBufferHealthy()) return;
     const ctx = this.ctx;
     const next = this.nextBuffer;
     if (ctx === null || ctx.state !== "running" || next === null) return;
@@ -384,6 +439,7 @@ export class WebAudioEngine {
     this.clearLookaheadTimer();
     this.clearMediaCommitTimer();
     this.clearMediaHandoffTimer();
+    this.clearMediaAdoptTimer();
   }
   private stopLookahead() {
     this.clearLookaheadTimers();
@@ -736,6 +792,7 @@ export class WebAudioEngine {
   private finishBufferSource(source: AudioBufferSourceNode, gen: number): void {
     if (this.playGeneration !== gen || !this.isPlaying || this.currentSource !== source) return;
     this.clearLookaheadTimers();
+    if (this.scheduled !== null) this.armMediaAdoptWatchdog(this.scheduled);
     this.isPlaying = false;
     this.offsetSec = this.currentBuffer?.duration ?? 0;
     this.currentSource = null;
@@ -799,23 +856,7 @@ export class WebAudioEngine {
       activeScheduled !== null &&
       ctx.currentTime >= activeScheduled.start + this.currentBuffer.duration / this.playbackRate
     ) {
-      try {
-        activeScheduled.source.stop();
-      } catch {
-        // Scheduled source already finished while tab was throttled.
-      }
-      try {
-        activeScheduled.source.disconnect();
-      } catch {
-        // Source may already be disconnected.
-      }
-      if (activeScheduled.gain !== undefined) {
-        try {
-          activeScheduled.gain.disconnect();
-        } catch {
-          // Gain node may already be disconnected.
-        }
-      }
+      this.disposeScheduledSource(activeScheduled);
       activeScheduled = null;
     }
 
@@ -824,6 +865,7 @@ export class WebAudioEngine {
       Math.min(offsetSec, Math.max(0, this.currentBuffer.duration - 0.01)),
     );
     if (ctx.state !== "running" && this.contextResumeBlocked && options?.userGesture !== true) {
+      if (activeScheduled !== null) this.disposeScheduledSource(activeScheduled);
       this.offsetSec = clampedOffset;
       this.fallbackBufferToMedia(this.playGeneration, Math.round(clampedOffset * 1_000));
       return;
@@ -995,6 +1037,7 @@ export class WebAudioEngine {
         if (this.activeMedia !== active || !this.isPlaying) return;
         endedHandled = true;
         this.clearLookaheadTimers();
+        if (this.scheduled !== null) this.armMediaAdoptWatchdog(this.scheduled);
         this.isPlaying = false;
         this.offsetSec = Number.isFinite(mediaAudio.duration)
           ? mediaAudio.duration
@@ -1042,10 +1085,8 @@ export class WebAudioEngine {
       };
       const onStalled = () => {
         if (this.activeMedia !== active || !this.isPlaying) return;
-        if (this.scheduled !== null) {
-          this.unschedule();
-          this.clearMediaHandoffTimer();
-        }
+        if (this.scheduled !== null) this.unschedule();
+        this.clearMediaHandoffTimer();
       };
       const onPlaying = () => {
         if (this.activeMedia !== active || !this.isPlaying) return;
@@ -1241,7 +1282,7 @@ export class WebAudioEngine {
     const preloadedMedia = this.nextMedia?.trackId === track.id ? this.nextMedia : null;
     if (preloadedMedia !== null) this.nextMedia = null;
     const armed = this.nextBuffer?.trackId === track.id ? this.nextBuffer.buffer : null;
-    const scheduled =
+    let detachedScheduled =
       armed &&
       startPositionMs === 0 &&
       this.scheduled &&
@@ -1251,7 +1292,13 @@ export class WebAudioEngine {
       this.ctx.currentTime < this.scheduled.start + armed.duration / this.playbackRate
         ? this.scheduled
         : null;
-    if (scheduled) this.scheduled = null;
+    if (detachedScheduled !== null) this.scheduled = null;
+    const disposeDetachedScheduled = () => {
+      if (detachedScheduled === null) return;
+      this.disposeScheduledSource(detachedScheduled);
+      detachedScheduled = null;
+    };
+    let scheduledHandedOff = false;
     this.stopLookahead();
     this.nextTrack = nextTrack;
     this.disposeMedia(this.activeMedia);
@@ -1289,6 +1336,7 @@ export class WebAudioEngine {
         }
       } catch (contextError) {
         if (this.playGeneration !== gen) return;
+        disposeDetachedScheduled();
         if (typeof Audio !== "undefined") {
           await this.startMediaFallback(track, gen, preloadedMedia);
           return;
@@ -1325,7 +1373,10 @@ export class WebAudioEngine {
       if (this.playGeneration !== gen) return;
       this.currentBuffer = decoded;
       this.isLoading = false;
-      this.startBufferAt(this.offsetSec, scheduled, {
+      scheduledHandedOff = true;
+      const adoptedScheduled = detachedScheduled;
+      detachedScheduled = null;
+      this.startBufferAt(this.offsetSec, adoptedScheduled, {
         userGesture: options?.userGesture === true,
       });
 
@@ -1339,6 +1390,7 @@ export class WebAudioEngine {
       this.updateMediaSession(this.currentTrack);
       this.emit();
     } finally {
+      if (!scheduledHandedOff) disposeDetachedScheduled();
       if (this.loadAbort === loadController) this.loadAbort = null;
     }
   }
@@ -1356,6 +1408,15 @@ export class WebAudioEngine {
     return !this.isRemoteStream(this.getStreamUrl(track));
   }
 
+  private publicLookaheadUtilizationFor(connection: { readonly rtt?: number }): number {
+    let utilization = this.publicLookaheadDownlinkUtilization;
+    const rtt = connection.rtt;
+    if (typeof rtt === "number" && Number.isFinite(rtt) && rtt >= PUBLIC_LOOKAHEAD_HIGH_RTT_MS) {
+      utilization *= PUBLIC_LOOKAHEAD_HIGH_RTT_UTILIZATION_FACTOR;
+    }
+    return Math.max(PUBLIC_LOOKAHEAD_MIN_DOWNLINK_UTILIZATION, Math.min(1, utilization));
+  }
+
   private computePublicSameOriginLookaheadLeadMs(track: Track): number {
     if (!Number.isFinite(track.sizeBytes) || track.sizeBytes <= 0) return 0;
     const nav =
@@ -1365,6 +1426,7 @@ export class WebAudioEngine {
             readonly connection?: {
               readonly downlink?: number;
               readonly effectiveType?: string;
+              readonly rtt?: number;
             };
           });
     const connection = nav?.connection;
@@ -1384,10 +1446,21 @@ export class WebAudioEngine {
       effectiveTypeCap === undefined
         ? reportedDownlinkMbps
         : Math.min(reportedDownlinkMbps, effectiveTypeCap);
-    const bytesPerSecond = (downlinkMbps * this.publicLookaheadDownlinkUtilization * 1_000_000) / 8;
+    const utilization = this.publicLookaheadUtilizationFor(connection ?? {});
+    const bytesPerSecond = (downlinkMbps * utilization * 1_000_000) / 8;
     if (!Number.isFinite(bytesPerSecond) || bytesPerSecond <= 0) return 0;
     const downloadMs = (track.sizeBytes / bytesPerSecond) * 1_000;
     return Math.ceil(downloadMs + this.publicLookaheadSafetyMs);
+  }
+
+  private isSeverePublicCongestionFor(
+    track: Track | undefined,
+    remainingMs: number | null,
+  ): boolean {
+    if (track === undefined || remainingMs === null || remainingMs <= 0) return false;
+    if (!this.isPublicSameOriginLookaheadTrack(track)) return false;
+    const leadMs = this.computePublicSameOriginLookaheadLeadMs(track);
+    return leadMs > 0 && leadMs >= remainingMs;
   }
 
   private computeLookaheadDelayMs(): number {
@@ -1424,16 +1497,20 @@ export class WebAudioEngine {
     if (!this.isPlaying || !this.nextTrack || this.nextBuffer || this.nextMedia || this.lookahead) {
       return;
     }
+    const severePublicCongestion = this.isSeverePublicCongestionFor(
+      this.nextTrack,
+      this.computeRemainingTrackMs(),
+    );
     const delayMs = this.computeLookaheadDelayMs();
     if (delayMs <= 0) {
-      this.prepareNext();
+      this.prepareNext(severePublicCongestion);
       return;
     }
     const gen = this.playGeneration;
     this.lookaheadTimer = setTimeout(() => {
       this.lookaheadTimer = null;
       if (this.playGeneration !== gen || !this.isPlaying) return;
-      this.prepareNext();
+      this.prepareNext(false);
     }, delayMs);
   }
 
@@ -1505,7 +1582,11 @@ export class WebAudioEngine {
     return codecMimeType(track, isOpus);
   }
 
-  private async preloadNextMedia(track: Track, signal: AbortSignal): Promise<void> {
+  private async preloadNextMedia(
+    track: Track,
+    signal: AbortSignal,
+    options?: { readonly immediate?: boolean },
+  ): Promise<void> {
     if (this.isLocalAudioTrack(track)) {
       const localBlob = (await this.readLocalAudio?.(track)) ?? null;
       if (signal.aborted || localBlob === null) return;
@@ -1532,7 +1613,8 @@ export class WebAudioEngine {
     }
     const remainingMs = this.computeRemainingTrackMs();
     const atCommitPoint = remainingMs !== null && remainingMs <= LOOKAHEAD_COMMIT_WINDOW_MS;
-    const preload = cached !== null || atCommitPoint ? "auto" : "metadata";
+    const preload =
+      options?.immediate === true || cached !== null || atCommitPoint ? "auto" : "metadata";
     let objectUrl: string | null = null;
     let sourceUrl: string;
     let ticketExpiresAtMs: number | undefined;
@@ -1562,18 +1644,21 @@ export class WebAudioEngine {
     this.emit();
   }
 
-  private prepareNext() {
+  private prepareNext(severePublicCongestion = false) {
     if (!this.nextTrack || this.nextBuffer || this.nextMedia || this.lookahead) return;
     const track = this.nextTrack;
     if (
       typeof Audio !== "undefined" &&
       (getNetworkProfile() === "cellular" ||
         this.exceedsDecodedPcmBudget(track) ||
-        this.isRemoteStream(this.getStreamUrl(track)))
+        this.isRemoteStream(this.getStreamUrl(track)) ||
+        severePublicCongestion)
     ) {
       const controller = new AbortController();
       this.lookahead = controller;
-      void this.preloadNextMedia(track, controller.signal)
+      void this.preloadNextMedia(track, controller.signal, {
+        immediate: severePublicCongestion,
+      })
         .catch(() => undefined)
         .finally(() => {
           if (this.lookahead === controller) this.lookahead = null;
@@ -1724,6 +1809,8 @@ export class WebAudioEngine {
       const refresh = active.refreshStreamTicket;
       if (refresh !== undefined && active.isStreamTicketExpired?.() === true) {
         const gen = this.playGeneration;
+        this.unschedule();
+        this.clearMediaHandoffTimer();
         this.offsetSec = targetSec;
         this.emit();
         void refresh(targetSec)

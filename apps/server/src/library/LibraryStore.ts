@@ -623,6 +623,7 @@ export class LibraryStore extends Context.Service<
       trackId: TrackId,
       nowMs: number,
     ) => Effect.Effect<Option.Option<UserIdentity>, LibraryStoreError>;
+    readonly deleteExpiredStreamTickets: (nowMs: number) => Effect.Effect<void, LibraryStoreError>;
     readonly matchSong: (
       artist: string,
       title: string,
@@ -5518,12 +5519,17 @@ const make = Effect.gen(function* () {
     );
   }, storeError("LibraryStore.consumeWsTicket"));
 
+  // Untraced helper: called inside createStreamTicket writer transaction and periodic cleanup.
+  const deleteExpiredStreamTicketsTx = Effect.fnUntraced(function* (nowMs: number) {
+    yield* writer`DELETE FROM stream_tickets WHERE expires_at_ms <= ${nowMs}`;
+  });
+
   const createStreamTicket = Effect.fn("LibraryStore.createStreamTicket")(function* (
     input: CreateStreamTicketInput,
   ) {
     yield* writer.withTransaction(
       Effect.gen(function* () {
-        yield* writer`DELETE FROM stream_tickets WHERE expires_at_ms <= ${input.nowMs}`;
+        yield* deleteExpiredStreamTicketsTx(input.nowMs);
         yield* writer`
           INSERT INTO stream_tickets (ticket_hash, user_id, display_name, role, track_id, expires_at_ms)
           VALUES (${input.ticketHash}, ${input.user.id}, ${input.user.displayName}, ${input.user.role}, ${input.trackId}, ${input.expiresAtMs})
@@ -5532,28 +5538,32 @@ const make = Effect.gen(function* () {
     );
   }, storeError("LibraryStore.createStreamTicket"));
 
+  const deleteExpiredStreamTickets = Effect.fn("LibraryStore.deleteExpiredStreamTickets")(
+    function* (nowMs: number) {
+      yield* deleteExpiredStreamTicketsTx(nowMs);
+    },
+    storeError("LibraryStore.deleteExpiredStreamTickets"),
+  );
+
   const resolveStreamTicket = Effect.fn("LibraryStore.resolveStreamTicket")(function* (
     ticketHash: string,
     trackId: TrackId,
     nowMs: number,
   ) {
-    return yield* writer.withTransaction(
-      Effect.gen(function* () {
-        const rows = yield* writer`
-          SELECT t.user_id, u.username, t.display_name, t.role, t.expires_at_ms
-          FROM stream_tickets t
-          LEFT JOIN users u ON u.id = t.user_id
-          WHERE t.ticket_hash = ${ticketHash} AND t.track_id = ${trackId}
-          LIMIT 1
-        `.pipe(Effect.flatMap(decodeStreamTicketRows));
-        yield* writer`DELETE FROM stream_tickets WHERE expires_at_ms <= ${nowMs}`;
-        const row = rows[0];
-        if (row === undefined || row.expires_at_ms <= nowMs) {
-          return Option.none<UserIdentity>();
-        }
-        return Option.some(makeUserIdentity(row.user_id, row.username, row.display_name, row.role));
-      }),
-    );
+    // Read-only connection: range requests resolve tickets while scans/imports/plays hold the writer.
+    // Expired rows are rejected here and pruned by createStreamTicket and periodic maintenance.
+    const rows = yield* reader`
+      SELECT t.user_id, u.username, t.display_name, t.role, t.expires_at_ms
+      FROM stream_tickets t
+      LEFT JOIN users u ON u.id = t.user_id
+      WHERE t.ticket_hash = ${ticketHash} AND t.track_id = ${trackId}
+      LIMIT 1
+    `.pipe(Effect.flatMap(decodeStreamTicketRows));
+    const row = rows[0];
+    if (row === undefined || row.expires_at_ms <= nowMs) {
+      return Option.none<UserIdentity>();
+    }
+    return Option.some(makeUserIdentity(row.user_id, row.username, row.display_name, row.role));
   }, storeError("LibraryStore.resolveStreamTicket"));
 
   const insertPlayEventTx = Effect.fnUntraced(function* (
@@ -8020,6 +8030,7 @@ const make = Effect.gen(function* () {
     consumeWsTicket,
     createStreamTicket,
     resolveStreamTicket,
+    deleteExpiredStreamTickets,
     matchSong,
     importShazam,
     recordMemory,

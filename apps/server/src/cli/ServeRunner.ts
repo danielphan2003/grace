@@ -20,6 +20,7 @@ import * as LyricsEnricher from "../acquisition/LyricsEnricher.ts";
 import * as AuthService from "../auth/AuthService.ts";
 import * as ServerConfig from "../config/ServerConfig.ts";
 import * as LibraryStore from "../library/LibraryStore.ts";
+import * as StreamTicketMaintenance from "../library/StreamTicketMaintenance.ts";
 import * as Main from "../Main.ts";
 import * as Sqlite from "../persistence/Sqlite.ts";
 import * as RelayNodeClient from "../relay/RelayNodeClient.ts";
@@ -292,6 +293,10 @@ const storageCompactionLayer = Layer.effectDiscard(
   }),
 ).pipe(Layer.provide(Main.services));
 
+const streamTicketMaintenanceLayer = Layer.effectDiscard(
+  Effect.forkScoped(StreamTicketMaintenance.makeStreamTicketCleanupLoop()),
+).pipe(Layer.provide(Main.services));
+
 const makeServeAppLayer = <E = never, R = never>(
   configLayer: Layer.Layer<ServerConfig.ServerConfig, Config.ConfigError>,
   extraLayer?: Layer.Layer<never, E, R>,
@@ -302,6 +307,7 @@ const makeServeAppLayer = <E = never, R = never>(
     }),
     backgroundScanLayer,
     storageCompactionLayer,
+    streamTicketMaintenanceLayer,
     ...(extraLayer !== undefined ? [extraLayer] : []),
   ).pipe(
     Layer.provideMerge(httpServerLayer),

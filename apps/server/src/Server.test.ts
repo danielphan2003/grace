@@ -1239,6 +1239,14 @@ describe("@grace/server", () => {
             );
             expect(String.fromCharCode(...subOpusBytes.subarray(0, 4))).toBe("OggS");
 
+            // Subsonic byte-range streaming returns 206 with the requested slice.
+            const subRangeRes = yield* webRequest(webHandler, `/rest/stream?id=${track.id}`, {
+              headers: { range: "bytes=0-127" },
+            });
+            expect(subRangeRes.status).toBe(206);
+            expect(subRangeRes.headers.get("content-range")).toMatch(/^bytes 0-127\//u);
+            expect((yield* Effect.promise(() => subRangeRes.arrayBuffer())).byteLength).toBe(128);
+
             // Uncached Opus HEAD returns 200 immediately without transcoding; satisfiable multi-range returns 200 full body.
             const uncachedHeadRes = yield* webRequest(
               webHandler,

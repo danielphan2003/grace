@@ -832,14 +832,20 @@ describe("@grace/server/acquisition/LosslessUpgrader", () => {
             const file = Option.getOrThrow(yield* store.getTrackFile(entry.id));
             yield* store.upsertTrack({
               ...file,
-              track: Track.make({ ...file.track, artist: "Artist", album: "Album" }),
+              track: Track.make({
+                ...file.track,
+                artist: "Artist",
+                artists: ["Artist"],
+                album: "Album",
+              }),
             });
           }
           yield* sql`INSERT INTO acquisition_peer_reputation(username,measured_bytes_per_sec,failure_count,last_seen_at)
           VALUES ('peer',1000,20,0)`;
           expect(yield* service.sweepLibraryAlbums()).toEqual({ checked: 1, upgraded: 2 });
           expect(searches).toEqual(["Artist Album"]);
-          expect(downloads).toEqual(["bad", "peer", "peer"]);
+          expect(downloads.filter((peer) => peer === "bad")).toHaveLength(2);
+          expect(downloads.filter((peer) => peer === "peer")).toHaveLength(2);
           const [album] =
             yield* sql`SELECT status,attempt_count,best_quality_score FROM album_upgrade_state`;
           expect(album).toMatchObject({
@@ -849,7 +855,7 @@ describe("@grace/server/acquisition/LosslessUpgrader", () => {
           });
           const peers = yield* Effect.promise(() => LosslessUpgrader.makePeerHistory(sql).load());
           expect(peers.get("bad")).toMatchObject({
-            failure_count: 1,
+            failure_count: 2,
             measured_bytes_per_sec: 19_500,
           });
           expect(peers.get("peer")?.success_count).toBe(2);

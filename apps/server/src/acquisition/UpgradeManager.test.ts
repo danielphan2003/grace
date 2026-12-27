@@ -85,6 +85,115 @@ const runUpgradeJob = async (options: {
   }
 };
 
+const makeDeferred = <T = void>() => {
+  let resolve!: (value: T | PromiseLike<T>) => void;
+  let reject!: (reason?: unknown) => void;
+  const promise = new Promise<T>((res, rej) => {
+    resolve = res;
+    reject = rej;
+  });
+  return { promise, resolve, reject };
+};
+
+const albumTracks = (
+  titles: ReadonlyArray<string>,
+  artist = "Artist",
+  album = "Album",
+): ReadonlyArray<{ readonly request: UpgradeRequest; readonly filePath: string }> =>
+  titles.map((title, index) => ({
+    filePath: `${artist}/${album}/${title}.mp3`,
+    request: {
+      trackId: `trk_${index}`,
+      artist,
+      album,
+      title,
+      durationMs: 200_000,
+    },
+  }));
+
+const upgradedAlbumResponse = (body: { readonly relativePath: string }): Response =>
+  Response.json(
+    {
+      status: "upgraded",
+      relativePath: body.relativePath.replace(/\.mp3$/u, ".flac"),
+      quality: { codec: "flac", bitrateKbps: 1000, score: 1000, lossless: true },
+    },
+    { status: 201 },
+  );
+
+const startAlbumStub = (options: {
+  readonly titles: ReadonlyArray<string>;
+  readonly remoteTitles?: ReadonlyArray<string>;
+  readonly onUpgrade: (body: {
+    readonly peerUsername: string;
+    readonly filename: string;
+    readonly relativePath: string;
+    readonly title: string;
+  }) => Response | Promise<Response>;
+}) => {
+  const searchQueries: Array<string> = [];
+  let nextTransferId = 0;
+  const server = startStubServer(async (req) => {
+    const url = new URL(req.url);
+    if (req.method === "POST" && url.pathname === "/soulseek/searches") {
+      const body = (await req.json()) as { readonly query: string };
+      searchQueries.push(body.query);
+      return Response.json({ id: "album_search" });
+    }
+    if (req.method === "GET" && url.pathname === "/soulseek/searches/album_search") {
+      return Response.json({
+        isComplete: true,
+        responses: [
+          {
+            username: "peer",
+            hasFreeUploadSlot: true,
+            files: (options.remoteTitles ?? options.titles).map((title) => ({
+              filename: `Artist/Album/${title}.flac`,
+              size: 30_000_000,
+              bitrate: 1000,
+              length: 200,
+            })),
+          },
+        ],
+      });
+    }
+    if (req.method === "POST" && url.pathname === "/soulseek/transfers") {
+      const body = (await req.json()) as {
+        readonly peerUsername: string;
+        readonly filename: string;
+      };
+      nextTransferId += 1;
+      return Response.json({
+        id: nextTransferId,
+        peer_username: body.peerUsername,
+        filename: body.filename,
+        status: "completed",
+        size: 30_000_000,
+        bytes_transferred: 30_000_000,
+        started_at: 1_700_000_000,
+        ended_at: 1_700_000_002,
+      });
+    }
+    if (req.method === "GET" && url.pathname.startsWith("/soulseek/transfers/")) {
+      return Response.json({ status: "succeeded" });
+    }
+    if (req.method === "POST" && url.pathname === "/upgrade") {
+      const body = (await req.json()) as {
+        readonly peerUsername: string;
+        readonly filename: string;
+        readonly relativePath: string;
+      };
+      const title = body.relativePath
+        .split("/")
+        .at(-1)!
+        .replace(/\.mp3$/u, "");
+      return options.onUpgrade({ ...body, title });
+    }
+    return Response.json({}, { status: 404 });
+  });
+  return { ...server, searchQueries };
+};
+
 describe("@grace/server/acquisition/UpgradeManager", () => {
   it("admits missing bitrates with no bonus and distinguishes queue length from a free slot", () => {
     const filename = "Artist/Album/Fire.mp3";
@@ -1086,6 +1195,338 @@ describe("@grace/server/acquisition/UpgradeManager", () => {
       setTimeoutSpy.mockRestore();
       acq.close();
       importer.close();
+    }
+  });
+
+  it("bounds album upgrades to the default concurrency and preserves input result order", async () => {
+    const titles = ["Track 1", "Track 2", "Track 3", "Track 4", "Track 5", "Track 6"];
+    const tracks = albumTracks(titles);
+    const gates = new Map(titles.map((title) => [title, makeDeferred<void>()]));
+    const started: Array<string> = [];
+    const active = new Set<string>();
+    const startedWaiters: Array<{ readonly count: number; readonly resolve: () => void }> = [];
+    let maxActive = 0;
+    const waitForStarted = (count: number): Promise<void> =>
+      started.length >= count
+        ? Promise.resolve()
+        : new Promise<void>((resolve) => {
+            startedWaiters.push({ count, resolve });
+          });
+    const stub = startAlbumStub({
+      titles,
+      onUpgrade: async (body) => {
+        started.push(body.title);
+        active.add(body.title);
+        maxActive = Math.max(maxActive, active.size);
+        for (const waiter of startedWaiters.splice(0)) {
+          if (started.length >= waiter.count) waiter.resolve();
+          else startedWaiters.push(waiter);
+        }
+        await gates.get(body.title)!.promise;
+        active.delete(body.title);
+        return upgradedAlbumResponse(body);
+      },
+    });
+    try {
+      const manager = new UpgradeManager(
+        stub.url,
+        stub.url,
+        async () => null,
+        async () => null,
+      );
+      const album = manager.upgradeAlbum(tracks, titles);
+      await waitForStarted(4);
+      expect(started).toHaveLength(4);
+      expect(active.size).toBe(4);
+      expect(maxActive).toBe(4);
+      gates.get(started[0]!)!.resolve();
+      await waitForStarted(5);
+      expect(started).toHaveLength(5);
+      expect(maxActive).toBe(4);
+      expect(active.size).toBe(4);
+      for (const gate of [...gates.values()].reverse()) gate.resolve();
+      const jobs = await album;
+      expect(jobs.map((job) => job.trackId)).toEqual(tracks.map((track) => track.request.trackId));
+      expect(jobs.map((job) => job.status)).toEqual(titles.map(() => "ready"));
+      expect(started).toHaveLength(titles.length);
+      expect(maxActive).toBe(4);
+      expect(stub.searchQueries).toEqual(["Artist Album"]);
+    } finally {
+      stub.close();
+    }
+  });
+
+  it("keeps per-track failures isolated and preserves no_match and failed statuses", async () => {
+    const titles = ["Track 1", "Track 2", "Track 3", "Track 4"];
+    const tracks = albumTracks(titles);
+    let upgradeCalls = 0;
+    const stub = startAlbumStub({
+      titles,
+      remoteTitles: ["Track 1", "Track 2", "Track 4"],
+      onUpgrade: (body) => {
+        upgradeCalls += 1;
+        if (body.title === "Track 2") {
+          return Response.json(
+            { status: "rejected", reason: "Equal or lower audio quality" },
+            { status: 422 },
+          );
+        }
+        if (body.title === "Track 4") {
+          return new Response("import failed", { status: 500 });
+        }
+        return upgradedAlbumResponse(body);
+      },
+    });
+    try {
+      const manager = new UpgradeManager(
+        stub.url,
+        stub.url,
+        async () => null,
+        async () => null,
+        { albumConcurrency: 2 },
+      );
+      const jobs = await manager.upgradeAlbum(tracks, titles);
+      expect(jobs.map((job) => job.trackId)).toEqual(["trk_0", "trk_1", "trk_2", "trk_3"]);
+      expect(jobs.map((job) => job.status)).toEqual(["ready", "failed", "no_match", "failed"]);
+      expect(jobs[1]?.error).toBe("Equal or lower audio quality");
+      expect(jobs[2]?.error).toBe("No matching audio found on Soulseek");
+      expect(jobs[3]?.error).toBe("Downloaded from Soulseek, but library import failed");
+      expect(upgradeCalls).toBe(3);
+    } finally {
+      stub.close();
+    }
+  });
+
+  it("deduplicates duplicate album entries", async () => {
+    const titles = ["Track 1", "Track 2"];
+    const tracks = albumTracks(titles);
+    const upgradeCalls = new Map<string, number>();
+    const stub = startAlbumStub({
+      titles,
+      onUpgrade: (body) => {
+        upgradeCalls.set(body.title, (upgradeCalls.get(body.title) ?? 0) + 1);
+        return upgradedAlbumResponse(body);
+      },
+    });
+    try {
+      const manager = new UpgradeManager(
+        stub.url,
+        stub.url,
+        async () => null,
+        async () => null,
+        { albumConcurrency: 1 },
+      );
+      const jobs = await manager.upgradeAlbum([tracks[0]!, tracks[0]!, tracks[1]!], titles);
+      expect(jobs.map((job) => job.trackId)).toEqual(["trk_0", "trk_1"]);
+      expect(jobs.map((job) => job.status)).toEqual(["ready", "ready"]);
+      expect(upgradeCalls.get("Track 1")).toBe(1);
+      expect(upgradeCalls.get("Track 2")).toBe(1);
+    } finally {
+      stub.close();
+    }
+  });
+
+  it("skips album tracks already in flight from another upgrade request", async () => {
+    const titles = ["Track 1", "Track 2"];
+    const tracks = albumTracks(titles);
+    const gates = new Map(titles.map((title) => [title, makeDeferred<void>()]));
+    const started: Array<string> = [];
+    const upgradeCalls = new Map<string, number>();
+    const startedWaiters: Array<{ readonly count: number; readonly resolve: () => void }> = [];
+    const waitForStarted = (count: number): Promise<void> =>
+      started.length >= count
+        ? Promise.resolve()
+        : new Promise<void>((resolve) => {
+            startedWaiters.push({ count, resolve });
+          });
+    const stub = startAlbumStub({
+      titles,
+      onUpgrade: async (body) => {
+        started.push(body.title);
+        upgradeCalls.set(body.title, (upgradeCalls.get(body.title) ?? 0) + 1);
+        for (const waiter of startedWaiters.splice(0)) {
+          if (started.length >= waiter.count) waiter.resolve();
+          else startedWaiters.push(waiter);
+        }
+        await gates.get(body.title)!.promise;
+        return upgradedAlbumResponse(body);
+      },
+    });
+    try {
+      const manager = new UpgradeManager(
+        stub.url,
+        stub.url,
+        async () => null,
+        async () => null,
+        { albumConcurrency: 2 },
+      );
+      const first = manager.upgradeAlbum([tracks[0]!], ["Track 1"]);
+      await waitForStarted(1);
+      const second = manager.upgradeAlbum([tracks[0]!, tracks[1]!], titles);
+      await waitForStarted(2);
+      for (const gate of gates.values()) gate.resolve();
+      const firstJobs = await first;
+      const secondJobs = await second;
+      expect(firstJobs.map((job) => job.trackId)).toEqual(["trk_0"]);
+      expect(secondJobs.map((job) => job.trackId)).toEqual(["trk_1"]);
+      expect(upgradeCalls.get("Track 1")).toBe(1);
+      expect(upgradeCalls.get("Track 2")).toBe(1);
+      expect(stub.searchQueries).toHaveLength(2);
+    } finally {
+      for (const gate of gates.values()) gate.resolve();
+      stub.close();
+    }
+  });
+
+  it("stops launching queued album tracks on shutdown and resolves active jobs as cancelled", async () => {
+    const titles = ["Track 1", "Track 2", "Track 3", "Track 4", "Track 5"];
+    const tracks = albumTracks(titles);
+    const gates = new Map(titles.map((title) => [title, makeDeferred<void>()]));
+    const started: Array<string> = [];
+    let resolveTwoStarted!: () => void;
+    const twoStarted = new Promise<void>((resolve) => {
+      resolveTwoStarted = resolve;
+    });
+    const stub = startAlbumStub({
+      titles,
+      onUpgrade: async (body) => {
+        started.push(body.title);
+        if (started.length === 2) resolveTwoStarted();
+        await gates.get(body.title)!.promise;
+        return upgradedAlbumResponse(body);
+      },
+    });
+    try {
+      const manager = new UpgradeManager(
+        stub.url,
+        stub.url,
+        async () => null,
+        async () => null,
+        { albumConcurrency: 2 },
+      );
+      const album = manager.upgradeAlbum(tracks, titles);
+      await twoStarted;
+      manager.shutdown();
+      for (const gate of gates.values()) gate.resolve();
+      const jobs = await album;
+      expect(started).toHaveLength(2);
+      expect(jobs.map((job) => job.trackId)).toEqual(["trk_0", "trk_1"]);
+      expect(jobs.map((job) => job.status)).toEqual(["failed", "failed"]);
+      expect(jobs.every((job) => job.error === "Upgrade cancelled")).toBe(true);
+      expect(manager.get("trk_2")).toBeUndefined();
+      expect(manager.get("trk_3")).toBeUndefined();
+      expect(manager.get("trk_4")).toBeUndefined();
+    } finally {
+      for (const gate of gates.values()) gate.resolve();
+      stub.close();
+    }
+  });
+
+  it("keeps cap=1 album upgrades strictly serial with the same result order", async () => {
+    const titles = ["Track 1", "Track 2", "Track 3", "Track 4"];
+    const tracks = albumTracks(titles);
+    const gates = new Map(titles.map((title) => [title, makeDeferred<void>()]));
+    const started: Array<string> = [];
+    const active = new Set<string>();
+    const startedWaiters: Array<{ readonly count: number; readonly resolve: () => void }> = [];
+    let maxActive = 0;
+    const waitForStarted = (count: number): Promise<void> =>
+      started.length >= count
+        ? Promise.resolve()
+        : new Promise<void>((resolve) => {
+            startedWaiters.push({ count, resolve });
+          });
+    const stub = startAlbumStub({
+      titles,
+      onUpgrade: async (body) => {
+        started.push(body.title);
+        active.add(body.title);
+        maxActive = Math.max(maxActive, active.size);
+        for (const waiter of startedWaiters.splice(0)) {
+          if (started.length >= waiter.count) waiter.resolve();
+          else startedWaiters.push(waiter);
+        }
+        await gates.get(body.title)!.promise;
+        active.delete(body.title);
+        return upgradedAlbumResponse(body);
+      },
+    });
+    try {
+      const manager = new UpgradeManager(
+        stub.url,
+        stub.url,
+        async () => null,
+        async () => null,
+        { albumConcurrency: 1 },
+      );
+      const album = manager.upgradeAlbum(tracks, titles);
+      await waitForStarted(1);
+      expect(active.size).toBe(1);
+      expect(maxActive).toBe(1);
+      gates.get(started[0]!)!.resolve();
+      await waitForStarted(2);
+      expect(maxActive).toBe(1);
+      expect(active.size).toBe(1);
+      for (const gate of gates.values()) gate.resolve();
+      const jobs = await album;
+      expect(jobs.map((job) => job.trackId)).toEqual(["trk_0", "trk_1", "trk_2", "trk_3"]);
+      expect(jobs.map((job) => job.status)).toEqual(["ready", "ready", "ready", "ready"]);
+      expect(started).toHaveLength(titles.length);
+      expect(maxActive).toBe(1);
+    } finally {
+      stub.close();
+    }
+  });
+
+  it("emits per-track progress and status updates for concurrent album jobs", async () => {
+    const titles = ["Track 1", "Track 2", "Track 3"];
+    const tracks = albumTracks(titles);
+    const events = new Map<string, Array<UpgradeJob>>();
+    const stub = startAlbumStub({
+      titles,
+      onUpgrade: (body) => {
+        if (body.title === "Track 2") {
+          return Response.json(
+            { status: "rejected", reason: "Equal or lower audio quality" },
+            { status: 422 },
+          );
+        }
+        return upgradedAlbumResponse(body);
+      },
+    });
+    try {
+      const manager = new UpgradeManager(
+        stub.url,
+        stub.url,
+        async () => null,
+        async () => null,
+        {
+          albumConcurrency: 2,
+          onJobUpdated: (job) => {
+            const list = events.get(job.trackId) ?? [];
+            list.push(job);
+            events.set(job.trackId, list);
+          },
+        },
+      );
+      const jobs = await manager.upgradeAlbum(tracks, titles);
+      expect(jobs.map((job) => job.status)).toEqual(["ready", "failed", "ready"]);
+      for (const readyTrackId of ["trk_0", "trk_2"]) {
+        const list = events.get(readyTrackId) ?? [];
+        expect(list.map((job) => job.status)).toEqual(["downloading", "importing", "ready"]);
+        expect(list.map((job) => job.progress)).toEqual([0, 1, 1]);
+      }
+      const failedEvents = events.get("trk_1") ?? [];
+      expect(failedEvents.map((job) => job.status)).toEqual([
+        "downloading",
+        "importing",
+        "importing",
+        "failed",
+      ]);
+      expect(failedEvents[2]?.error).toBe("Equal or lower audio quality");
+      expect(failedEvents.at(-1)?.error).toBe("Equal or lower audio quality");
+    } finally {
+      stub.close();
     }
   });
 });

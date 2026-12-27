@@ -66,12 +66,21 @@ export interface UpgradeManagerTiming {
   readonly stallZeroBytesTimeoutMs?: number;
   readonly stallActiveTimeoutMs?: number;
   readonly maxTransferDurationMs?: number;
+  readonly albumConcurrency?: number | undefined;
   readonly onJobUpdated?: (job: UpgradeJob) => void;
   readonly onExistingLibraryMatch?: (
     existingTrack: Track,
     virtualTrackId: string,
   ) => Promise<Track | null>;
 }
+
+const DEFAULT_ALBUM_CONCURRENCY = 4;
+const MAX_ALBUM_CONCURRENCY = 8;
+
+const resolveAlbumConcurrency = (configured: number | undefined): number => {
+  if (configured === undefined || !Number.isFinite(configured)) return DEFAULT_ALBUM_CONCURRENCY;
+  return Math.max(1, Math.min(Math.floor(configured), MAX_ALBUM_CONCURRENCY));
+};
 
 interface SoulseekTransferPayload {
   readonly id?: string | number;
@@ -439,8 +448,6 @@ export const rankSoulseekCandidates = (
 const SEARCH_INITIAL_POLL_MS = 100;
 const TRANSFER_INITIAL_POLL_MS = 100;
 
-const sleep = (ms: number): Promise<void> => new Promise((resolve) => setTimeout(resolve, ms));
-
 const isTransferCompleted = (status: string | undefined): boolean => {
   const s = status?.toLowerCase() ?? "";
   return s === "completed" || s === "complete" || s === "succeeded";
@@ -602,7 +609,9 @@ export class UpgradeManager {
   private readonly stallZeroBytesTimeoutMs: number;
   private readonly stallActiveTimeoutMs: number;
   private readonly maxTransferDurationMs: number;
+  private readonly albumConcurrency: number;
   private readonly onJobUpdated: ((job: UpgradeJob) => void) | undefined;
+  private readonly lifecycle = new AbortController();
 
   constructor(
     acquisitionBaseUrl: string,
@@ -631,6 +640,7 @@ export class UpgradeManager {
     this.stallZeroBytesTimeoutMs = timing.stallZeroBytesTimeoutMs ?? 30_000;
     this.stallActiveTimeoutMs = timing.stallActiveTimeoutMs ?? 45_000;
     this.maxTransferDurationMs = timing.maxTransferDurationMs ?? 360_000;
+    this.albumConcurrency = resolveAlbumConcurrency(timing.albumConcurrency);
     this.onJobUpdated = timing.onJobUpdated;
   }
 
@@ -638,22 +648,79 @@ export class UpgradeManager {
     return this.jobs.get(trackId);
   }
 
+  shutdown(): void {
+    this.lifecycle.abort();
+  }
+
+  private requestSignal(timeoutMs: number): AbortSignal {
+    return AbortSignal.any([this.lifecycle.signal, AbortSignal.timeout(timeoutMs)]);
+  }
+
+  private assertActive(): void {
+    if (this.lifecycle.signal.aborted) {
+      throw new Error("Upgrade cancelled");
+    }
+  }
+
+  private sleep(ms: number): Promise<void> {
+    const signal = this.lifecycle.signal;
+    if (signal.aborted) return Promise.resolve();
+    return new Promise((resolve) => {
+      const onAbort = (): void => {
+        clearTimeout(timer);
+        resolve();
+      };
+      const timer = setTimeout(() => {
+        signal.removeEventListener("abort", onAbort);
+        resolve();
+      }, ms);
+      signal.addEventListener("abort", onAbort, { once: true });
+    });
+  }
+
   async upgradeAlbum(
     tracks: ReadonlyArray<{ readonly request: UpgradeRequest; readonly filePath: string }>,
     titles: ReadonlyArray<string>,
   ): Promise<ReadonlyArray<UpgradeJob>> {
     const first = tracks[0]?.request;
-    if (!first) return [];
-    const results = await this.search(`${first.artist} ${first.album}`);
-    const search: AlbumSearch = { matches: matchAlbum(results, first.artist, first.album, titles) };
-    const jobs: Array<UpgradeJob> = [];
-    for (const { request, filePath } of tracks) {
-      if (this.inflight.has(request.trackId)) continue;
-      this.startJob(request, { filePath, search });
-      const job = await this.inflight.get(request.trackId);
-      if (job) jobs.push(job);
+    if (!first || this.lifecycle.signal.aborted) return [];
+    let results: ReadonlyArray<SoulseekResult>;
+    try {
+      results = await this.search(`${first.artist} ${first.album}`);
+    } catch (error) {
+      if (this.lifecycle.signal.aborted) return [];
+      throw error;
     }
-    return jobs;
+    if (this.lifecycle.signal.aborted) return [];
+    const search: AlbumSearch = { matches: matchAlbum(results, first.artist, first.album, titles) };
+    const seenTrackIds = new Set<string>();
+    const runnable: Array<{ readonly request: UpgradeRequest; readonly filePath: string }> = [];
+    for (const track of tracks) {
+      if (seenTrackIds.has(track.request.trackId) || this.inflight.has(track.request.trackId)) {
+        continue;
+      }
+      seenTrackIds.add(track.request.trackId);
+      runnable.push(track);
+    }
+    const jobs: Array<UpgradeJob | undefined> = new Array<UpgradeJob | undefined>(runnable.length);
+    let nextIndex = 0;
+    const worker = async (): Promise<void> => {
+      while (nextIndex < runnable.length) {
+        if (this.lifecycle.signal.aborted) return;
+        const index = nextIndex;
+        nextIndex += 1;
+        const { request, filePath } = runnable[index]!;
+        const started = this.startJob(request, { filePath, search });
+        try {
+          jobs[index] = (await this.inflight.get(request.trackId)) ?? started;
+        } catch {
+          jobs[index] = this.jobs.get(request.trackId) ?? started;
+        }
+      }
+    };
+    const workerCount = Math.min(this.albumConcurrency, runnable.length);
+    await Promise.all(Array.from({ length: workerCount }, () => worker()));
+    return jobs.filter((job): job is UpgradeJob => job !== undefined);
   }
 
   start(req: UpgradeRequest): UpgradeJob {
@@ -732,7 +799,7 @@ export class UpgradeManager {
       method: "POST",
       headers: { "content-type": "application/json" },
       body: JSON.stringify({ query }),
-      signal: AbortSignal.timeout(10_000),
+      signal: this.requestSignal(10_000),
       redirect: "error",
     });
     if (!searchResponse.ok) {
@@ -748,19 +815,21 @@ export class UpgradeManager {
     const searchBudgetMs = this.searchPollMs * 7;
 
     for (let attempt = 0; ; attempt++) {
+      this.assertActive();
       if (attempt > 0) {
         const remainingMs = searchBudgetMs - (Date.now() - searchStartedAtMs);
         if (remainingMs <= 0) break;
-        await sleep(
+        await this.sleep(
           Math.min(this.searchPollMs, SEARCH_INITIAL_POLL_MS * 2 ** (attempt - 1), remainingMs),
         );
+        this.assertActive();
       }
       const pollResponse = await fetch(
         new URL(
           `/soulseek/searches/${encodeURIComponent(searchPayload.id)}`,
           this.acquisitionBaseUrl,
         ),
-        { signal: AbortSignal.timeout(8_000), redirect: "error" },
+        { signal: this.requestSignal(8_000), redirect: "error" },
       );
       if (!pollResponse.ok) continue;
       const pollPayload = (await pollResponse.json()) as {
@@ -917,11 +986,12 @@ export class UpgradeManager {
                 method: "POST",
                 headers: { "content-type": "application/json" },
                 body: JSON.stringify({ peerUsername: peer, filename }),
-                signal: AbortSignal.timeout(10_000),
+                signal: this.requestSignal(10_000),
                 redirect: "error",
               },
             );
           } catch (error) {
+            if (this.lifecycle.signal.aborted) throw error;
             await this.peers?.record(
               peer,
               error instanceof Error && error.name === "TimeoutError" ? "timeout" : "failure",
@@ -1048,6 +1118,7 @@ export class UpgradeManager {
       await enqueueNextCandidate();
 
       while (true) {
+        this.assertActive();
         const readyToImport = watched.find((w) => w.completed && !w.terminal);
         if (readyToImport !== undefined) {
           downloadedAny = true;
@@ -1092,9 +1163,10 @@ export class UpgradeManager {
           break;
         }
 
-        await sleep(
+        await this.sleep(
           Math.min(this.transferPollMs, TRANSFER_INITIAL_POLL_MS * 2 ** transferPollAttempt),
         );
+        this.assertActive();
         transferPollAttempt += 1;
 
         let cachedTransfersList: ReadonlyArray<SoulseekTransferPayload> | null | undefined;
@@ -1114,7 +1186,7 @@ export class UpgradeManager {
                 `/soulseek/transfers/${encodeURIComponent(item.transferId)}`,
                 this.acquisitionBaseUrl,
               ),
-              { signal: AbortSignal.timeout(8_000), redirect: "error" },
+              { signal: this.requestSignal(8_000), redirect: "error" },
             );
             if (statusResponse.ok) {
               const parsed: unknown = await statusResponse.json();
@@ -1123,7 +1195,8 @@ export class UpgradeManager {
                   ? (parsed as SoulseekTransferPayload)
                   : null;
             }
-          } catch {
+          } catch (error) {
+            if (this.lifecycle.signal.aborted) throw error;
             statusPayload = null;
           }
 
@@ -1203,6 +1276,10 @@ export class UpgradeManager {
           : "Could not complete download from Soulseek peers",
       });
     } catch (error) {
+      if (this.lifecycle.signal.aborted) {
+        this.update(req.trackId, { status: "failed", error: "Upgrade cancelled" });
+        return;
+      }
       console.error(
         "UpgradeManager job failed",
         req.trackId,
@@ -1215,12 +1292,13 @@ export class UpgradeManager {
   private async fetchTransfersList(): Promise<ReadonlyArray<SoulseekTransferPayload> | null> {
     try {
       const response = await fetch(new URL("/soulseek/transfers", this.acquisitionBaseUrl), {
-        signal: AbortSignal.timeout(6_000),
+        signal: this.requestSignal(6_000),
         redirect: "error",
       });
       if (!response.ok) return null;
       return extractTransfersList(await response.json());
-    } catch {
+    } catch (error) {
+      if (this.lifecycle.signal.aborted) throw error;
       return null;
     }
   }
@@ -1239,9 +1317,12 @@ export class UpgradeManager {
     if (transferId !== undefined) {
       await fetch(
         new URL(`/soulseek/transfers/${encodeURIComponent(transferId)}`, this.acquisitionBaseUrl),
-        { signal: AbortSignal.timeout(6_000), redirect: "error" },
-      ).catch(() => {});
+        { signal: this.requestSignal(6_000), redirect: "error" },
+      ).catch((error: unknown) => {
+        if (this.lifecycle.signal.aborted) throw error;
+      });
     }
+    this.assertActive();
 
     this.update(req.trackId, {
       status: "importing",
@@ -1265,10 +1346,14 @@ export class UpgradeManager {
           artist: req.artist,
           ...(library ? { relativePath: library.filePath } : { verifyAudio: true }),
         }),
-        signal: AbortSignal.timeout(30_000),
+        signal: this.requestSignal(30_000),
         redirect: "error",
       },
-    ).catch(() => null);
+    ).catch((error: unknown) => {
+      if (this.lifecycle.signal.aborted) throw error;
+      return null;
+    });
+    this.assertActive();
     const importPayload = (await importResponse?.json().catch(() => null)) as
       | {
           relativePath?: unknown;

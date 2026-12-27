@@ -1,6 +1,7 @@
 import type { MemoryId, MusicMemory, Track, TrackId, UserId } from "@grace/contracts";
 import { describe, expect, it } from "vite-plus/test";
 import {
+  albumDetailTracksFor,
   albumTracksFor,
   artistTracksFor,
   getAlbumTracksIndex,
@@ -9,6 +10,7 @@ import {
   getTracksByIdIndex,
   memoryById,
   trackById,
+  tracksByIds,
 } from "./detailIndexes.ts";
 import { filterAlbumTracks } from "./libraryList.logic.ts";
 
@@ -221,5 +223,61 @@ describe("detailIndexes", () => {
     }
     expect(getTracksByIdIndex(tracks)).toBe(getTracksByIdIndex(tracks));
     expect(getMemoriesByIdIndex(memories)).toBe(getMemoriesByIdIndex(memories));
+  });
+
+  it("caches lazy album and artist buckets per key with stable identity", () => {
+    const albumBucket = albumTracksFor(tracks, "Sÿmphony 星", "Björk");
+    expect(albumTracksFor(tracks, "  sÿMPHONY 星 ", " BJÖRK ")).toBe(albumBucket);
+    expect(albumTracksFor(tracks, "Missing", "Nobody")).toBe(
+      albumTracksFor(tracks, "Missing", "Nobody"),
+    );
+    const artistBucket = artistTracksFor(tracks, "Björk");
+    expect(artistTracksFor(tracks, " björk ")).toBe(artistBucket);
+    expect(artistTracksFor(tracks, "Nobody")).toBe(artistTracksFor(tracks, "Nobody"));
+
+    for (const [key, bucket] of getAlbumTracksIndex(tracks)) {
+      const separator = key.indexOf("\0");
+      expect(albumTracksFor(tracks, key.slice(0, separator), key.slice(separator + 1))).toEqual(
+        bucket,
+      );
+    }
+    for (const [key, bucket] of getArtistTracksIndex(tracks)) {
+      expect(artistTracksFor(tracks, key)).toEqual(bucket);
+    }
+  });
+
+  it("matches individual lookups in a single pass for album detail", () => {
+    const queries: ReadonlyArray<readonly [string, string, string | undefined]> = [
+      ["Sÿmphony 星", "Björk", "t1"],
+      ["Sÿmphony 星", "Björk", "t6"],
+      ["Sÿmphony 星", "Björk", "missing"],
+      ["Sÿmphony 星", "Björk", undefined],
+      ["", "", "t4"],
+      ["Missing", "Nobody", "t1"],
+    ];
+    for (const [album, artist, seedTrackId] of queries) {
+      const rows = tracks.slice();
+      const result = albumDetailTracksFor(rows, album, artist, seedTrackId);
+      expect(result.albumTracks).toEqual(albumTracksFor(rows, album, artist));
+      expect(result.artistTracks).toEqual(artistTracksFor(rows, artist));
+      expect(result.seed).toBe(seedTrackId ? trackById(rows, seedTrackId) : null);
+      expect(albumTracksFor(rows, album, artist)).toBe(result.albumTracks);
+      expect(artistTracksFor(rows, artist)).toBe(result.artistTracks);
+      if (seedTrackId) {
+        expect(trackById(rows, seedTrackId)).toBe(result.seed);
+      }
+    }
+  });
+
+  it("batch-resolves track ids with first-match semantics", () => {
+    const found = tracksByIds(tracks, ["t1", "t2", "t1", "missing", "", "t6"]);
+    expect(found.size).toBe(3);
+    for (const id of ["t1", "t2", "t6"]) {
+      expect(found.get(id)).toBe(trackById(tracks, id));
+    }
+    expect(found.has("missing")).toBe(false);
+    expect(found.has("")).toBe(false);
+    expect(tracksByIds(tracks, [])).toEqual(new Map());
+    expect(tracksByIds(tracks, ["missing"])).toEqual(new Map());
   });
 });

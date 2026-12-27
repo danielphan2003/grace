@@ -1,5 +1,5 @@
 // @effect-diagnostics globalTimers:off -- uses a short UI timer for post-seek thumb hold.
-import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { isLikelyInstrumentalTrack, resolveLyricTranslation } from "@grace/client-runtime";
 import type { LyricLine, Track } from "@grace/contracts";
 import {
@@ -30,7 +30,16 @@ import { RemoteImage } from "../../ui/RemoteImage.tsx";
 import { SwipeActions, type SwipeActionSpec } from "../../ui/SwipeActions.tsx";
 import { CONTENT_GUTTER, useTheme } from "../../ui/theme.ts";
 import { areAnimatorsEnabled, type NativeMenuAction, triggerHaptic } from "../../ui/uikit.ts";
-import { selectPlayerLyricsViewState, selectPlayerQueueListState } from "./playerPanels.logic.ts";
+import {
+  buildPlayerQueueListItems,
+  createTrackFavoriteSelector,
+  resolvePlayerQueueReorder,
+  resolvePlayerQueueRowMutation,
+  selectPlayerLyricsViewState,
+  selectPlayerQueueListState,
+  type PlayerQueueRowAction,
+  type QueueRowTypes,
+} from "./playerPanels.logic.ts";
 import { formatClock, resolveLyricScrollIndex } from "./playerMotion.logic.ts";
 
 function useListDataSource<T>(
@@ -50,6 +59,193 @@ function useListDataSource<T>(
 
   return dataSource;
 }
+
+const QueueTrackRow = memo(function QueueTrackRow(props: {
+  readonly track: Track;
+  readonly occurrence: number;
+  readonly canMoveUp: boolean;
+  readonly canMoveDown: boolean;
+  readonly resetKey: string;
+  readonly isFavorite: boolean;
+}) {
+  const store = getGraceStore();
+  const theme = useTheme();
+  const { track, occurrence, canMoveUp, canMoveDown, isFavorite } = props;
+
+  const applyRowAction = (action: PlayerQueueRowAction) => {
+    const mutation = resolvePlayerQueueRowMutation(
+      store.getSnapshot(),
+      { trackId: track.id, occurrence },
+      action,
+    );
+    if (mutation === null) return;
+    if (mutation.kind === "move") {
+      store.moveQueueItem(mutation.fromIndex, mutation.toIndex);
+    } else if (mutation.kind === "remove") {
+      store.removeFromQueue(mutation.index);
+    } else {
+      store.jumpToQueueIndex(mutation.index);
+    }
+  };
+
+  const menuActions: ReadonlyArray<NativeMenuAction> = [
+    ...(canMoveUp ? [{ id: "up", title: "Move up", icon: "keyboard_arrow_up" as const }] : []),
+    ...(canMoveDown
+      ? [{ id: "down", title: "Move down", icon: "keyboard_arrow_down" as const }]
+      : []),
+    ...(canMoveUp ? [{ id: "play_next", title: "Play next", icon: "playlist_play" as const }] : []),
+    {
+      id: "favorite",
+      title: isFavorite ? "Remove from favorites" : "Add to favorites",
+      icon: isFavorite ? "favorite" : "favorite_border",
+    },
+    {
+      id: "remove",
+      title: "Remove from queue",
+      icon: "delete_outline",
+      destructive: true,
+    },
+  ];
+
+  const handleMenuSelect = (actionId: string) => {
+    if (actionId === "up") {
+      triggerHaptic("selection");
+      applyRowAction("up");
+    } else if (actionId === "down") {
+      triggerHaptic("selection");
+      applyRowAction("down");
+    } else if (actionId === "play_next") {
+      triggerHaptic("selection");
+      applyRowAction("play_next");
+    } else if (actionId === "favorite") {
+      triggerHaptic("selection");
+      void store.toggleFavorite(track.id);
+    } else if (actionId === "remove") {
+      triggerHaptic("impact");
+      applyRowAction("remove");
+    }
+  };
+
+  const swipeActions: ReadonlyArray<SwipeActionSpec> = [
+    {
+      id: "remove",
+      title: "Remove from queue",
+      accessibilityLabel: `Remove ${track.title} from queue`,
+      icon: "delete_outline",
+      tone: "danger",
+      fullSwipe: "dismiss",
+    },
+    canMoveUp
+      ? {
+          id: "play_next",
+          title: "Play next",
+          accessibilityLabel: `Move ${track.title} to play next`,
+          icon: "playlist_play",
+          tone: "primary",
+          fullSwipe: "close",
+        }
+      : {
+          id: "favorite",
+          title: isFavorite ? "Remove from favorites" : "Add to favorites",
+          accessibilityLabel: isFavorite
+            ? `Remove ${track.title} from favorites`
+            : `Add ${track.title} to favorites`,
+          icon: isFavorite ? "favorite_border" : "favorite",
+          tone: "tertiary",
+          fullSwipe: "close",
+        },
+  ];
+
+  return (
+    <SwipeActions
+      resetKey={props.resetKey}
+      compact
+      actions={swipeActions}
+      onAction={handleMenuSelect}
+    >
+      <View
+        layout={{
+          flexDirection: "row",
+          alignItems: "center",
+          paddingLeft: CONTENT_GUTTER,
+          paddingRight: 8,
+          paddingVertical: 6,
+          gap: 8,
+        }}
+      >
+        <Pressable
+          onPress={() => {
+            triggerHaptic("selection");
+            applyRowAction("jump");
+          }}
+          layout={{
+            flex: 1,
+            flexDirection: "row",
+            alignItems: "center",
+            gap: 12,
+            paddingVertical: 4,
+            minHeight: 52,
+          }}
+          style={{ cornerRadius: 14 }}
+        >
+          <RemoteImage
+            url={store.getCoverUrlForTrack(track, 128)}
+            authHeader={store.getAuthHeaderForTrack(track)}
+            album={track.album}
+            artist={track.artist}
+            title={track.title}
+            size={46}
+            cornerRadius={10}
+          />
+          <View layout={{ flex: 1, gap: 2 }}>
+            <Text fontSize={15} fontWeight="bold" color={theme.foreground} numberOfLines={1}>
+              {track.title}
+            </Text>
+            <Text fontSize={13} color={theme.muted} numberOfLines={1}>
+              {track.artist}
+            </Text>
+          </View>
+          <Text fontSize={12} color={theme.muted} numberOfLines={1}>
+            {formatClock(track.durationMs)}
+          </Text>
+        </Pressable>
+        <ContextMenu
+          opensOnTap
+          menuGravity="end"
+          title={track.title}
+          items={menuActions}
+          onSelect={handleMenuSelect}
+        >
+          <M3Button
+            variant="icon"
+            icon="more_horiz"
+            contentDescription={`Queue options for ${track.title}`}
+          />
+        </ContextMenu>
+      </View>
+    </SwipeActions>
+  );
+});
+
+const QueueItemRow = memo(function QueueItemRow(props: {
+  readonly track: Track;
+  readonly occurrence: number;
+  readonly canMoveUp: boolean;
+  readonly canMoveDown: boolean;
+  readonly resetKey: string;
+}) {
+  const isFavorite = useGraceSelector(createTrackFavoriteSelector(props.track.id));
+  return (
+    <QueueTrackRow
+      track={props.track}
+      occurrence={props.occurrence}
+      canMoveUp={props.canMoveUp}
+      canMoveDown={props.canMoveDown}
+      resetKey={props.resetKey}
+      isFavorite={isFavorite}
+    />
+  );
+});
 
 function LyricSecondaryText(props: {
   readonly text: string;
@@ -280,26 +476,6 @@ export function PlayerSeekBar(props: {
   );
 }
 
-type QueueRowTypes = {
-  readonly header: {
-    readonly count: number;
-    readonly totalMs: number;
-    readonly queueIndex: number;
-    readonly queueLength: number;
-    readonly themeKey: string;
-  };
-  readonly empty: { readonly themeKey: string };
-  readonly item: {
-    readonly track: Track;
-    readonly realIdx: number;
-    readonly queueIndex: number;
-    readonly canMoveUp: boolean;
-    readonly canMoveDown: boolean;
-    readonly isFavorite: boolean;
-    readonly themeKey: string;
-  };
-};
-
 export function PlayerQueueList(props: {
   readonly upcoming: ReadonlyArray<Track>;
   readonly queueIndex: number;
@@ -307,59 +483,21 @@ export function PlayerQueueList(props: {
   readonly bottomPadding: number;
 }) {
   const store = getGraceStore();
-  const { favoriteIds, environments } = useGraceSelector(
-    selectPlayerQueueListState,
-    shallowEqualRecord,
-  );
+  const { environments } = useGraceSelector(selectPlayerQueueListState, shallowEqualRecord);
   const theme = useTheme();
   const envStateKey = environments.map((e) => `${e.id}:${e.status}`).join(",");
   const themeKey = `${theme.dark ? "d" : "l"}:${theme.primary}:${envStateKey}`;
 
-  const upcomingMs = useMemo(
-    () => props.upcoming.reduce((sum, t) => sum + Math.max(0, t.durationMs), 0),
-    [props.upcoming],
+  const items = useMemo(
+    () =>
+      buildPlayerQueueListItems({
+        upcoming: props.upcoming,
+        queueIndex: props.queueIndex,
+        queueLength: props.queueLength,
+        themeKey,
+      }),
+    [props.upcoming, props.queueIndex, props.queueLength, themeKey],
   );
-
-  const items = useMemo((): ReadonlyArray<ListItem<QueueRowTypes>> => {
-    const out: Array<ListItem<QueueRowTypes>> = [
-      {
-        key: "header",
-        type: "header",
-        data: {
-          count: props.upcoming.length,
-          totalMs: upcomingMs,
-          queueIndex: props.queueIndex,
-          queueLength: props.queueLength,
-          themeKey,
-        },
-      },
-    ];
-    if (props.upcoming.length === 0) {
-      out.push({ key: "empty", type: "empty", data: { themeKey } });
-      return out;
-    }
-    const seen = new Map<string, number>();
-    for (let offset = 0; offset < props.upcoming.length; offset++) {
-      const track = props.upcoming[offset]!;
-      const realIdx = props.queueIndex + 1 + offset;
-      const occ = (seen.get(track.id) ?? 0) + 1;
-      seen.set(track.id, occ);
-      out.push({
-        key: `${track.id}#${occ}`,
-        type: "item",
-        data: {
-          track,
-          realIdx,
-          queueIndex: props.queueIndex,
-          canMoveUp: offset > 0,
-          canMoveDown: realIdx + 1 < props.queueLength,
-          isFavorite: favoriteIds.has(track.id),
-          themeKey,
-        },
-      });
-    }
-    return out;
-  }, [props.upcoming, props.queueIndex, props.queueLength, upcomingMs, favoriteIds, themeKey]);
 
   const dataSource = useListDataSource(
     items,
@@ -369,17 +507,15 @@ export function PlayerQueueList(props: {
           header: (a, b) =>
             a.data.count === b.data.count &&
             a.data.totalMs === b.data.totalMs &&
-            a.data.queueIndex === b.data.queueIndex &&
-            a.data.queueLength === b.data.queueLength &&
             a.data.themeKey === b.data.themeKey,
           empty: (a, b) => a.data.themeKey === b.data.themeKey,
           item: (a, b) =>
             a.data.track === b.data.track &&
+            a.data.occurrence === b.data.occurrence &&
             a.data.realIdx === b.data.realIdx &&
             a.data.queueIndex === b.data.queueIndex &&
             a.data.canMoveUp === b.data.canMoveUp &&
             a.data.canMoveDown === b.data.canMoveDown &&
-            a.data.isFavorite === b.data.isFavorite &&
             a.data.themeKey === b.data.themeKey,
         },
       }),
@@ -387,22 +523,16 @@ export function PlayerQueueList(props: {
 
   const handleQueueReorder = useCallback(
     (fromUpcomingIndex: number, toUpcomingIndex: number) => {
-      if (
-        fromUpcomingIndex === toUpcomingIndex ||
-        fromUpcomingIndex < 0 ||
-        toUpcomingIndex < 0 ||
-        fromUpcomingIndex >= props.upcoming.length ||
-        toUpcomingIndex >= props.upcoming.length
-      ) {
-        return;
-      }
-      triggerHaptic("selection");
-      store.moveQueueItem(
-        props.queueIndex + 1 + fromUpcomingIndex,
-        props.queueIndex + 1 + toUpcomingIndex,
+      const targets = resolvePlayerQueueReorder(
+        store.getSnapshot(),
+        fromUpcomingIndex,
+        toUpcomingIndex,
       );
+      if (targets === null) return;
+      triggerHaptic("selection");
+      store.moveQueueItem(targets.fromIndex, targets.toIndex);
     },
-    [store, props.queueIndex, props.upcoming.length],
+    [store],
   );
 
   const renderers = useMemo<ListRenderers<QueueRowTypes>>(
@@ -495,151 +625,15 @@ export function PlayerQueueList(props: {
           </Text>
         </View>
       ),
-      item: ({ item }) => {
-        const { track, realIdx, queueIndex, canMoveUp, canMoveDown, isFavorite } = item.data;
-
-        const menuActions: ReadonlyArray<NativeMenuAction> = [
-          ...(canMoveUp
-            ? [{ id: "up", title: "Move up", icon: "keyboard_arrow_up" as const }]
-            : []),
-          ...(canMoveDown
-            ? [{ id: "down", title: "Move down", icon: "keyboard_arrow_down" as const }]
-            : []),
-          ...(canMoveUp
-            ? [{ id: "play_next", title: "Play next", icon: "playlist_play" as const }]
-            : []),
-          {
-            id: "favorite",
-            title: isFavorite ? "Remove from favorites" : "Add to favorites",
-            icon: isFavorite ? "favorite" : "favorite_border",
-          },
-          {
-            id: "remove",
-            title: "Remove from queue",
-            icon: "delete_outline",
-            destructive: true,
-          },
-        ];
-
-        const handleMenuSelect = (actionId: string) => {
-          if (actionId === "up") {
-            triggerHaptic("selection");
-            store.moveQueueItem(realIdx, realIdx - 1);
-          } else if (actionId === "down") {
-            triggerHaptic("selection");
-            store.moveQueueItem(realIdx, realIdx + 1);
-          } else if (actionId === "play_next") {
-            triggerHaptic("selection");
-            store.moveQueueItem(realIdx, queueIndex + 1);
-          } else if (actionId === "favorite") {
-            triggerHaptic("selection");
-            void store.toggleFavorite(track.id);
-          } else if (actionId === "remove") {
-            triggerHaptic("impact");
-            store.removeFromQueue(realIdx);
-          }
-        };
-
-        const swipeActions: ReadonlyArray<SwipeActionSpec> = [
-          {
-            id: "remove",
-            title: "Remove from queue",
-            accessibilityLabel: `Remove ${track.title} from queue`,
-            icon: "delete_outline",
-            tone: "danger",
-            fullSwipe: "dismiss",
-          },
-          canMoveUp
-            ? {
-                id: "play_next",
-                title: "Play next",
-                accessibilityLabel: `Move ${track.title} to play next`,
-                icon: "playlist_play",
-                tone: "primary",
-                fullSwipe: "close",
-              }
-            : {
-                id: "favorite",
-                title: isFavorite ? "Remove from favorites" : "Add to favorites",
-                accessibilityLabel: isFavorite
-                  ? `Remove ${track.title} from favorites`
-                  : `Add ${track.title} to favorites`,
-                icon: isFavorite ? "favorite_border" : "favorite",
-                tone: "tertiary",
-                fullSwipe: "close",
-              },
-        ];
-
-        return (
-          <SwipeActions
-            resetKey={`${track.id}:${realIdx}:${queueIndex}`}
-            compact
-            actions={swipeActions}
-            onAction={handleMenuSelect}
-          >
-            <View
-              layout={{
-                flexDirection: "row",
-                alignItems: "center",
-                paddingLeft: CONTENT_GUTTER,
-                paddingRight: 8,
-                paddingVertical: 6,
-                gap: 8,
-              }}
-            >
-              <Pressable
-                onPress={() => {
-                  triggerHaptic("selection");
-                  store.jumpToQueueIndex(realIdx);
-                }}
-                layout={{
-                  flex: 1,
-                  flexDirection: "row",
-                  alignItems: "center",
-                  gap: 12,
-                  paddingVertical: 4,
-                  minHeight: 52,
-                }}
-                style={{ cornerRadius: 14 }}
-              >
-                <RemoteImage
-                  url={store.getCoverUrlForTrack(track, 128)}
-                  authHeader={store.getAuthHeaderForTrack(track)}
-                  album={track.album}
-                  artist={track.artist}
-                  title={track.title}
-                  size={46}
-                  cornerRadius={10}
-                />
-                <View layout={{ flex: 1, gap: 2 }}>
-                  <Text fontSize={15} fontWeight="bold" color={theme.foreground} numberOfLines={1}>
-                    {track.title}
-                  </Text>
-                  <Text fontSize={13} color={theme.muted} numberOfLines={1}>
-                    {track.artist}
-                  </Text>
-                </View>
-                <Text fontSize={12} color={theme.muted} numberOfLines={1}>
-                  {formatClock(track.durationMs)}
-                </Text>
-              </Pressable>
-              <ContextMenu
-                opensOnTap
-                menuGravity="end"
-                title={track.title}
-                items={menuActions}
-                onSelect={handleMenuSelect}
-              >
-                <M3Button
-                  variant="icon"
-                  icon="more_horiz"
-                  contentDescription={`Queue options for ${track.title}`}
-                />
-              </ContextMenu>
-            </View>
-          </SwipeActions>
-        );
-      },
+      item: ({ item }) => (
+        <QueueItemRow
+          track={item.data.track}
+          occurrence={item.data.occurrence}
+          canMoveUp={item.data.canMoveUp}
+          canMoveDown={item.data.canMoveDown}
+          resetKey={`${item.data.track.id}:${item.data.realIdx}:${item.data.queueIndex}`}
+        />
+      ),
     }),
     [store, theme],
   );

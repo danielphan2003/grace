@@ -270,7 +270,17 @@ describe("GraceWsRpcGroup over /api/rpc", () => {
               trackId: foundId,
               favorite: true,
             });
-            expect(favorites.trackIds).toContain(foundId);
+            expect("trackIds" in favorites && favorites.trackIds).toContain(foundId);
+
+            const favoriteDelta = yield* client["library.setFavorite"]({
+              trackId: foundId,
+              favorite: false,
+              delta: true,
+            });
+            expect("trackId" in favoriteDelta && favoriteDelta.trackId).toBe(foundId);
+            expect("favorite" in favoriteDelta && favoriteDelta.favorite).toBe(false);
+            expect("updatedAtMs" in favoriteDelta && favoriteDelta.updatedAtMs).toBeGreaterThan(0);
+            expect("trackIds" in favoriteDelta).toBe(false);
 
             const providers = yield* client["providers.list"](undefined);
             expect(providers.providers.length).toBeGreaterThan(0);
@@ -335,13 +345,20 @@ describe("GraceWsRpcGroup over /api/rpc", () => {
               expect(hello.environmentId).toBe(hello.capabilities?.environmentId);
             }
 
-            const favorite = yield* client["library.setFavorite"]({ trackId, favorite: true });
-            expect(favorite.trackIds).toContain(trackId);
+            const favorite = yield* client["library.setFavorite"]({
+              trackId,
+              favorite: true,
+              delta: true,
+            });
+            expect("trackId" in favorite && favorite.trackId).toBe(trackId);
             const event = yield* Queue.take(queue).pipe(Effect.timeout("5 seconds"));
             expect(event._tag).toBe("FavoriteToggled");
             if (event._tag === "FavoriteToggled") {
               expect(event.trackId).toBe(trackId);
               expect(event.favorite).toBe(true);
+              if ("updatedAtMs" in favorite) {
+                expect(event.updatedAtMs).toBe(favorite.updatedAtMs);
+              }
             }
 
             yield* Fiber.interrupt(streamFiber);

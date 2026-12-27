@@ -5,6 +5,7 @@ import {
   clampBlockedHorizontalOffset,
   computeArtworkMorphFrame,
   computeCarouselSlotTransforms,
+  computeCoverRequestWidth,
   computeCoverSize,
   computeCrossStyleSlideFrame,
   computeHeroArtworkFrame,
@@ -630,6 +631,13 @@ describe("playerMotion.logic", () => {
     expect(startI2N.blend).toBe(1);
     const endI2N = computeCrossStyleSlideFrame(1, "immersive", "normal");
     expect(endI2N.blend).toBe(0);
+  });
+
+  it("selects cover resolution tiers from the logical viewport size", () => {
+    expect(computeCoverRequestWidth(320)).toBe(1024);
+    expect(computeCoverRequestWidth(412)).toBe(2048);
+    expect(computeCoverRequestWidth(683)).toBe(3000);
+    expect(computeCoverRequestWidth(Number.NaN)).toBe(2048);
   });
 
   it("computes single-artwork normal-to-immersive FLIP morph frames with exact 1:1 aspect ratio", () => {

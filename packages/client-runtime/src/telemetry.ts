@@ -63,6 +63,14 @@ export { STORAGE_FEDERATED_MODEL, STORAGE_PLAYBACK_TELEMETRY, STORAGE_TASTE_AFFI
 
 const MAX_LOCAL_EVENTS = 1_500;
 const MIN_EVENT_PLAYED_MS = 1_200;
+const DEFAULT_HISTORY_PRIORS_MIN_REFRESH_INTERVAL_MS = 5 * 60_000;
+const HISTORY_PRIORS_RETRY_BACKOFF_MS = 30_000;
+
+export interface HydrateHistoryPriorsOptions {
+  readonly nowMs?: number;
+  readonly force?: boolean;
+  readonly minRefreshIntervalMs?: number;
+}
 
 interface ActivePlaybackSession {
   readonly track: Track;
@@ -214,6 +222,9 @@ export class PlaybackTelemetryEngine {
   private lastTrackEndedAtMs = new Map<string, number>();
   private syncInFlight: Promise<FederatedSyncResult> | null = null;
   private priorsHydrationInFlight: Promise<boolean> | null = null;
+  private historyPriorsLastAttemptAtMs: number | null = null;
+  private historyPriorsLastAttemptTzOffsetMin: number | null = null;
+  private historyPriorsLastAttemptFailed = false;
   private revision = 0;
   private eventsPersistDirty = false;
   private eventsPersistTimer: unknown = undefined;
@@ -692,12 +703,33 @@ export class PlaybackTelemetryEngine {
     api: GraceApiClient,
     favoriteIds?: ReadonlySet<TrackId>,
     favoriteAddedAtMs?: ReadonlyMap<TrackId, number>,
+    options?: HydrateHistoryPriorsOptions,
   ): Promise<boolean> {
     if (this.priorsHydrationInFlight) return this.priorsHydrationInFlight;
+    const nowMs = options?.nowMs ?? Date.now();
+    const tzOffsetMin = getLocalTzOffsetMin(nowMs);
+    const normalizedTzOffsetMin = Math.round(tzOffsetMin);
+    const configuredInterval = options?.minRefreshIntervalMs;
+    const minRefreshIntervalMs =
+      configuredInterval !== undefined && Number.isFinite(configuredInterval)
+        ? Math.max(0, configuredInterval)
+        : DEFAULT_HISTORY_PRIORS_MIN_REFRESH_INTERVAL_MS;
+    if (!options?.force && this.historyPriorsLastAttemptAtMs !== null) {
+      const sameTz = this.historyPriorsLastAttemptTzOffsetMin === normalizedTzOffsetMin;
+      if (sameTz) {
+        const effectiveIntervalMs = this.historyPriorsLastAttemptFailed
+          ? Math.min(minRefreshIntervalMs, HISTORY_PRIORS_RETRY_BACKOFF_MS)
+          : minRefreshIntervalMs;
+        const elapsedMs = nowMs - this.historyPriorsLastAttemptAtMs;
+        if (elapsedMs >= 0 && elapsedMs < effectiveIntervalMs) return false;
+      }
+    }
     const run = (async () => {
       try {
-        const tzOffsetMin = getLocalTzOffsetMin(Date.now());
         const priors = await api.getHistoryMlPriors(tzOffsetMin);
+        this.historyPriorsLastAttemptAtMs = nowMs;
+        this.historyPriorsLastAttemptTzOffsetMin = normalizedTzOffsetMin;
+        this.historyPriorsLastAttemptFailed = false;
         if (!priors || typeof priors.totalPlays !== "number" || priors.totalPlays <= 0) {
           return false;
         }
@@ -728,6 +760,9 @@ export class PlaybackTelemetryEngine {
         this.revision += 1;
         return true;
       } catch {
+        this.historyPriorsLastAttemptAtMs = nowMs;
+        this.historyPriorsLastAttemptTzOffsetMin = normalizedTzOffsetMin;
+        this.historyPriorsLastAttemptFailed = true;
         return false;
       }
     })();
@@ -848,6 +883,9 @@ export class PlaybackTelemetryEngine {
     this.lastAlbum = null;
     this.globalModel = null;
     this.historyPriors = null;
+    this.historyPriorsLastAttemptAtMs = null;
+    this.historyPriorsLastAttemptTzOffsetMin = null;
+    this.historyPriorsLastAttemptFailed = false;
     this.lastFederatedSyncMs = null;
     this.model = createPlaybackMlSuite();
     try {

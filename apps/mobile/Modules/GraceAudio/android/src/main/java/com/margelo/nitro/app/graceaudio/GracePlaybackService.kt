@@ -218,7 +218,6 @@ object GraceAudioController {
   private const val POSITION_TICK_MS = 1_000L
   private const val MAX_CONSECUTIVE_ERROR_SKIPS = 5
   private const val PREWARM_BYTES = 256L * 1024L
-  private const val TRACK_INDEX_PROMOTE_THRESHOLD = 64
   private const val VOLUME_KEY_JS_FALLBACK_DELAY_MS = 180L
   private const val VOLUME_KEY_DEDUP_WINDOW_MS = 3_000L
 
@@ -248,7 +247,7 @@ object GraceAudioController {
   private var sleepingForOffload: Boolean = false
   private var lastWakeMode: Int = C.WAKE_MODE_NONE
   @Volatile private var currentTracks: List<GraceAudioTrack> = emptyList()
-  @Volatile private var trackIndicesById: Map<String, IntArray> = emptyMap()
+  private val trackIndexCache = TrackIndexCache()
 
   private var retryAttempt: Int = 0
   private var retryGeneration: Long = 0L
@@ -1307,72 +1306,17 @@ object GraceAudioController {
     p.volume = min(1.0, gain.coerceAtLeast(0.05)).toFloat()
   }
 
-  private class IntIndexBuilder(existing: IntArray) {
-    var data: IntArray = IntArray(existing.size * 2)
-    var size: Int = existing.size
-
-    init {
-      existing.copyInto(data)
-    }
-
-    fun add(value: Int) {
-      if (size == data.size) {
-        data = data.copyOf(data.size * 2)
-      }
-      data[size++] = value
-    }
-
-    fun toIntArray(): IntArray = if (size == data.size) data else data.copyOf(size)
-  }
-
-  private fun buildTrackIndices(tracks: List<GraceAudioTrack>): Map<String, IntArray> {
-    if (tracks.isEmpty()) return emptyMap()
-    val indices = HashMap<String, IntArray>(tracks.size * 2)
-    var builders: HashMap<String, IntIndexBuilder>? = null
-    for (i in tracks.indices) {
-      val id = tracks[i].id
-      val builder = builders?.get(id)
-      if (builder != null) {
-        builder.add(i)
-        continue
-      }
-      val existing = indices[id]
-      if (existing == null) {
-        indices[id] = intArrayOf(i)
-      } else if (existing.size < TRACK_INDEX_PROMOTE_THRESHOLD) {
-        val next = IntArray(existing.size + 1)
-        existing.copyInto(next)
-        next[existing.size] = i
-        indices[id] = next
-      } else {
-        val nextBuilder = IntIndexBuilder(existing)
-        nextBuilder.add(i)
-        val map = builders ?: HashMap<String, IntIndexBuilder>().also { builders = it }
-        map[id] = nextBuilder
-      }
-    }
-    val promotedBuilders = builders
-    if (promotedBuilders != null) {
-      for ((id, builder) in promotedBuilders) {
-        indices[id] = builder.toIntArray()
-      }
-    }
-    return indices
-  }
-
   private fun replaceCurrentTracks(
     nextTracks: List<GraceAudioTrack>,
     reuseIndices: Boolean = false,
   ) {
     currentTracks = TrackSnapshotList(nextTracks)
-    if (!reuseIndices || trackIndicesById.isEmpty()) {
-      trackIndicesById = buildTrackIndices(nextTracks)
-    }
+    trackIndexCache.onTracksReplaced(reuseIndices)
   }
 
   private fun clearCurrentTracks() {
     currentTracks = emptyList()
-    trackIndicesById = emptyMap()
+    trackIndexCache.onTracksCleared()
   }
 
   private fun isSamePlaylist(next: List<GraceAudioTrack>, p: ExoPlayer): Boolean {
@@ -1792,17 +1736,17 @@ object GraceAudioController {
 
   fun updateTrackFavorite(trackId: String, favorite: Boolean) {
     mainHandler.post {
-      val indices = trackIndicesById[trackId]
-      if (indices != null) {
-        val tracks = currentTracks as? TrackSnapshotList
-        if (tracks != null) {
-          for (index in indices) {
-            val track = tracks.getOrNull(index) ?: continue
-            if (track.isFavorite != favorite) {
-              tracks.update(index, track.copy(isFavorite = favorite))
-            }
-          }
-        }
+      val tracks = currentTracks as? TrackSnapshotList
+      if (tracks != null) {
+        trackIndexCache.updateFavorites(
+          tracks = tracks,
+          trackId = trackId,
+          favorite = favorite,
+          idOf = { it.id },
+          isFavorite = { it.isFavorite },
+          copyWithFavorite = { track, value -> track.copy(isFavorite = value) },
+          replace = tracks::update,
+        )
       }
       refreshNotificationLayout()
     }

@@ -41,8 +41,12 @@ export function remoteLoaderPoolTier(size: number): LoaderPoolTier {
   return size > REMOTE_COVER_SIZE_THRESHOLD ? "cover" : "thumbnail";
 }
 
-export function generatedCoverBucket(size: number): 160 | 384 {
-  return Math.round(size * 2.5) > 256 ? 384 : 160;
+export function generatedCoverBucket(size: number): 160 | 384 | 768 | 1024 {
+  const target = Math.round(size * 2.5);
+  if (target > 768) return 1024;
+  if (target > 384) return 768;
+  if (target > 160) return 384;
+  return 160;
 }
 
 export function generatedLoaderPoolTier(bucket: number): LoaderPoolTier {

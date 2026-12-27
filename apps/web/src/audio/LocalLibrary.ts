@@ -1,20 +1,23 @@
 // @effect-diagnostics globalDate:off globalTimers:off cryptoRandomUUID:off -- browser-local IndexedDB + OPFS audio library with pure-TypeScript binary metadata parsing and debounced metadata writes.
-import type {
-  AudioCodec,
-  CreateMusicMemoryInput,
-  ListeningHistoryEntry,
-  LyricLine,
-  LyricsDocument,
-  LyricsFormat,
-  LyricVoice,
-  LyricWord,
-  MemoryId,
-  MusicMemory,
-  Track,
-  TrackId,
-  UserId,
+import {
+  isJsWhitespace,
+  isNonEmptyString,
+  type AudioCodec,
+  type CreateMusicMemoryInput,
+  type ListeningHistoryEntry,
+  type LyricLine,
+  type LyricsDocument,
+  type LyricsFormat,
+  type LyricVoice,
+  type LyricWord,
+  type MemoryId,
+  type MusicMemory,
+  type Track,
+  type TrackId,
+  type UserId,
 } from "@grace/contracts";
-import { isInt, isNonEmptyString, isRecord } from "@grace/client-runtime";
+import { isInt } from "@grace/client-runtime";
+import * as Predicate from "effect/Predicate";
 import { LruCache } from "../lib/lruCache.ts";
 
 const IDB_NAME = "grace-local-library-v1";
@@ -1379,22 +1382,6 @@ const parseTimestampMs = (raw: string): number | undefined => {
   return Number.isFinite(plainSeconds) ? Math.round(plainSeconds * 1_000) : undefined;
 };
 
-const isJsWhitespace = (code: number): boolean => {
-  if (code === 0x20 || (code >= 0x09 && code <= 0x0d)) return true;
-  if (code < 0xa0) return false;
-  return (
-    code === 0xa0 ||
-    code === 0x1680 ||
-    (code >= 0x2000 && code <= 0x200a) ||
-    code === 0x2028 ||
-    code === 0x2029 ||
-    code === 0x202f ||
-    code === 0x205f ||
-    code === 0x3000 ||
-    code === 0xfeff
-  );
-};
-
 export const readXmlAttr = (attrs: string, name: string): string | undefined => {
   const nameLen = name.length;
   let searchFrom = 0;
@@ -1826,6 +1813,7 @@ interface PendingIdbWrite {
 export class LocalLibrary {
   private static readonly META_FLUSH_DEBOUNCE_MS = 250;
   private readonly memoryTracks = new Map<TrackId, LocalTrackRecord>();
+  private tracksLoaded = false;
   private readonly memoryCovers = new Map<string, StoredCoverRecord>();
   private readonly memoryAudio = new Map<string, StoredAudioBlobRecord>();
   private readonly memoryLyrics = new LruCache<TrackId, LyricsDocument>(LYRICS_CACHE_MAX_ENTRIES);
@@ -1958,11 +1946,11 @@ export class LocalLibrary {
     );
   }
 
-  private idbGetAll<T>(storeName: string): Promise<ReadonlyArray<T>> {
-    return this.idbRead<ReadonlyArray<T>>(
+  private idbGetAll<T>(storeName: string): Promise<ReadonlyArray<T> | null> {
+    return this.idbRead<ReadonlyArray<T> | null>(
       storeName,
       (store) => store.getAll(),
-      [],
+      null,
       (result) => (Array.isArray(result) ? (result as ReadonlyArray<T>) : []),
     );
   }
@@ -2232,10 +2220,17 @@ export class LocalLibrary {
   }
 
   async loadTracks(): Promise<ReadonlyArray<Track>> {
-    const stored = await this.idbGetAll<{ readonly id: TrackId } & LocalTrackRecord>(STORE_TRACKS);
-    for (const item of stored) {
-      if (!item?.track?.id) continue;
-      this.memoryTracks.set(item.track.id, item);
+    if (!this.tracksLoaded) {
+      const stored = await this.idbGetAll<{ readonly id: TrackId } & LocalTrackRecord>(
+        STORE_TRACKS,
+      );
+      if (stored !== null) {
+        for (const item of stored) {
+          if (!item?.track?.id) continue;
+          this.memoryTracks.set(item.track.id, item);
+        }
+        this.tracksLoaded = true;
+      }
     }
     return [...this.memoryTracks.values()]
       .sort((a, b) => b.addedAtMs - a.addedAtMs || a.track.id.localeCompare(b.track.id))
@@ -2535,6 +2530,7 @@ export class LocalLibrary {
         this.memoryAudio.set(trackId, record);
       }
     }
+    this.tracksLoaded = true;
     return { importedTracks, skippedCount, updatedLyricsCount };
   }
 
@@ -2574,6 +2570,7 @@ export class LocalLibrary {
         await this.idbDelete(STORE_COVERS, removedCoverHash);
       }
     }
+    this.tracksLoaded = true;
   }
 
   private async readMeta<T>(key: string, lsKey: string): Promise<T | null> {
@@ -2658,13 +2655,13 @@ export class LocalLibrary {
     const raw = await this.readMeta<unknown>(META_KEY_FAVORITES, LS_FAVORITES_KEY);
     const trackIds: Array<TrackId> = [];
     const addedAtMs = new Map<TrackId, number>();
-    if (isRecord(raw) && Array.isArray(raw.trackIds)) {
+    if (Predicate.isObject(raw) && Array.isArray(raw.trackIds)) {
       for (const id of raw.trackIds) {
         if (isNonEmptyString(id) && isLocalTrackId(id)) {
           trackIds.push(id as TrackId);
         }
       }
-      if (isRecord(raw.addedAtMs)) {
+      if (Predicate.isObject(raw.addedAtMs)) {
         for (const [id, ts] of Object.entries(raw.addedAtMs)) {
           if (isLocalTrackId(id) && typeof ts === "number" && Number.isFinite(ts) && ts > 0) {
             addedAtMs.set(id as TrackId, Math.round(ts));
@@ -2697,7 +2694,7 @@ export class LocalLibrary {
     const out: Array<MusicMemory> = [];
     for (const item of raw) {
       if (
-        isRecord(item) &&
+        Predicate.isObject(item) &&
         isNonEmptyString(item.id) &&
         isNonEmptyString(item.recognizedTitle) &&
         isNonEmptyString(item.recognizedArtist) &&
@@ -2755,7 +2752,7 @@ export class LocalLibrary {
     const out: Array<ListeningHistoryEntry> = [];
     for (const item of raw) {
       if (
-        isRecord(item) &&
+        Predicate.isObject(item) &&
         isNonEmptyString(item.trackId) &&
         isInt(item.lastPlayedAtMs) &&
         isInt(item.lastPositionMs) &&

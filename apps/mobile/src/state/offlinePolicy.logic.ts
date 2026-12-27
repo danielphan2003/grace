@@ -1,20 +1,9 @@
+import { isUnupgradedOnDemandId } from "@grace/client-runtime";
 import type { Track, TrackId } from "@grace/contracts";
 
 export type OfflinePolicyId = "custom" | "favorites" | "recent" | "favorites_and_recent";
 
 const RECENT_OFFLINE_LIMIT = 25;
-
-/**
- * Unupgraded YouTube on-demand tracks (`od_*` / `yt_*`, including environment-scoped
- * `env_...::od_*` IDs) are skipped by automatic offline policies until the server
- * upgrades them to a library FLAC (`trk_*`), preventing repeated failed YouTube
- * stream requests during background reconciliation.
- */
-function isUnupgradedOnDemandId(id: string): boolean {
-  const sep = id.indexOf("::");
-  const raw = sep >= 0 ? id.slice(sep + 2) : id;
-  return raw.startsWith("od_") || raw.startsWith("yt_");
-}
 
 const validTrackIdsCache = new WeakMap<ReadonlyArray<Track>, Set<TrackId>>();
 

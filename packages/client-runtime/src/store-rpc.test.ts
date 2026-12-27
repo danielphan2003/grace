@@ -1,4 +1,5 @@
 import { UserId, type ProviderSettingsResponse, type WsServerMessage } from "@grace/contracts";
+import * as Predicate from "effect/Predicate";
 import { describe, expect, it, vi } from "vite-plus/test";
 import { GraceApiClient } from "./api.ts";
 import type { GraceHttpResponse } from "./host.ts";
@@ -116,9 +117,6 @@ const PROVIDERS_RESPONSE: ProviderSettingsResponse = {
   ],
 };
 
-const isRecord = (value: unknown): value is Record<string, unknown> =>
-  typeof value === "object" && value !== null && !Array.isArray(value);
-
 const makeRpcServerOnSend = (
   rpcTags: Array<string>,
 ): ((data: string, socket: FakeSocket) => void) => {
@@ -129,7 +127,7 @@ const makeRpcServerOnSend = (
     } catch {
       return;
     }
-    if (!isRecord(parsed)) return;
+    if (!Predicate.isObject(parsed)) return;
     if (parsed._tag === "Ping" || parsed._tag === "Ack") return;
     if (parsed._tag !== "Request") return;
     const requestId = parsed.id;
@@ -435,7 +433,7 @@ describe("GraceClientStore RPC integration", () => {
           } catch {
             return;
           }
-          if (!isRecord(parsed) || parsed._tag !== "Request") return;
+          if (!Predicate.isObject(parsed) || parsed._tag !== "Request") return;
           if (parsed.tag === "memories.create") {
             active.closeFromServer();
           }

@@ -2,6 +2,7 @@ package com.margelo.nitro.app.graceplatform
 
 import android.app.Activity
 import android.content.BroadcastReceiver
+import android.content.ContentResolver
 import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
@@ -1011,11 +1012,6 @@ class HybridGracePlatform : HybridGracePlatformSpec() {
     }
   }
 
-  private fun titleFromFilename(displayName: String): String {
-    val stem = displayName.substringBeforeLast('.').trim()
-    return if (stem.isNotEmpty()) stem else displayName.trim().ifEmpty { "Unknown track" }
-  }
-
   private fun writeLocalCoverIfNeeded(trackId: String, artBytes: ByteArray?): String? {
     if (artBytes == null || artBytes.isEmpty()) return null
     val dir = ensureDir(localCoversDir())
@@ -1039,177 +1035,348 @@ class HybridGracePlatform : HybridGracePlatformSpec() {
     }
   }
 
-  private fun loadLocalScanCache(ctx: Context): Map<String, JSONObject> {
+  private fun invalidLocalScanCacheMeta(): LocalScanCacheMeta =
+    LocalScanCacheMeta(
+      schemaVersion = -1,
+      revision = "",
+      count = -1,
+      cacheBytes = -1L,
+      checksum = "",
+    )
+
+  private fun loadLocalScanCacheMeta(ctx: Context): LocalScanCacheMeta? {
+    val file = File(ctx.filesDir, LOCAL_SCAN_CACHE_META_FILE)
+    if (!file.isFile) return null
+    val meta = runCatching {
+      val obj = JSONObject(file.readText(Charsets.UTF_8))
+      LocalScanCacheMeta(
+        schemaVersion = obj.optInt("schemaVersion", -1),
+        revision = obj.optString("revision", ""),
+        count = obj.optInt("count", -1),
+        cacheBytes = obj.optLong("cacheBytes", -1L),
+        checksum = obj.optString("checksum", ""),
+        documentRevision = obj.optString("documentRevision", ""),
+        coverValidatedAtMs = obj.optLong("coverValidatedAtMs", 0L),
+        coverListFingerprint = obj.optString("coverListFingerprint", ""),
+      )
+    }.getOrNull() ?: return invalidLocalScanCacheMeta()
+    if (
+      meta.schemaVersion <= 0 ||
+      !LocalScanRevision.isValidFingerprint(meta.revision) ||
+      meta.count < 0 ||
+      meta.cacheBytes < 0L ||
+      !LocalScanChecksum.isValidCrc32Hex(meta.checksum) ||
+      meta.coverValidatedAtMs < 0L ||
+      (meta.documentRevision.isNotEmpty() && !LocalScanRevision.isValidFingerprint(meta.documentRevision)) ||
+      (meta.coverListFingerprint.isNotEmpty() && !LocalScanRevision.isValidFingerprint(meta.coverListFingerprint))
+    ) {
+      return invalidLocalScanCacheMeta()
+    }
+    return meta
+  }
+
+  private fun isLocalScanCacheValid(ctx: Context, meta: LocalScanCacheMeta): Boolean {
+    if (meta.schemaVersion != LocalScanRevision.SCHEMA_VERSION) return false
+    if (!LocalScanRevision.isValidFingerprint(meta.revision)) return false
+    if (!LocalScanChecksum.isValidCrc32Hex(meta.checksum)) return false
     val file = File(ctx.filesDir, LOCAL_SCAN_CACHE_FILE)
-    if (!file.isFile || file.length() == 0L) return emptyMap()
-    val out = HashMap<String, JSONObject>()
-    runCatching {
+    if (!file.isFile || file.length() <= 0L || file.length() != meta.cacheBytes) return false
+    val actualChecksum = runCatching {
+      file.inputStream().use { input -> LocalScanChecksum.crc32Hex(input) }
+    }.getOrNull() ?: return false
+    return actualChecksum == meta.checksum
+  }
+
+  private fun loadLocalScanCacheRecords(ctx: Context): List<ScannedLocalTrackRecord>? {
+    val file = File(ctx.filesDir, LOCAL_SCAN_CACHE_FILE)
+    if (!file.isFile || file.length() == 0L) return null
+    return runCatching {
       val arr = JSONArray(file.readText(Charsets.UTF_8))
+      val out = ArrayList<ScannedLocalTrackRecord>(arr.length())
       for (i in 0 until arr.length()) {
         val obj = arr.optJSONObject(i) ?: continue
-        val uri = obj.optString("audioUri", "")
-        if (uri.isNotEmpty()) out[uri] = obj
+        val audioUri = obj.optString("audioUri", "")
+        if (audioUri.isEmpty()) continue
+        val trackNumber = if (obj.has("trackNumber") && !obj.isNull("trackNumber")) {
+          obj.optInt("trackNumber", 0).takeIf { it > 0 }
+        } else {
+          null
+        }
+        out.add(
+          ScannedLocalTrackRecord(
+            id = obj.optString("id", ""),
+            title = obj.optString("title", ""),
+            artist = obj.optString("artist", ""),
+            album = obj.optString("album", ""),
+            trackNumber = trackNumber,
+            durationMs = obj.optLong("durationMs", 0L),
+            codec = obj.optString("codec", ""),
+            sizeBytes = obj.optLong("sizeBytes", 0L),
+            audioUri = audioUri,
+            coverUri = obj.optString("coverUri", "").takeIf { it.isNotEmpty() },
+            updatedAtMs = obj.optLong("updatedAtMs", 0L),
+          ),
+        )
       }
+      out
+    }.getOrNull()
+  }
+
+  private fun recordsToJsonArray(records: List<ScannedLocalTrackRecord>): JSONArray {
+    val out = JSONArray()
+    for (record in records) {
+      val item = JSONObject()
+        .put("id", record.id)
+        .put("title", record.title)
+        .put("artist", record.artist)
+        .put("album", record.album)
+        .put("durationMs", record.durationMs)
+        .put("codec", record.codec)
+        .put("sizeBytes", record.sizeBytes)
+        .put("audioUri", record.audioUri)
+        .put("updatedAtMs", record.updatedAtMs)
+      if (record.trackNumber != null) {
+        item.put("trackNumber", record.trackNumber)
+      }
+      if (record.coverUri != null) {
+        item.put("coverUri", record.coverUri)
+      }
+      out.put(item)
     }
     return out
   }
 
-  private fun saveLocalScanCache(ctx: Context, items: JSONArray) {
+  private fun writeLocalScanCacheRecords(
+    ctx: Context,
+    records: List<ScannedLocalTrackRecord>,
+  ): LocalScanCacheWrite? {
     val target = File(ctx.filesDir, LOCAL_SCAN_CACHE_FILE)
-    writeFileAtomically(target) { it.writeText(items.toString(), Charsets.UTF_8) }
+    val payload = recordsToJsonArray(records).toString().toByteArray(Charsets.UTF_8)
+    val written = writeFileAtomically(target) { it.writeBytes(payload) }
+    if (!written) return null
+    return LocalScanCacheWrite(
+      bytes = payload.size.toLong(),
+      checksum = LocalScanChecksum.crc32Hex(payload),
+    )
   }
 
-  override fun scanLocalAudioFolders(): Promise<String> =
-    Promise.parallel {
-      val ctx = context()
-      val resolver = ctx.contentResolver
-      val folders = readLocalAudioFolders(ctx)
-      val out = JSONArray()
-      if (folders.isEmpty()) {
-        saveLocalScanCache(ctx, out)
-        return@parallel out.toString()
+  private fun writeLocalScanCacheMeta(ctx: Context, meta: LocalScanCacheMeta) {
+    val target = File(ctx.filesDir, LOCAL_SCAN_CACHE_META_FILE)
+    val payload = JSONObject()
+      .put("schemaVersion", meta.schemaVersion)
+      .put("revision", meta.revision)
+      .put("count", meta.count)
+      .put("cacheBytes", meta.cacheBytes)
+      .put("checksum", meta.checksum)
+      .put("documentRevision", meta.documentRevision)
+      .put("coverValidatedAtMs", meta.coverValidatedAtMs)
+      .put("coverListFingerprint", meta.coverListFingerprint)
+      .toString()
+    writeFileAtomically(target) { it.writeText(payload, Charsets.UTF_8) }
+  }
+
+  private fun localCoverStateLookup(): LocalScanCoverState {
+    val dir = localCoversDir()
+    val validCoverIds = HashSet<String>()
+    if (dir.isDirectory) {
+      val files = dir.listFiles()
+      if (files != null) {
+        for (file in files) {
+          if (!file.name.endsWith(".cover")) continue
+          if (file.isFile && file.length() > 0L) {
+            validCoverIds.add(file.name.removeSuffix(".cover"))
+          }
+        }
       }
+    }
+    return LocalScanCoverState(validCoverIds)
+  }
 
-      val previousByUri = loadLocalScanCache(ctx)
-      val seenIds = HashSet<String>()
-      val projection = arrayOf(
-        DocumentsContract.Document.COLUMN_DOCUMENT_ID,
-        DocumentsContract.Document.COLUMN_DISPLAY_NAME,
-        DocumentsContract.Document.COLUMN_MIME_TYPE,
-        DocumentsContract.Document.COLUMN_SIZE,
-        DocumentsContract.Document.COLUMN_LAST_MODIFIED,
-      )
+  private fun isLocalCoverUriValid(coverUri: String): Boolean {
+    val coverPath = Uri.parse(coverUri).path ?: return false
+    return File(coverPath).let { it.isFile && it.length() > 0L }
+  }
 
-      for (folderUriStr in folders) {
-        val treeUri = runCatching { Uri.parse(folderUriStr) }.getOrNull() ?: continue
-        val rootDocId = runCatching { DocumentsContract.getTreeDocumentId(treeUri) }.getOrNull() ?: continue
-        val queue = ArrayDeque<String>()
-        val visitedDirs = HashSet<String>()
-        queue.addLast(rootDocId)
+  private fun collectLocalScanDocuments(
+    resolver: ContentResolver,
+    folders: List<String>,
+  ): List<LocalScanDocument> {
+    val documents = ArrayList<LocalScanDocument>()
+    val projection = arrayOf(
+      DocumentsContract.Document.COLUMN_DOCUMENT_ID,
+      DocumentsContract.Document.COLUMN_DISPLAY_NAME,
+      DocumentsContract.Document.COLUMN_MIME_TYPE,
+      DocumentsContract.Document.COLUMN_SIZE,
+      DocumentsContract.Document.COLUMN_LAST_MODIFIED,
+    )
 
-        while (queue.isNotEmpty()) {
-          val dirDocId = queue.removeFirst()
-          if (!visitedDirs.add(dirDocId)) continue
-          val childrenUri = DocumentsContract.buildChildDocumentsUriUsingTree(treeUri, dirDocId)
-          runCatching {
-            resolver.query(childrenUri, projection, null, null, null)?.use { cursor ->
-              val idCol = cursor.getColumnIndex(DocumentsContract.Document.COLUMN_DOCUMENT_ID)
-              val nameCol = cursor.getColumnIndex(DocumentsContract.Document.COLUMN_DISPLAY_NAME)
-              val mimeCol = cursor.getColumnIndex(DocumentsContract.Document.COLUMN_MIME_TYPE)
-              val sizeCol = cursor.getColumnIndex(DocumentsContract.Document.COLUMN_SIZE)
-              val modifiedCol = cursor.getColumnIndex(DocumentsContract.Document.COLUMN_LAST_MODIFIED)
+    for (folderUriStr in folders) {
+      val treeUri = runCatching { Uri.parse(folderUriStr) }.getOrNull() ?: continue
+      val rootDocId = runCatching { DocumentsContract.getTreeDocumentId(treeUri) }.getOrNull() ?: continue
+      val queue = ArrayDeque<String>()
+      val visitedDirs = HashSet<String>()
+      queue.addLast(rootDocId)
 
-              while (cursor.moveToNext()) {
-                if (idCol < 0) continue
-                val docId = cursor.getString(idCol) ?: continue
-                val displayName = if (nameCol >= 0) cursor.getString(nameCol).orEmpty() else ""
-                val mimeType = if (mimeCol >= 0) cursor.getString(mimeCol) else null
+      while (queue.isNotEmpty()) {
+        val dirDocId = queue.removeFirst()
+        if (!visitedDirs.add(dirDocId)) continue
+        val childrenUri = DocumentsContract.buildChildDocumentsUriUsingTree(treeUri, dirDocId)
+        runCatching {
+          resolver.query(childrenUri, projection, null, null, null)?.use { cursor ->
+            val idCol = cursor.getColumnIndex(DocumentsContract.Document.COLUMN_DOCUMENT_ID)
+            val nameCol = cursor.getColumnIndex(DocumentsContract.Document.COLUMN_DISPLAY_NAME)
+            val mimeCol = cursor.getColumnIndex(DocumentsContract.Document.COLUMN_MIME_TYPE)
+            val sizeCol = cursor.getColumnIndex(DocumentsContract.Document.COLUMN_SIZE)
+            val modifiedCol = cursor.getColumnIndex(DocumentsContract.Document.COLUMN_LAST_MODIFIED)
 
-                if (mimeType == DocumentsContract.Document.MIME_TYPE_DIR) {
-                  queue.addLast(docId)
-                  continue
-                }
+            while (cursor.moveToNext()) {
+              if (idCol < 0) continue
+              val docId = cursor.getString(idCol) ?: continue
+              val displayName = if (nameCol >= 0) cursor.getString(nameCol).orEmpty() else ""
+              val mimeType = if (mimeCol >= 0) cursor.getString(mimeCol) else null
 
-                val codec = resolveAudioCodec(displayName, mimeType) ?: continue
-                val docUri = DocumentsContract.buildDocumentUriUsingTree(treeUri, docId)
-                val docUriStr = docUri.toString()
-                val trackId = "local_${hashedBaseName(docUriStr).take(24)}"
-                if (!seenIds.add(trackId)) continue
-
-                val sizeBytes = if (sizeCol >= 0 && !cursor.isNull(sizeCol)) {
-                  cursor.getLong(sizeCol).coerceAtLeast(0L)
-                } else {
-                  0L
-                }
-                val lastModified = if (modifiedCol >= 0 && !cursor.isNull(modifiedCol)) {
-                  cursor.getLong(modifiedCol)
-                } else {
-                  0L
-                }
-                val updatedAtMs = if (lastModified > 0L) lastModified else System.currentTimeMillis()
-
-                // Reuse cached metadata when file fingerprint (sizeBytes, lastModified) is unchanged.
-                val cached = if (lastModified > 0L) previousByUri[docUriStr] else null
-                if (
-                  cached != null &&
-                  cached.optString("id", "") == trackId &&
-                  cached.optLong("sizeBytes", -1L) == sizeBytes &&
-                  cached.optLong("updatedAtMs", -1L) == lastModified &&
-                  cached.optString("codec", "") == codec
-                ) {
-                  val cachedCoverUri = cached.optString("coverUri", "")
-                  val coverValid = if (cachedCoverUri.startsWith("file://")) {
-                    val coverPath = Uri.parse(cachedCoverUri).path
-                    coverPath != null && File(coverPath).let { it.isFile && it.length() > 0L }
-                  } else {
-                    true
-                  }
-                  if (coverValid) {
-                    out.put(cached)
-                    continue
-                  }
-                }
-
-                var title = ""
-                var artist = ""
-                var album = ""
-                var durationMs = 0L
-                var trackNumber: Int? = null
-                var coverUri: String? = null
-
-                val retriever = MediaMetadataRetriever()
-                try {
-                  retriever.setDataSource(ctx, docUri)
-                  title = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_TITLE)?.trim().orEmpty()
-                  artist = (
-                    retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_ARTIST)?.trim()?.ifEmpty { null }
-                      ?: retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_ALBUMARTIST)?.trim()?.ifEmpty { null }
-                  ).orEmpty()
-                  album = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_ALBUM)?.trim().orEmpty()
-                  durationMs = retriever
-                    .extractMetadata(MediaMetadataRetriever.METADATA_KEY_DURATION)
-                    ?.toLongOrNull()
-                    ?.coerceAtLeast(0L)
-                    ?: 0L
-                  trackNumber = retriever
-                    .extractMetadata(MediaMetadataRetriever.METADATA_KEY_CD_TRACK_NUMBER)
-                    ?.substringBefore('/')
-                    ?.trim()
-                    ?.toIntOrNull()
-                    ?.takeIf { it > 0 }
-                  val embeddedArt = runCatching { retriever.embeddedPicture }.getOrNull()
-                  coverUri = writeLocalCoverIfNeeded(trackId, embeddedArt)
-                } catch (_: Throwable) {
-                  // Gracefully fall back to filename-derived metadata on unreadable tags.
-                } finally {
-                  runCatching { retriever.release() }
-                }
-
-                val item = JSONObject()
-                  .put("id", trackId)
-                  .put("title", title.ifEmpty { titleFromFilename(displayName) })
-                  .put("artist", artist.ifEmpty { "Unknown artist" })
-                  .put("album", album.ifEmpty { "Singles" })
-                  .put("durationMs", durationMs)
-                  .put("codec", codec)
-                  .put("sizeBytes", sizeBytes)
-                  .put("audioUri", docUriStr)
-                  .put("updatedAtMs", updatedAtMs)
-                if (trackNumber != null) {
-                  item.put("trackNumber", trackNumber)
-                }
-                if (coverUri != null) {
-                  item.put("coverUri", coverUri)
-                }
-                out.put(item)
+              if (mimeType == DocumentsContract.Document.MIME_TYPE_DIR) {
+                queue.addLast(docId)
+                continue
               }
+
+              val codec = resolveAudioCodec(displayName, mimeType) ?: continue
+              val docUri = DocumentsContract.buildDocumentUriUsingTree(treeUri, docId)
+              val docUriStr = docUri.toString()
+              val trackId = "local_${hashedBaseName(docUriStr).take(24)}"
+              val sizeBytes = if (sizeCol >= 0 && !cursor.isNull(sizeCol)) {
+                cursor.getLong(sizeCol).coerceAtLeast(0L)
+              } else {
+                0L
+              }
+              val lastModified = if (modifiedCol >= 0 && !cursor.isNull(modifiedCol)) {
+                cursor.getLong(modifiedCol)
+              } else {
+                0L
+              }
+              documents.add(
+                LocalScanDocument(
+                  audioUri = docUriStr,
+                  id = trackId,
+                  displayName = displayName,
+                  codec = codec,
+                  sizeBytes = sizeBytes,
+                  lastModified = lastModified,
+                ),
+              )
             }
           }
         }
       }
-      saveLocalScanCache(ctx, out)
-      out.toString()
     }
+    return documents
+  }
+
+  private fun extractLocalScanMetadata(ctx: Context, doc: LocalScanDocument): LocalScanExtractedMetadata {
+    var title = ""
+    var artist = ""
+    var album = ""
+    var durationMs = 0L
+    var trackNumber: Int? = null
+    var coverUri: String? = null
+
+    val retriever = MediaMetadataRetriever()
+    try {
+      retriever.setDataSource(ctx, Uri.parse(doc.audioUri))
+      title = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_TITLE)?.trim().orEmpty()
+      artist = (
+        retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_ARTIST)?.trim()?.ifEmpty { null }
+          ?: retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_ALBUMARTIST)?.trim()?.ifEmpty { null }
+      ).orEmpty()
+      album = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_ALBUM)?.trim().orEmpty()
+      durationMs = retriever
+        .extractMetadata(MediaMetadataRetriever.METADATA_KEY_DURATION)
+        ?.toLongOrNull()
+        ?.coerceAtLeast(0L)
+        ?: 0L
+      trackNumber = retriever
+        .extractMetadata(MediaMetadataRetriever.METADATA_KEY_CD_TRACK_NUMBER)
+        ?.substringBefore('/')
+        ?.trim()
+        ?.toIntOrNull()
+        ?.takeIf { it > 0 }
+      val embeddedArt = runCatching { retriever.embeddedPicture }.getOrNull()
+      coverUri = writeLocalCoverIfNeeded(doc.id, embeddedArt)
+    } catch (_: Throwable) {
+      // Gracefully fall back to filename-derived metadata on unreadable tags.
+    } finally {
+      runCatching { retriever.release() }
+    }
+    return LocalScanExtractedMetadata(
+      title = title,
+      artist = artist,
+      album = album,
+      durationMs = durationMs,
+      trackNumber = trackNumber,
+      coverUri = coverUri,
+    )
+  }
+
+  override fun scanLocalAudioFolders(forceFull: Boolean): Promise<String> =
+    Promise.parallel {
+      val ctx = context()
+      synchronized(localScanLock) {
+        scanLocalAudioFoldersLocked(ctx, forceFull)
+      }
+    }
+
+  private fun scanLocalAudioFoldersLocked(ctx: Context, forceFull: Boolean): String {
+    val folders = readLocalAudioFolders(ctx)
+    if (folders.isEmpty()) {
+      val revision = LocalScanRevision.compute(emptyList(), emptyList()) { false }
+      val written = writeLocalScanCacheRecords(ctx, emptyList())
+      if (written != null) {
+        writeLocalScanCacheMeta(
+          ctx,
+          LocalScanCacheMeta(
+            schemaVersion = LocalScanRevision.SCHEMA_VERSION,
+            revision = revision,
+            count = 0,
+            cacheBytes = written.bytes,
+            checksum = written.checksum,
+            documentRevision = LocalScanRevision.computeDocuments(emptyList(), emptyList()),
+            coverValidatedAtMs = System.currentTimeMillis().coerceAtLeast(0L),
+            coverListFingerprint = LocalScanRevision.computeCoverList(emptySet()),
+          ),
+        )
+      }
+      return localScanFullEnvelopeJson(revision, "[]")
+    }
+
+    val documents = collectLocalScanDocuments(ctx.contentResolver, folders)
+    val cacheStore = object : LocalScanCacheStore {
+      override fun readMeta(): LocalScanCacheMeta? = loadLocalScanCacheMeta(ctx)
+
+      override fun isCacheValid(meta: LocalScanCacheMeta): Boolean = isLocalScanCacheValid(ctx, meta)
+
+      override fun readRecords(): List<ScannedLocalTrackRecord>? = loadLocalScanCacheRecords(ctx)
+
+      override fun writeRecords(records: List<ScannedLocalTrackRecord>): LocalScanCacheWrite? =
+        writeLocalScanCacheRecords(ctx, records)
+
+      override fun writeMeta(meta: LocalScanCacheMeta) = writeLocalScanCacheMeta(ctx, meta)
+    }
+    val engine = LocalLibraryScanEngine(
+      cache = cacheStore,
+      loadCoverState = { localCoverStateLookup() },
+      extractMetadata = { doc -> extractLocalScanMetadata(ctx, doc) },
+      isCoverUriValid = { coverUri -> isLocalCoverUriValid(coverUri) },
+      forceFullKillSwitch = {
+        prefs().getString(LOCAL_SCAN_BYPASS_SENTINEL_KEY, null)?.trim() == "1"
+      },
+    )
+    val result = engine.scan(folders, documents, forceFull)
+    return result.sentinelJson()
+      ?: localScanFullEnvelopeJson(
+        result.revision,
+        recordsToJsonArray(result.records ?: emptyList()).toString(),
+      )
+  }
 
   companion object : HybridGracePlatformSpec.Companion {
     private const val TAG = "GracePlatform"
@@ -1223,7 +1390,9 @@ class HybridGracePlatform : HybridGracePlatformSpec() {
     private const val KEY_LEGACY_MIGRATED = "__grace_legacy_compose_migrated_v1"
     private const val KEY_LEGACY_OFFLINE_MIGRATED = "__grace_legacy_compose_offline_migrated_v1"
     private const val KEY_LOCAL_AUDIO_FOLDERS = "__grace_local_audio_folders_v1"
+    private const val LOCAL_SCAN_BYPASS_SENTINEL_KEY = "grace.mobile.localTracks.bypassSentinel.v1"
     private const val LOCAL_SCAN_CACHE_FILE = "local_scan_cache_v1.json"
+    private const val LOCAL_SCAN_CACHE_META_FILE = "local_scan_cache_v1.meta.json"
     private const val IMAGE_ACCEPT_HEADER = "image/webp, image/jpeg"
     private const val KV_BLOB_THRESHOLD = 4096
     private const val KV_BLOB_CACHE_MAX_CHARS = 512 * 1024
@@ -1247,6 +1416,7 @@ class HybridGracePlatform : HybridGracePlatformSpec() {
     private val sha256Digest: ThreadLocal<MessageDigest> =
       ThreadLocal.withInitial<MessageDigest> { MessageDigest.getInstance("SHA-256") }
     private val legacyMigrationLock = Any()
+    private val localScanLock = Any()
     private val folderListLock = Any()
     private val folderPickLock = Any()
     @Volatile private var legacyMigrationChecked = false

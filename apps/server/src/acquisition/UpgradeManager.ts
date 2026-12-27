@@ -36,6 +36,7 @@ export interface UpgradeJob {
   readonly progress?: number;
   readonly candidateIndex?: number;
   readonly candidateCount?: number;
+  readonly relativePath?: string;
   readonly upgradedTrack?: Track;
   readonly verifiedQualityScore?: number;
   readonly verifiedLossless?: boolean;
@@ -1293,6 +1294,9 @@ export class UpgradeManager {
       library.search.preferredDirectory = directoryKey({ username: peer, filename });
       this.update(req.trackId, {
         status: "ready",
+        ...(typeof importPayload.relativePath === "string" && importPayload.relativePath.length > 0
+          ? { relativePath: importPayload.relativePath }
+          : {}),
         selectedCodec: quality.codec,
         selectedBitrateKbps: quality.bitrateKbps,
         verifiedQualityScore: quality.score,
@@ -1310,6 +1314,7 @@ export class UpgradeManager {
 
     this.update(req.trackId, {
       status: "ready",
+      relativePath: importPayload.relativePath,
       selectedCodec: track.codec,
       ...(track.bitrateKbps === undefined ? {} : { selectedBitrateKbps: track.bitrateKbps }),
       upgradedTrack: track,

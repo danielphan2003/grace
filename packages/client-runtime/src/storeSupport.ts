@@ -1,4 +1,5 @@
 // @effect-diagnostics globalDate:off -- shared Grace store helpers stamp timestamps for On Demand virtual tracks.
+import * as Predicate from "effect/Predicate";
 import type { GraceApiClient } from "./api.ts";
 import { GraceHttpError } from "./httpClient.ts";
 import type { GraceRpcClient, GraceWebSocketLike } from "./rpcClient.ts";
@@ -33,7 +34,6 @@ import type {
 } from "./host.ts";
 import {
   isOnDemandTrackId,
-  isRecord,
   parseTrack,
   type LyricsDisplayPrefs,
   type OnDemandCatalogSong,
@@ -41,6 +41,7 @@ import {
 } from "./parsers.ts";
 import { STORAGE_FAVORITE_TIMESTAMPS } from "./prefs.ts";
 import { foldSearchText } from "./search.ts";
+import { compareTrackTitleCollation } from "./sortKeys.ts";
 
 export const DEFAULT_GRACE_SERVER_URL = "https://grace.c-137.me";
 
@@ -131,6 +132,8 @@ export const PROVISIONAL_ENV_PREFIX = "remote_provisional_";
 export interface PendingPlayEvent {
   readonly trackId: TrackId;
   readonly positionMs: number;
+  readonly playedAtMs?: number;
+  readonly playId?: string;
 }
 
 export const MAX_PENDING_PLAYS = 100;
@@ -225,6 +228,16 @@ export interface GraceClientStoreOptions {
   readonly liveHiddenGraceMs?: number;
   /** Client platform label for cross-platform skip intelligence telemetry (default "mobile"). */
   readonly platform?: PlaybackPlatform;
+  /**
+   * Maximum concurrent offline outbox replay requests (default 16, clamped to 1..16).
+   * Set to 1 for serial replay.
+   */
+  readonly offlineReplayConcurrency?: number;
+  /**
+   * Kill switch for concurrent offline outbox replay. "serial" overrides
+   * offlineReplayConcurrency and replays the outbox in FIFO order with one request at a time.
+   */
+  readonly offlineReplayMode?: "concurrent" | "serial";
 }
 
 export const normalizeOnDemandId = (id: string): TrackId =>
@@ -251,20 +264,9 @@ export const makeVirtualTrack = (song: OnDemandCatalogSong): Track => ({
   ...(song.artworkUrl ? { coverHash: song.artworkUrl } : {}),
 });
 
-const trackTitleCollator =
-  typeof Intl !== "undefined" && typeof Intl.Collator === "function"
-    ? new Intl.Collator(undefined, { sensitivity: "variant" })
-    : null;
-
-export const compareTrackTitles = (a: Track, b: Track): number =>
-  trackTitleCollator
-    ? trackTitleCollator.compare(a.title, b.title)
-    : a.title.localeCompare(b.title);
+export const compareTrackTitles = (a: Track, b: Track): number => compareTrackTitleCollation(a, b);
 
 export const EMPTY_TRACK_ID_SET: ReadonlySet<TrackId> = new Set();
-
-export const isRemoteEnvUnavailable = (status: EnvironmentConnectionStatus): boolean =>
-  status === "offline" || status === "auth-required" || status === "error";
 
 export const indexTracks = (
   tracks: ReadonlyArray<Track>,
@@ -315,13 +317,8 @@ export const displayNameForServerUrl = (serverUrl: string): string => {
 export const isProvisionalEnvId = (envId: EnvironmentId): boolean =>
   envId === PROVISIONAL_PRIMARY_ENV_ID || envId.startsWith(PROVISIONAL_ENV_PREFIX);
 
-export const isAuthError = (error: unknown): boolean => {
-  if (error instanceof GraceHttpError && (error.status === 401 || error.status === 403)) {
-    return true;
-  }
-  const msg = error instanceof Error ? error.message : String(error);
-  return /\b(401|403|unauthorized|invalid token|expired token)\b/iu.test(msg);
-};
+export const isAuthError = (error: unknown): boolean =>
+  error instanceof GraceHttpError && (error.status === 401 || error.status === 403);
 
 export const parseCachedTracks = (raw: unknown): Array<Track> => {
   const out: Array<Track> = [];
@@ -342,7 +339,7 @@ export const readFavoriteTimestampsByKey = (
 ): Map<TrackId, number> => {
   const raw = readJson<unknown>(storage, key);
   const map = new Map<TrackId, number>();
-  if (isRecord(raw)) {
+  if (Predicate.isObject(raw)) {
     for (const [trackId, val] of Object.entries(raw)) {
       if (typeof val === "number" && Number.isFinite(val) && val > 0) {
         map.set(trackId as TrackId, Math.round(val));

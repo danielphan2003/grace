@@ -72,16 +72,16 @@ export {
   DEFAULT_LYRICS_PREFS,
   IDLE_OFFLINE_PROGRESS,
   isInt,
-  isNonEmptyString,
   isOnDemandTrackId,
-  isRecord,
   isSyncCursor,
+  isUnupgradedOnDemandId,
   OFFLINE_POLICIES,
   parseAlbumMetadataResponse,
   parseApplyTrackLyricsResponse,
   parseApplyTrackMetadataResponse,
   parseArtistDetailResponse,
   parseEnvironmentCapabilities,
+  parseFavoriteMutationResponse,
   parseFavoritesWithTimestamps,
   parseHistoryMlPriorsResponse,
   parseLibraryStats,
@@ -99,6 +99,7 @@ export {
   parseTrackLyricsCandidatesResponse,
   parseTrackMetadataCandidatesResponse,
   parseWsServerMessage,
+  type FavoriteMutationResult,
   type FavoritesResponse,
   type LyricsDisplayPrefs,
   type OfflinePolicy,
@@ -216,13 +217,25 @@ export {
   type RelayWebSocketCreateFn,
   type RelayWebSocketLike,
 } from "./relayTransport.ts";
-export { buildFtsPrefixQuery, foldSearchText } from "./search.ts";
+export {
+  buildFtsPrefixQuery,
+  createTrackSearchIndex,
+  foldSearchText,
+  searchIndexRevision,
+  type TrackSearchIndex,
+} from "./search.ts";
 export {
   GraceClientStore,
   type GraceClientSnapshot,
   type GraceClientStoreOptions,
   type ServerProbeResult,
 } from "./store.ts";
+export {
+  collationSortKey,
+  compareCollationText,
+  compareCollationWithKeys,
+  setCollationSortKeysEnabled,
+} from "./sortKeys.ts";
 export {
   PlaybackTelemetryEngine,
   STORAGE_FEDERATED_MODEL,

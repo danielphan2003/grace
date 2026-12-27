@@ -30,7 +30,7 @@ import {
   filterAndSortDiscography,
   releasesFromLocalAlbums,
 } from "./ArtistDiscographyScreen.tsx";
-import { artistTracksFor, trackById } from "./detailIndexes.ts";
+import { artistTracksFor, tracksByIds } from "./detailIndexes.ts";
 import {
   albumDetailParams,
   type AlbumSummary,
@@ -128,9 +128,14 @@ export function ArtistDetailScreen(props: {
   const orderedSongs = useMemo(() => {
     const ordered: Track[] = [];
     const seenSongIds = new Set<string>();
+    const topSongIds: string[] = [];
+    for (const topSong of detail?.topSongs ?? []) {
+      if (topSong.libraryTrackId) topSongIds.push(topSong.libraryTrackId);
+    }
+    const topSongTracks = tracksByIds(state.tracks, topSongIds);
     for (const topSong of detail?.topSongs ?? []) {
       if (!topSong.libraryTrackId) continue;
-      const found = trackById(state.tracks, topSong.libraryTrackId);
+      const found = topSongTracks.get(topSong.libraryTrackId);
       if (found && !seenSongIds.has(found.id)) {
         seenSongIds.add(found.id);
         ordered.push(found);

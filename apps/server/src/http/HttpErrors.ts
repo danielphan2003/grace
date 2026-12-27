@@ -16,16 +16,16 @@ import {
   type PlaybackQueueState,
 } from "@grace/contracts";
 import * as Effect from "effect/Effect";
-import * as Schema from "effect/Schema";
+import * as Predicate from "effect/Predicate";
 import * as HttpServerResponse from "effect/http/HttpServerResponse";
 
 import {
-  OperationBadGatewayError,
-  OperationBadRequestError,
-  OperationNotFoundError,
-  OperationUnavailableError,
-  OperationUnprocessableError,
-  OperationUpstreamResponseError,
+  isOperationBadGatewayError,
+  isOperationBadRequestError,
+  isOperationNotFoundError,
+  isOperationUnavailableError,
+  isOperationUnprocessableError,
+  isOperationUpstreamResponseError,
 } from "./GraceOperations.ts";
 
 const statusForError = (error: GraceHttpCommonError): number => {
@@ -147,16 +147,6 @@ const isBodyTooLarge = (error: unknown): boolean => {
   );
 };
 
-const hasTag = (error: unknown, tag: string): boolean =>
-  typeof error === "object" && error !== null && "_tag" in error && error._tag === tag;
-
-const isOperationBadRequestError = Schema.is(OperationBadRequestError);
-const isOperationNotFoundError = Schema.is(OperationNotFoundError);
-const isOperationUnprocessableError = Schema.is(OperationUnprocessableError);
-const isOperationUnavailableError = Schema.is(OperationUnavailableError);
-const isOperationBadGatewayError = Schema.is(OperationBadGatewayError);
-const isOperationUpstreamResponseError = Schema.is(OperationUpstreamResponseError);
-
 const toGraceHttpError = (
   error: unknown,
   messages: HttpErrorMessageOverrides = {},
@@ -176,42 +166,42 @@ const toGraceHttpError = (
   if (isOperationBadGatewayError(error)) {
     return new GraceHttpBadGatewayError({ error: error.error });
   }
-  if (hasTag(error, "SchemaError")) {
+  if (Predicate.isTagged(error, "SchemaError")) {
     return new GraceHttpBadRequestError({ error: messages.schemaError ?? "invalid request" });
   }
   if (isBodyTooLarge(error)) {
     return new GraceHttpPayloadTooLargeError({ error: "payload too large" });
   }
-  if (hasTag(error, "HttpServerError")) {
+  if (Predicate.isTagged(error, "HttpServerError")) {
     return new GraceHttpBadRequestError({ error: messages.invalidJson ?? "invalid json body" });
   }
-  if (hasTag(error, "UnauthorizedError")) {
+  if (Predicate.isTagged(error, "UnauthorizedError")) {
     return new GraceHttpUnauthorizedError({ error: messages.unauthorized ?? "unauthorized" });
   }
-  if (hasTag(error, "ForbiddenError")) {
+  if (Predicate.isTagged(error, "ForbiddenError")) {
     return new GraceHttpForbiddenError({ error: messages.forbidden ?? "forbidden" });
   }
-  if (hasTag(error, "LibraryStoreError")) {
+  if (Predicate.isTagged(error, "LibraryStoreError")) {
     const message = messages.libraryUnavailable ?? "library unavailable";
     return (messages.libraryUnavailableStatus ?? 503) === 500
       ? new GraceHttpInternalError({ error: message })
       : new GraceHttpServiceUnavailableError({ error: message });
   }
-  if (hasTag(error, "LibraryScanError")) {
+  if (Predicate.isTagged(error, "LibraryScanError")) {
     const message = messages.scanFailed ?? "scan failed";
     return (messages.scanFailedStatus ?? 500) === 503
       ? new GraceHttpServiceUnavailableError({ error: message })
       : new GraceHttpInternalError({ error: message });
   }
-  if (hasTag(error, "ProviderSettingsError")) {
+  if (Predicate.isTagged(error, "ProviderSettingsError")) {
     return new GraceHttpServiceUnavailableError({
       error: messages.providerUnavailable ?? "provider settings unavailable",
     });
   }
-  if (hasTag(error, "InvalidShazamExport")) {
+  if (Predicate.isTagged(error, "InvalidShazamExport")) {
     return new GraceHttpBadRequestError({ error: "invalid SyncedSongs.csv" });
   }
-  if (hasTag(error, "InvalidYoutubeMusicExport")) {
+  if (Predicate.isTagged(error, "InvalidYoutubeMusicExport")) {
     return new GraceHttpBadRequestError({ error: "invalid YouTube Music file" });
   }
   return new GraceHttpInternalError({ error: messages.internal ?? "internal error" });

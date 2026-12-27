@@ -1,4 +1,5 @@
 import {
+  isJsWhitespace,
   LyricLine,
   LyricsDocument,
   type LyricsFormat,
@@ -67,22 +68,6 @@ const parseTimestampMs = (raw: string): number | undefined => {
 
   const plainSeconds = Number.parseFloat(trimmed);
   return Number.isFinite(plainSeconds) ? Math.round(plainSeconds * 1_000) : undefined;
-};
-
-const isJsWhitespace = (code: number): boolean => {
-  if (code === 0x20 || (code >= 0x09 && code <= 0x0d)) return true;
-  if (code < 0xa0) return false;
-  return (
-    code === 0xa0 ||
-    code === 0x1680 ||
-    (code >= 0x2000 && code <= 0x200a) ||
-    code === 0x2028 ||
-    code === 0x2029 ||
-    code === 0x202f ||
-    code === 0x205f ||
-    code === 0x3000 ||
-    code === 0xfeff
-  );
 };
 
 export const readXmlAttr = (attrs: string, name: string): string | undefined => {

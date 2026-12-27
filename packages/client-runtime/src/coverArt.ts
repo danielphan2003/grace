@@ -222,7 +222,33 @@ function paperGrain() {
 }
 const texture = paperGrain();
 
-export function renderCoverArtSvg(input: CoverInput & { size?: number }) {
+function compactCoverArtSvg(spec: Spec, input: CoverInput, size: number) {
+  const hue = spec.hue;
+  const name = (input.album || input.title || "Grace")
+    .replace(/[\u0000-\u001f\ud800-\udfff\ufffe\uffff]/gu, " ")
+    .trim();
+  const first = Array.from(name)[0] ?? "G";
+  const initial = first
+    .toUpperCase()
+    .replaceAll("&", "&amp;")
+    .replaceAll("<", "&lt;")
+    .replaceAll(">", "&gt;");
+  const cx = Math.round((spec.x * 72) / 720);
+  const cy = Math.round((spec.y * 72) / 720);
+  const r = Math.round((spec.radius * 72) / 720);
+  const top = `hsl(${hue},42%,28%)`;
+  const bottom = `hsl(${hue},46%,12%)`;
+  return (
+    `<svg xmlns="http://www.w3.org/2000/svg" width="${size}" height="${size}" viewBox="0 0 72 72">` +
+    `<defs><linearGradient id="g" x1="0" y1="0" x2="0" y2="1">` +
+    `<stop offset="0" stop-color="${top}"/><stop offset="1" stop-color="${bottom}"/>` +
+    `</linearGradient></defs><rect width="72" height="72" fill="url(#g)"/>` +
+    `<circle cx="${cx}" cy="${cy}" r="${r}" fill="hsl(${hue},58%,72%)"/>` +
+    `<text x="7" y="59" fill="hsl(${hue},45%,95%)" font-family="Georgia,serif" font-size="40" font-style="italic">${initial}</text></svg>`
+  );
+}
+
+export function renderCoverArtSvg(input: CoverInput & { size?: number; compact?: boolean }) {
   const spec = coverArtSpec(input);
   const {
     style,
@@ -231,7 +257,10 @@ export function renderCoverArtSvg(input: CoverInput & { size?: number }) {
   const size =
     input.size && Number.isFinite(input.size)
       ? Math.max(1, Math.min(4096, Math.round(input.size)))
-      : 720;
+      : input.compact
+        ? 128
+        : 720;
+  if (input.compact) return compactCoverArtSvg(spec, input, size);
   const name = input.album || input.title || "Grace";
   let art = style === "harbor" ? harbor(spec) : poster(spec);
   if (style === "harbor") {

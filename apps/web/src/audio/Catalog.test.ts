@@ -25,7 +25,16 @@ const makeTrack = (id: string, overrides: Partial<Track> = {}): Track => ({
   ...overrides,
 });
 
-const setupEnv = () => {
+const segmentKeyFor = (generation: string, index: number, deltaKey = DELTA_KEY) =>
+  `${deltaKey}.seg.${encodeURIComponent(generation)}.${index}`;
+
+const segmentKeys = (env: ReturnType<typeof setupEnv>, deltaKey = DELTA_KEY) =>
+  [...env.cache().keys()].filter((key) => key.startsWith(`${deltaKey}.seg.`));
+
+const setupEnv = (options?: {
+  readonly shouldFailPut?: (key: string) => boolean;
+  readonly keysMode?: "normal" | "throw" | "missing";
+}) => {
   const localMap = new Map<string, string>();
   vi.stubGlobal("localStorage", {
     getItem: (k: string) => localMap.get(k) ?? null,
@@ -53,17 +62,25 @@ const setupEnv = () => {
       opts?.cacheName ? getStore(opts.cacheName).get(key)?.clone() : undefined,
     open: async (name: string) => {
       const store = getStore(name);
-      return {
+      const cache: Record<string, unknown> = {
         match: async (key: string) => store.get(key)?.clone(),
         put: async (key: string, value: Response) => {
+          if (options?.shouldFailPut?.(key)) throw new Error("QuotaExceededError");
           const text = await value.text();
           puts.push({ key, bytes: new TextEncoder().encode(text).byteLength });
           store.set(key, new Response(text, { headers: { "content-type": "application/json" } }));
         },
         delete: async (key: string) => store.delete(key),
-        keys: async () =>
-          [...store.keys()].map((path) => ({ url: new URL(path, "https://grace.test").href })),
       };
+      if (options?.keysMode !== "missing") {
+        cache.keys = async () => {
+          if (options?.keysMode === "throw") throw new Error("keys unavailable");
+          return [...store.keys()].map((path) => ({
+            url: new URL(path, "https://grace.test").href,
+          }));
+        };
+      }
+      return cache;
     },
   });
   return {
@@ -126,8 +143,18 @@ describe("Catalog delta log persistence", () => {
 
     await catalog.applyDelta([t3], [t1.id], 4);
     await catalog.flushPersist();
-    expect(env.puts.map((put) => put.key)).toEqual([BASE_KEY, DELTA_KEY]);
-    const deltaLog = (await env.cache().get(DELTA_KEY)!.clone().json()) as {
+    const segment0Key = segmentKeyFor(base.snapshotGeneration, 0);
+    expect(env.puts.map((put) => put.key)).toEqual([BASE_KEY, segment0Key, DELTA_KEY]);
+    const manifest = (await env.cache().get(DELTA_KEY)!.clone().json()) as {
+      version: number;
+      generation: string;
+      segments: Array<{ index: number; deltaCount: number }>;
+    };
+    expect(manifest.version).toBe(2);
+    expect(manifest.generation).toBe(base.snapshotGeneration);
+    expect(manifest.segments).toHaveLength(1);
+    expect(manifest.segments[0]).toMatchObject({ index: 0, deltaCount: 1 });
+    const segment = (await env.cache().get(segment0Key)!.clone().json()) as {
       version: number;
       generation: string;
       deltas: Array<{
@@ -136,17 +163,24 @@ describe("Catalog delta log persistence", () => {
         removedTrackIds: string[];
       }>;
     };
-    expect(deltaLog.version).toBe(1);
-    expect(deltaLog.generation).toBe(base.snapshotGeneration);
-    expect(deltaLog.deltas).toHaveLength(1);
-    expect(deltaLog.deltas[0]!.cursor).toBe(4);
-    expect(deltaLog.deltas[0]!.removedTrackIds).toEqual([t1.id]);
-    expect(deltaLog.deltas[0]!.upsertedTracks).toEqual([t3]);
+    expect(segment.version).toBe(2);
+    expect(segment.generation).toBe(base.snapshotGeneration);
+    expect(segment.deltas).toHaveLength(1);
+    expect(segment.deltas[0]!.cursor).toBe(4);
+    expect(segment.deltas[0]!.removedTrackIds).toEqual([t1.id]);
+    expect(segment.deltas[0]!.upsertedTracks).toEqual([t3]);
 
     const t2Updated = makeTrack("b", { title: "Beta Updated" });
     await catalog.applyDelta([t2Updated], [], 5);
     await catalog.flushPersist();
-    expect(env.puts.map((put) => put.key)).toEqual([BASE_KEY, DELTA_KEY, DELTA_KEY]);
+    const segment1Key = segmentKeyFor(base.snapshotGeneration, 1);
+    expect(env.puts.map((put) => put.key)).toEqual([
+      BASE_KEY,
+      segment0Key,
+      DELTA_KEY,
+      segment1Key,
+      DELTA_KEY,
+    ]);
     expect(env.localMap.get("grace.catalogCursor.v1")).toBe("5");
     expect(JSON.parse(env.localMap.get("grace.catalogCursorMeta.v1") ?? "{}")).toEqual({
       cursor: 5,
@@ -182,12 +216,18 @@ describe("Catalog delta log persistence", () => {
 
     expect(env.puts.filter((put) => put.key === BASE_KEY)).toHaveLength(1);
     expect(env.puts.filter((put) => put.key === DELTA_KEY)).toHaveLength(1);
-    const deltaLog = (await env.cache().get(DELTA_KEY)!.clone().json()) as {
+    const segment0Key = segmentKeyFor(baseGeneration, 0);
+    expect(env.puts.filter((put) => put.key === segment0Key)).toHaveLength(1);
+    const manifest = (await env.cache().get(DELTA_KEY)!.clone().json()) as {
       generation: string;
+      segments: Array<{ index: number; deltaCount: number }>;
+    };
+    expect(manifest.generation).toBe(baseGeneration);
+    expect(manifest.segments).toEqual([expect.objectContaining({ index: 0, deltaCount: 20 })]);
+    const segment = (await env.cache().get(segment0Key)!.clone().json()) as {
       deltas: Array<{ cursor: number }>;
     };
-    expect(deltaLog.generation).toBe(baseGeneration);
-    expect(deltaLog.deltas.map((delta) => delta.cursor)).toEqual(
+    expect(segment.deltas.map((delta) => delta.cursor)).toEqual(
       Array.from({ length: 20 }, (_, index) => index + 2),
     );
 
@@ -196,7 +236,7 @@ describe("Catalog delta log persistence", () => {
     expect(restored.tracks()).toEqual([baseTrack, ...burst]);
   });
 
-  it("compacts at the delta count threshold, writes a fresh base generation, and deletes the delta log", async () => {
+  it("compacts at the delta count threshold, writes a fresh base generation, and deletes the delta log and segments", async () => {
     const env = setupEnv();
     const baseTrack = makeTrack("seed", { title: "Seed" });
     const catalog = new Catalog(() => {});
@@ -206,63 +246,70 @@ describe("Catalog delta log persistence", () => {
       (await env.cache().get(BASE_KEY)!.clone().json()) as { snapshotGeneration: string }
     ).snapshotGeneration;
 
-    for (let index = 1; index <= 64; index += 1) {
+    for (let index = 1; index <= 4096; index += 1) {
       await catalog.applyDelta(
-        [makeTrack(`delta-${String(index).padStart(2, "0")}`, { title: `Delta ${index}` })],
+        [makeTrack(`delta-${String(index).padStart(4, "0")}`, { title: `Delta ${index}` })],
         [],
         index + 1,
+        { deferPersist: true },
       );
-      await catalog.flushPersist();
     }
+    await catalog.flushPersist();
     expect(env.puts.filter((put) => put.key === BASE_KEY)).toHaveLength(1);
-    expect(env.cache().has(DELTA_KEY)).toBe(true);
-    expect(
-      ((await env.cache().get(DELTA_KEY)!.clone().json()) as { deltas: unknown[] }).deltas,
-    ).toHaveLength(64);
+    const manifest = (await env.cache().get(DELTA_KEY)!.clone().json()) as {
+      generation: string;
+      segments: Array<{ index: number; deltaCount: number }>;
+    };
+    expect(manifest.generation).toBe(firstGeneration);
+    expect(manifest.segments).toEqual([expect.objectContaining({ index: 0, deltaCount: 4096 })]);
+    expect(segmentKeys(env)).toHaveLength(1);
 
     const compactionTrack = makeTrack("compaction", { title: "Compaction" });
-    await catalog.applyDelta([compactionTrack], [], 66);
+    await catalog.applyDelta([compactionTrack], [], 4098, { deferPersist: true });
     await catalog.flushPersist();
 
     expect(env.puts.filter((put) => put.key === BASE_KEY)).toHaveLength(2);
     expect(env.cache().has(DELTA_KEY)).toBe(false);
+    expect(segmentKeys(env)).toHaveLength(0);
     const compacted = (await env.cache().get(BASE_KEY)!.clone().json()) as {
       snapshotGeneration: string;
       cursor: number;
       upsertedTracks: Track[];
     };
     expect(compacted.snapshotGeneration).not.toBe(firstGeneration);
-    expect(compacted.cursor).toBe(66);
-    expect(compacted.upsertedTracks).toHaveLength(66);
+    expect(compacted.cursor).toBe(4098);
+    expect(compacted.upsertedTracks).toHaveLength(4098);
     expect(compacted.upsertedTracks).toContainEqual(compactionTrack);
     expect(JSON.parse(env.localMap.get("grace.catalogCursorMeta.v1") ?? "{}")).toEqual({
-      cursor: 66,
+      cursor: 4098,
       snapshotGeneration: compacted.snapshotGeneration,
     });
 
     const restored = await restoreCatalog();
-    expect(restored.catalog.getCursor()).toBe(66);
-    expect(restored.tracks()).toHaveLength(66);
+    expect(restored.catalog.getCursor()).toBe(4098);
+    expect(restored.tracks()).toHaveLength(4098);
     expect(restored.tracks()).toEqual(compacted.upsertedTracks);
   });
 
   it("compacts when the delta item threshold is exceeded", async () => {
     const env = setupEnv();
     const catalog = new Catalog(() => {});
-    await catalog.applyDelta([makeTrack("seed", { title: "Seed" })], [], 1);
+    const seed = makeTrack("seed", { title: "Seed" });
+    await catalog.applyDelta([seed], [], 1);
     await catalog.flushPersist();
 
-    const batch = Array.from({ length: 257 }, (_, index) =>
-      makeTrack(`item-${String(index).padStart(3, "0")}`, { title: `Item ${index}` }),
+    const removedIds = Array.from({ length: 50_001 }, (_, index) =>
+      tid(`missing-${String(index).padStart(5, "0")}`),
     );
-    await catalog.applyDelta(batch, [], 2);
+    await catalog.applyDelta([], removedIds, 2);
     await catalog.flushPersist();
 
     expect(env.puts.filter((put) => put.key === BASE_KEY)).toHaveLength(2);
     expect(env.cache().has(DELTA_KEY)).toBe(false);
+    expect(segmentKeys(env)).toHaveLength(0);
     const restored = await restoreCatalog();
     expect(restored.catalog.getCursor()).toBe(2);
-    expect(restored.tracks()).toHaveLength(258);
+    expect(restored.tracks()).toEqual([seed]);
   });
 
   it("ignores a stale delta log with a mismatched generation and does not trust its durable cursor", async () => {
@@ -455,11 +502,13 @@ describe("Catalog delta log persistence", () => {
     await catalog.flushPersist();
     expect(env.cache().has(BASE_KEY)).toBe(true);
     expect(env.cache().has(DELTA_KEY)).toBe(true);
+    expect(segmentKeys(env)).toHaveLength(1);
 
     await catalog.resetCursor();
     expect(catalog.getCursor()).toBe(0);
     expect(env.cache().has(BASE_KEY)).toBe(false);
     expect(env.cache().has(DELTA_KEY)).toBe(false);
+    expect(segmentKeys(env)).toHaveLength(0);
     expect(env.localMap.get("grace.catalogCursor.v1")).toBe("0");
     expect(JSON.parse(env.localMap.get("grace.catalogCursorMeta.v1") ?? "{}")).toEqual({
       cursor: 0,
@@ -489,9 +538,14 @@ describe("Catalog delta log persistence", () => {
 
     const baseKey = `/.grace/catalog/${encoded}`;
     const deltaKey = `/.grace/catalog/${encoded}.delta`;
-    expect(env.puts.map((put) => put.key)).toEqual([baseKey, deltaKey]);
+    const baseGeneration = (
+      (await env.cache().get(baseKey)!.clone().json()) as { snapshotGeneration: string }
+    ).snapshotGeneration;
+    const scopedSegmentKey = segmentKeyFor(baseGeneration, 0, deltaKey);
+    expect(env.puts.map((put) => put.key)).toEqual([baseKey, scopedSegmentKey, deltaKey]);
     expect(env.cache().has(BASE_KEY)).toBe(false);
     expect(env.cache().has(DELTA_KEY)).toBe(false);
+    expect(segmentKeys(env, deltaKey)).toEqual([scopedSegmentKey]);
 
     const restored = await restoreCatalog(options);
     expect(restored.catalog.getCursor()).toBe(2);
@@ -725,5 +779,373 @@ describe("Catalog delta log persistence", () => {
       "/api/sync?cursor=2000&limit=1000",
     ]);
     expect(catalog.getCursor()).toBe(2_150);
+  });
+
+  it("appends 100 x 200-track deltas as segments without rewriting the base snapshot and restores exact parity", async () => {
+    const env = setupEnv();
+    const catalog = new Catalog(() => {});
+    const seed = makeTrack("seed", { title: "Seed" });
+    await catalog.applyDelta([seed], [], 1);
+    await catalog.flushPersist();
+    expect(env.puts.filter((put) => put.key === BASE_KEY)).toHaveLength(1);
+
+    const reference = new Map<TrackId, Track>([[seed.id, seed]]);
+    let cursor = 1;
+    for (let batch = 0; batch < 100; batch += 1) {
+      const tracks: Track[] = [];
+      for (let index = 0; index < 200; index += 1) {
+        const value = batch * 200 + index;
+        const track = makeTrack(`bulk-${String(value).padStart(5, "0")}`, {
+          title: `Bulk ${String(value).padStart(5, "0")}`,
+          artist: `Artist ${String(value % 37).padStart(2, "0")}`,
+          album: `Album ${String(value % 53).padStart(2, "0")}`,
+        });
+        tracks.push(track);
+        reference.set(track.id, track);
+      }
+      cursor += 1;
+      await catalog.applyDelta(tracks, [], cursor);
+      await catalog.flushPersist();
+    }
+
+    expect(env.puts.filter((put) => put.key === BASE_KEY)).toHaveLength(1);
+    expect(env.puts.filter((put) => put.key === DELTA_KEY)).toHaveLength(100);
+    const manifest = (await env.cache().get(DELTA_KEY)!.clone().json()) as {
+      version: number;
+      segments: Array<{ index: number; deltaCount: number }>;
+    };
+    expect(manifest.version).toBe(2);
+    expect(manifest.segments).toHaveLength(100);
+    expect(segmentKeys(env)).toHaveLength(100);
+
+    const restored = await restoreCatalog();
+    expect(restored.catalog.getCursor()).toBe(cursor);
+    const restoredTracks = restored.tracks();
+    expect(restoredTracks).toHaveLength(20_001);
+    const restoredById = new Map(restoredTracks.map((track) => [track.id, track]));
+    expect(restoredById.get(seed.id)).toEqual(seed);
+    expect(restoredById.get(tid("bulk-19999"))).toEqual(reference.get(tid("bulk-19999")));
+
+    setupEnv();
+    const full = new Catalog(() => {});
+    await full.applyDelta([...reference.values()], [], cursor);
+    await full.flushPersist();
+    const restoredFull = await restoreCatalog();
+    expect(restoredFull.catalog.getCursor()).toBe(cursor);
+    expect(restoredTracks).toEqual(restoredFull.tracks());
+  });
+
+  it("falls back to the base snapshot when a delta segment is missing or corrupt", async () => {
+    const env = setupEnv();
+    const catalog = new Catalog(() => {});
+    const base = makeTrack("base", { title: "Base" });
+    await catalog.applyDelta([base], [], 1);
+    await catalog.flushPersist();
+    const baseGeneration = (
+      (await env.cache().get(BASE_KEY)!.clone().json()) as { snapshotGeneration: string }
+    ).snapshotGeneration;
+    const d1 = makeTrack("d1", { title: "Delta 1" });
+    const d2 = makeTrack("d2", { title: "Delta 2" });
+    await catalog.applyDelta([d1], [], 2);
+    await catalog.flushPersist();
+    await catalog.applyDelta([d2], [], 3);
+    await catalog.flushPersist();
+    expect(segmentKeys(env)).toHaveLength(2);
+
+    const segment0Key = segmentKeyFor(baseGeneration, 0);
+    const segment1Key = segmentKeyFor(baseGeneration, 1);
+    env.cache().set(segment1Key, new Response('{"version":2,"generation":"', { status: 200 }));
+    const corrupt = await restoreCatalog();
+    expect(corrupt.catalog.getCursor()).toBe(1);
+    expect(corrupt.tracks()).toEqual([base]);
+
+    env.cache().delete(segment1Key);
+    const missing = await restoreCatalog();
+    expect(missing.catalog.getCursor()).toBe(1);
+    expect(missing.tracks()).toEqual([base]);
+
+    env.cache().delete(segment0Key);
+    const missingFirst = await restoreCatalog();
+    expect(missingFirst.catalog.getCursor()).toBe(1);
+    expect(missingFirst.tracks()).toEqual([base]);
+  });
+
+  it("restores legacy v1 delta logs and migrates them into segments on the next flush", async () => {
+    const env = setupEnv();
+    const base = makeTrack("base", { title: "Base" });
+    const d1 = makeTrack("legacy-delta", { title: "Legacy Delta" });
+    env.cache().set(
+      BASE_KEY,
+      Response.json({
+        fromCursor: 0,
+        cursor: 1,
+        hasMore: false,
+        removedTrackIds: [],
+        upsertedTracks: [base],
+        snapshotGeneration: "legacy-gen",
+      }),
+    );
+    writeDeltaLog(env, DELTA_KEY, {
+      version: 1,
+      generation: "legacy-gen",
+      deltas: [{ cursor: 2, upsertedTracks: [d1], removedTrackIds: [] }],
+    });
+    env.localMap.set("grace.catalogCursor.v1", "2");
+    env.localMap.set(
+      "grace.catalogCursorMeta.v1",
+      JSON.stringify({ cursor: 2, snapshotGeneration: "legacy-gen:1" }),
+    );
+
+    const restored = await restoreCatalog();
+    expect(restored.catalog.getCursor()).toBe(2);
+    expect(restored.tracks()).toEqual([base, d1]);
+
+    const d2 = makeTrack("new-delta", { title: "New Delta" });
+    await restored.catalog.applyDelta([d2], [], 3);
+    await restored.catalog.flushPersist();
+    const manifest = (await env.cache().get(DELTA_KEY)!.clone().json()) as {
+      version: number;
+      generation: string;
+      segments: Array<{ index: number; deltaCount: number }>;
+    };
+    expect(manifest.version).toBe(2);
+    expect(manifest.generation).toBe("legacy-gen");
+    expect(manifest.segments).toEqual([expect.objectContaining({ index: 0, deltaCount: 2 })]);
+    const segment = (await env.cache().get(segmentKeyFor("legacy-gen", 0))!.clone().json()) as {
+      deltas: Array<{ cursor: number }>;
+    };
+    expect(segment.deltas.map((delta) => delta.cursor)).toEqual([2, 3]);
+
+    const restoredAgain = await restoreCatalog();
+    expect(restoredAgain.catalog.getCursor()).toBe(3);
+    expect(restoredAgain.tracks()).toEqual([base, d1, d2]);
+  });
+
+  it("advances the durable cursor only after both segment and manifest writes succeed", async () => {
+    let shouldFail: (key: string) => boolean = () => false;
+    const env = setupEnv({ shouldFailPut: (key) => shouldFail(key) });
+    const catalog = new Catalog(() => {});
+    const base = makeTrack("base", { title: "Base" });
+    await catalog.applyDelta([base], [], 1);
+    await catalog.flushPersist();
+    const baseGeneration = (
+      (await env.cache().get(BASE_KEY)!.clone().json()) as { snapshotGeneration: string }
+    ).snapshotGeneration;
+
+    const delta = makeTrack("delta", { title: "Delta" });
+    shouldFail = (key) => key === DELTA_KEY;
+    await catalog.applyDelta([delta], [], 2, { deferPersist: true });
+    expect(await catalog.flushPersist()).toBe(false);
+    expect(env.localMap.get("grace.catalogCursor.v1")).toBe("1");
+    const afterManifestFail = await restoreCatalog();
+    expect(afterManifestFail.catalog.getCursor()).toBe(1);
+    expect(afterManifestFail.tracks()).toEqual([base]);
+
+    shouldFail = () => false;
+    expect(await catalog.flushPersist()).toBe(true);
+    expect(env.localMap.get("grace.catalogCursor.v1")).toBe("2");
+    expect(segmentKeys(env)).toHaveLength(1);
+    const restored = await restoreCatalog();
+    expect(restored.catalog.getCursor()).toBe(2);
+    expect(restored.tracks()).toEqual([base, delta]);
+
+    const delta2 = makeTrack("delta2", { title: "Delta 2" });
+    shouldFail = (key) => key.startsWith(`${DELTA_KEY}.seg.`);
+    await catalog.applyDelta([delta2], [], 3, { deferPersist: true });
+    expect(await catalog.flushPersist()).toBe(false);
+    expect(env.localMap.get("grace.catalogCursor.v1")).toBe("2");
+    expect(JSON.parse(env.localMap.get("grace.catalogCursorMeta.v1") ?? "{}")).toEqual({
+      cursor: 2,
+      snapshotGeneration: `${baseGeneration}:1`,
+    });
+    // A failed segment write must not leave an uncommitted orphan behind.
+    expect(segmentKeys(env)).toHaveLength(1);
+    const afterSegmentFail = await restoreCatalog();
+    expect(afterSegmentFail.catalog.getCursor()).toBe(2);
+    expect(afterSegmentFail.tracks()).toEqual([base, delta]);
+
+    shouldFail = () => false;
+    expect(await catalog.flushPersist()).toBe(true);
+    expect(env.localMap.get("grace.catalogCursor.v1")).toBe("3");
+    expect(segmentKeys(env)).toHaveLength(2);
+    const restoredAgain = await restoreCatalog();
+    expect(restoredAgain.catalog.getCursor()).toBe(3);
+    expect(restoredAgain.tracks()).toEqual([base, delta, delta2]);
+  });
+
+  it("cleans delta segments deterministically when Cache.keys() throws or is missing", async () => {
+    for (const keysMode of ["throw", "missing"] as const) {
+      const env = setupEnv({ keysMode });
+      const catalog = new Catalog(() => {});
+      const base = makeTrack("base", { title: "Base" });
+      await catalog.applyDelta([base], [], 1);
+      await catalog.flushPersist();
+      const d1 = makeTrack("d1", { title: "Delta 1" });
+      await catalog.applyDelta([d1], [], 2);
+      await catalog.flushPersist();
+      expect(segmentKeys(env)).toHaveLength(1);
+      expect(env.cache().has(DELTA_KEY)).toBe(true);
+
+      await catalog.resetCursor();
+      expect(env.cache().has(BASE_KEY)).toBe(false);
+      expect(env.cache().has(DELTA_KEY)).toBe(false);
+      expect(segmentKeys(env)).toHaveLength(0);
+    }
+
+    {
+      const env = setupEnv({ keysMode: "throw" });
+      const catalog = new Catalog(() => {});
+      const seed = makeTrack("seed", { title: "Seed" });
+      await catalog.applyDelta([seed], [], 1);
+      await catalog.flushPersist();
+      await catalog.applyDelta([makeTrack("d1", { title: "Delta 1" })], [], 2);
+      await catalog.flushPersist();
+      expect(segmentKeys(env)).toHaveLength(1);
+
+      // Item-threshold compaction writes a fresh base snapshot and removes the old manifest
+      // and segments through manifest key derivation even though Cache.keys() throws.
+      const removedIds = Array.from({ length: 50_001 }, (_, index) =>
+        tid(`missing-${String(index).padStart(5, "0")}`),
+      );
+      await catalog.applyDelta([], removedIds, 3);
+      await catalog.flushPersist();
+      expect(env.cache().has(DELTA_KEY)).toBe(false);
+      expect(segmentKeys(env)).toHaveLength(0);
+    }
+  });
+
+  it("removes unusable delta storage on restore after corrupt manifest or missing segment", async () => {
+    const setupTwoDeltas = async () => {
+      const env = setupEnv();
+      const catalog = new Catalog(() => {});
+      const base = makeTrack("base", { title: "Base" });
+      await catalog.applyDelta([base], [], 1);
+      await catalog.flushPersist();
+      const baseGeneration = (
+        (await env.cache().get(BASE_KEY)!.clone().json()) as { snapshotGeneration: string }
+      ).snapshotGeneration;
+      await catalog.applyDelta([makeTrack("d1", { title: "Delta 1" })], [], 2);
+      await catalog.flushPersist();
+      await catalog.applyDelta([makeTrack("d2", { title: "Delta 2" })], [], 3);
+      await catalog.flushPersist();
+      return { env, base, baseGeneration };
+    };
+
+    {
+      const { env, base, baseGeneration } = await setupTwoDeltas();
+      expect(segmentKeys(env)).toHaveLength(2);
+      env.cache().delete(segmentKeyFor(baseGeneration, 1));
+      const restored = await restoreCatalog();
+      expect(restored.catalog.getCursor()).toBe(1);
+      expect(restored.tracks()).toEqual([base]);
+      expect(env.cache().has(DELTA_KEY)).toBe(false);
+      expect(segmentKeys(env)).toHaveLength(0);
+    }
+
+    {
+      const { env, base } = await setupTwoDeltas();
+      writeDeltaLog(env, DELTA_KEY, { version: 2, generation: "wrong", segments: [] });
+      const restored = await restoreCatalog();
+      expect(restored.catalog.getCursor()).toBe(1);
+      expect(restored.tracks()).toEqual([base]);
+      expect(env.cache().has(DELTA_KEY)).toBe(false);
+      expect(segmentKeys(env)).toHaveLength(0);
+    }
+
+    {
+      const { env, base } = await setupTwoDeltas();
+      env.store(CACHE_NAME).set(DELTA_KEY, new Response("{not json", { status: 200 }));
+      const restored = await restoreCatalog();
+      expect(restored.catalog.getCursor()).toBe(1);
+      expect(restored.tracks()).toEqual([base]);
+      expect(env.cache().has(DELTA_KEY)).toBe(false);
+      expect(segmentKeys(env)).toHaveLength(0);
+    }
+  });
+
+  it("keeps stable tie ordering for large batches with new, updated, removed, and re-added tracks", async () => {
+    const collator = new Intl.Collator(undefined, { usage: "sort" });
+    const compareOrder = (a: Track, b: Track) =>
+      collator.compare(a.artist, b.artist) ||
+      collator.compare(a.album, b.album) ||
+      (a.discNumber ?? 0) - (b.discNumber ?? 0) ||
+      (a.trackNumber ?? 0) - (b.trackNumber ?? 0) ||
+      collator.compare(a.title, b.title);
+    const published: Array<ReadonlyArray<Track>> = [];
+    const catalog = new Catalog((tracks) => {
+      published.push([...tracks]);
+    });
+    const makeTie = (id: string, overrides: Partial<Track> = {}): Track =>
+      makeTrack(id, {
+        artist: "Same",
+        album: "Same",
+        discNumber: 1,
+        trackNumber: 1,
+        title: "Same",
+        ...overrides,
+      });
+    const base = Array.from({ length: 40 }, (_, index) => makeTie(`base-${String(index)}`));
+    const sequence = new Map<TrackId, number>();
+    const reference = new Map<TrackId, Track>();
+    base.forEach((track, index) => {
+      sequence.set(track.id, index);
+      reference.set(track.id, track);
+    });
+    let nextSequence = base.length;
+    await catalog.applyDelta(base, [], 1, { deferPersist: true });
+    const applyLarge = async (
+      upserts: ReadonlyArray<Track>,
+      removedIds: ReadonlyArray<TrackId>,
+      cursor: number,
+    ) => {
+      for (const id of removedIds) {
+        reference.delete(id);
+        sequence.delete(id);
+      }
+      const upsertedById = new Map<TrackId, Track>();
+      for (const track of upserts) upsertedById.set(track.id, track);
+      for (const track of upsertedById.values()) {
+        if (!reference.has(track.id)) {
+          sequence.set(track.id, nextSequence);
+          nextSequence += 1;
+        }
+        reference.set(track.id, track);
+      }
+      await catalog.applyDelta(upserts, removedIds, cursor, { deferPersist: true });
+      const expected = [...reference.values()]
+        .sort((a, b) => compareOrder(a, b) || (sequence.get(a.id) ?? 0) - (sequence.get(b.id) ?? 0))
+        .map((track) => track.id);
+      expect(published.at(-1)!.map((track) => track.id)).toEqual(expected);
+    };
+
+    const newTies = Array.from({ length: 20 }, (_, index) => makeTie(`new-${String(index)}`));
+    const updated: Array<Track> = [];
+    for (let index = 0; index < 10; index += 1) {
+      const track = base[index]!;
+      updated.push(
+        index % 2 === 0
+          ? { ...track, title: "Other" }
+          : { ...track, title: "Same", updatedAtMs: index + 1 },
+      );
+    }
+    const removed = base.slice(20, 30).map((track) => track.id);
+    const readded = makeTie("base-20", { title: "Same" });
+    await applyLarge(
+      [...updated, ...newTies, readded, { ...readded, updatedAtMs: 99 }],
+      removed,
+      2,
+    );
+    await applyLarge(
+      Array.from({ length: 40 }, (_, index) =>
+        makeTie(`new2-${String(index)}`, { title: index % 2 === 0 ? "Same" : "Other" }),
+      ),
+      [tid("base-30"), tid("base-31"), tid("new-0")],
+      3,
+    );
+    await applyLarge(
+      Array.from({ length: 200 }, (_, index) => makeTie(`scan-${String(index)}`)),
+      [],
+      4,
+    );
   });
 });

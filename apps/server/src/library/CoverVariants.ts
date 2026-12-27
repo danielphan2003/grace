@@ -14,14 +14,15 @@ import * as Option from "effect/Option";
 
 import * as HttpConditional from "../http/HttpConditional.ts";
 
-const ALLOWED_COVER_WIDTHS = [128, 256, 512, 1024] as const;
+const ALLOWED_COVER_WIDTHS = [128, 256, 512, 1024, 2048, 3000] as const;
 export type CoverWidth = (typeof ALLOWED_COVER_WIDTHS)[number];
 export type CoverFormat = "avif" | "webp" | "jpeg";
 export const COVER_VARIANT_CACHE_MAX_BYTES = 64 * 1024 * 1024;
 export const COVER_VARIANT_MEMORY_CACHE_MAX_BYTES = 64 * 1024 * 1024;
+export const COVER_VARIANT_FALLBACK_TTL_MS = 60 * 1_000;
 const COVER_VARIANT_TOUCH_THROTTLE_MS = 5 * 60 * 1_000;
 export const CANONICAL_COVER_OPTIMIZE_MIN_BYTES = 16 * 1024;
-export const CANONICAL_COVER_MAX_WIDTH = 1024 as const;
+export const CANONICAL_COVER_MAX_WIDTH = 3000 as const;
 export { LOW_RES_COVER_MIN_PX };
 
 export interface CoverDimensions {
@@ -199,6 +200,8 @@ const dirCaches = new Map<string, DirectoryCacheState>();
 interface VariantMemoryCacheEntry {
   readonly bytes: Uint8Array;
   readonly contentType: string;
+  readonly isFallback: boolean;
+  readonly expiresAtMs?: number | undefined;
 }
 const variantMemoryCache = new Map<string, VariantMemoryCacheEntry>();
 let variantMemoryCacheBytes = 0;
@@ -275,9 +278,17 @@ const getVariantGeneration = (hashKey: string): number => variantGenerations.get
 const variantKeyMatchesHash = (key: string, hashKey: string): boolean =>
   NodePath.basename(key).startsWith(`${hashKey}-`);
 
-const getMemoryCachedVariant = (destPath: string): VariantMemoryCacheEntry | undefined => {
+const getMemoryCachedVariant = (
+  destPath: string,
+  nowMs: number,
+): VariantMemoryCacheEntry | undefined => {
   const hit = variantMemoryCache.get(destPath);
   if (hit === undefined) return undefined;
+  if (hit.expiresAtMs !== undefined && nowMs >= hit.expiresAtMs) {
+    variantMemoryCache.delete(destPath);
+    variantMemoryCacheBytes = Math.max(0, variantMemoryCacheBytes - hit.bytes.byteLength);
+    return undefined;
+  }
   variantMemoryCache.delete(destPath);
   variantMemoryCache.set(destPath, hit);
   return hit;
@@ -364,7 +375,21 @@ export const parseCoverWidth = (raw: string | null | undefined): CoverWidth | un
   if (parsed <= 128) return 128;
   if (parsed <= 256) return 256;
   if (parsed <= 512) return 512;
-  return 1024;
+  if (parsed <= 1024) return 1024;
+  if (parsed <= 2048) return 2048;
+  return 3000;
+};
+
+export const shouldReplaceCanonicalCover = (
+  existing: { readonly width?: number; readonly height?: number } | undefined,
+  sourceBytes: Uint8Array,
+): boolean => {
+  if (existing === undefined) return false;
+  const existingMin = Math.min(existing.width ?? 0, existing.height ?? 0);
+  if (existingMin <= 0) return false;
+  const source = readCoverDimensions(sourceBytes);
+  if (source === undefined) return false;
+  return Math.min(source.width, source.height) > existingMin;
 };
 
 /**
@@ -976,7 +1001,7 @@ const runCoverTranscode = async (
   const tmpPath = `${destPath}.tmp-${NodeCrypto.randomBytes(6).toString("hex")}`;
 
   try {
-    const crf = width >= 1024 ? 24 : 26;
+    const crf = width >= 2048 ? 26 : width >= 1024 ? 24 : 26;
     const bytes = await encodeCoverToTmp(sourceBytes, width, format, tmpPath, crf, sourceMimeType);
     if (bytes === null) {
       return null;
@@ -1028,7 +1053,7 @@ export const statCachedVariant = Effect.fn("CoverVariants.statCachedVariant")(fu
   const nowMs = yield* Clock.currentTimeMillis;
   ensureCacheInitialized(resolveCoverCacheDir(dbPath), nowMs);
   const destPath = variantFilePath(dbPath, hash, width, format);
-  const cached = getMemoryCachedVariant(destPath);
+  const cached = getMemoryCachedVariant(destPath, nowMs);
   if (cached !== undefined) {
     touchCachedVariant(NodePath.dirname(destPath), destPath, nowMs);
     return cached.bytes.byteLength;
@@ -1062,20 +1087,20 @@ export const getOrCreateVariant = Effect.fn("CoverVariants.getOrCreateVariant")(
   const hashKey = sanitizeSegment(options.hash);
   const generation = getVariantGeneration(hashKey);
   const isStale = () => getVariantGeneration(hashKey) !== generation;
-  const memoryCached = getMemoryCachedVariant(destPath);
+  const memoryCached = getMemoryCachedVariant(destPath, nowMs);
   if (memoryCached !== undefined) {
     touchCachedVariant(dirPath, destPath, nowMs);
     return Option.some<CoverVariantResult>({
       bytes: memoryCached.bytes,
       contentType: memoryCached.contentType,
-      isFallback: false,
+      isFallback: memoryCached.isFallback,
     });
   }
   const cached = yield* Effect.promise(() => readCachedVariantBytes(destPath, nowMs));
   if (cached !== undefined) {
     const contentType = coverVariantMimeType(options.format);
     if (!isStale()) {
-      putMemoryCachedVariant(destPath, { bytes: cached, contentType });
+      putMemoryCachedVariant(destPath, { bytes: cached, contentType, isFallback: false });
     }
     return Option.some<CoverVariantResult>({
       bytes: cached,
@@ -1099,11 +1124,16 @@ export const getOrCreateVariant = Effect.fn("CoverVariants.getOrCreateVariant")(
       if (Option.isNone(original)) {
         return Exit.succeed(Option.none<CoverVariantResult>());
       }
-      // Canonical covers in SQLite are already <= CANONICAL_COVER_MAX_WIDTH (1024px) WebP or AVIF;
-      // pass them through directly for matching 1024px requests to avoid double-lossy re-encoding.
+      // Canonical WebP/AVIF covers are already compressed; pass them through when the
+      // requested tier does not require downscaling to avoid double-lossy re-encoding.
       const originalMime = original.value.mimeType.trim().toLowerCase();
+      const originalDimensions = readCoverDimensions(original.value.data);
+      const originalMinWidth =
+        originalDimensions === undefined
+          ? 1024
+          : Math.min(originalDimensions.width, originalDimensions.height);
       if (
-        options.width === CANONICAL_COVER_MAX_WIDTH &&
+        options.width >= originalMinWidth &&
         ((options.format === "webp" &&
           originalMime === "image/webp" &&
           isValidWebpPayload(original.value.data)) ||
@@ -1120,6 +1150,7 @@ export const getOrCreateVariant = Effect.fn("CoverVariants.getOrCreateVariant")(
           putMemoryCachedVariant(destPath, {
             bytes: result.bytes,
             contentType: result.contentType,
+            isFallback: false,
           });
         }
         return Exit.succeed(Option.some(result));
@@ -1143,17 +1174,25 @@ export const getOrCreateVariant = Effect.fn("CoverVariants.getOrCreateVariant")(
           putMemoryCachedVariant(destPath, {
             bytes: result.bytes,
             contentType: result.contentType,
+            isFallback: false,
           });
         }
         return Exit.succeed(Option.some(result));
       }
-      return Exit.succeed(
-        Option.some<CoverVariantResult>({
-          bytes: original.value.data,
-          contentType: original.value.mimeType,
+      const fallback: CoverVariantResult = {
+        bytes: original.value.data,
+        contentType: original.value.mimeType,
+        isFallback: true,
+      };
+      if (!isStale()) {
+        putMemoryCachedVariant(destPath, {
+          bytes: fallback.bytes,
+          contentType: fallback.contentType,
           isFallback: true,
-        }),
-      );
+          expiresAtMs: nowMs + COVER_VARIANT_FALLBACK_TTL_MS,
+        });
+      }
+      return Exit.succeed(Option.some(fallback));
     })().finally(() => {
       if (inFlightVariants.get(destPath) === job) {
         inFlightVariants.delete(destPath);

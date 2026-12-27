@@ -18,6 +18,7 @@
     "app-graceaudio": "workspace:*",
     "app-graceplatform": "workspace:*",
     "app-graceuikit": "workspace:*",
+    "effect": "catalog:",
     "nitro-networking": "0.6.1",
     "nitro-ui-cli": "0.6.1",
     "nitro-ui-core": "0.6.1",

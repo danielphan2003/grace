@@ -141,6 +141,16 @@ export const FavoritesResponse = Schema.Struct({
 });
 export interface FavoritesResponse extends Schema.Schema.Type<typeof FavoritesResponse> {}
 
+export const FavoriteToggleResponse = Schema.Struct({
+  trackId: TrackId,
+  favorite: Schema.Boolean,
+  updatedAtMs: Schema.Int,
+});
+export interface FavoriteToggleResponse extends Schema.Schema.Type<typeof FavoriteToggleResponse> {}
+
+export const FavoriteMutationResponse = Schema.Union([FavoritesResponse, FavoriteToggleResponse]);
+export type FavoriteMutationResponse = typeof FavoriteMutationResponse.Type;
+
 export const PrewarmResponse = Schema.Struct({
   accepted: Schema.Literal(true),
   trackId: TrackId,

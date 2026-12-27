@@ -1,5 +1,4 @@
 // @effect-diagnostics nodeBuiltinImport:off globalFetch:off globalFetchInEffect:off preferSchemaOverJson:off -- Orchestrates metadata candidate lookup, atomic retagging via grace-library-importer, and LibraryStore rescan/cache busting.
-import * as NodeCrypto from "node:crypto";
 
 import type {
   ApplyTrackMetadataRequest,
@@ -13,6 +12,7 @@ import * as Clock from "effect/Clock";
 import * as Effect from "effect/Effect";
 import * as Option from "effect/Option";
 
+import * as CoverStorage from "../library/CoverStorage.ts";
 import * as CoverVariants from "../library/CoverVariants.ts";
 import type * as LibraryStore from "../library/LibraryStore.ts";
 import type * as LibraryScanner from "../scanner/LibraryScanner.ts";
@@ -74,11 +74,22 @@ const extractYoutubeThumbnailVideoId = (rawUrl: string): string | null => {
     return null;
   }
 };
-export const fetchRemoteCover = async (
+export type RemoteCoverResult =
+  | { readonly ok: true; readonly mimeType: string; readonly data: Uint8Array }
+  | {
+      readonly ok: false;
+      readonly permanent: boolean;
+      readonly status?: number;
+      readonly reason: string;
+    };
+
+const PERMANENT_COVER_FAILURE_STATUSES = new Set([400, 404, 410, 413, 415]);
+
+export const fetchRemoteCoverResult = async (
   acquisitionBaseUrl: string,
   artworkUrl: string,
   timeoutMs = 10_000,
-): Promise<{ readonly mimeType: string; readonly data: Uint8Array } | null> => {
+): Promise<RemoteCoverResult> => {
   try {
     const res = await fetch(
       new URL(`/cover?url=${encodeURIComponent(artworkUrl)}`, acquisitionBaseUrl),
@@ -88,13 +99,36 @@ export const fetchRemoteCover = async (
         signal: AbortSignal.timeout(timeoutMs),
       },
     );
-    if (!res.ok) return null;
+    if (!res.ok) {
+      return {
+        ok: false,
+        permanent: PERMANENT_COVER_FAILURE_STATUSES.has(res.status),
+        status: res.status,
+        reason: `http ${res.status}`,
+      };
+    }
     const mimeType = res.headers.get("content-type") ?? "image/jpeg";
     const data = new Uint8Array(await res.arrayBuffer());
-    return data.byteLength > 0 ? { mimeType, data } : null;
-  } catch {
-    return null;
+    if (data.byteLength === 0) {
+      return { ok: false, permanent: true, status: res.status, reason: "empty cover body" };
+    }
+    return { ok: true, mimeType, data };
+  } catch (error) {
+    return {
+      ok: false,
+      permanent: false,
+      reason: error instanceof Error ? error.message : String(error),
+    };
   }
+};
+
+export const fetchRemoteCover = async (
+  acquisitionBaseUrl: string,
+  artworkUrl: string,
+  timeoutMs = 10_000,
+): Promise<{ readonly mimeType: string; readonly data: Uint8Array } | null> => {
+  const result = await fetchRemoteCoverResult(acquisitionBaseUrl, artworkUrl, timeoutMs);
+  return result.ok ? { mimeType: result.mimeType, data: result.data } : null;
 };
 
 export const fetchYoutubeThumbnailCover = async (
@@ -183,6 +217,18 @@ export const applyTrackMetadataToLibrary = Effect.fn(
     }
   }
 
+  const existingCoverMeta =
+    existingTrack.coverHash !== undefined
+      ? yield* store.getCoverMeta(existingTrack.coverHash).pipe(Effect.orElseSucceed(Option.none))
+      : Option.none();
+  const shouldUseFetchedCover =
+    fetchedCover !== null &&
+    (existingTrack.coverHash === undefined ||
+      CoverVariants.shouldReplaceCanonicalCover(
+        Option.getOrUndefined(existingCoverMeta),
+        fetchedCover.data,
+      ));
+
   let formatStatus: RetagFormatStatus = "virtual_track";
   let retaggedOnDisk = false;
   let scannedCoverHash: string | undefined;
@@ -204,7 +250,7 @@ export const applyTrackMetadataToLibrary = Effect.fn(
             ...(nextTrackNumber !== undefined ? { trackNumber: nextTrackNumber } : {}),
             ...(nextDiscNumber !== undefined ? { discNumber: nextDiscNumber } : {}),
             clearCompilation: true,
-            ...(fetchedCover !== null
+            ...(shouldUseFetchedCover && fetchedCover !== null
               ? {
                   cover: {
                     mimeType: fetchedCover.mimeType,
@@ -234,26 +280,27 @@ export const applyTrackMetadataToLibrary = Effect.fn(
     }
   }
 
-  let coverHash: string | undefined = scannedCoverHash;
-  if (fetchedCover !== null && coverHash === undefined) {
-    const hash = NodeCrypto.createHash("sha256")
-      .update(fetchedCover.data)
-      .digest("hex")
-      .slice(0, 24);
-    const existingCover = yield* store.getCoverMeta(hash);
-    if (Option.isNone(existingCover)) {
-      const optimized = yield* Effect.promise(() =>
-        CoverVariants.optimizeCanonicalCover(fetchedCover.data, fetchedCover.mimeType),
+  let coverHash: string | undefined = shouldUseFetchedCover
+    ? (scannedCoverHash ?? existingTrack.coverHash)
+    : (existingTrack.coverHash ?? scannedCoverHash);
+  if (shouldUseFetchedCover && fetchedCover !== null) {
+    const currentMeta =
+      coverHash !== undefined
+        ? yield* store.getCoverMeta(coverHash).pipe(Effect.orElseSucceed(Option.none))
+        : Option.none();
+    if (
+      coverHash === undefined ||
+      CoverVariants.shouldReplaceCanonicalCover(
+        Option.getOrUndefined(currentMeta),
+        fetchedCover.data,
+      )
+    ) {
+      coverHash = yield* CoverStorage.storeCanonicalCoverFromSource(
+        store,
+        fetchedCover.data,
+        fetchedCover.mimeType,
       );
-      yield* store.upsertCover({
-        hash,
-        mimeType: optimized.mimeType,
-        data: optimized.data,
-        sizeBytes: optimized.data.byteLength,
-        optimizeAttempted: optimized.attempted,
-      });
     }
-    coverHash = hash;
   }
 
   const updatedOpt = yield* store.applyTrackMetadataUpdate({

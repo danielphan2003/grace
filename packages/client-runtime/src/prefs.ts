@@ -1,4 +1,5 @@
 import type { FederatedPrivacyMode, PlaybackMlSettings, Track, TrackId } from "@grace/contracts";
+import * as Predicate from "effect/Predicate";
 import {
   applyTieredShuffle,
   DEFAULT_PLAYBACK_ML_SETTINGS,
@@ -10,7 +11,6 @@ import {
 import { fnv1a32 } from "./format.ts";
 import type { GraceStorageHost } from "./host.ts";
 import {
-  isRecord,
   type LyricsDisplayPrefs,
   parseLyricsPrefs,
   sanitizeFavoriteTimestamps,
@@ -309,7 +309,7 @@ function sanitizeFederatedPrivacyMode(value: unknown): FederatedPrivacyMode {
 }
 
 export function sanitizeMlSettings(raw: unknown): PlaybackMlSettings {
-  if (!isRecord(raw)) {
+  if (!Predicate.isObject(raw)) {
     return DEFAULT_PLAYBACK_ML_SETTINGS;
   }
   const rec = raw;

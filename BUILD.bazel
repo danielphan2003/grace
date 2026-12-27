@@ -40,8 +40,10 @@ exports_files([
 exports_files(
     [
         "apps/mobile/Modules/GraceAudio/android/src/main/java/com/margelo/nitro/app/graceaudio/QueueDiffPlanner.kt",
+        "apps/mobile/Modules/GraceAudio/android/src/main/java/com/margelo/nitro/app/graceaudio/TrackIndexCache.kt",
         "apps/mobile/Modules/GraceAudio/android/src/main/java/com/margelo/nitro/app/graceaudio/VolumeHoldSkipMachine.kt",
         "apps/mobile/Modules/GracePlatform/android/src/main/java/com/margelo/nitro/app/graceplatform/ArtworkHueExtractor.kt",
+        "apps/mobile/Modules/GracePlatform/android/src/main/java/com/margelo/nitro/app/graceplatform/LocalLibraryScan.kt",
     ],
     visibility = ["//apps/mobile/android:__pkg__"],
 )
@@ -174,6 +176,15 @@ filegroup(
     ),
 )
 
+filegroup(
+    name = "oxlint_plugin_srcs",
+    srcs = glob(
+        ["oxlint-plugin-grace/**"],
+        allow_empty = True,
+        exclude = _COMMON_EXCLUDES,
+    ),
+)
+
 # scripts/songrec-harness.test.ts imports scripts/songrec-harness.ts, which depends on
 # packages/providers/src/{index,Recognition,SongRecHarness}.ts.
 filegroup(
@@ -186,6 +197,7 @@ filegroup(
         ":client_runtime_srcs",
         ":contracts_srcs",
         ":domain_srcs",
+        ":oxlint_plugin_srcs",
         ":root_config_srcs",
     ] + glob(
         [

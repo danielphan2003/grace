@@ -1,5 +1,6 @@
 import { describe, expect, it, vi } from "vite-plus/test";
 import { PlaybackTelemetryEngine, STORAGE_PLAYBACK_TELEMETRY } from "./telemetry.ts";
+import { loadStoredEvents } from "./telemetryStorage.ts";
 import { makeStorage, makeTrack } from "./test-utils.ts";
 
 describe("PlaybackTelemetryEngine persistence", () => {
@@ -106,6 +107,48 @@ describe("PlaybackTelemetryEngine persistence", () => {
     } finally {
       vi.useRealTimers();
     }
+  });
+
+  it("drops stored events with an empty trackId while keeping valid and omitted trackId", () => {
+    const storage = makeStorage();
+    const engine = new PlaybackTelemetryEngine({
+      storage,
+      platform: "web",
+    });
+    const track = makeTrack("trk_valid");
+    engine.beginTrack({
+      track,
+      trigger: "manual_pick",
+      queueLength: 1,
+      queueIndex: 0,
+      nowMs: 1_700_000_000_000,
+    });
+    engine.finishTrack({
+      outcome: "completed",
+      endedPositionMs: track.durationMs,
+      nowMs: 1_700_000_200_000,
+    });
+    engine.flush();
+
+    const parsed = JSON.parse(storage.getItem(STORAGE_PLAYBACK_TELEMETRY) ?? "[]") as Array<
+      Record<string, unknown>
+    >;
+    const baseEvent = parsed[0]!;
+    const { trackId: _omitted, ...omittedBase } = baseEvent;
+    const emptyTrackEvent = { ...baseEvent, eventId: "evt_empty", trackId: "" };
+    const omittedTrackEvent = { ...omittedBase, eventId: "evt_omitted" };
+    const validTrackEvent = { ...baseEvent, eventId: "evt_valid", trackId: "trk_valid" };
+
+    const reloadStorage = makeStorage({
+      [STORAGE_PLAYBACK_TELEMETRY]: JSON.stringify([
+        validTrackEvent,
+        emptyTrackEvent,
+        omittedTrackEvent,
+      ]),
+    });
+
+    const loaded = loadStoredEvents(reloadStorage);
+    expect(loaded.map((event) => event.eventId)).toEqual(["evt_valid", "evt_omitted"]);
   });
 });
 

@@ -282,21 +282,31 @@ describe("GraceClientStore ML", () => {
     });
     store.setConnection({ serverUrl: "https://grace.c-137.me", token: "tok_etag_ml" });
 
-    expect(await store.hydrateMlPriors()).toBe(true);
-    expect(requests[0]?.["If-None-Match"]).toBeUndefined();
-    expect(requests[0]?.Authorization).toBe("Bearer tok_etag_ml");
+    vi.useFakeTimers();
+    try {
+      const baseMs = 1_796_880_000_000;
+      vi.setSystemTime(baseMs);
+      expect(await store.hydrateMlPriors()).toBe(true);
+      expect(requests[0]?.["If-None-Match"]).toBeUndefined();
+      expect(requests[0]?.Authorization).toBe("Bearer tok_etag_ml");
 
-    expect(await store.hydrateMlPriors()).toBe(false);
-    expect(requests[1]?.["If-None-Match"]).toBe('"priors-a"');
+      vi.setSystemTime(baseMs + 5 * 60_000);
+      expect(await store.hydrateMlPriors()).toBe(false);
+      expect(requests[1]?.["If-None-Match"]).toBe('"priors-a"');
 
-    etag = '"priors-b"';
-    totalPlays = 9;
-    expect(await store.hydrateMlPriors()).toBe(true);
-    expect(requests[2]?.["If-None-Match"]).toBe('"priors-a"');
+      etag = '"priors-b"';
+      totalPlays = 9;
+      vi.setSystemTime(baseMs + 10 * 60_000);
+      expect(await store.hydrateMlPriors()).toBe(true);
+      expect(requests[2]?.["If-None-Match"]).toBe('"priors-a"');
 
-    expect(await store.hydrateMlPriors()).toBe(false);
-    expect(requests[3]?.["If-None-Match"]).toBe('"priors-b"');
-    store.dispose();
+      vi.setSystemTime(baseMs + 15 * 60_000);
+      expect(await store.hydrateMlPriors()).toBe(false);
+      expect(requests[3]?.["If-None-Match"]).toBe('"priors-b"');
+      store.dispose();
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it("caches shared-store suggestions independently of the active track and promotes the next pick", () => {

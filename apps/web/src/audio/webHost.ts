@@ -15,6 +15,7 @@ import {
   type SeekbarStylePref,
 } from "@grace/client-runtime";
 import { isLocalCoverHash, localLibrary } from "./LocalLibrary.ts";
+import { getNetworkContext, type NetworkContext } from "./OpfsCache.ts";
 import {
   browserStorageHost,
   findRemoteConnectionForUrl,
@@ -158,9 +159,42 @@ const remoteCoverFailures = new Map<string, number>();
 const remoteCoverInflight = new Set<string>();
 const pendingLocalCoverReads = new Set<string>();
 const coverUrlListeners = new Set<() => void>();
+const requestedLargeCoverContexts = new Map<string, NetworkContext>();
+const REQUESTED_LARGE_COVER_LIMIT = 128;
 let remoteCoverCacheBytes = 0;
 let lastServerFingerprints = new Map<string, string>();
 let remoteCoverEpoch = 0;
+
+const coverArtRequestKey = (coverHash: string, envId?: EnvironmentId): string =>
+  `${envId === undefined || envId === LOCAL_ENVIRONMENT_ID ? "" : envId}|${coverHash}`;
+
+const isConstrainedNetworkContext = (context: NetworkContext): boolean =>
+  context.profile === "cellular" || context.saveData;
+
+const isLargeCoverRequestReusable = (
+  requested: NetworkContext,
+  current: NetworkContext,
+): boolean => {
+  if (!isConstrainedNetworkContext(current)) return true;
+  return (
+    isConstrainedNetworkContext(requested) &&
+    requested.profile === current.profile &&
+    requested.saveData === current.saveData &&
+    requested.effectiveType === current.effectiveType &&
+    requested.downlink === current.downlink
+  );
+};
+
+const rememberLargeCoverRequest = (coverHash: string, envId?: EnvironmentId): void => {
+  const key = coverArtRequestKey(coverHash, envId);
+  requestedLargeCoverContexts.delete(key);
+  requestedLargeCoverContexts.set(key, getNetworkContext());
+  while (requestedLargeCoverContexts.size > REQUESTED_LARGE_COVER_LIMIT) {
+    const oldest = requestedLargeCoverContexts.keys().next().value;
+    if (oldest === undefined) break;
+    requestedLargeCoverContexts.delete(oldest);
+  }
+};
 
 const emitCoverUrls = (): void => {
   for (const listener of coverUrlListeners) {
@@ -238,15 +272,31 @@ export const subscribeCoverUrls = (listener: () => void): (() => void) => {
   };
 };
 
+const resolveRemoteCoverConnection = (envId?: EnvironmentId) =>
+  envId !== undefined && envId !== LOCAL_ENVIRONMENT_ID
+    ? (getRemoteConnectionById(envId) ?? (hasRemoteConnection() ? null : getRemoteConnection()))
+    : getRemoteConnection();
+
+const peekCachedRemoteCoverUrl = (
+  cacheKeySuffix: string,
+  envId?: EnvironmentId,
+): string | undefined => {
+  const targetConn = resolveRemoteCoverConnection(envId);
+  if (targetConn === null) return undefined;
+  const cacheKey = `${targetConn.serverUrl}|${cacheKeySuffix}`;
+  const cached = remoteCoverUrlCache.get(cacheKey);
+  if (cached === undefined) return undefined;
+  remoteCoverUrlCache.delete(cacheKey);
+  remoteCoverUrlCache.set(cacheKey, cached);
+  return cached.url;
+};
+
 const resolveRemoteCoverSrc = (
   path: string,
   cacheKeySuffix: string,
   envId?: EnvironmentId,
 ): string | undefined => {
-  const targetConn =
-    envId !== undefined && envId !== LOCAL_ENVIRONMENT_ID
-      ? (getRemoteConnectionById(envId) ?? (hasRemoteConnection() ? null : getRemoteConnection()))
-      : getRemoteConnection();
+  const targetConn = resolveRemoteCoverConnection(envId);
 
   if (targetConn === null) {
     return path;
@@ -331,8 +381,26 @@ export const resolveCoverArtSrc = (
     return undefined;
   }
 
+  if (width === 1024) rememberLargeCoverRequest(coverHash, envId);
   const path = `/api/covers/${encodeURIComponent(coverHash)}?w=${width}`;
   return resolveRemoteCoverSrc(path, `${coverHash}|${width}`, envId);
+};
+
+export const resolveCoverArtSrcForMediaSession = (
+  coverHash: string | undefined,
+  envId?: EnvironmentId,
+): string | undefined => {
+  if (!coverHash) return undefined;
+  if (isLocalCoverHash(coverHash)) return resolveCoverArtSrc(coverHash, 512, envId);
+  const cachedLarge = peekCachedRemoteCoverUrl(`${coverHash}|1024`, envId);
+  if (cachedLarge !== undefined) return cachedLarge;
+  const requested = requestedLargeCoverContexts.get(coverArtRequestKey(coverHash, envId));
+  if (requested !== undefined && isLargeCoverRequestReusable(requested, getNetworkContext())) {
+    const large = resolveCoverArtSrc(coverHash, 1024, envId);
+    if (large !== undefined) return large;
+    return peekCachedRemoteCoverUrl(`${coverHash}|512`, envId);
+  }
+  return resolveCoverArtSrc(coverHash, 512, envId);
 };
 
 export const resolveDiscoveryCoverSrc = (

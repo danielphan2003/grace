@@ -286,6 +286,8 @@ describe("PlaybackTelemetryEngine shuffle score vectors", () => {
     expect(vectors.skipScores).toHaveLength(tracks.length);
     expect(vectors.shuffleScores).toHaveLength(tracks.length);
     expect(vectors.tasteBoosts).toHaveLength(tracks.length);
+    expect(vectors.sourceTracks).toBe(tracks);
+    expect(vectors.trackCount).toBe(tracks.length);
     for (let i = 0; i < tracks.length; i += 1) {
       const trackId = tracks[i]!.id;
       expect(vectors.skipScores[i]!).toBeCloseTo(maps.skipScoreByTrackId.get(trackId)!, 12);
@@ -390,14 +392,48 @@ describe("PlaybackTelemetryEngine shuffle score vectors", () => {
         });
         const vectorOrder = shuffleTracksWithConfig(tracks, {
           ...baseOptions,
-          skipScores: vectors.skipScores,
-          shuffleScores: vectors.shuffleScores,
-          tasteBoosts: vectors.tasteBoosts,
+          scoreVectors: vectors,
         });
         expect(vectorOrder.map((track) => track.id)).toEqual(mapOrder.map((track) => track.id));
         expect(vectorOrder.every((track, index) => track === mapOrder[index])).toBe(true);
       }
     }
+
+    const reorderedTracks = [...tracks].reverse();
+    const reorderedBase = {
+      config: configs[0]!,
+      favoriteIds,
+      favoriteAddedAtMs,
+      seed: 13,
+      nowMs: nowMs + 60_000,
+    };
+    const reorderedMapOrder = shuffleTracksWithConfig(reorderedTracks, {
+      ...reorderedBase,
+      skipScoreByTrackId: maps.skipScoreByTrackId,
+      shuffleScoreByTrackId: maps.shuffleScoreByTrackId,
+      tasteBoostByTrackId: maps.tasteBoostByTrackId,
+    });
+    const reorderedVectorFallback = shuffleTracksWithConfig(reorderedTracks, {
+      ...reorderedBase,
+      skipScoreByTrackId: maps.skipScoreByTrackId,
+      shuffleScoreByTrackId: maps.shuffleScoreByTrackId,
+      tasteBoostByTrackId: maps.tasteBoostByTrackId,
+      scoreVectors: vectors,
+    });
+    expect(reorderedVectorFallback.map((track) => track.id)).toEqual(
+      reorderedMapOrder.map((track) => track.id),
+    );
+    expect(
+      reorderedVectorFallback.every((track, index) => track === reorderedMapOrder[index]),
+    ).toBe(true);
+    const reorderedUnweighted = shuffleTracksWithConfig(reorderedTracks, reorderedBase);
+    const reorderedUnweightedFallback = shuffleTracksWithConfig(reorderedTracks, {
+      ...reorderedBase,
+      scoreVectors: vectors,
+    });
+    expect(reorderedUnweightedFallback.map((track) => track.id)).toEqual(
+      reorderedUnweighted.map((track) => track.id),
+    );
 
     const empty = new PlaybackTelemetryEngine({
       storage: makeStorage(),
@@ -413,9 +449,7 @@ describe("PlaybackTelemetryEngine shuffle score vectors", () => {
     };
     const withEmptyVectors = shuffleTracksWithConfig(tracks, {
       ...baseOptions,
-      skipScores: emptyVectors.skipScores,
-      shuffleScores: emptyVectors.shuffleScores,
-      tasteBoosts: emptyVectors.tasteBoosts,
+      scoreVectors: emptyVectors,
     });
     const withoutWeights = shuffleTracksWithConfig(tracks, baseOptions);
     expect(withEmptyVectors.map((track) => track.id)).toEqual(

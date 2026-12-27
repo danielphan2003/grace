@@ -4529,13 +4529,7 @@ export class GraceClientStore {
       seed,
       nowMs: Date.now(),
       ignoreTiering,
-      ...(scores
-        ? {
-            skipScores: scores.skipScores,
-            shuffleScores: scores.shuffleScores,
-            tasteBoosts: scores.tasteBoosts,
-          }
-        : {}),
+      ...(scores ? { scoreVectors: scores } : {}),
     };
   }
 

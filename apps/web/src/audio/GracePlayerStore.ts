@@ -4058,13 +4058,7 @@ export class GracePlayerStore {
       seed,
       nowMs: Date.now(),
       ignoreTiering,
-      ...(scores
-        ? {
-            skipScores: scores.skipScores,
-            shuffleScores: scores.shuffleScores,
-            tasteBoosts: scores.tasteBoosts,
-          }
-        : {}),
+      ...(scores ? { scoreVectors: scores } : {}),
     });
   }
 
@@ -4936,13 +4930,7 @@ export class GracePlayerStore {
           favoriteAddedAtMs: this.state.favoriteAddedAtMs,
           seed: this.shuffleSalt,
           nowMs: Date.now(),
-          ...(scores
-            ? {
-                skipScores: scores.skipScores,
-                shuffleScores: scores.shuffleScores,
-                tasteBoosts: scores.tasteBoosts,
-              }
-            : {}),
+          ...(scores ? { scoreVectors: scores } : {}),
         }),
       ];
       this.setState({

@@ -199,6 +199,8 @@ function assertScenarioParity(
   const vectors = scoreTracksForShuffleVectors(model, tracks, context);
   const maps = scoreTracksForSmartShuffle(model, tracks, context);
 
+  expect(vectors.sourceTracks).toBe(tracks);
+  expect(vectors.trackCount).toBe(tracks.length);
   if (referenceMaps.skipScoreByTrackId.size === 0) {
     expect(vectors.skipScores).toHaveLength(0);
     expect(vectors.shuffleScores).toHaveLength(0);

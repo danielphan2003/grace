@@ -1,6 +1,7 @@
 import type { TrackId } from "@grace/contracts";
 import { civilFromDays, MS_PER_DAY } from "./calendar.ts";
 import { deterministicShuffle } from "./playback.ts";
+import type { ShuffleScoreVectors } from "./playbackMl.ts";
 
 export type ShuffleMode = "classic" | "tiered";
 export type ShuffleTierSource = "favorites" | "library";
@@ -113,9 +114,16 @@ export interface TieredShuffleOptions {
   /** Optional positive taste/AudioMuse/dormancy boost `[0, 1]` per track. */
   readonly tasteBoostByTrackId?: ReadonlyMap<TrackId, number>;
   /**
-   * Fast score vectors aligned to `tracks` by index, avoiding ID-keyed Map lookups.
-   * Partial prefix vectors are supported (missing entries use defaults); vectors
-   * longer than `tracks` are rejected in favor of map weights or no weighting.
+   * Preferred aligned score-vector object from `scoreTracksForShuffleVectors`.
+   * Shuffle verifies `sourceTracks` identity and `trackCount` against `tracks`;
+   * a mismatched batch or order falls back to map weights or unweighted shuffle.
+   */
+  readonly scoreVectors?: ShuffleScoreVectors;
+  /**
+   * Lower-level raw score vectors aligned to `tracks` by index, avoiding ID-keyed
+   * Map lookups. Prefer `scoreVectors` for the order-identity check. Partial prefix
+   * vectors are supported (missing entries use defaults); vectors longer than
+   * `tracks` are rejected in favor of map weights or no weighting.
    */
   readonly skipScores?: Float64Array;
   readonly shuffleScores?: Float64Array;
@@ -212,9 +220,28 @@ export function applyTieredShuffle<T extends ShuffleTrackLike>(
   const skipMap = useSmartWeights ? options.skipScoreByTrackId : undefined;
   const shuffleMap = useSmartWeights ? options.shuffleScoreByTrackId : undefined;
   const tasteMap = useSmartWeights ? options.tasteBoostByTrackId : undefined;
-  const rawSkipScores = useSmartWeights ? options.skipScores : undefined;
-  const rawShuffleScores = useSmartWeights ? options.shuffleScores : undefined;
-  const rawTasteBoosts = useSmartWeights ? options.tasteBoosts : undefined;
+  const scoreVectors = useSmartWeights ? options.scoreVectors : undefined;
+  const alignedScoreVectors =
+    scoreVectors !== undefined &&
+    scoreVectors.sourceTracks === (tracks as ReadonlyArray<unknown>) &&
+    scoreVectors.trackCount === tracks.length
+      ? scoreVectors
+      : undefined;
+  const rawSkipScores = useSmartWeights
+    ? scoreVectors !== undefined
+      ? alignedScoreVectors?.skipScores
+      : options.skipScores
+    : undefined;
+  const rawShuffleScores = useSmartWeights
+    ? scoreVectors !== undefined
+      ? alignedScoreVectors?.shuffleScores
+      : options.shuffleScores
+    : undefined;
+  const rawTasteBoosts = useSmartWeights
+    ? scoreVectors !== undefined
+      ? alignedScoreVectors?.tasteBoosts
+      : options.tasteBoosts
+    : undefined;
   // Vectors must be aligned to `tracks` by index. Partial prefix vectors are
   // supported (missing entries fall back to defaults), but over-long vectors
   // indicate a mismatched batch and are rejected in favor of map weights.

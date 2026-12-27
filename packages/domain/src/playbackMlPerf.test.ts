@@ -100,6 +100,8 @@ function assertFixtureParity(trackCount: number, stattedCount: number) {
   expect(vectors.skipScores).toHaveLength(trackCount);
   expect(vectors.shuffleScores).toHaveLength(trackCount);
   expect(vectors.tasteBoosts).toHaveLength(trackCount);
+  expect(vectors.sourceTracks).toBe(tracks);
+  expect(vectors.trackCount).toBe(trackCount);
   let maxDiff = 0;
   for (let i = 0; i < trackCount; i += 1) {
     const id = tracks[i]!.id;
@@ -131,9 +133,7 @@ function assertFixtureParity(trackCount: number, stattedCount: number) {
     });
     const vectorOrder = applyTieredShuffle(tracks, {
       ...baseOptions,
-      skipScores: vectors.skipScores,
-      shuffleScores: vectors.shuffleScores,
-      tasteBoosts: vectors.tasteBoosts,
+      scoreVectors: vectors,
     });
     expect(vectorOrder.every((track, index) => track.id === mapOrder[index]!.id)).toBe(true);
   }

@@ -772,4 +772,101 @@ describe("shuffle", () => {
       }
     }
   });
+
+  it("rejects misaligned score-vector objects and falls back to map or unweighted shuffle", () => {
+    const nowMs = Date.UTC(2026, 11, 23, 12, 0, 0);
+    const tracks = Array.from({ length: 10 }, (_, i) => ({
+      id: TrackId.make(`aligned_${i}`),
+      updatedAtMs: nowMs - i * 86_400_000,
+    }));
+    const favoriteIds = new Set<TrackId>([tracks[1]!.id, tracks[4]!.id]);
+    const favoriteAddedAtMs = new Map<TrackId, number>([
+      [tracks[1]!.id, nowMs],
+      [tracks[4]!.id, nowMs - 8 * 86_400_000],
+    ]);
+    const skipScoreByTrackId = new Map(tracks.map((item, i) => [item.id, (i % 5) * 0.15]));
+    const shuffleScoreByTrackId = new Map(tracks.map((item, i) => [item.id, (i % 3) * 0.2]));
+    const tasteBoostByTrackId = new Map(tracks.map((item, i) => [item.id, (i % 2) * 0.35]));
+    const scoreVectors = {
+      skipScores: Float64Array.from(tracks, (item) => skipScoreByTrackId.get(item.id)!),
+      shuffleScores: Float64Array.from(tracks, (item) => shuffleScoreByTrackId.get(item.id)!),
+      tasteBoosts: Float64Array.from(tracks, (item) => tasteBoostByTrackId.get(item.id)!),
+      sourceTracks: tracks as ReadonlyArray<unknown>,
+      trackCount: tracks.length,
+    };
+    const configs: ReadonlyArray<ShuffleConfig> = [
+      { mode: "classic", tiers: DEFAULT_SHUFFLE_TIERS },
+      { mode: "tiered", tiers: DEFAULT_SHUFFLE_TIERS },
+    ];
+    const reordered = [...tracks].reverse();
+    for (const config of configs) {
+      for (const seed of [2, 17]) {
+        const base = { config, favoriteIds, favoriteAddedAtMs, seed, nowMs };
+        const mapOrder = applyTieredShuffle(tracks, {
+          ...base,
+          skipScoreByTrackId,
+          shuffleScoreByTrackId,
+          tasteBoostByTrackId,
+        });
+        const alignedOrder = applyTieredShuffle(tracks, { ...base, scoreVectors });
+        expect(alignedOrder.map((item) => item.id)).toEqual(mapOrder.map((item) => item.id));
+        expect(alignedOrder.every((item, index) => item === mapOrder[index])).toBe(true);
+
+        const reorderedMapOrder = applyTieredShuffle(reordered, {
+          ...base,
+          skipScoreByTrackId,
+          shuffleScoreByTrackId,
+          tasteBoostByTrackId,
+        });
+        const reorderedFallback = applyTieredShuffle(reordered, {
+          ...base,
+          skipScoreByTrackId,
+          shuffleScoreByTrackId,
+          tasteBoostByTrackId,
+          scoreVectors,
+        });
+        expect(reorderedFallback.map((item) => item.id)).toEqual(
+          reorderedMapOrder.map((item) => item.id),
+        );
+        expect(reorderedFallback.every((item, index) => item === reorderedMapOrder[index])).toBe(
+          true,
+        );
+
+        const reorderedUnweighted = applyTieredShuffle(reordered, base);
+        const reorderedUnweightedFallback = applyTieredShuffle(reordered, {
+          ...base,
+          scoreVectors,
+        });
+        expect(reorderedUnweightedFallback.map((item) => item.id)).toEqual(
+          reorderedUnweighted.map((item) => item.id),
+        );
+      }
+    }
+
+    const mutableTracks = [...tracks];
+    const mutableVectors = { ...scoreVectors, sourceTracks: mutableTracks };
+    mutableTracks.push({ id: TrackId.make("aligned_extra"), updatedAtMs: nowMs });
+    const mutableBase = {
+      config: configs[0]!,
+      favoriteIds,
+      favoriteAddedAtMs,
+      seed: 5,
+      nowMs,
+    };
+    const mutableMapOrder = applyTieredShuffle(mutableTracks, {
+      ...mutableBase,
+      skipScoreByTrackId,
+      shuffleScoreByTrackId,
+      tasteBoostByTrackId,
+    });
+    const mutableFallback = applyTieredShuffle(mutableTracks, {
+      ...mutableBase,
+      skipScoreByTrackId,
+      shuffleScoreByTrackId,
+      tasteBoostByTrackId,
+      scoreVectors: mutableVectors,
+    });
+    expect(mutableFallback.map((item) => item.id)).toEqual(mutableMapOrder.map((item) => item.id));
+    expect(mutableFallback.every((item, index) => item === mutableMapOrder[index])).toBe(true);
+  });
 });

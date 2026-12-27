@@ -3232,6 +3232,9 @@ export interface ShuffleScoreVectors {
   readonly skipScores: Float64Array;
   readonly shuffleScores: Float64Array;
   readonly tasteBoosts: Float64Array;
+  /** Exact input track array these vectors align to by index. */
+  readonly sourceTracks: ReadonlyArray<unknown>;
+  readonly trackCount: number;
 }
 
 /**
@@ -3243,6 +3246,8 @@ export function scoreTracksForShuffleVectors<T extends SkipTrackFeatureInput>(
   tracks: ReadonlyArray<T>,
   context: SkipModelContext,
 ): ShuffleScoreVectors {
+  const trackCount = tracks.length;
+  const sourceTracks = tracks as ReadonlyArray<unknown>;
   if (
     model.totalEvents === 0 &&
     model.federatedRound === 0 &&
@@ -3255,10 +3260,11 @@ export function scoreTracksForShuffleVectors<T extends SkipTrackFeatureInput>(
       skipScores: new Float64Array(0),
       shuffleScores: new Float64Array(0),
       tasteBoosts: new Float64Array(0),
+      sourceTracks,
+      trackCount,
     };
   }
 
-  const trackCount = tracks.length;
   const skipScores = new Float64Array(trackCount);
   const shuffleScores = new Float64Array(trackCount);
   const tasteBoosts = new Float64Array(trackCount);
@@ -3549,7 +3555,7 @@ export function scoreTracksForShuffleVectors<T extends SkipTrackFeatureInput>(
     tasteBoosts[i] = Math.min(1, affinity * 0.65 + dormancyBoost + manualBoost + preSilenceBoost);
   }
 
-  return { skipScores, shuffleScores, tasteBoosts };
+  return { skipScores, shuffleScores, tasteBoosts, sourceTracks, trackCount };
 }
 
 /**

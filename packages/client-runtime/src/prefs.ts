@@ -6,6 +6,7 @@ import {
   deterministicShuffle,
   sanitizeShuffleConfig,
   type ShuffleConfig,
+  type ShuffleScoreVectors,
 } from "@grace/domain";
 import { fnv1a32 } from "./format.ts";
 import type { GraceStorageHost } from "./host.ts";
@@ -228,6 +229,7 @@ export function shuffleTracksWithConfig<T extends Track>(
     readonly skipScoreByTrackId?: ReadonlyMap<TrackId, number>;
     readonly shuffleScoreByTrackId?: ReadonlyMap<TrackId, number>;
     readonly tasteBoostByTrackId?: ReadonlyMap<TrackId, number>;
+    readonly scoreVectors?: ShuffleScoreVectors;
     readonly skipScores?: Float64Array;
     readonly shuffleScores?: Float64Array;
     readonly tasteBoosts?: Float64Array;

@@ -54,6 +54,7 @@ import {
   planOfflinePolicyReconcile,
   runBoundedPool,
 } from "./offlinePolicy.logic.ts";
+import { selectGraceSnapshot, type GraceSelectorCacheRef } from "./graceSelectorCache.ts";
 
 export type { ArtworkStylePref, OfflinePolicyId, SeekbarStylePref };
 
@@ -1000,21 +1001,9 @@ export function useGraceSelector<T>(
   selectorRef.current = selector;
   isEqualRef.current = isEqual;
 
-  const cacheRef = useRef<{ snapshot: GraceClientSnapshot; selected: T } | null>(null);
-  const getSelected = (): T => {
-    const snap = store.getSnapshot();
-    const cached = cacheRef.current;
-    if (cached !== null && cached.snapshot === snap) {
-      return cached.selected;
-    }
-    const next = selectorRef.current(snap);
-    if (cached !== null && isEqualRef.current(cached.selected, next)) {
-      cached.snapshot = snap;
-      return cached.selected;
-    }
-    cacheRef.current = { snapshot: snap, selected: next };
-    return next;
-  };
+  const cacheRef = useRef<GraceSelectorCacheRef<T>["current"]>(null);
+  const getSelected = (): T =>
+    selectGraceSnapshot(cacheRef, store.getSnapshot(), selectorRef.current, isEqualRef.current);
   return useSyncExternalStore(store.subscribe, getSelected);
 }
 

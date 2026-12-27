@@ -1,3 +1,4 @@
+// @effect-diagnostics globalTimers:off -- metadata request timeout and cover-upgrade polling use short UI timers.
 import { useCallback, useEffect, useMemo, useState } from "react";
 import type { CoverUpgradeStatus } from "@grace/contracts";
 import { Text, View } from "nitro-ui-renderer";

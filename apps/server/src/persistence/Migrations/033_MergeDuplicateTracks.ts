@@ -1,3 +1,4 @@
+// @effect-diagnostics preferSchemaOverJson:off tryCatchInEffectGen:off preferEffectFn:off -- One-time migration rewrites legacy JSON columns and merges duplicate catalogue rows.
 import * as Clock from "effect/Clock";
 import * as Effect from "effect/Effect";
 import * as SqlClient from "effect/sql/SqlClient";
@@ -46,7 +47,7 @@ const normalizeText = (value: string): string =>
     .normalize("NFKD")
     .replace(/\p{M}/gu, "")
     .toLowerCase()
-    .replace(/[^a-z0-9]+/gu, " ")
+    .replace(/[^\p{L}\p{N}]+/gu, " ")
     .trim();
 
 const versionSignature = (row: TrackRow): string => {
@@ -62,7 +63,9 @@ const primaryArtist = (row: TrackRow): string => {
   try {
     const parsed: unknown = JSON.parse(row.artists_json ?? "[]");
     if (Array.isArray(parsed)) {
-      const first = parsed.find((value): value is string => typeof value === "string" && value.trim().length > 0);
+      const first = parsed.find(
+        (value): value is string => typeof value === "string" && value.trim().length > 0,
+      );
       if (first !== undefined) return normalizeText(first);
     }
   } catch {
@@ -81,14 +84,14 @@ const scoreTrack = (row: TrackRow): number => {
   if (row.cover_hash !== null) score += 20;
   if (row.has_lyrics === 1) score += 10;
   if (row.metadata_verified_at !== null) score += 5;
-  if (row.duration_ms > 0) score += 2;
+  if (row.duration_ms > 0) score += 15;
   return score;
 };
 
 const durationCompatible = (a: TrackRow, b: TrackRow): boolean =>
   a.duration_ms <= 0 || b.duration_ms <= 0 || Math.abs(a.duration_ms - b.duration_ms) <= 6_000;
 
-const chunked = <T,>(items: ReadonlyArray<T>, size: number): Array<ReadonlyArray<T>> => {
+const chunked = <T>(items: ReadonlyArray<T>, size: number): Array<ReadonlyArray<T>> => {
   const chunks: Array<ReadonlyArray<T>> = [];
   for (let index = 0; index < items.length; index += size) {
     chunks.push(items.slice(index, index + size));
@@ -131,9 +134,12 @@ export default Effect.gen(function* () {
   }
   for (const samePath of byPath.values()) {
     if (samePath.length < 2) continue;
-    const sorted = [...samePath].sort((a, b) => scoreTrack(b) - scoreTrack(a) || a.id.localeCompare(b.id));
+    const sorted = [...samePath].sort(
+      (a, b) => scoreTrack(b) - scoreTrack(a) || a.id.localeCompare(b.id),
+    );
     const target = sorted[0]!;
     const members = sorted.slice(1);
+    assigned.add(target.id);
     for (const member of members) {
       assigned.add(member.id);
       mergeIdMap.set(member.id, target.id);
@@ -147,13 +153,14 @@ export default Effect.gen(function* () {
     .sort((a, b) => scoreTrack(b) - scoreTrack(a) || a.id.localeCompare(b.id));
   for (const row of remaining) {
     if (assigned.has(row.id)) continue;
-    const key = `${normalizeText(row.title)}\u0000${primaryArtist(row)}\u0000${versionSignature(row)}`;
+    const normalizedTitle = normalizeText(row.title);
+    const normalizedArtist = primaryArtist(row);
+    if (normalizedTitle.length === 0 || normalizedArtist.length === 0) continue;
+    const key = `${normalizedTitle}\u0000${normalizedArtist}\u0000${versionSignature(row)}`;
     let matched: { readonly target: TrackRow; readonly members: Array<TrackRow> } | undefined;
     for (const cluster of clusters) {
-      if (
-        `${normalizeText(cluster.target.title)}\u0000${primaryArtist(cluster.target)}\u0000${versionSignature(cluster.target)}` === key &&
-        durationCompatible(cluster.target, row)
-      ) {
+      const clusterKey = `${normalizeText(cluster.target.title)}\u0000${primaryArtist(cluster.target)}\u0000${versionSignature(cluster.target)}`;
+      if (clusterKey === key && durationCompatible(cluster.target, row)) {
         matched = cluster;
         break;
       }
@@ -177,7 +184,12 @@ export default Effect.gen(function* () {
     const readCoverMin = (hash: string | null) =>
       Effect.gen(function* () {
         if (hash === null) return 0;
-        const meta = (yield* sql.unsafe(`SELECT width, height FROM covers WHERE hash = ?`, [hash])) as unknown as ReadonlyArray<{ width: number | null; height: number | null }>;
+        const meta = (yield* sql.unsafe(`SELECT width, height FROM covers WHERE hash = ?`, [
+          hash,
+        ])) as unknown as ReadonlyArray<{
+          readonly width: number | null;
+          readonly height: number | null;
+        }>;
         const row = meta[0];
         if (row === undefined || row.width === null || row.height === null) return 0;
         return Math.min(row.width, row.height);
@@ -203,11 +215,13 @@ export default Effect.gen(function* () {
       // Listening history.
       yield* sql.unsafe(
         `INSERT INTO listening_history (user_id, track_id, last_played_at_ms, last_position_ms, play_count)
-         SELECT user_id, ?, last_played_at_ms, last_position_ms, play_count FROM listening_history WHERE track_id = ?
+         SELECT user_id, ?, last_played_at_ms, last_position_ms, play_count
+         FROM listening_history WHERE track_id = ?
          ON CONFLICT(user_id, track_id) DO UPDATE SET
            last_played_at_ms = MAX(listening_history.last_played_at_ms, excluded.last_played_at_ms),
            last_position_ms = CASE
-             WHEN excluded.last_played_at_ms >= listening_history.last_played_at_ms THEN excluded.last_position_ms
+             WHEN excluded.last_played_at_ms >= listening_history.last_played_at_ms
+               THEN excluded.last_position_ms
              ELSE listening_history.last_position_ms
            END,
            play_count = listening_history.play_count + excluded.play_count`,
@@ -215,11 +229,20 @@ export default Effect.gen(function* () {
       );
       yield* sql.unsafe(`DELETE FROM listening_history WHERE track_id = ?`, [dupId]);
 
-      yield* sql.unsafe(`UPDATE play_events SET track_id = ? WHERE track_id = ?`, [target.id, dupId]);
-      yield* sql.unsafe(`UPDATE music_memories SET track_id = ? WHERE track_id = ?`, [target.id, dupId]);
+      yield* sql.unsafe(`UPDATE play_events SET track_id = ? WHERE track_id = ?`, [
+        target.id,
+        dupId,
+      ]);
+      yield* sql.unsafe(`UPDATE music_memories SET track_id = ? WHERE track_id = ?`, [
+        target.id,
+        dupId,
+      ]);
 
       // Lyrics.
-      yield* sql.unsafe(`UPDATE OR IGNORE lyrics_cache SET track_id = ? WHERE track_id = ?`, [target.id, dupId]);
+      yield* sql.unsafe(`UPDATE OR IGNORE lyrics_cache SET track_id = ? WHERE track_id = ?`, [
+        target.id,
+        dupId,
+      ]);
       yield* sql.unsafe(`DELETE FROM lyrics_cache WHERE track_id = ?`, [dupId]);
       if (member.has_lyrics === 1) {
         hasLyrics = 1;
@@ -249,7 +272,8 @@ export default Effect.gen(function* () {
 
       if (!member.file_path.startsWith("youtube://") && member.file_path !== target.file_path) {
         yield* sql.unsafe(
-          `INSERT OR IGNORE INTO ignored_track_paths (path, target_track_id, created_at_ms) VALUES (?, ?, ?)`,
+          `INSERT OR IGNORE INTO ignored_track_paths
+           (path, target_track_id, created_at_ms) VALUES (?, ?, ?)`,
           [member.file_path, target.id, now],
         );
       }
@@ -285,7 +309,10 @@ export default Effect.gen(function* () {
 
   // Rewrite playback queues and playlist snapshots.
   const queues = (yield* sql.unsafe(
-    `SELECT user_id, track_ids_json, current_index, position_ms, is_playing, revision, updated_at_ms, membership_revision FROM playback_queues`,
+    `SELECT
+       user_id, track_ids_json, current_index, position_ms, is_playing, revision,
+       updated_at_ms, membership_revision
+     FROM playback_queues`,
   )) as unknown as ReadonlyArray<{
     readonly user_id: string;
     readonly track_ids_json: string;
@@ -320,7 +347,10 @@ export default Effect.gen(function* () {
     const revision = queue.revision + 1;
     const membershipRevision = queue.membership_revision + 1;
     yield* sql.unsafe(
-      `UPDATE playback_queues SET track_ids_json = ?, current_index = ?, revision = ?, membership_revision = ?, updated_at_ms = ? WHERE user_id = ?`,
+      `UPDATE playback_queues
+       SET track_ids_json = ?, current_index = ?, revision = ?, membership_revision = ?,
+         updated_at_ms = ?
+       WHERE user_id = ?`,
       [JSON.stringify(nextIds), nextIndex, revision, membershipRevision, now, queue.user_id],
     );
     const payload = JSON.stringify({
@@ -333,9 +363,15 @@ export default Effect.gen(function* () {
       membershipRevision,
       updatedAtMs: now,
     });
-    yield* sql.unsafe(`DELETE FROM sync_events WHERE user_id = ? AND event_tag IN ('QueueChanged', 'QueueStateChanged')`, [queue.user_id]);
     yield* sql.unsafe(
-      `INSERT INTO sync_events (event_tag, entity_id, user_id, payload_json, created_at_ms) VALUES ('QueueChanged', ?, ?, ?, ?)`,
+      `DELETE FROM sync_events
+       WHERE user_id = ? AND event_tag IN ('QueueChanged', 'QueueStateChanged')`,
+      [queue.user_id],
+    );
+    yield* sql.unsafe(
+      `INSERT INTO sync_events
+       (event_tag, entity_id, user_id, payload_json, created_at_ms)
+       VALUES ('QueueChanged', ?, ?, ?, ?)`,
       [queue.user_id, queue.user_id, payload, now],
     );
   }
@@ -366,9 +402,14 @@ export default Effect.gen(function* () {
     if (nextValue === row.value) continue;
     const userId = row.key.slice("playlists:".length);
     yield* sql.unsafe(`UPDATE server_meta SET value = ? WHERE key = ?`, [nextValue, row.key]);
-    yield* sql.unsafe(`DELETE FROM sync_events WHERE user_id = ? AND event_tag = 'PlaylistsChanged'`, [userId]);
     yield* sql.unsafe(
-      `INSERT INTO sync_events (event_tag, entity_id, user_id, payload_json, created_at_ms) VALUES ('PlaylistsChanged', ?, ?, ?, ?)`,
+      `DELETE FROM sync_events WHERE user_id = ? AND event_tag = 'PlaylistsChanged'`,
+      [userId],
+    );
+    yield* sql.unsafe(
+      `INSERT INTO sync_events
+       (event_tag, entity_id, user_id, payload_json, created_at_ms)
+       VALUES ('PlaylistsChanged', ?, ?, ?, ?)`,
       [userId, userId, nextValue, now],
     );
   }
@@ -378,13 +419,19 @@ export default Effect.gen(function* () {
     const values = chunk.map(() => "(?, ?, ?)").join(", ");
     const params: Array<string | number> = [];
     for (const id of chunk) params.push("TrackRemoved", id, now);
-    yield* sql.unsafe(`INSERT INTO sync_events (event_tag, entity_id, created_at_ms) VALUES ${values}`, params);
+    yield* sql.unsafe(
+      `INSERT INTO sync_events (event_tag, entity_id, created_at_ms) VALUES ${values}`,
+      params,
+    );
   }
   for (const chunk of chunked([...mergedTargets], 100)) {
     const values = chunk.map(() => "(?, ?, ?)").join(", ");
     const params: Array<string | number> = [];
     for (const id of chunk) params.push("TrackUpserted", id, now);
-    yield* sql.unsafe(`INSERT INTO sync_events (event_tag, entity_id, created_at_ms) VALUES ${values}`, params);
+    yield* sql.unsafe(
+      `INSERT INTO sync_events (event_tag, entity_id, created_at_ms) VALUES ${values}`,
+      params,
+    );
   }
   const favoriteRows = (yield* sql.unsafe(
     `SELECT user_id, track_id FROM favorite_tracks ORDER BY created_at_ms DESC`,
@@ -397,9 +444,14 @@ export default Effect.gen(function* () {
   }
   for (const [userId, ids] of favoritesByUser) {
     const payload = JSON.stringify(ids);
-    yield* sql.unsafe(`DELETE FROM sync_events WHERE user_id = ? AND event_tag = 'FavoritesChanged'`, [userId]);
     yield* sql.unsafe(
-      `INSERT INTO sync_events (event_tag, entity_id, user_id, payload_json, created_at_ms) VALUES ('FavoritesChanged', ?, ?, ?, ?)`,
+      `DELETE FROM sync_events WHERE user_id = ? AND event_tag = 'FavoritesChanged'`,
+      [userId],
+    );
+    yield* sql.unsafe(
+      `INSERT INTO sync_events
+       (event_tag, entity_id, user_id, payload_json, created_at_ms)
+       VALUES ('FavoritesChanged', ?, ?, ?, ?)`,
       [userId, userId, payload, now],
     );
   }
@@ -414,7 +466,8 @@ export default Effect.gen(function* () {
   yield* sql`DELETE FROM artist_summary`;
   yield* sql`
     INSERT INTO artist_summary (artist, album_count, track_count, cover_hash)
-    SELECT ta.artist, COUNT(DISTINCT t.album) AS album_count, COUNT(*) AS track_count, MIN(t.cover_hash) AS cover_hash
+    SELECT ta.artist, COUNT(DISTINCT t.album) AS album_count, COUNT(*) AS track_count,
+      MIN(t.cover_hash) AS cover_hash
     FROM track_artists ta INNER JOIN tracks t ON t.id = ta.track_id
     GROUP BY ta.artist
   `;

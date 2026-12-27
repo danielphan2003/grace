@@ -326,12 +326,20 @@ export const layer = Layer.effect(
         // fetched cover so a successful retag always updates the canonical artwork.
         const trackId = TrackId.make(candidate.id);
         const currentTrack = yield* store.getTrack(trackId).pipe(Effect.orElseSucceed(Option.none));
-        const currentCoverHash = Option.isSome(currentTrack) ? currentTrack.value.coverHash : undefined;
+        const currentCoverHash = Option.isSome(currentTrack)
+          ? currentTrack.value.coverHash
+          : undefined;
         const currentMeta =
           currentCoverHash !== undefined
             ? yield* store.getCoverMeta(currentCoverHash).pipe(Effect.orElseSucceed(Option.none))
             : Option.none();
-        if (currentCoverHash === undefined || CoverVariants.shouldReplaceCanonicalCover(currentMeta, fetched.data)) {
+        if (
+          currentCoverHash === undefined ||
+          CoverVariants.shouldReplaceCanonicalCover(
+            Option.getOrUndefined(currentMeta),
+            fetched.data,
+          )
+        ) {
           const hashOpt = yield* CoverStorage.storeCanonicalCoverFromSource(
             store,
             fetched.data,

@@ -240,7 +240,13 @@ export const applyTrackMetadataToLibrary = Effect.fn(
       coverHash !== undefined
         ? yield* store.getCoverMeta(coverHash).pipe(Effect.orElseSucceed(Option.none))
         : Option.none();
-    if (coverHash === undefined || CoverVariants.shouldReplaceCanonicalCover(currentMeta, fetchedCover.data)) {
+    if (
+      coverHash === undefined ||
+      CoverVariants.shouldReplaceCanonicalCover(
+        Option.getOrUndefined(currentMeta),
+        fetchedCover.data,
+      )
+    ) {
       coverHash = yield* CoverStorage.storeCanonicalCoverFromSource(
         store,
         fetchedCover.data,

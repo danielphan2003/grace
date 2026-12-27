@@ -364,7 +364,10 @@ export class LibraryStore extends Context.Service<
       updatedAtMs: number,
     ) => Effect.Effect<Option.Option<SyncCursor>, LibraryStoreError>;
     readonly listTrackIndex: () => Effect.Effect<ReadonlyArray<TrackIndexEntry>, LibraryStoreError>;
-    readonly listIgnoredTrackPaths: () => Effect.Effect<ReadonlyMap<string, string>, LibraryStoreError>;
+    readonly listIgnoredTrackPaths: () => Effect.Effect<
+      ReadonlyMap<string, string>,
+      LibraryStoreError
+    >;
     readonly getTrackIndexByFilePath: (
       filePath: string,
     ) => Effect.Effect<Option.Option<TrackIndexEntry>, LibraryStoreError>;

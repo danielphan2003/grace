@@ -127,6 +127,13 @@ export class OperationUpstreamResponseError extends Schema.TaggedError<Operation
   }
 }
 
+export const isOperationBadRequestError = Schema.is(OperationBadRequestError);
+export const isOperationNotFoundError = Schema.is(OperationNotFoundError);
+export const isOperationUnprocessableError = Schema.is(OperationUnprocessableError);
+export const isOperationUnavailableError = Schema.is(OperationUnavailableError);
+export const isOperationBadGatewayError = Schema.is(OperationBadGatewayError);
+export const isOperationUpstreamResponseError = Schema.is(OperationUpstreamResponseError);
+
 export interface AcquisitionJsonResult {
   readonly status: number;
   readonly ok: boolean;

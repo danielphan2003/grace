@@ -67,7 +67,7 @@ import {
 import {
   GraceHttpApi,
   GraceHttpBadRequestError,
-  GraceHttpCommonError,
+  isGraceHttpCommonError,
   GraceHttpConflictError,
   GraceHttpTooManyRequestsError,
 } from "./httpApi.ts";
@@ -134,7 +134,6 @@ const encodeOnDemandUpgradeJobResponse = Schema.encodeSync(OnDemandUpgradeJobRes
 const encodePrewarmResponse = Schema.encodeSync(PrewarmResponse);
 const encodeSaveOnDemandPayload = Schema.encodeSync(SaveOnDemandPayload);
 const encodeStartOnDemandUpgradePayload = Schema.encodeSync(StartOnDemandUpgradePayload);
-const isGraceHttpCommonError = Schema.is(GraceHttpCommonError);
 
 type GraceWsRpc = RpcGroup.Rpcs<typeof GraceWsRpcGroup>;
 const rpcRequest = <Tag extends GraceWsRpc["_tag"]>(tag: Tag) => {

@@ -244,6 +244,7 @@ export const GraceHttpCommonError = Schema.Union([
   GraceHttpServiceUnavailableError,
 ]);
 export type GraceHttpCommonError = typeof GraceHttpCommonError.Type;
+export const isGraceHttpCommonError = Schema.is(GraceHttpCommonError);
 
 const AuthReadErrors = [GraceHttpUnauthorizedError, GraceHttpServiceUnavailableError] as const;
 const BodyErrors = [

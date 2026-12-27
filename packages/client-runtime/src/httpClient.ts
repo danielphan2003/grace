@@ -1,7 +1,7 @@
 // @effect-diagnostics preferSchemaOverJson:off -- decodes raw error bodies and HTTP response bytes before schema decoding.
 import * as HttpApiClient from "effect/http-api/HttpApiClient";
 import * as HttpApi from "effect/http-api/HttpApi";
-import { GraceHttpApi, GraceHttpCommonError } from "@grace/contracts/httpApi";
+import { GraceHttpApi, isGraceHttpCommonError } from "@grace/contracts/httpApi";
 import * as Context from "effect/Context";
 import * as Cookies from "effect/http/Cookies";
 import * as Effect from "effect/Effect";
@@ -593,8 +593,6 @@ const extractErrorMessage = (body: string, fallback: string): string => {
   }
   return trimmed;
 };
-
-const isGraceHttpCommonError = Schema.is(GraceHttpCommonError);
 
 const httpStatusFromTag = (tag: string): number => {
   switch (tag) {

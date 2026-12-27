@@ -1423,11 +1423,34 @@ object GraceAudioController {
       val activeId = p.currentMediaItem?.mediaId
       val target = nextTracks.getOrNull(currentIndex)
       val plan = QueueDiffPlanner.plan(
-        oldTracks = oldTracks.map(::queueTrackSnapshot),
-        newTracks = nextTracks.map(::queueTrackSnapshot),
+        oldTracks = oldTracks,
+        newTracks = nextTracks,
         playerItemCount = p.mediaItemCount,
         activeOldIndex = activeIdx,
         activeNewIndex = currentIndex,
+        trackId = GraceAudioTrack::id,
+        sameItem = { a, b ->
+          a === b ||
+            (
+              a.id == b.id &&
+                a.streamUrl == b.streamUrl &&
+                a.coverUrl == b.coverUrl &&
+                a.title == b.title &&
+                a.artist == b.artist &&
+                a.album == b.album &&
+                a.authHeader == b.authHeader
+            )
+        },
+        sameActiveMetadata = { a, b ->
+          a === b ||
+            (
+              a.coverUrl == b.coverUrl &&
+                a.title == b.title &&
+                a.artist == b.artist &&
+                a.album == b.album &&
+                a.authHeader == b.authHeader
+            )
+        },
       )
       val activeMatches =
         p.mediaItemCount > 0 &&

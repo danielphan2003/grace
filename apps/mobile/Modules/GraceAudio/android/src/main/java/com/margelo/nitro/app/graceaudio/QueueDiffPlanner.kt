@@ -50,17 +50,18 @@ data class QueueDiffPlan(
  * background URL/pin updates or simultaneous prefix/suffix edits never interrupt playback.
  */
 object QueueDiffPlanner {
-  private fun diffSlice(
-    oldTracks: List<QueueTrackSnapshot>,
+  private inline fun <T> diffSlice(
+    oldTracks: List<T>,
     oldFrom: Int,
     oldTo: Int,
-    newTracks: List<QueueTrackSnapshot>,
+    newTracks: List<T>,
     newFrom: Int,
     newTo: Int,
+    sameItem: (T, T) -> Boolean,
   ): QueueRangeOp {
     val minLen = minOf(oldTo - oldFrom, newTo - newFrom)
     var prefix = 0
-    while (prefix < minLen && oldTracks[oldFrom + prefix] == newTracks[newFrom + prefix]) {
+    while (prefix < minLen && sameItem(oldTracks[oldFrom + prefix], newTracks[newFrom + prefix])) {
       prefix += 1
     }
     var oldEnd = oldTo
@@ -68,7 +69,7 @@ object QueueDiffPlanner {
     while (
       oldEnd > oldFrom + prefix &&
       newEnd > newFrom + prefix &&
-      oldTracks[oldEnd - 1] == newTracks[newEnd - 1]
+      sameItem(oldTracks[oldEnd - 1], newTracks[newEnd - 1])
     ) {
       oldEnd -= 1
       newEnd -= 1
@@ -81,12 +82,15 @@ object QueueDiffPlanner {
     )
   }
 
-  fun plan(
-    oldTracks: List<QueueTrackSnapshot>,
-    newTracks: List<QueueTrackSnapshot>,
+  fun <T> plan(
+    oldTracks: List<T>,
+    newTracks: List<T>,
     playerItemCount: Int,
     activeOldIndex: Int,
     activeNewIndex: Int,
+    trackId: (T) -> String,
+    sameItem: (T, T) -> Boolean,
+    sameActiveMetadata: (T, T) -> Boolean,
   ): QueueDiffPlan {
     val fallback = QueueDiffPlan(incremental = false)
     if (playerItemCount != oldTracks.size) return fallback
@@ -99,14 +103,9 @@ object QueueDiffPlanner {
     }
     val oldActive = oldTracks[activeOldIndex]
     val newActive = newTracks[activeNewIndex]
-    if (oldActive.id != newActive.id) return fallback
+    if (trackId(oldActive) != trackId(newActive)) return fallback
 
-    val activeMetadataChanged =
-      oldActive.coverUrl != newActive.coverUrl ||
-        oldActive.title != newActive.title ||
-        oldActive.artist != newActive.artist ||
-        oldActive.album != newActive.album ||
-        oldActive.authHeader != newActive.authHeader
+    val activeMetadataChanged = !sameActiveMetadata(oldActive, newActive)
 
     val afterActive = diffSlice(
       oldTracks = oldTracks,
@@ -115,6 +114,7 @@ object QueueDiffPlanner {
       newTracks = newTracks,
       newFrom = activeNewIndex + 1,
       newTo = newTracks.size,
+      sameItem = sameItem,
     )
     val beforeActive = diffSlice(
       oldTracks = oldTracks,
@@ -123,6 +123,7 @@ object QueueDiffPlanner {
       newTracks = newTracks,
       newFrom = 0,
       newTo = activeNewIndex,
+      sameItem = sameItem,
     )
 
     return QueueDiffPlan(
@@ -132,4 +133,28 @@ object QueueDiffPlanner {
       activeMetadataChanged = activeMetadataChanged,
     )
   }
+
+  fun plan(
+    oldTracks: List<QueueTrackSnapshot>,
+    newTracks: List<QueueTrackSnapshot>,
+    playerItemCount: Int,
+    activeOldIndex: Int,
+    activeNewIndex: Int,
+  ): QueueDiffPlan =
+    plan(
+      oldTracks = oldTracks,
+      newTracks = newTracks,
+      playerItemCount = playerItemCount,
+      activeOldIndex = activeOldIndex,
+      activeNewIndex = activeNewIndex,
+      trackId = QueueTrackSnapshot::id,
+      sameItem = { a, b -> a == b },
+      sameActiveMetadata = { a, b ->
+        a.coverUrl == b.coverUrl &&
+          a.title == b.title &&
+          a.artist == b.artist &&
+          a.album == b.album &&
+          a.authHeader == b.authHeader
+      },
+    )
 }

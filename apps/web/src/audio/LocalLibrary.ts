@@ -2228,16 +2228,18 @@ export class LocalLibrary {
     const pendingAudioRecords = new Map<TrackId, StoredAudioBlobRecord>();
     const queuedCoverHashes = new Set<string>();
     const existingByKey = new Map<string, LocalTrackRecord>();
-    for (const record of this.memoryTracks.values()) {
-      existingByKey.set(
-        fileSkipKey(
-          record.dirBaseKey,
-          record.fileName,
-          record.track.sizeBytes,
-          record.track.updatedAtMs,
-        ),
-        record,
-      );
+    if (audioItems.length > 0) {
+      for (const record of this.memoryTracks.values()) {
+        existingByKey.set(
+          fileSkipKey(
+            record.dirBaseKey,
+            record.fileName,
+            record.track.sizeBytes,
+            record.track.updatedAtMs,
+          ),
+          record,
+        );
+      }
     }
     let updatedLyricsCount = 0;
 
@@ -2466,9 +2468,13 @@ export class LocalLibrary {
     ]);
 
     if (removedCoverHash) {
-      const stillUsed = [...this.memoryTracks.values()].some(
-        (rec) => rec.track.coverHash === removedCoverHash,
-      );
+      let stillUsed = false;
+      for (const rec of this.memoryTracks.values()) {
+        if (rec.track.coverHash === removedCoverHash) {
+          stillUsed = true;
+          break;
+        }
+      }
       if (!stillUsed) {
         const removedCover = this.memoryCovers.get(removedCoverHash);
         if (removedCover !== undefined) {

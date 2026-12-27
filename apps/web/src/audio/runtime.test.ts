@@ -539,6 +539,94 @@ describe("WebAudioEngine hardening", () => {
     engine.pause();
     expect(created[0]?.pause).toHaveBeenCalledOnce();
   });
+
+  it("skips local lookahead blob.arrayBuffer() when aborted in flight and keeps parity on success", async () => {
+    const decodeAudioData = vi.fn(async () => ({ duration: 2, length: 4, numberOfChannels: 2 }));
+    class Context {
+      state = "running";
+      sampleRate = 48_000;
+      currentTime = 0;
+      createGain() {
+        return { connect: vi.fn(), gain: { setTargetAtTime: vi.fn() } };
+      }
+      createBufferSource() {
+        return {
+          playbackRate: { value: 1 },
+          start: vi.fn(),
+          stop: vi.fn(),
+          connect: vi.fn(),
+          disconnect: vi.fn(),
+          addEventListener: vi.fn(),
+        };
+      }
+      decodeAudioData = decodeAudioData;
+      async suspend() {}
+      async resume() {}
+    }
+    vi.stubGlobal("AudioContext", Context);
+    vi.stubGlobal("navigator", { maxTouchPoints: 0, connection: { type: "ethernet" } });
+
+    const localNext: Track = { ...track, id: tid("local_next"), durationMs: 10_000 };
+    const cancelledArrayBuffer = vi.fn(async () => new ArrayBuffer(8));
+    const okArrayBuffer = vi.fn(async () => new ArrayBuffer(8));
+    const resolvers: Array<(blob: Blob | null) => void> = [];
+    const onSnapshot = vi.fn();
+
+    const engine = new WebAudioEngine(
+      new OpfsAudioCache(),
+      onSnapshot,
+      vi.fn(),
+      undefined,
+      undefined,
+      {
+        hasLocalAudio: () => true,
+        readLocalAudio: () =>
+          new Promise<Blob | null>((resolve) => {
+            resolvers.push(resolve);
+          }),
+      },
+    );
+    const internals = engine as unknown as {
+      nextTrack: Track | undefined;
+      nextBuffer: { readonly trackId: TrackId } | null;
+      lookahead: AbortController | null;
+      prepareNext: () => void;
+    };
+
+    const flushMicrotasks = async () => {
+      for (let i = 0; i < 16; i += 1) {
+        await Promise.resolve();
+      }
+    };
+
+    // Cancelled while local blob lookup is in flight.
+    internals.nextTrack = localNext;
+    internals.prepareNext();
+    expect(internals.lookahead).not.toBeNull();
+    engine.invalidateLookahead();
+    expect(internals.lookahead).toBeNull();
+    resolvers[0]!({ arrayBuffer: cancelledArrayBuffer } as unknown as Blob);
+    await flushMicrotasks();
+
+    expect(cancelledArrayBuffer).not.toHaveBeenCalled();
+    expect(decodeAudioData).not.toHaveBeenCalled();
+    expect(internals.nextBuffer).toBeNull();
+    expect(internals.lookahead).toBeNull();
+    expect(onSnapshot).not.toHaveBeenCalled();
+
+    // Successful lookahead reads arrayBuffer, decodes, stores nextBuffer, clears lookahead, and emits.
+    internals.nextTrack = localNext;
+    internals.prepareNext();
+    expect(internals.lookahead).not.toBeNull();
+    resolvers[1]!({ arrayBuffer: okArrayBuffer } as unknown as Blob);
+    await flushMicrotasks();
+
+    expect(okArrayBuffer).toHaveBeenCalledOnce();
+    expect(decodeAudioData).toHaveBeenCalledOnce();
+    expect(internals.nextBuffer?.trackId).toBe(localNext.id);
+    expect(internals.lookahead).toBeNull();
+    expect(onSnapshot).toHaveBeenCalledOnce();
+  });
 });
 
 describe("WebAudioEngine streaming TTFA", () => {

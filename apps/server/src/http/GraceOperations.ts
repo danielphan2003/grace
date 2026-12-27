@@ -61,6 +61,7 @@ import * as AudioMuseClient from "../library/AudioMuseClient.ts";
 import * as CoverStorage from "../library/CoverStorage.ts";
 import * as LibraryStore from "../library/LibraryStore.ts";
 import * as ProviderSettings from "../library/ProviderSettings.ts";
+import * as MetadataRefresh from "./MetadataRefresh.ts";
 import * as LibraryScanner from "../scanner/LibraryScanner.ts";
 import {
   backfillMissingRomanizations,
@@ -773,13 +774,13 @@ const fetchAcquisitionJson = Effect.fn("GraceOperations.fetchAcquisitionJson")(f
     return yield* new OperationUnavailableError({ error: "acquisition unavailable" });
   }
   const response = yield* Effect.tryPromise({
-    try: () =>
+    try: (signal: AbortSignal) =>
       fetch(new URL(pathAndQuery, acquisitionBaseUrl), {
         method: options.method ?? "GET",
         ...(options.headers !== undefined ? { headers: options.headers } : {}),
         ...(options.body !== undefined ? { body: options.body } : {}),
         redirect: "error",
-        signal: AbortSignal.timeout(options.timeoutMs ?? 15_000),
+        signal: AbortSignal.any([AbortSignal.timeout(options.timeoutMs ?? 15_000), signal]),
       }),
     catch: () => "acquisition_unreachable" as const,
   }).pipe(Effect.option);
@@ -1096,11 +1097,6 @@ export const updateProviderEnvironment = Effect.fn("GraceOperations.updateProvid
 
 const METADATA_CACHE_TTL_MS = 7 * 24 * 60 * 60 * 1000;
 const METADATA_PENDING_CACHE_TTL_MS = 60_000;
-const MAX_BACKGROUND_METADATA_REFRESHES = 4;
-const inflightArtistRefreshes = new Set<string>();
-const inflightAlbumRefreshes = new Set<string>();
-let activeBackgroundMetadataRefreshes = 0;
-const backgroundMetadataCompletions = new Set<Promise<void>>();
 
 interface MetadataWriteState {
   latestWritten: number;
@@ -1134,10 +1130,6 @@ const reserveMetadataCacheWrite = (scopeKey: string, sequence: number): boolean 
   if (sequence < state.latestWritten) return false;
   state.latestWritten = sequence;
   return true;
-};
-
-export const waitForMetadataRefreshesForTest = async (): Promise<void> => {
-  await Promise.all(backgroundMetadataCompletions);
 };
 
 const normalizeMetadataKey = (value: string): string =>
@@ -1361,31 +1353,10 @@ const fetchAndCacheAlbumMetadata = Effect.fn("GraceOperations.fetchAndCacheAlbum
 
 const startArtistMetadataRefresh = Effect.fn("GraceOperations.startArtistMetadataRefresh")(
   function* (cacheKey: string, artistName: string) {
-    if (
-      inflightArtistRefreshes.has(cacheKey) ||
-      activeBackgroundMetadataRefreshes >= MAX_BACKGROUND_METADATA_REFRESHES
-    ) {
-      return;
-    }
-    inflightArtistRefreshes.add(cacheKey);
-    activeBackgroundMetadataRefreshes += 1;
-    let resolveCompletion = () => {};
-    const completion = new Promise<void>((resolve) => {
-      resolveCompletion = resolve;
-    });
-    backgroundMetadataCompletions.add(completion);
-    yield* Effect.forkDetach(
-      fetchAndCacheArtistMetadata(cacheKey, artistName, true).pipe(
-        Effect.ensuring(
-          Effect.sync(() => {
-            inflightArtistRefreshes.delete(cacheKey);
-            activeBackgroundMetadataRefreshes -= 1;
-            backgroundMetadataCompletions.delete(completion);
-            resolveCompletion();
-          }),
-        ),
-        Effect.ignore,
-      ),
+    const metadataRefresh = yield* MetadataRefresh.MetadataRefresh;
+    yield* metadataRefresh.schedule(
+      `artist:${cacheKey}`,
+      fetchAndCacheArtistMetadata(cacheKey, artistName, true).pipe(Effect.ignore),
     );
   },
 );
@@ -1395,31 +1366,10 @@ const startAlbumMetadataRefresh = Effect.fn("GraceOperations.startAlbumMetadataR
   artist: string,
   album: string,
 ) {
-  if (
-    inflightAlbumRefreshes.has(cacheKey) ||
-    activeBackgroundMetadataRefreshes >= MAX_BACKGROUND_METADATA_REFRESHES
-  ) {
-    return;
-  }
-  inflightAlbumRefreshes.add(cacheKey);
-  activeBackgroundMetadataRefreshes += 1;
-  let resolveCompletion = () => {};
-  const completion = new Promise<void>((resolve) => {
-    resolveCompletion = resolve;
-  });
-  backgroundMetadataCompletions.add(completion);
-  yield* Effect.forkDetach(
-    fetchAndCacheAlbumMetadata(cacheKey, artist, album, true).pipe(
-      Effect.ensuring(
-        Effect.sync(() => {
-          inflightAlbumRefreshes.delete(cacheKey);
-          activeBackgroundMetadataRefreshes -= 1;
-          backgroundMetadataCompletions.delete(completion);
-          resolveCompletion();
-        }),
-      ),
-      Effect.ignore,
-    ),
+  const metadataRefresh = yield* MetadataRefresh.MetadataRefresh;
+  yield* metadataRefresh.schedule(
+    `album:${cacheKey}`,
+    fetchAndCacheAlbumMetadata(cacheKey, artist, album, true).pipe(Effect.ignore),
   );
 });
 

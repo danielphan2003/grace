@@ -1,8 +1,12 @@
 // @effect-diagnostics effectFnOpportunity:off -- Route tests issue concrete HTTP requests against the wired GraceHttpApi routes.
 import { decodeAlbumMetadataResponse, decodeArtistDetailResponse } from "@grace/contracts";
+import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
+import * as Exit from "effect/Exit";
 import * as Fiber from "effect/Fiber";
+import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
+import * as Scope from "effect/Scope";
 import * as TestClock from "effect/testing/TestClock";
 import * as HttpRouter from "effect/http/HttpRouter";
 
@@ -12,11 +16,8 @@ import {
   parseMetadataEnrichmentDeadlineMs,
   sanitizeExternalImageUrl,
 } from "../acquisition/ArtistAlbumMetadata.ts";
-import {
-  getAlbumMetadata,
-  getArtistDetail,
-  waitForMetadataRefreshesForTest,
-} from "./GraceOperations.ts";
+import { getAlbumMetadata, getArtistDetail } from "./GraceOperations.ts";
+import * as MetadataRefresh from "./MetadataRefresh.ts";
 import {
   closeLoopbackServer,
   makeTestHttpLayer,
@@ -670,86 +671,46 @@ describe("Artist and Album metadata aggregation and routes", () => {
             releaseAlbum: () => releaseAlbum(),
           };
         }),
-        (fixture) =>
-          Effect.acquireUseRelease(
-            Effect.sync(() =>
-              HttpRouter.toWebHandler(
-                makeTestHttpLayer({ acquisitionUrl: Option.some(serverUrl(fixture.server)) }),
-              ),
-            ),
-            (webHandler) =>
-              Effect.gen(function* () {
-                const firstArtistRes = yield* webRequest(
-                  webHandler,
-                  `/api/artists/${encodeURIComponent("Erid Ensemble")}`,
-                );
-                expect(firstArtistRes.status).toBe(200);
-                const firstArtist = yield* decodeArtistDetailResponse(
-                  yield* responseJson(firstArtistRes),
-                );
-                expect(firstArtist.bio).toBeUndefined();
-                expect(firstArtist.portraitUrl).toBe("https://lh3.googleusercontent.com/erid=w800");
-                yield* Effect.promise(() => fixture.artistStarted);
-                for (let i = 0; i < 3; i += 1) {
-                  const duplicateRes = yield* webRequest(
-                    webHandler,
-                    `/api/artists/${encodeURIComponent("Erid Ensemble")}`,
-                  );
-                  expect(duplicateRes.status).toBe(200);
-                  const duplicate = yield* decodeArtistDetailResponse(
-                    yield* responseJson(duplicateRes),
-                  );
-                  expect(duplicate.bio).toBeUndefined();
-                }
-                expect(fixture.getArtistHits()).toBe(1);
-                expect(fixture.getFullArtistHits()).toBe(1);
-                fixture.releaseArtist();
-                yield* Effect.promise(() => waitForMetadataRefreshesForTest());
-                const refreshedRes = yield* webRequest(
-                  webHandler,
-                  `/api/artists/${encodeURIComponent("Erid Ensemble")}`,
-                );
-                const refreshed = yield* decodeArtistDetailResponse(
-                  yield* responseJson(refreshedRes),
-                );
-                expect(refreshed.bio).toBe("Background enrichment bio.");
-                expect(refreshed.origin).toBe("Kyoto, Japan");
-                expect(refreshed.genres).toEqual(["Chamber", "Ambient"]);
-                expect(fixture.getArtistHits()).toBe(1);
-                expect(fixture.getFullArtistHits()).toBe(1);
+        (fixture) => {
+          const layer = makeTestServicesLayer({
+            acquisitionUrl: Option.some(serverUrl(fixture.server)),
+          });
+          return Effect.gen(function* () {
+            const metadataRefresh = yield* MetadataRefresh.MetadataRefresh;
+            const firstArtist = yield* getArtistDetail("Erid Ensemble");
+            expect(firstArtist.bio).toBeUndefined();
+            expect(firstArtist.portraitUrl).toBe("https://lh3.googleusercontent.com/erid=w800");
+            yield* Effect.promise(() => fixture.artistStarted);
+            for (let i = 0; i < 3; i += 1) {
+              const duplicate = yield* getArtistDetail("Erid Ensemble");
+              expect(duplicate.bio).toBeUndefined();
+            }
+            expect(fixture.getArtistHits()).toBe(1);
+            expect(fixture.getFullArtistHits()).toBe(1);
+            fixture.releaseArtist();
+            yield* metadataRefresh.drain;
+            const refreshed = yield* getArtistDetail("Erid Ensemble");
+            expect(refreshed.bio).toBe("Background enrichment bio.");
+            expect(refreshed.origin).toBe("Kyoto, Japan");
+            expect(refreshed.genres).toEqual(["Chamber", "Ambient"]);
+            expect(fixture.getArtistHits()).toBe(1);
+            expect(fixture.getFullArtistHits()).toBe(1);
 
-                const firstAlbumRes = yield* webRequest(
-                  webHandler,
-                  `/api/albums/metadata?artist=${encodeURIComponent("Erid Ensemble")}&album=${encodeURIComponent("Tau Ceti Sessions")}`,
-                );
-                expect(firstAlbumRes.status).toBe(200);
-                const firstAlbum = yield* decodeAlbumMetadataResponse(
-                  yield* responseJson(firstAlbumRes),
-                );
-                expect(firstAlbum.note).toBeUndefined();
-                yield* Effect.promise(() => fixture.albumStarted);
-                const duplicateAlbumRes = yield* webRequest(
-                  webHandler,
-                  `/api/albums/metadata?artist=${encodeURIComponent("Erid Ensemble")}&album=${encodeURIComponent("Tau Ceti Sessions")}`,
-                );
-                expect(duplicateAlbumRes.status).toBe(200);
-                expect(fixture.getAlbumHits()).toBe(1);
-                expect(fixture.getFullAlbumHits()).toBe(1);
-                fixture.releaseAlbum();
-                yield* Effect.promise(() => waitForMetadataRefreshesForTest());
-                const refreshedAlbumRes = yield* webRequest(
-                  webHandler,
-                  `/api/albums/metadata?artist=${encodeURIComponent("Erid Ensemble")}&album=${encodeURIComponent("Tau Ceti Sessions")}`,
-                );
-                const refreshedAlbum = yield* decodeAlbumMetadataResponse(
-                  yield* responseJson(refreshedAlbumRes),
-                );
-                expect(refreshedAlbum.note).toBe("Background album note.");
-                expect(fixture.getAlbumHits()).toBe(1);
-                expect(fixture.getFullAlbumHits()).toBe(1);
-              }),
-            (webHandler) => Effect.promise(() => webHandler.dispose()),
-          ),
+            const firstAlbum = yield* getAlbumMetadata("Erid Ensemble", "Tau Ceti Sessions");
+            expect(firstAlbum.note).toBeUndefined();
+            yield* Effect.promise(() => fixture.albumStarted);
+            const duplicateAlbum = yield* getAlbumMetadata("Erid Ensemble", "Tau Ceti Sessions");
+            expect(duplicateAlbum.note).toBeUndefined();
+            expect(fixture.getAlbumHits()).toBe(1);
+            expect(fixture.getFullAlbumHits()).toBe(1);
+            fixture.releaseAlbum();
+            yield* metadataRefresh.drain;
+            const refreshedAlbum = yield* getAlbumMetadata("Erid Ensemble", "Tau Ceti Sessions");
+            expect(refreshedAlbum.note).toBe("Background album note.");
+            expect(fixture.getAlbumHits()).toBe(1);
+            expect(fixture.getFullAlbumHits()).toBe(1);
+          }).pipe(Effect.provide(layer));
+        },
         (fixture) => Effect.promise(() => closeLoopbackServer(fixture.server)),
       ),
   );
@@ -813,34 +774,107 @@ describe("Artist and Album metadata aggregation and routes", () => {
           getFullHits: () => fullHits,
         };
       }),
-      (fixture) =>
-        Effect.acquireUseRelease(
-          Effect.sync(() =>
-            HttpRouter.toWebHandler(
-              makeTestHttpLayer({ acquisitionUrl: Option.some(serverUrl(fixture.server)) }),
-            ),
-          ),
-          (webHandler) =>
-            Effect.gen(function* () {
-              for (let i = 0; i < 6; i += 1) {
-                const response = yield* webRequest(
-                  webHandler,
-                  `/api/artists/${encodeURIComponent(`Artist ${i}`)}`,
-                );
-                expect(response.status).toBe(200);
-                yield* Effect.promise(() => response.arrayBuffer());
-              }
-              yield* Effect.promise(() => fixture.fourStarted);
-              expect(fixture.getArtistHits()).toBe(6);
-              expect(fixture.getFullHits()).toBe(4);
-              fixture.releaseAll();
-              yield* Effect.promise(() => waitForMetadataRefreshesForTest());
-              expect(fixture.getFullHits()).toBe(4);
-            }),
-          (webHandler) => Effect.promise(() => webHandler.dispose()),
-        ),
+      (fixture) => {
+        const layer = makeTestServicesLayer({
+          acquisitionUrl: Option.some(serverUrl(fixture.server)),
+        });
+        return Effect.gen(function* () {
+          const metadataRefresh = yield* MetadataRefresh.MetadataRefresh;
+          for (let i = 0; i < 6; i += 1) {
+            const artist = yield* getArtistDetail(`Artist ${i}`);
+            expect(artist.name).toBe(`Artist ${i}`);
+          }
+          yield* Effect.promise(() => fixture.fourStarted);
+          expect(fixture.getArtistHits()).toBe(6);
+          expect(fixture.getFullHits()).toBe(4);
+          fixture.releaseAll();
+          yield* metadataRefresh.drain;
+          expect(fixture.getFullHits()).toBe(4);
+        }).pipe(Effect.provide(layer));
+      },
       (fixture) => Effect.promise(() => closeLoopbackServer(fixture.server)),
     ),
+  );
+
+  it.effect("aborts an in-flight background metadata refresh on layer shutdown", () =>
+    Effect.gen(function* () {
+      let markStarted = () => {};
+      const fullStarted = new Promise<void>((resolve) => {
+        markStarted = resolve;
+      });
+      let markAborted = () => {};
+      const requestAborted = new Promise<void>((resolve) => {
+        markAborted = resolve;
+      });
+      let releaseFull = () => {};
+      const gate = new Promise<void>((resolve) => {
+        releaseFull = resolve;
+      });
+      const server = yield* Effect.acquireRelease(
+        Effect.promise(() =>
+          startLoopbackServer(async (req, res) => {
+            const url = new URL(req.url ?? "/", "http://127.0.0.1");
+            if (url.pathname !== "/artist/metadata") {
+              res.writeHead(404);
+              res.end();
+              return;
+            }
+            const name = url.searchParams.get("name") ?? "Shutdown Artist";
+            if (url.searchParams.get("enrichment") === "full") {
+              res.once("close", () => {
+                if (!res.writableEnded) markAborted();
+              });
+              markStarted();
+              await gate;
+              if (!res.destroyed && !res.writableEnded) {
+                res.writeHead(200, { "content-type": "application/json" });
+                res.end(
+                  JSON.stringify({
+                    name,
+                    bio: "Late bio",
+                    topSongs: [],
+                    discography: [],
+                    similarArtists: [],
+                    fetchedAtMs: 1_796_880_000_000,
+                  }),
+                );
+              }
+              return;
+            }
+            res.writeHead(200, { "content-type": "application/json" });
+            res.end(
+              JSON.stringify({
+                name,
+                topSongs: [],
+                discography: [],
+                similarArtists: [],
+                fetchedAtMs: 1_796_880_000_000,
+                enrichmentPending: true,
+              }),
+            );
+          }),
+        ),
+        (instance) =>
+          Effect.promise(() => {
+            releaseFull();
+            return closeLoopbackServer(instance);
+          }),
+      );
+      const scope = yield* Scope.make();
+      yield* Effect.addFinalizer(() => Scope.close(scope, Exit.void).pipe(Effect.ignore));
+      const layer = makeTestServicesLayer({
+        acquisitionUrl: Option.some(serverUrl(server)),
+      });
+      const context = yield* Layer.buildWithScope(layer, scope);
+      const metadataRefresh = Context.get(context, MetadataRefresh.MetadataRefresh);
+      const artist = yield* Effect.provide(getArtistDetail("Shutdown Artist"), context);
+      expect(artist.bio).toBeUndefined();
+      yield* Effect.promise(() => fullStarted);
+      yield* Scope.close(scope, Exit.void);
+      yield* Effect.promise(() => requestAborted);
+      expect(yield* metadataRefresh.schedule("after-shutdown", Effect.void)).toBe(false);
+      yield* metadataRefresh.drain;
+    }),
   );
 
   it("validates metadata enrichment deadline configuration", () => {
@@ -966,9 +1000,10 @@ describe("Artist and Album metadata aggregation and routes", () => {
           acquisitionUrl: Option.some(serverUrl(server)),
         });
         yield* Effect.gen(function* () {
+          const metadataRefresh = yield* MetadataRefresh.MetadataRefresh;
           yield* TestClock.setTime(t0);
           expect((yield* getArtistDetail("Backoff Artist")).bio).toBeUndefined();
-          yield* Effect.promise(() => waitForMetadataRefreshesForTest());
+          yield* metadataRefresh.drain;
           expect(fullHits).toBe(1);
 
           yield* TestClock.setTime(t0 + 30_000);
@@ -977,7 +1012,7 @@ describe("Artist and Album metadata aggregation and routes", () => {
 
           yield* TestClock.setTime(t0 + 61_000);
           expect((yield* getArtistDetail("Backoff Artist")).bio).toBeUndefined();
-          yield* Effect.promise(() => waitForMetadataRefreshesForTest());
+          yield* metadataRefresh.drain;
           expect(fullHits).toBe(2);
 
           yield* TestClock.setTime(t0 + 100_000);
@@ -986,7 +1021,7 @@ describe("Artist and Album metadata aggregation and routes", () => {
 
           yield* TestClock.setTime(t0 + 122_000);
           expect((yield* getArtistDetail("Backoff Artist")).bio).toBeUndefined();
-          yield* Effect.promise(() => waitForMetadataRefreshesForTest());
+          yield* metadataRefresh.drain;
           expect(fullHits).toBe(3);
 
           yield* TestClock.setTime(t0 + 160_000);
@@ -995,7 +1030,7 @@ describe("Artist and Album metadata aggregation and routes", () => {
 
           yield* TestClock.setTime(t0 + 183_000);
           expect((yield* getArtistDetail("Backoff Artist")).bio).toBeUndefined();
-          yield* Effect.promise(() => waitForMetadataRefreshesForTest());
+          yield* metadataRefresh.drain;
           expect(fullHits).toBe(4);
           expect((yield* getArtistDetail("Backoff Artist")).bio).toBe("Recovered bio");
         }).pipe(Effect.provide(layer));

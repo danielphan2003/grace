@@ -204,12 +204,17 @@ const makeSyntheticMp4 = (
     readonly zeroMdat?: boolean;
     readonly withMdat?: boolean;
     readonly extraTopLevel?: ReadonlyArray<Buffer>;
+    readonly omitEsds?: boolean;
+    readonly stsdEntryCount?: number;
   } = {},
 ): Buffer => {
   const esds = mp4Box("esds", options.esds ?? makeEsdsPayload());
-  const sampleEntry = mp4Box(options.entryType ?? "mp4a", Buffer.concat([Buffer.alloc(28), esds]));
+  const sampleEntry = mp4Box(
+    options.entryType ?? "mp4a",
+    options.omitEsds === true ? Buffer.alloc(28) : Buffer.concat([Buffer.alloc(28), esds]),
+  );
   const stsdPayload = Buffer.alloc(8);
-  stsdPayload.writeUInt32BE(1, 4);
+  stsdPayload.writeUInt32BE(options.stsdEntryCount ?? 1, 4);
   const stsd = mp4Box("stsd", Buffer.concat([stsdPayload, sampleEntry]));
   const trak = mp4Box("trak", mp4Box("mdia", mp4Box("minf", mp4Box("stbl", stsd))));
   const moov = mp4Box("moov", trak, options.largeMoov === true ? "large" : "normal");
@@ -773,6 +778,9 @@ describe("@grace/server/scanner/AudioQuality", () => {
       expect(await writeAndInspect(makeSyntheticMp4({ withMdat: false }))).toBeUndefined();
       expect(await writeAndInspect(makeSyntheticMp4({ duplicateMoov: true }))).toBeUndefined();
       expect(await writeAndInspect(makeSyntheticMp4({ entryType: "mp4v" }))).toBeUndefined();
+      expect(await writeAndInspect(makeSyntheticMp4({ omitEsds: true }))).toBeUndefined();
+      expect(await writeAndInspect(makeSyntheticMp4({ stsdEntryCount: 0 }))).toBeUndefined();
+      expect(await writeAndInspect(makeSyntheticMp4({ stsdEntryCount: 2 }))).toBeUndefined();
       expect(
         await writeAndInspect(Buffer.concat([makeSyntheticMp4(), Buffer.from([1, 2, 3, 4])])),
       ).toBeUndefined();
@@ -795,6 +803,7 @@ describe("@grace/server/scanner/AudioQuality", () => {
         makeEsdsPayload({ averageBitrate: 200_000, maximumBitrate: 100_000 }),
         makeEsdsPayload({ averageBitrate: 11_000_000, maximumBitrate: 12_000_000 }),
         makeEsdsPayload({ objectTypeIndication: 0x20 }),
+        makeEsdsPayload({ esLength: 12 }),
         makeEsdsPayload({ esLength: 999 }),
         makeEsdsPayload({ configLength: 12 }),
         makeEsdsPayload({ configLength: 999 }),
@@ -831,6 +840,23 @@ describe("@grace/server/scanner/AudioQuality", () => {
             { type: "mp4a", esds: makeEsdsPayload({ averageBitrate: 128_000 }) },
             { type: "mp4a", esds: makeEsdsPayload({ averageBitrate: 192_000 }) },
           ]),
+        ),
+      ).toBeUndefined();
+      const mixedEntries = mp4Box(
+        "stsd",
+        Buffer.concat([
+          Buffer.from([0, 0, 0, 0, 0, 0, 0, 2]),
+          mp4Box("mp4a", Buffer.concat([Buffer.alloc(28), mp4Box("esds", makeEsdsPayload())])),
+          mp4Box("mp4a", Buffer.alloc(28)),
+        ]),
+      );
+      const mixedTrak = mp4Box(
+        "trak",
+        mp4Box("mdia", mp4Box("minf", mp4Box("stbl", mixedEntries))),
+      );
+      expect(
+        await writeAndInspect(
+          Buffer.concat([mp4Box("mdat", Buffer.alloc(64)), mp4Box("moov", mixedTrak)]),
         ),
       ).toBeUndefined();
 
@@ -1153,6 +1179,89 @@ describe("@grace/server/scanner/AudioQuality", () => {
           expect(Number.isFinite(result.audioBytes)).toBe(true);
           expect(result.audioBytes).toBeGreaterThan(0);
           expect(result.audioBytes).toBeLessThanOrEqual(bytes.length);
+        }
+      }
+    });
+  });
+
+  it("rejects every truncation and byte-sweep malformation of synthetic lossy containers", async () => {
+    await withTempDir(async (dir) => {
+      const random = seededRandom(0x179_0004);
+      const mp3Path = NodePath.join(dir, "truncate.mp3");
+      const m4aPath = NodePath.join(dir, "truncate.m4a");
+      const opusPath = NodePath.join(dir, "truncate.opus");
+      const baseMp3 = makeSyntheticMp3({ frameCount: 2, xingBytes: MP3_FRAME_SIZE * 3 });
+      const baseM4a = makeSyntheticMp4({ moovFirst: true });
+      const baseOpus = makeSyntheticOpus({ audioBytes: 64, tagsLength: 16 });
+
+      const assertMp3Invariants = (result: Awaited<ReturnType<typeof inspectMp3FastPath>>) => {
+        if (result === undefined) return;
+        expect(Number.isFinite(result.durationMs)).toBe(true);
+        expect(result.durationMs).toBeGreaterThan(0);
+        expect(Number.isFinite(result.bitrateKbps)).toBe(true);
+        expect(result.bitrateKbps).toBeGreaterThan(0);
+        expect(result.bitrateKbps).toBeLessThanOrEqual(2000);
+      };
+      const assertMp4Invariants = (result: Awaited<ReturnType<typeof findMp4EsdsBitrate>>) => {
+        if (result === undefined) return;
+        expect(Number.isInteger(result)).toBe(true);
+        expect(result).toBeGreaterThan(0);
+        expect(result).toBeLessThanOrEqual(10_000_000);
+      };
+      const assertOpusInvariants = (
+        result: Awaited<ReturnType<typeof inspectOggOpusFastPath>>,
+        fileSize: number,
+      ) => {
+        if (result === undefined) return;
+        expect(Number.isFinite(result.durationMs)).toBe(true);
+        expect(result.durationMs).toBeGreaterThan(0);
+        expect(Number.isFinite(result.audioBytes)).toBe(true);
+        expect(result.audioBytes).toBeGreaterThan(0);
+        expect(result.audioBytes).toBeLessThanOrEqual(fileSize);
+      };
+
+      for (const base of [baseMp3, baseM4a, baseOpus]) {
+        const target = base === baseMp3 ? mp3Path : base === baseM4a ? m4aPath : opusPath;
+        for (let cut = 0; cut < base.length; cut += 1) {
+          await NodeFSP.writeFile(target, base.subarray(0, cut));
+          if (target === mp3Path) {
+            expect(await inspectMp3FastPath(target)).toBeUndefined();
+          } else if (target === m4aPath) {
+            expect(await findMp4EsdsBitrate(target)).toBeUndefined();
+          } else {
+            expect(await inspectOggOpusFastPath(target)).toBeUndefined();
+          }
+        }
+      }
+
+      const sweepLimit = 96;
+      for (const [base, target] of [
+        [baseMp3, mp3Path],
+        [baseM4a, m4aPath],
+        [baseOpus, opusPath],
+      ] as const) {
+        for (let index = 0; index < Math.min(base.length, sweepLimit); index += 1) {
+          for (const value of [0x00, 0x7f, 0x80, 0xff]) {
+            const mutated = Buffer.from(base);
+            mutated[index] = value;
+            await NodeFSP.writeFile(target, mutated);
+            if (target === mp3Path) assertMp3Invariants(await inspectMp3FastPath(target));
+            else if (target === m4aPath) assertMp4Invariants(await findMp4EsdsBitrate(target));
+            else assertOpusInvariants(await inspectOggOpusFastPath(target), mutated.length);
+          }
+        }
+      }
+
+      for (const length of [0, 1, 2, 3, 7, 16, 26, 27, 28, 31, 63, 64, 127, 255, 256, 1024, 4096]) {
+        const garbage = Buffer.alloc(length);
+        for (let index = 0; index < garbage.length; index += 1) {
+          garbage[index] = Math.floor(random() * 256);
+        }
+        for (const target of [mp3Path, m4aPath, opusPath]) {
+          await NodeFSP.writeFile(target, garbage);
+          if (target === mp3Path) assertMp3Invariants(await inspectMp3FastPath(target));
+          else if (target === m4aPath) assertMp4Invariants(await findMp4EsdsBitrate(target));
+          else assertOpusInvariants(await inspectOggOpusFastPath(target), garbage.length);
         }
       }
     });

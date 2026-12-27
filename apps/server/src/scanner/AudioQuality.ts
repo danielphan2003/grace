@@ -113,7 +113,15 @@ const readMp4Box = async (
   offset: number,
   limit: number,
 ): Promise<Mp4Box | undefined> => {
-  if (offset + 8 > limit) return undefined;
+  if (
+    !Number.isSafeInteger(offset) ||
+    !Number.isSafeInteger(limit) ||
+    offset < 0 ||
+    limit < 0 ||
+    offset + 8 > limit
+  ) {
+    return undefined;
+  }
   const header = new Uint8Array(
     await file.slice(offset, Math.min(offset + 16, limit)).arrayBuffer(),
   );
@@ -149,10 +157,10 @@ const readEsdsAverageBitrate = async (
   );
   if (bytes.length !== payloadLength) return undefined;
   let pos = 4; // version + flags
-  const readDescriptorLength = (): number | undefined => {
+  const readDescriptorLength = (limit: number): number | undefined => {
     let value = 0;
     for (let i = 0; i < 4; i += 1) {
-      if (pos >= bytes.length) return undefined;
+      if (pos >= limit) return undefined;
       const byte = bytes[pos]!;
       pos += 1;
       value = (value << 7) | (byte & 0x7f);
@@ -162,40 +170,41 @@ const readEsdsAverageBitrate = async (
   };
   if (bytes[pos] !== 0x03) return undefined;
   pos += 1;
-  const esDescriptorLength = readDescriptorLength();
+  const esDescriptorLength = readDescriptorLength(bytes.length);
   if (esDescriptorLength === undefined || esDescriptorLength > bytes.length - pos) {
     return undefined;
   }
-  if (pos + 3 > bytes.length) return undefined;
+  const esEnd = pos + esDescriptorLength;
+  if (pos + 3 > esEnd) return undefined;
   pos += 2; // ES_ID
   const flags = bytes[pos]!;
   pos += 1;
   if ((flags & 0x80) !== 0) {
-    if (pos + 2 > bytes.length) return undefined;
+    if (pos + 2 > esEnd) return undefined;
     pos += 2;
   }
   if ((flags & 0x40) !== 0) {
-    if (pos >= bytes.length) return undefined;
+    if (pos >= esEnd) return undefined;
     const urlLength = bytes[pos]!;
     pos += 1;
-    if (pos + urlLength > bytes.length) return undefined;
+    if (pos + urlLength > esEnd) return undefined;
     pos += urlLength;
   }
   if ((flags & 0x20) !== 0) {
-    if (pos + 2 > bytes.length) return undefined;
+    if (pos + 2 > esEnd) return undefined;
     pos += 2;
   }
-  if (bytes[pos] !== 0x04) return undefined;
+  if (pos >= esEnd || bytes[pos] !== 0x04) return undefined;
   pos += 1;
-  const configDescriptorLength = readDescriptorLength();
+  const configDescriptorLength = readDescriptorLength(esEnd);
   if (
     configDescriptorLength === undefined ||
     configDescriptorLength < 13 ||
-    configDescriptorLength > bytes.length - pos
+    configDescriptorLength > esEnd - pos ||
+    pos + 13 > esEnd
   ) {
     return undefined;
   }
-  if (pos + 13 > bytes.length) return undefined;
   const objectTypeIndication = bytes[pos]!;
   pos += 1;
   pos += 1 + 3; // stream type + buffer size
@@ -213,7 +222,7 @@ const MAX_MP4_BOX_SCAN = 10_000;
 export const findMp4EsdsBitrate = async (path: string): Promise<number | undefined> => {
   const file = Bun.file(path);
   const fileSize = file.size;
-  if (!positiveFinite(fileSize)) return undefined;
+  if (!positiveFinite(fileSize) || !Number.isSafeInteger(fileSize)) return undefined;
   let scannedBoxes = 0;
   const readScannedBox = async (offset: number, limit: number): Promise<Mp4Box | undefined> => {
     if (scannedBoxes >= MAX_MP4_BOX_SCAN) return undefined;
@@ -235,79 +244,111 @@ export const findMp4EsdsBitrate = async (path: string): Promise<number | undefin
     offset = box.end;
   }
   if (offset !== fileSize || moov === undefined || !sawMediaData) return undefined;
-  let candidateBitrate: number | undefined;
-  let conflictingBitrate = false;
-  const scanBox = async (box: Mp4Box, depth: number): Promise<void> => {
+  const scanState: {
+    bitrate?: number;
+    ambiguous: boolean;
+    audioEntries: number;
+  } = { ambiguous: false, audioEntries: 0 };
+  const applyBitrate = (
+    state: { bitrate?: number; ambiguous: boolean },
+    bitrate: number | undefined,
+  ) => {
+    if (bitrate === undefined) {
+      state.ambiguous = true;
+    } else if (state.bitrate === undefined) {
+      state.bitrate = bitrate;
+    } else if (state.bitrate !== bitrate) {
+      state.ambiguous = true;
+    }
+  };
+  const containerTypes = new Set(["moov", "trak", "mdia", "minf", "stbl", "wave"]);
+  const scanBox = async (
+    box: Mp4Box,
+    depth: number,
+    state: { bitrate?: number; ambiguous: boolean },
+  ): Promise<void> => {
     if (depth > 6) {
-      conflictingBitrate = true;
+      state.ambiguous = true;
       return;
     }
     if (box.type === "esds") {
-      const bitrate = await readEsdsAverageBitrate(file, box);
-      if (bitrate === undefined) {
-        conflictingBitrate = true;
-      } else if (candidateBitrate === undefined) {
-        candidateBitrate = bitrate;
-      } else if (candidateBitrate !== bitrate) {
-        conflictingBitrate = true;
-      }
+      applyBitrate(state, await readEsdsAverageBitrate(file, box));
       return;
     }
     if (box.type === "stsd") {
-      let cursor = box.payloadStart + 8;
-      if (cursor > box.end) {
-        conflictingBitrate = true;
+      if (box.payloadStart + 8 > box.end) {
+        state.ambiguous = true;
         return;
       }
+      const header = new Uint8Array(
+        await file.slice(box.payloadStart, box.payloadStart + 8).arrayBuffer(),
+      );
+      if (header.length !== 8 || header[0] !== 0) {
+        state.ambiguous = true;
+        return;
+      }
+      const entryCount = readUint32BE(header, 4);
+      if (!positiveFinite(entryCount) || entryCount > MAX_MP4_BOX_SCAN) {
+        state.ambiguous = true;
+        return;
+      }
+      let cursor = box.payloadStart + 8;
+      let seenEntries = 0;
       while (cursor < box.end) {
         const entry = await readScannedBox(cursor, box.end);
         if (entry === undefined) {
-          conflictingBitrate = true;
+          state.ambiguous = true;
+          return;
+        }
+        seenEntries += 1;
+        if (seenEntries > entryCount) {
+          state.ambiguous = true;
           return;
         }
         if (entry.type === "mp4a" || entry.type === "mp3 ") {
+          const entryState: { bitrate?: number; ambiguous: boolean } = { ambiguous: false };
           let childCursor = entry.payloadStart + 28;
           if (childCursor > entry.end) {
-            conflictingBitrate = true;
+            state.ambiguous = true;
             return;
           }
           while (childCursor < entry.end) {
             const child = await readScannedBox(childCursor, entry.end);
             if (child === undefined) {
-              conflictingBitrate = true;
+              state.ambiguous = true;
               return;
             }
-            await scanBox(child, depth + 1);
+            await scanBox(child, depth + 1, entryState);
             childCursor = child.end;
+          }
+          scanState.audioEntries += 1;
+          if (entryState.ambiguous || entryState.bitrate === undefined) {
+            state.ambiguous = true;
+          } else {
+            applyBitrate(state, entryState.bitrate);
           }
         }
         cursor = entry.end;
       }
+      if (seenEntries !== entryCount) state.ambiguous = true;
       return;
     }
-    if (
-      box.type === "moov" ||
-      box.type === "trak" ||
-      box.type === "mdia" ||
-      box.type === "minf" ||
-      box.type === "stbl" ||
-      box.type === "wave"
-    ) {
+    if (containerTypes.has(box.type)) {
       let cursor = box.payloadStart;
       while (cursor < box.end) {
         const child = await readScannedBox(cursor, box.end);
         if (child === undefined) {
-          conflictingBitrate = true;
+          state.ambiguous = true;
           return;
         }
-        await scanBox(child, depth + 1);
+        await scanBox(child, depth + 1, state);
         cursor = child.end;
       }
     }
   };
-  await scanBox(moov, 0);
-  if (conflictingBitrate) return undefined;
-  return candidateBitrate;
+  await scanBox(moov, 0, scanState);
+  if (scanState.ambiguous || scanState.audioEntries === 0) return undefined;
+  return scanState.bitrate;
 };
 
 const skipId3v2Tags = async (file: AudioFile, fileSize: number): Promise<number | undefined> => {
@@ -408,7 +449,8 @@ export const inspectMp3FastPath = async (
 };
 
 const OGG_READ_CHUNK_BYTES = 512 * 1024;
-const MAX_OGG_PAGE_SCAN = 5_000_000;
+const MAX_OGG_PAGE_SCAN = 1_000_000;
+const MAX_OGG_SEGMENT_SCAN = 10_000_000;
 
 const OPUS_SAMPLE_RATE_HZ = 48_000;
 
@@ -439,6 +481,7 @@ export const inspectOggOpusFastPath = async (
   let preSkip: number | undefined;
   let lastGranule: number | undefined;
   let eosGranule: number | undefined;
+  let scannedSegments = 0;
   while (true) {
     let offset = 0;
     while (offset + 27 <= buffer.length) {
@@ -464,6 +507,10 @@ export const inspectOggOpusFastPath = async (
         pageGranule = granule;
       }
       if (segmentCount === 0 || pageIndex >= MAX_OGG_PAGE_SCAN) return undefined;
+      scannedSegments += segmentCount;
+      if (!Number.isSafeInteger(scannedSegments) || scannedSegments > MAX_OGG_SEGMENT_SCAN) {
+        return undefined;
+      }
       const headerSize = 27 + segmentCount;
       if (offset + headerSize > buffer.length) break;
       let dataSize = 0;

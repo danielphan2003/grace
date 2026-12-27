@@ -222,6 +222,7 @@ export {
   type GraceClientStoreOptions,
   type ServerProbeResult,
 } from "./store.ts";
+export { collationSortKey, compareCollationText, compareCollationWithKeys } from "./sortKeys.ts";
 export {
   PlaybackTelemetryEngine,
   STORAGE_FEDERATED_MODEL,

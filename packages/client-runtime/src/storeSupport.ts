@@ -41,6 +41,7 @@ import {
 } from "./parsers.ts";
 import { STORAGE_FAVORITE_TIMESTAMPS } from "./prefs.ts";
 import { foldSearchText } from "./search.ts";
+import { compareTrackTitleCollation } from "./sortKeys.ts";
 
 export const DEFAULT_GRACE_SERVER_URL = "https://grace.c-137.me";
 
@@ -251,15 +252,7 @@ export const makeVirtualTrack = (song: OnDemandCatalogSong): Track => ({
   ...(song.artworkUrl ? { coverHash: song.artworkUrl } : {}),
 });
 
-const trackTitleCollator =
-  typeof Intl !== "undefined" && typeof Intl.Collator === "function"
-    ? new Intl.Collator(undefined, { sensitivity: "variant" })
-    : null;
-
-export const compareTrackTitles = (a: Track, b: Track): number =>
-  trackTitleCollator
-    ? trackTitleCollator.compare(a.title, b.title)
-    : a.title.localeCompare(b.title);
+export const compareTrackTitles = (a: Track, b: Track): number => compareTrackTitleCollation(a, b);
 
 export const EMPTY_TRACK_ID_SET: ReadonlySet<TrackId> = new Set();
 

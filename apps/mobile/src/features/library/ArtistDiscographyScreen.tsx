@@ -1,4 +1,5 @@
 import { useEffect, useState } from "react";
+import { compareCollationText } from "@grace/client-runtime";
 import type { ArtistDiscographyRelease } from "@grace/contracts";
 import { Text, View } from "nitro-ui-renderer";
 import type { DiscographyFilter, RootNavigationProp } from "../../navigation/routes.ts";
@@ -57,7 +58,7 @@ export function filterAndSortDiscography(
     const ay = a.year ?? 0;
     const by = b.year ?? 0;
     if (ay !== by) return sort === "oldest" ? ay - by : by - ay;
-    return a.title.localeCompare(b.title);
+    return compareCollationText(a.title, b.title);
   });
 }
 

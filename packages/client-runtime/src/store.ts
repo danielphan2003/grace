@@ -114,6 +114,7 @@ import {
 } from "./prefs.ts";
 import { nextReconnectDelayMs } from "./reconnect.ts";
 import { foldSearchText } from "./search.ts";
+import { collationTrackSortKey } from "./sortKeys.ts";
 import {
   buildRelayVirtualServerUrl,
   createRelayGraceFetch,
@@ -180,6 +181,38 @@ const FAVORITES_PERSIST_DEBOUNCE_MS = 250;
 const PIN_REVISIONS_FLUSH_DEBOUNCE_MS = 500;
 const TRACK_DELTA_FULL_REBUILD_THRESHOLD = 1024;
 
+interface KeyedTrackSortEntry {
+  readonly track: Track;
+  readonly key: string | null;
+}
+
+const compareKeyedTracks = (
+  a: Track,
+  aKey: string | null,
+  b: Track,
+  bKey: string | null,
+): number => {
+  if (aKey !== null && bKey !== null) {
+    if (aKey !== bKey) return aKey < bKey ? -1 : 1;
+  } else {
+    const byTitle = compareTrackTitles(a, b);
+    if (byTitle !== 0) return byTitle;
+  }
+  return a.id < b.id ? -1 : a.id > b.id ? 1 : 0;
+};
+
+const sortTracksForCatalog = (tracks: ReadonlyArray<Track>): Array<Track> => {
+  const entries = new Array<KeyedTrackSortEntry>(tracks.length);
+  for (let i = 0; i < tracks.length; i += 1) {
+    const track = tracks[i]!;
+    entries[i] = { track, key: collationTrackSortKey(track) };
+  }
+  entries.sort((a, b) => compareKeyedTracks(a.track, a.key, b.track, b.key));
+  const sorted = new Array<Track>(entries.length);
+  for (let i = 0; i < entries.length; i += 1) sorted[i] = entries[i]!.track;
+  return sorted;
+};
+
 const compareTracksForSort = (a: Track, b: Track): number => {
   const byTitle = compareTrackTitles(a, b);
   if (byTitle !== 0) return byTitle;
@@ -201,8 +234,16 @@ const findTrackInsertionIndex = (tracks: ReadonlyArray<Track>, track: Track): nu
 };
 
 const isTracksSorted = (tracks: ReadonlyArray<Track>): boolean => {
+  if (tracks.length < 2) return true;
+  let previous = tracks[0]!;
+  let previousKey = collationTrackSortKey(previous);
   for (let i = 1; i < tracks.length; i += 1) {
-    if (compareTracksForSort(tracks[i - 1]!, tracks[i]!) > 0) return false;
+    const current = tracks[i]!;
+    const currentKey = collationTrackSortKey(current);
+    const compared = compareKeyedTracks(previous, previousKey, current, currentKey);
+    if (compared > 0) return false;
+    previous = current;
+    previousKey = currentKey;
   }
   return true;
 };
@@ -1059,7 +1100,7 @@ export class GraceClientStore {
   private ensureSessionTrackStateSorted(session: RemoteEnvSession): SessionTrackState {
     const state = this.getSessionTrackState(session);
     if (state.sorted) return state;
-    const sorted = [...state.tracks].sort(compareTracksForSort);
+    const sorted = sortTracksForCatalog(state.tracks);
     state.tracks = sorted;
     state.sorted = true;
     session.tracks = sorted;
@@ -1085,7 +1126,7 @@ export class GraceClientStore {
     if (changeCount > TRACK_DELTA_FULL_REBUILD_THRESHOLD) {
       for (const id of pendingRemovals) byId.delete(id);
       for (const [id, track] of pendingUpserts) byId.set(id, track);
-      nextTracks = [...byId.values()].sort(compareTracksForSort);
+      nextTracks = sortTracksForCatalog([...byId.values()]);
     } else {
       const skipIds = new Set<TrackId>();
       for (const id of pendingRemovals) {
@@ -1431,7 +1472,11 @@ export class GraceClientStore {
         primaryRemoteEnvId: this.primaryRemoteEnvId,
         pinnedTrackIds: EMPTY_TRACK_ID_SET,
       });
-      sortedTracks = [...mergedTracks.tracks].sort(compareTracksForSort);
+      if (isTracksSorted(mergedTracks.tracks)) {
+        sortedTracks = mergedTracks.tracks;
+      } else {
+        sortedTracks = sortTracksForCatalog(mergedTracks.tracks);
+      }
       const tracksById = new Map<TrackId, Track>();
       for (let i = 0; i < sortedTracks.length; i += 1) {
         const t = sortedTracks[i]!;
@@ -2825,15 +2870,18 @@ export class GraceClientStore {
     const scopedTrack: Track =
       scopedId === updatedRaw.id ? updatedRaw : { ...updatedRaw, id: scopedId };
 
-    const existingIdx = session.tracks.findIndex((t) => t.id === updatedRaw.id);
-    if (existingIdx >= 0) {
-      const nextTracks = [...session.tracks];
-      nextTracks[existingIdx] = updatedRaw;
-      nextTracks.sort(compareTracksForSort);
-      session.tracks = nextTracks;
-    } else {
-      session.tracks = [...session.tracks, updatedRaw].sort(compareTracksForSort);
+    const trackState = this.ensureSessionTrackStateSorted(session);
+    const nextTracks: Array<Track> = [];
+    for (let i = 0; i < trackState.tracks.length; i += 1) {
+      const track = trackState.tracks[i]!;
+      if (track.id !== updatedRaw.id) nextTracks.push(track);
     }
+    const insertAt = findTrackInsertionIndex(nextTracks, updatedRaw);
+    nextTracks.splice(insertAt, 0, updatedRaw);
+    trackState.tracks = nextTracks;
+    trackState.sorted = true;
+    trackState.byId.set(updatedRaw.id, updatedRaw);
+    session.tracks = nextTracks;
     if (response.cursor > session.syncCursor) {
       session.syncCursor = response.cursor;
     }
@@ -2864,10 +2912,16 @@ export class GraceClientStore {
     const nextCurrentTrack =
       this.state.currentTrack?.id === scopedTrack.id ? scopedTrack : this.state.currentTrack;
 
-    this.emitMergedState({
-      ...(queueChanged ? { queue: nextQueue } : {}),
-      ...(nextCurrentTrack !== this.state.currentTrack ? { currentTrack: nextCurrentTrack } : {}),
-    });
+    this.emitMergedState(
+      {
+        ...(queueChanged ? { queue: nextQueue } : {}),
+        ...(nextCurrentTrack !== this.state.currentTrack ? { currentTrack: nextCurrentTrack } : {}),
+      },
+      {
+        upsertedTracks: new Map<TrackId, Track>([[updatedRaw.id, updatedRaw]]),
+        removedTrackIds: new Set<TrackId>(),
+      },
+    );
 
     if (
       queueChanged &&

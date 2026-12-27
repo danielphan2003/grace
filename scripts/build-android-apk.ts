@@ -22,7 +22,8 @@ export interface AndroidBazelBuildConfig {
   readonly outputBase: string;
   readonly diskCache: string;
   readonly ninjaJobs: number;
-  readonly bazelFlags: ReadonlyArray<string>;
+  readonly startupFlags: ReadonlyArray<string>;
+  readonly buildFlags: ReadonlyArray<string>;
 }
 
 export function resolveAndroidBazelBuildConfig(
@@ -48,7 +49,8 @@ export function resolveAndroidBazelBuildConfig(
     outputBase,
     diskCache,
     ninjaJobs,
-    bazelFlags: [`--output_base=${outputBase}`, `--disk_cache=${diskCache}`],
+    startupFlags: [`--output_base=${outputBase}`],
+    buildFlags: [`--disk_cache=${diskCache}`],
   };
 }
 
@@ -231,11 +233,12 @@ const resolveBazelTargetFile = (
       "devShells.x86_64-linux.bazel",
       "-c",
       "bazel",
+      ...bazelConfig.startupFlags,
       "cquery",
       "--output=files",
       "-c",
       "opt",
-      ...bazelConfig.bazelFlags,
+      ...bazelConfig.buildFlags,
       `--android_platforms=${androidPlatform}`,
       target,
     ],
@@ -296,10 +299,11 @@ const main = (): void => {
       "devShells.x86_64-linux.bazel",
       "-c",
       "bazel",
+      ...bazelConfig.startupFlags,
       "build",
       "-c",
       "opt",
-      ...bazelConfig.bazelFlags,
+      ...bazelConfig.buildFlags,
       `--android_platforms=${androidPlatform}`,
       "//projects/grace/apps/mobile/android:app",
       "//projects/grace/apps/mobile/android:nitro_jni_classes",

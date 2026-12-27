@@ -84,10 +84,8 @@ describe("scripts/build-android-apk Bazel build configuration", () => {
     expect(config.outputBase).toBe("/home/test/.cache/grace/android-bazel");
     expect(config.diskCache).toBe("/home/test/.cache/grace/bazel-disk-cache");
     expect(config.ninjaJobs).toBe(16);
-    expect(config.bazelFlags).toEqual([
-      "--output_base=/home/test/.cache/grace/android-bazel",
-      "--disk_cache=/home/test/.cache/grace/bazel-disk-cache",
-    ]);
+    expect(config.startupFlags).toEqual(["--output_base=/home/test/.cache/grace/android-bazel"]);
+    expect(config.buildFlags).toEqual(["--disk_cache=/home/test/.cache/grace/bazel-disk-cache"]);
   });
 
   it("honors explicit cache overrides and FACTORY_NINJA_JOBS", () => {
@@ -102,7 +100,8 @@ describe("scripts/build-android-apk Bazel build configuration", () => {
     expect(config.outputBase).toBe("/cache/out");
     expect(config.diskCache).toBe("/cache/disk");
     expect(config.ninjaJobs).toBe(24);
-    expect(config.bazelFlags).toEqual(["--output_base=/cache/out", "--disk_cache=/cache/disk"]);
+    expect(config.startupFlags).toEqual(["--output_base=/cache/out"]);
+    expect(config.buildFlags).toEqual(["--disk_cache=/cache/disk"]);
   });
 });
 

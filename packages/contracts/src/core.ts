@@ -734,6 +734,8 @@ export const RecordPlayInput = Schema.Struct({
   trackId: TrackId,
   positionMs: Schema.Int.pipe(Schema.check(Schema.isGreaterThanOrEqualTo(0))),
   playedAtMs: Schema.optionalKey(Schema.Int),
+  /** Optional client-generated idempotency key for offline outbox replay. */
+  clientPlayId: Schema.optionalKey(Schema.NonEmptyString),
 });
 export interface RecordPlayInput extends Schema.Schema.Type<typeof RecordPlayInput> {}
 

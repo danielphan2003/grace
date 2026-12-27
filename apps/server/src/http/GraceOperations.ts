@@ -340,7 +340,9 @@ export const recordPlay = Effect.fn("GraceOperations.recordPlay")(function* (
   const store = yield* LibraryStore.LibraryStore;
   const hub = yield* SyncHub.SyncHub;
   const recorded = yield* store.recordPlay(userId, input);
-  yield* hub.publishHistory(userId, recorded.entry);
+  if (recorded.deduped !== true) {
+    yield* hub.publishHistory(userId, recorded.entry);
+  }
   return recorded.entry satisfies ListeningHistoryEntry;
 });
 

@@ -132,6 +132,8 @@ export const PROVISIONAL_ENV_PREFIX = "remote_provisional_";
 export interface PendingPlayEvent {
   readonly trackId: TrackId;
   readonly positionMs: number;
+  readonly playedAtMs?: number;
+  readonly playId?: string;
 }
 
 export const MAX_PENDING_PLAYS = 100;
@@ -226,6 +228,16 @@ export interface GraceClientStoreOptions {
   readonly liveHiddenGraceMs?: number;
   /** Client platform label for cross-platform skip intelligence telemetry (default "mobile"). */
   readonly platform?: PlaybackPlatform;
+  /**
+   * Maximum concurrent offline outbox replay requests (default 16, clamped to 1..16).
+   * Set to 1 for serial replay.
+   */
+  readonly offlineReplayConcurrency?: number;
+  /**
+   * Kill switch for concurrent offline outbox replay. "serial" overrides
+   * offlineReplayConcurrency and replays the outbox in FIFO order with one request at a time.
+   */
+  readonly offlineReplayMode?: "concurrent" | "serial";
 }
 
 export const normalizeOnDemandId = (id: string): TrackId =>

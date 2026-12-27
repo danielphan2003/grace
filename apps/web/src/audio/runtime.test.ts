@@ -3809,7 +3809,9 @@ describe("Wave 4 Round 4 fixes", () => {
       data: JSON.stringify({ _tag: "LibraryUpdated", syncCursor: 11 }),
     });
     await vi.waitFor(() =>
-      expect(fetchedCursors).toEqual(["/api/sync/events?cursor=10&limit=200&favorites=delta"]),
+      expect(fetchedCursors).toEqual([
+        "/api/sync/events?cursor=10&limit=2000&favorites=delta",
+      ]),
     );
 
     // While cursor 11 is in-flight, notification 12 arrives on WebSocket.
@@ -3820,10 +3822,251 @@ describe("Wave 4 Round 4 fixes", () => {
 
     await vi.waitFor(() => expect(appliedTracks).toEqual(["t-11", "t-12"]));
     expect(fetchedCursors).toEqual([
-      "/api/sync/events?cursor=10&limit=200&favorites=delta",
-      "/api/sync/events?cursor=11&limit=200&favorites=delta",
+      "/api/sync/events?cursor=10&limit=2000&favorites=delta",
+      "/api/sync/events?cursor=11&limit=2000&favorites=delta",
     ]);
     expect(cursorUpdates).toEqual([11, 12]);
+    sync.dispose();
+  });
+
+  it("drains /api/sync/events pages at limit=2000 and advances the cursor until hasMore is false", async () => {
+    vi.stubGlobal("document", { hidden: false });
+    vi.stubGlobal("location", { href: "https://grace.test/", protocol: "https:" });
+    const sockets: Array<{
+      readyState: number;
+      listeners: Map<string, Array<(e: unknown) => void>>;
+      close: ReturnType<typeof vi.fn>;
+      emit: (event: string, data: unknown) => void;
+    }> = [];
+    class MockWebSocket {
+      static OPEN = 1;
+      readyState = 1;
+      listeners = new Map<string, Array<(e: unknown) => void>>();
+      send = vi.fn();
+      close = vi.fn(() => {
+        this.readyState = 3;
+      });
+      addEventListener(event: string, cb: (e: unknown) => void) {
+        const list = this.listeners.get(event) ?? [];
+        list.push(cb);
+        this.listeners.set(event, list);
+      }
+      emit(event: string, data: unknown) {
+        for (const cb of this.listeners.get(event) ?? []) cb(data);
+      }
+      constructor() {
+        sockets.push(this);
+      }
+    }
+    vi.stubGlobal("WebSocket", MockWebSocket);
+    const tA: Track = { ...track, id: tid("events-a"), title: "Events A" };
+    const tB: Track = { ...track, id: tid("events-b"), title: "Events B" };
+    const tC: Track = { ...track, id: tid("events-c"), title: "Events C" };
+    const requests: Array<string> = [];
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (url: string) => {
+        requests.push(url);
+        if (url === "/api/sync/events?cursor=10&limit=2000") {
+          return Response.json({
+            fromCursor: 10,
+            cursor: 12,
+            serverMaxCursor: 16,
+            hasMore: true,
+            events: [
+              { _tag: "TrackUpserted", cursor: 11, track: tA },
+              { _tag: "TrackUpserted", cursor: 12, track: tB },
+            ],
+          });
+        }
+        if (url === "/api/sync/events?cursor=12&limit=2000") {
+          return Response.json({
+            fromCursor: 12,
+            cursor: 16,
+            serverMaxCursor: 16,
+            hasMore: false,
+            events: [{ _tag: "TrackUpserted", cursor: 16, track: tC }],
+          });
+        }
+        throw new Error(`Unexpected fetch: ${url}`);
+      }),
+    );
+    const applied: Array<string> = [];
+    const cursorUpdates: Array<number> = [];
+    let doneResolve!: () => void;
+    const done = new Promise<void>((resolve) => {
+      doneResolve = resolve;
+    });
+    const sync = new LiveSync(
+      {
+        status: vi.fn(),
+        library: vi.fn(async () => undefined),
+        libraryDelta: async (upserts, _removed, cursor) => {
+          for (const item of upserts) applied.push(item.id);
+          cursorUpdates.push(cursor);
+        },
+        favorites: vi.fn(),
+        historyEntry: vi.fn(),
+        queue: vi.fn(),
+        onCursor: (cursor) => {
+          if (cursor === 16) doneResolve();
+        },
+      },
+      10,
+    );
+    sync.reconcile();
+    sockets[0]!.emit("message", {
+      data: JSON.stringify({ _tag: "LibraryUpdated", syncCursor: 16 }),
+    });
+    await done;
+    expect(requests).toEqual([
+      "/api/sync/events?cursor=10&limit=2000",
+      "/api/sync/events?cursor=12&limit=2000",
+    ]);
+    expect(applied).toEqual(["events-a", "events-b", "events-c"]);
+    expect(cursorUpdates).toEqual([16]);
+    sync.dispose();
+  });
+
+  it("handles an empty /api/sync/events page without applying events or looping", async () => {
+    vi.stubGlobal("document", { hidden: false });
+    vi.stubGlobal("location", { href: "https://grace.test/", protocol: "https:" });
+    const sockets: Array<{
+      readyState: number;
+      listeners: Map<string, Array<(e: unknown) => void>>;
+      close: ReturnType<typeof vi.fn>;
+      emit: (event: string, data: unknown) => void;
+    }> = [];
+    class MockWebSocket {
+      static OPEN = 1;
+      readyState = 1;
+      listeners = new Map<string, Array<(e: unknown) => void>>();
+      send = vi.fn();
+      close = vi.fn(() => {
+        this.readyState = 3;
+      });
+      addEventListener(event: string, cb: (e: unknown) => void) {
+        const list = this.listeners.get(event) ?? [];
+        list.push(cb);
+        this.listeners.set(event, list);
+      }
+      emit(event: string, data: unknown) {
+        for (const cb of this.listeners.get(event) ?? []) cb(data);
+      }
+      constructor() {
+        sockets.push(this);
+      }
+    }
+    vi.stubGlobal("WebSocket", MockWebSocket);
+    const requests: Array<string> = [];
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (url: string) => {
+        requests.push(url);
+        return Response.json({
+          fromCursor: 10,
+          cursor: 10,
+          serverMaxCursor: 10,
+          hasMore: false,
+          events: [],
+        });
+      }),
+    );
+    const applied = vi.fn();
+    let doneResolve!: () => void;
+    const done = new Promise<void>((resolve) => {
+      doneResolve = resolve;
+    });
+    const sync = new LiveSync(
+      {
+        status: vi.fn(),
+        library: vi.fn(async () => undefined),
+        libraryDelta: async (upserts) => {
+          applied(upserts);
+        },
+        favorites: vi.fn(),
+        historyEntry: vi.fn(),
+        queue: vi.fn(),
+        onCursor: (cursor) => {
+          if (cursor === 10) doneResolve();
+        },
+      },
+      10,
+    );
+    sync.reconcile();
+    sockets[0]!.emit("message", {
+      data: JSON.stringify({ _tag: "LibraryUpdated", syncCursor: 11 }),
+    });
+    await done;
+    expect(requests).toEqual(["/api/sync/events?cursor=10&limit=2000"]);
+    expect(applied).not.toHaveBeenCalled();
+    sync.dispose();
+  });
+
+  it("handles a failed /api/sync/events page by closing the socket without applying events", async () => {
+    vi.stubGlobal("document", { hidden: false });
+    vi.stubGlobal("location", { href: "https://grace.test/", protocol: "https:" });
+    let closedResolve!: () => void;
+    const closed = new Promise<void>((resolve) => {
+      closedResolve = resolve;
+    });
+    const sockets: Array<{
+      readyState: number;
+      listeners: Map<string, Array<(e: unknown) => void>>;
+      close: ReturnType<typeof vi.fn>;
+      emit: (event: string, data: unknown) => void;
+    }> = [];
+    class MockWebSocket {
+      static OPEN = 1;
+      readyState = 1;
+      listeners = new Map<string, Array<(e: unknown) => void>>();
+      send = vi.fn();
+      close = vi.fn(() => {
+        this.readyState = 3;
+        closedResolve();
+      });
+      addEventListener(event: string, cb: (e: unknown) => void) {
+        const list = this.listeners.get(event) ?? [];
+        list.push(cb);
+        this.listeners.set(event, list);
+      }
+      emit(event: string, data: unknown) {
+        for (const cb of this.listeners.get(event) ?? []) cb(data);
+      }
+      constructor() {
+        sockets.push(this);
+      }
+    }
+    vi.stubGlobal("WebSocket", MockWebSocket);
+    const requests: Array<string> = [];
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (url: string) => {
+        requests.push(url);
+        return Response.json({ error: "unavailable" }, { status: 503 });
+      }),
+    );
+    const applied = vi.fn();
+    const sync = new LiveSync(
+      {
+        status: vi.fn(),
+        library: vi.fn(async () => undefined),
+        libraryDelta: async (upserts) => {
+          applied(upserts);
+        },
+        favorites: vi.fn(),
+        historyEntry: vi.fn(),
+        queue: vi.fn(),
+      },
+      10,
+    );
+    sync.reconcile();
+    sockets[0]!.emit("message", {
+      data: JSON.stringify({ _tag: "LibraryUpdated", syncCursor: 11 }),
+    });
+    await closed;
+    expect(requests).toEqual(["/api/sync/events?cursor=10&limit=2000"]);
+    expect(applied).not.toHaveBeenCalled();
     sync.dispose();
   });
 
@@ -7083,7 +7326,7 @@ describe("Wave 8 Round 8 shuffle after remote queue update", () => {
             removedTrackIds: [],
           });
         }
-        if (url === "/api/sync/events?cursor=1&limit=200&favorites=delta") {
+        if (url === "/api/sync/events?cursor=1&limit=2000&favorites=delta") {
           return Response.json({
             fromCursor: 1,
             cursor: 2,
@@ -7194,7 +7437,7 @@ describe("Wave 8 Round 8 shuffle after remote queue update", () => {
             removedTrackIds: [],
           });
         }
-        if (url === "/api/sync/events?cursor=1&limit=200&favorites=delta") {
+        if (url === "/api/sync/events?cursor=1&limit=2000&favorites=delta") {
           return Response.json({
             fromCursor: 1,
             cursor: 2,

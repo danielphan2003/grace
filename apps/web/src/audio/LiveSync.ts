@@ -44,6 +44,7 @@ import {
 
 const HIDDEN_GRACE_MS = 5_000;
 const SYNC_PAGE_LIMIT = 1_000;
+const SYNC_EVENTS_PAGE_LIMIT = 2_000;
 const STABLE_CONNECTION_WINDOW_MS = 10_000;
 
 export const jitteredReconnectDelayMs = (attempt: number, randomUnit = Math.random()): number => {
@@ -840,6 +841,7 @@ export class LiveSync {
                 readonly updatedAtMs: number;
               }
           > = [];
+          let latestPlaylists: ReadonlyArray<LibraryPlaylist> | null = null;
           const historyEntries: Array<ListeningHistoryEntry> = [];
           const queueUpdate: {
             full: PlaybackQueueState | null;
@@ -848,23 +850,27 @@ export class LiveSync {
 
           while (more && !signal.aborted) {
             const response = await this.fetchApi(
-              `/api/sync/events?cursor=${cursor}&limit=200&favorites=delta`,
-              {
-                signal,
-              },
+              `/api/sync/events?cursor=${cursor}&limit=${SYNC_EVENTS_PAGE_LIMIT}&favorites=delta`,
+              { signal },
             );
+            if (signal.aborted) return;
             if (response.status === 401) {
               this.handleUnauthorized();
               return;
             }
             if (!response.ok) throw new Error("Sync unavailable");
             const page = parseSyncEventsResponse(await response.json());
+            if (signal.aborted) return;
             if (
               page.fromCursor !== cursor ||
               page.cursor < cursor ||
+              page.cursor > page.serverMaxCursor ||
               (page.hasMore && page.cursor === cursor)
             )
               throw new Error("Invalid sync cursor");
+            if (page.events.length > SYNC_EVENTS_PAGE_LIMIT) {
+              throw new Error("Invalid sync page size");
+            }
             for (const event of page.events) {
               if (event.cursor <= cursor || event.cursor > page.cursor)
                 throw new Error("Unordered sync events");
@@ -879,7 +885,7 @@ export class LiveSync {
                   removedSet.add(event.trackId);
                   break;
                 case "PlaylistsChanged":
-                  this.receive.playlists?.(event.playlists);
+                  latestPlaylists = event.playlists;
                   break;
                 case "FavoritesChanged": {
                   const lastFavoriteUpdate = favoriteUpdates[favoriteUpdates.length - 1];
@@ -988,6 +994,9 @@ export class LiveSync {
             this.receive.queue(queueUpdate.full);
           } else if (queueUpdate.patch !== null) {
             this.receive.queueState?.(queueUpdate.patch);
+          }
+          if (latestPlaylists !== null) {
+            this.receive.playlists?.(latestPlaylists);
           }
           for (const memoryId of deletedMemoryIds) {
             this.receive.memoryDeleted?.(memoryId);

@@ -34,13 +34,9 @@ const fakeStore = vi.hoisted(() => {
 
 const renderedTrackRows = vi.hoisted(() => [] as Array<Record<string, any>>);
 
-vi.mock("../../state/graceStore.ts", async () => {
-  const { useGraceSnapshotSelector } = await import("../../state/graceSelector.ts");
-  return {
-    useGraceSelector: (selector: any, isEqual?: any) =>
-      useGraceSnapshotSelector(fakeStore, selector, isEqual),
-  };
-});
+vi.mock("../../state/graceStore.ts", () => ({
+  getGraceStore: () => fakeStore,
+}));
 
 vi.mock("./TrackRow.tsx", () => ({
   TrackRow: (props: Record<string, any>) => {

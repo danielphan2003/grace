@@ -1,6 +1,7 @@
 import { memo, useMemo } from "react";
 import type { Track } from "@grace/contracts";
-import { useGraceSelector } from "../../state/graceStore.ts";
+import { getGraceStore } from "../../state/graceStore.ts";
+import { useGraceSnapshotSelector } from "../../state/graceSelector.ts";
 import { sameTrackRowFlags, selectTrackRowFlags } from "./libraryList.logic.ts";
 import { TrackRow } from "./TrackRow.tsx";
 
@@ -18,9 +19,10 @@ export const SearchTrackRow = memo(function SearchTrackRow(props: {
   readonly index: number;
   readonly actions: SearchTrackActions;
 }) {
+  const store = getGraceStore();
   const { track, index, actions } = props;
   const selector = useMemo(() => selectTrackRowFlags(track.id), [track.id]);
-  const flags = useGraceSelector(selector, sameTrackRowFlags);
+  const flags = useGraceSnapshotSelector(store, selector, sameTrackRowFlags);
   return (
     <TrackRow
       track={track}

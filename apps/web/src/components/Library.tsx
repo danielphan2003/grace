@@ -1,3 +1,4 @@
+// @effect-diagnostics globalTimers:off -- defers first Library suggestion scoring until after paint without blocking the web boot path.
 import {
   filterTracksByEnvironment,
   foldSearchText,
@@ -7,7 +8,7 @@ import {
   type OfflinePolicy,
 } from "@grace/client-runtime";
 import type { MusicMemory, Track, TrackId } from "@grace/contracts";
-import { WEB_TRANSIENT_CACHE_DEFAULT_BYTES } from "@grace/domain";
+import { WEB_TRANSIENT_CACHE_DEFAULT_BYTES, type TrackSuggestion } from "@grace/domain";
 import {
   ArrowDownWideNarrow,
   ArrowLeft,
@@ -29,7 +30,15 @@ import {
   Upload,
   X,
 } from "lucide-react";
-import { lazy, Suspense, useRef, useState, type ChangeEvent, type RefObject } from "react";
+import {
+  lazy,
+  Suspense,
+  useEffect,
+  useRef,
+  useState,
+  type ChangeEvent,
+  type RefObject,
+} from "react";
 import {
   gracePlayerStore as player,
   OFFLINE_POLICIES,
@@ -447,6 +456,60 @@ function sortedMemoriesFor(
   return sorted;
 }
 
+export interface SuggestionsSource {
+  readonly tracks: GracePlayerState["tracks"];
+  readonly favoriteIds: GracePlayerState["favoriteIds"];
+  readonly favoriteAddedAtMs: GracePlayerState["favoriteAddedAtMs"];
+  readonly mlSettings: GracePlayerState["mlSettings"];
+  readonly telemetryRevision: number;
+  readonly currentTrackId: TrackId | null;
+}
+export interface SuggestionsResult extends SuggestionsSource {
+  readonly picks: ReadonlyArray<TrackSuggestion<Track>>;
+}
+const SUGGESTION_IDLE_TIMEOUT_MS = 200;
+export function sameSuggestionsSource<T extends SuggestionsSource>(
+  result: T | null,
+  source: SuggestionsSource,
+): result is T {
+  return (
+    result !== null &&
+    result.tracks === source.tracks &&
+    result.favoriteIds === source.favoriteIds &&
+    result.favoriteAddedAtMs === source.favoriteAddedAtMs &&
+    result.mlSettings === source.mlSettings &&
+    result.telemetryRevision === source.telemetryRevision &&
+    result.currentTrackId === source.currentTrackId
+  );
+}
+export function scheduleDeferredSuggestions(
+  enabled: boolean,
+  source: SuggestionsSource,
+  compute: () => ReadonlyArray<TrackSuggestion<Track>>,
+  onResult: (result: SuggestionsResult) => void,
+): () => void {
+  if (!enabled) return () => {};
+  let cancelled = false;
+  const run = () => {
+    if (cancelled) return;
+    const picks = compute();
+    if (cancelled) return;
+    onResult({ ...source, picks });
+  };
+  let cancel: () => void;
+  if (typeof requestIdleCallback === "function" && typeof cancelIdleCallback === "function") {
+    const handle = requestIdleCallback(run, { timeout: SUGGESTION_IDLE_TIMEOUT_MS });
+    cancel = () => cancelIdleCallback(handle);
+  } else {
+    const handle = setTimeout(run, 0);
+    cancel = () => clearTimeout(handle);
+  }
+  return () => {
+    cancelled = true;
+    cancel();
+  };
+}
+
 function SearchField({ input, query, onQuery }: Pick<Props, "input" | "query" | "onQuery">) {
   const composing = useRef(false);
   const [draft, setDraft] = useState<string | null>(null);
@@ -629,6 +692,44 @@ export function Library(props: Props) {
   const fileInputRef = useRef<HTMLInputElement>(null);
   const folderInputRef = useRef<HTMLInputElement>(null);
   const [dragActive, setDragActive] = useState(false);
+  const suggestionsEnabled =
+    root &&
+    !selection.length &&
+    tab === "Songs" &&
+    state.mlSettings.smartSuggestions &&
+    list.length >= 3;
+  const suggestionSource: SuggestionsSource = {
+    tracks: state.tracks,
+    favoriteIds: state.favoriteIds,
+    favoriteAddedAtMs: state.favoriteAddedAtMs,
+    mlSettings: state.mlSettings,
+    telemetryRevision: state.telemetryRevision,
+    currentTrackId: state.currentTrack?.id ?? null,
+  };
+  const [suggestionResult, setSuggestionResult] = useState<SuggestionsResult | null>(null);
+  // oxlint-disable-next-line grace/no-unreasoned-state-sync -- schedules ML suggestion scoring from GracePlayerStore after paint and resyncs with its revisioned catalog, favorites, and telemetry
+  useEffect(
+    () =>
+      scheduleDeferredSuggestions(
+        suggestionsEnabled,
+        suggestionSource,
+        () => player.getSuggestions(6),
+        setSuggestionResult,
+      ),
+    [
+      suggestionsEnabled,
+      state.tracks,
+      state.favoriteIds,
+      state.favoriteAddedAtMs,
+      state.mlSettings,
+      state.telemetryRevision,
+      state.currentTrack?.id,
+    ],
+  );
+  const suggestionPicks =
+    suggestionsEnabled && sameSuggestionsSource(suggestionResult, suggestionSource)
+      ? suggestionResult.picks
+      : null;
   const recognition = state.effectiveCapabilities.recognition
     ? player.getRecognitionTarget()
     : null;
@@ -1048,11 +1149,11 @@ export function Library(props: Props) {
                   {tab === "Songs" &&
                     state.mlSettings.smartSuggestions &&
                     list.length >= 3 &&
+                    suggestionPicks !== null &&
+                    suggestionPicks.length > 0 &&
                     (() => {
-                      const picks = player.getSuggestions(6);
-                      if (picks.length === 0) return null;
-                      const top = picks[0]!;
-                      const second = picks[1]?.track ?? top.track;
+                      const top = suggestionPicks[0]!;
+                      const second = suggestionPicks[1]?.track ?? top.track;
                       return (
                         <button
                           className="shuffle-row"

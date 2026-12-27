@@ -704,6 +704,32 @@ index ac64704..55d4c5f 100644
    let width: CGFloat
    let height: CGFloat
    let contain: Bool
+diff --git a/Sources/NitroUIRenderer/Components/List/HybridListView.swift b/Sources/NitroUIRenderer/Components/List/HybridListView.swift
+index cc7d74d..54ee18a 100644
+--- a/Sources/NitroUIRenderer/Components/List/HybridListView.swift
++++ b/Sources/NitroUIRenderer/Components/List/HybridListView.swift
+@@ -130,6 +130,21 @@ final class HybridListView: HybridListViewSpec {
+     try scheduleApply()
+   }
+ 
++  func applyItemUpdates(
++    indices: [Double],
++    items: [ListItemDescriptor],
++    animated: Bool,
++    renderer: any Callback<(Double, any HybridViewSpec, String, Double), Void>,
++    onApplied: any Callback<(), Void>
++  ) throws {
++    guard indices.count == items.count else {
++      throw RuntimeError("ListView item updates must have one descriptor per index.")
++    }
++    pendingUpdate = .patch(
++      indices: indices, items: items, animated: animated, renderer: renderer, onApplied: onApplied)
++    try scheduleApply()
++  }
++
+   func clearDataSource() throws {
+     view.collectionView.disconnectRenderer()
+     pendingUpdate = .clear
 diff --git a/Sources/NitroUIRenderer/Components/List/NativeListCell.swift b/Sources/NitroUIRenderer/Components/List/NativeListCell.swift
 index 7a200d3..6d091ee 100644
 --- a/Sources/NitroUIRenderer/Components/List/NativeListCell.swift
@@ -753,7 +779,7 @@ index 7a200d3..6d091ee 100644
    }
  
 diff --git a/Sources/NitroUIRenderer/Components/List/NativeListCollectionView.swift b/Sources/NitroUIRenderer/Components/List/NativeListCollectionView.swift
-index 2cff4bc..03153c7 100644
+index 2cff4bc..41251db 100644
 --- a/Sources/NitroUIRenderer/Components/List/NativeListCollectionView.swift
 +++ b/Sources/NitroUIRenderer/Components/List/NativeListCollectionView.swift
 @@ -1,9 +1,88 @@
@@ -950,7 +976,38 @@ index 2cff4bc..03153c7 100644
      applyGeneration += 1
      let generation = applyGeneration
      var nativeSnapshot = NSDiffableDataSourceSnapshot<Int, String>()
-@@ -179,17 +282,290 @@ final class NativeListCollectionView: UICollectionView, UICollectionViewDelegate
+@@ -174,22 +277,321 @@ final class NativeListCollectionView: UICollectionView, UICollectionViewDelegate
+       cellRenderer = renderer
+       onApplied = completion
+       animated = shouldAnimate
++    case .patch(let patchIndices, let patchItems, let shouldAnimate, let renderer, let completion):
++      nativeSnapshot = diffableDataSource.snapshot()
++      if nativeSnapshot.numberOfSections == 0 {
++        nativeSnapshot.appendSections([0])
++      }
++      var reconfiguredIds: [String] = []
++      if var target = snapshot {
++        reconfiguredIds = target.applyPatch(indices: patchIndices, items: patchItems)
++        snapshot = target
++      }
++      for item in patchItems {
++        if registeredTypes.insert(item.type).inserted {
++          register(NativeListCell.self, forCellWithReuseIdentifier: item.type)
++        }
++        itemsById[item.id] = item
++        renderableIds.insert(item.id)
++      }
++      if crossAxisChanged {
++        reconfiguredIds = nativeSnapshot.itemIdentifiers
++      }
++      if reconfiguredIds.isEmpty == false {
++        nativeSnapshot.reconfigureItems(reconfiguredIds)
++      }
++      cellRenderer = renderer
++      onApplied = completion
++      animated = shouldAnimate
+     case .clear:
+       snapshot = nil
        cellRenderer = nil
        onApplied = nil
        renderableIds.removeAll()
@@ -1241,7 +1298,7 @@ index 2cff4bc..03153c7 100644
    func updateContentLayout(crossAxisChanged: Bool) {
      if crossAxisChanged {
        for visibleCell in visibleCells {
-@@ -205,19 +581,56 @@ final class NativeListCollectionView: UICollectionView, UICollectionViewDelegate
+@@ -205,19 +607,56 @@ final class NativeListCollectionView: UICollectionView, UICollectionViewDelegate
      guard bindingCell !== cell else { return }
      let mainAxisChanged = isHorizontal ? size.width != previousSize.width : size.height != previousSize.height
      guard mainAxisChanged else { return }
@@ -1299,7 +1356,7 @@ index 2cff4bc..03153c7 100644
      }
    }
  
-@@ -227,9 +640,13 @@ final class NativeListCollectionView: UICollectionView, UICollectionViewDelegate
+@@ -227,9 +666,13 @@ final class NativeListCollectionView: UICollectionView, UICollectionViewDelegate
        itemsById = snapshot.itemsById
        indices = snapshot.indices
        renderableIds = Set(snapshot.indices.keys)
@@ -1313,7 +1370,7 @@ index 2cff4bc..03153c7 100644
      }
      let completion = onApplied
      onApplied = nil
-@@ -267,14 +684,55 @@ final class NativeListCollectionView: UICollectionView, UICollectionViewDelegate
+@@ -267,14 +710,55 @@ final class NativeListCollectionView: UICollectionView, UICollectionViewDelegate
      } else {
        width = width ?? Double(crossAxisSize)
      }
@@ -1376,6 +1433,67 @@ index 2cff4bc..03153c7 100644
 +    entries.append(Entry(type: type, start: start, end: end))
 +    if entries.count > 64 { entries.removeFirst(entries.count - 64) }
    }
+ }
+diff --git a/Sources/NitroUIRenderer/Components/List/NativeListSnapshot.swift b/Sources/NitroUIRenderer/Components/List/NativeListSnapshot.swift
+index 7ed3b04..c320e5e 100644
+--- a/Sources/NitroUIRenderer/Components/List/NativeListSnapshot.swift
++++ b/Sources/NitroUIRenderer/Components/List/NativeListSnapshot.swift
+@@ -1,9 +1,9 @@
+ internal import NitroModules
+ 
+ struct NativeListSnapshot {
+-  let items: [ListItemDescriptor]
+-  let itemsById: [String: ListItemDescriptor]
+-  let indices: [String: Int]
++  var items: [ListItemDescriptor]
++  var itemsById: [String: ListItemDescriptor]
++  var indices: [String: Int]
+ 
+   init(items: [ListItemDescriptor]) throws {
+     var itemsById: [String: ListItemDescriptor] = [:]
+@@ -21,4 +21,26 @@ struct NativeListSnapshot {
+     self.itemsById = itemsById
+     self.indices = indices
+   }
++
++  mutating func applyPatch(indices patchIndices: [Double], items patchItems: [ListItemDescriptor]) -> [String] {
++    var changedIds: [String] = []
++    for (offset, rawIndex) in patchIndices.enumerated() {
++      guard offset < patchItems.count,
++        rawIndex.isFinite,
++        rawIndex.rounded() == rawIndex,
++        rawIndex >= 0,
++        rawIndex < Double(items.count)
++      else { continue }
++      let index = Int(rawIndex)
++      let descriptor = patchItems[offset]
++      let existing = items[index]
++      guard existing.id == descriptor.id else { continue }
++      items[index] = descriptor
++      itemsById[descriptor.id] = descriptor
++      if existing != descriptor {
++        changedIds.append(descriptor.id)
++      }
++    }
++    return changedIds
++  }
+ }
+diff --git a/Sources/NitroUIRenderer/Components/List/NativeListUpdate.swift b/Sources/NitroUIRenderer/Components/List/NativeListUpdate.swift
+index 5d76f44..2eb119c 100644
+--- a/Sources/NitroUIRenderer/Components/List/NativeListUpdate.swift
++++ b/Sources/NitroUIRenderer/Components/List/NativeListUpdate.swift
+@@ -7,5 +7,12 @@ enum NativeListUpdate {
+     renderer: any Callback<(Double, any HybridViewSpec, String, Double), Void>,
+     onApplied: any Callback<(), Void>
+   )
++  case patch(
++    indices: [Double],
++    items: [ListItemDescriptor],
++    animated: Bool,
++    renderer: any Callback<(Double, any HybridViewSpec, String, Double), Void>,
++    onApplied: any Callback<(), Void>
++  )
+   case clear
  }
 diff --git a/Sources/NitroUIRenderer/Components/TextInput/HybridTextInput.swift b/Sources/NitroUIRenderer/Components/TextInput/HybridTextInput.swift
 index 2c888df..b60518f 100644
@@ -2475,7 +2593,7 @@ index 00e7b1a..87274cd 100644
    }
  }
 diff --git a/android/src/main/java/com/margelo/nitro/renderer/HybridListView.kt b/android/src/main/java/com/margelo/nitro/renderer/HybridListView.kt
-index 9450810..993c57b 100644
+index 9450810..fe8433c 100644
 --- a/android/src/main/java/com/margelo/nitro/renderer/HybridListView.kt
 +++ b/android/src/main/java/com/margelo/nitro/renderer/HybridListView.kt
 @@ -1,24 +1,59 @@
@@ -2541,7 +2659,17 @@ index 9450810..993c57b 100644
    private val recyclerView = RecyclerView(shell.context)
    private val layoutManager = LinearLayoutManager(shell.context)
    private val horizontal: Boolean get() = layoutManager.orientation == RecyclerView.HORIZONTAL
-@@ -42,6 +77,8 @@ class HybridListView private constructor(
+@@ -34,14 +69,17 @@ class HybridListView private constructor(
+   private val itemAnimator = DefaultItemAnimator()
+   private val handler = createMainHandler()
+   private var cellRenderer: Callback<(Double, HybridViewSpec, String, Double) -> Unit>? = null
+-  private var items = emptyList<CellItem>()
++  private var items: MutableList<CellItem> = ArrayList()
+   private var anchorId: String? = null
+   private var anchorAlignment = 0.0
+   private var anchorPosition = RecyclerView.NO_POSITION
+   private var pendingSnapshot: PendingSnapshot? = null
++  private var pendingItemUpdates: PendingItemUpdates? = null
    private var snapshotCompletion: Callback<() -> Unit>? = null
    private var snapshotGeneration = 0L
    private var appliedFrame: Frame? = null
@@ -2550,7 +2678,7 @@ index 9450810..993c57b 100644
    private var contentPadding: EdgeInsets? = null
    private var appliedPaddingDensity: Double? = null
    private var appliedCrossAxisSize = 0.0
-@@ -52,21 +89,160 @@ class HybridListView private constructor(
+@@ -52,21 +90,160 @@ class HybridListView private constructor(
    private var nextCellId = 0
    private var nextItemId = 0L
    private val viewTypes = mutableMapOf<String, Int>()
@@ -2714,7 +2842,7 @@ index 9450810..993c57b 100644
        }
      })
      recyclerView.clipToPadding = false
-@@ -173,7 +349,9 @@ class HybridListView private constructor(
+@@ -173,7 +350,9 @@ class HybridListView private constructor(
  
    override fun setHorizontal(horizontal: Boolean) {
      val orientation = if (horizontal) RecyclerView.HORIZONTAL else RecyclerView.VERTICAL
@@ -2725,7 +2853,7 @@ index 9450810..993c57b 100644
    }
  
    override fun setRefreshControl(onRefresh: Callback<() -> Unit>, refreshing: Boolean, offset: Double, tint: Double?) {
-@@ -200,6 +378,8 @@ class HybridListView private constructor(
+@@ -200,6 +379,8 @@ class HybridListView private constructor(
      control.addView(recyclerView)
      shell.addView(control)
      refreshLayout = control
@@ -2734,7 +2862,7 @@ index 9450810..993c57b 100644
      scheduleApply()
      return control
    }
-@@ -213,6 +393,8 @@ class HybridListView private constructor(
+@@ -213,6 +394,8 @@ class HybridListView private constructor(
      shell.addView(recyclerView)
      refreshLayout = null
      refreshOffset = null
@@ -2743,7 +2871,7 @@ index 9450810..993c57b 100644
      scheduleApply()
    }
  
-@@ -260,6 +442,7 @@ class HybridListView private constructor(
+@@ -260,6 +443,7 @@ class HybridListView private constructor(
      require(validTop && validRight && validBottom && validLeft) {
        "List contentPadding edges must be finite and non-negative."
      }
@@ -2751,7 +2879,52 @@ index 9450810..993c57b 100644
      contentPadding = padding
      appliedPaddingDensity = null
      scheduleApply()
-@@ -308,25 +491,30 @@ class HybridListView private constructor(
+@@ -271,16 +455,43 @@ class HybridListView private constructor(
+     renderer: Callback<(Double, HybridViewSpec, String, Double) -> Unit>,
+     onApplied: Callback<() -> Unit>,
+   ) {
+-    check(pendingSnapshot == null && snapshotCompletion == null) {
++    check(pendingSnapshot == null && pendingItemUpdates == null && snapshotCompletion == null) {
+       "List snapshots must be applied serially."
+     }
+     pendingSnapshot = PendingSnapshot(items, animated, renderer, onApplied)
+     scheduleApply()
+   }
+ 
++  override fun applyItemUpdates(
++    indices: DoubleArray,
++    items: Array<ListItemDescriptor>,
++    animated: Boolean,
++    renderer: Callback<(Double, HybridViewSpec, String, Double) -> Unit>,
++    onApplied: Callback<() -> Unit>,
++  ) {
++    check(pendingSnapshot == null && pendingItemUpdates == null && snapshotCompletion == null) {
++      "List snapshots must be applied serially."
++    }
++    require(indices.size == items.size) {
++      "List item updates must have one descriptor per index."
++    }
++    for (i in indices.indices) {
++      val index = indices[i]
++      require(index.isFinite() && index == index.toInt().toDouble() && index >= 0 && index < this.items.size) {
++        "List item update index $index is outside 0...${this.items.size - 1}."
++      }
++      require(this.items[index.toInt()].descriptor.id == items[i].id) {
++        "List item updates must keep row identities."
++      }
++    }
++    pendingItemUpdates = PendingItemUpdates(indices, items, animated, renderer, onApplied)
++    scheduleApply()
++  }
++
+   override fun clearDataSource() {
+     snapshotGeneration += 1
+     pendingSnapshot = null
++    pendingItemUpdates = null
+     snapshotCompletion = null
+     cellRenderer = null
+     anchorId = null
+@@ -308,25 +519,30 @@ class HybridListView private constructor(
      isApplyScheduled = false
      isApplying = true
      try {
@@ -2790,13 +2963,21 @@ index 9450810..993c57b 100644
        val crossAxisPixels = if (horizontal) {
          height.toDouble() - recyclerView.paddingTop - recyclerView.paddingBottom
        } else {
-@@ -337,22 +525,53 @@ class HybridListView private constructor(
+@@ -336,30 +552,69 @@ class HybridListView private constructor(
+       val crossAxisChanged = appliedCrossAxisSize != crossAxisSize
        appliedCrossAxisSize = crossAxisSize
        val snapshot = pendingSnapshot
++      val itemUpdates = pendingItemUpdates
        pendingSnapshot = null
 -      if (snapshot != null) applySnapshotUpdate(snapshot)
++      pendingItemUpdates = null
++      val hasUpdate = snapshot != null || itemUpdates != null
 +      if (snapshot != null) {
 +        applySnapshotUpdate(snapshot)
++        needsContentLayout = true
++        adapterChanged = true
++      } else if (itemUpdates != null) {
++        applyItemUpdatesNow(itemUpdates)
 +        needsContentLayout = true
 +        adapterChanged = true
 +      }
@@ -2810,7 +2991,7 @@ index 9450810..993c57b 100644
        val hasAnchor = width > 0 && height > 0 && anchorPosition != RecyclerView.NO_POSITION
 +      val shouldPinToEnd =
 +        !hasAnchor && _anchorsToEnd && pinnedToEnd && !horizontal && width > 0 && height > 0 &&
-+          items.isNotEmpty() && snapshot != null
++          items.isNotEmpty() && hasUpdate
        // An offscreen self-sizing cell must be attached before its alignment is known.
        if (hasAnchor && layoutManager.findViewByPosition(anchorPosition) == null) {
          layoutManager.scrollToPositionWithOffset(anchorPosition, 0)
@@ -2841,6 +3022,7 @@ index 9450810..993c57b 100644
        // Take in what the layout moved before aligning the anchor, which scrolls from there.
        updateScrollOffset(0, 0)
 -      if (hasAnchor) positionMeasuredAnchor()
+-      if (snapshot != null) {
 +      if (hasAnchor) {
 +        positionMeasuredAnchor()
 +      } else if (shouldPinToEnd) {
@@ -2849,10 +3031,10 @@ index 9450810..993c57b 100644
 +          recyclerView.scrollBy(0, remaining)
 +        }
 +      }
-       if (snapshot != null) {
++      if (hasUpdate) {
          val animator = recyclerView.itemAnimator
          if (animator == null) {
-@@ -360,6 +579,7 @@ class HybridListView private constructor(
+           completeSnapshot(generation)
          } else {
            animator.isRunning { completeSnapshot(generation) }
          }
@@ -2860,7 +3042,7 @@ index 9450810..993c57b 100644
        }
      } finally {
        isApplying = false
-@@ -369,6 +589,7 @@ class HybridListView private constructor(
+@@ -369,10 +624,11 @@ class HybridListView private constructor(
  
    private fun clearNativeDataSource() {
      needsClearDataSource = false
@@ -2868,7 +3050,12 @@ index 9450810..993c57b 100644
      recyclerView.stopScroll()
      recyclerView.itemAnimator?.endAnimations()
      val previousCount = items.size
-@@ -383,13 +604,93 @@ class HybridListView private constructor(
+-    items = emptyList()
++    items = ArrayList()
+     if (isClosed) {
+       recyclerView.adapter = null
+     } else {
+@@ -383,13 +639,93 @@ class HybridListView private constructor(
    private fun applySnapshotUpdate(snapshot: PendingSnapshot) {
      snapshotGeneration += 1
      val previous = items
@@ -2905,7 +3092,7 @@ index 9450810..993c57b 100644
 +        id
 +      }
 +      next.add(CellItem(descriptor, stableId, viewType))
-     }
++    }
 +
 +    recyclerView.itemAnimator?.endAnimations()
 +    if (snapshot.animated) {
@@ -2958,7 +3145,7 @@ index 9450810..993c57b 100644
 +        }
 +      }
 +      return
-+    }
+     }
 +    if (!snapshot.animated && previous.size + next.size > 300) {
 +      adapter.notifyDataSetChanged()
 +      return
@@ -2967,26 +3154,45 @@ index 9450810..993c57b 100644
      val difference = DiffUtil.calculateDiff(object : DiffUtil.Callback() {
        override fun getOldListSize(): Int = previous.size
        override fun getNewListSize(): Int = next.size
-@@ -403,17 +704,7 @@ class HybridListView private constructor(
+@@ -403,18 +739,30 @@ class HybridListView private constructor(
          val newItem = next[newItemPosition].descriptor
          return oldItem.version == newItem.version && oldItemPosition == newItemPosition
        }
 -    })
--    recyclerView.itemAnimator?.endAnimations()
++    }, detectMoves)
++    difference.dispatchUpdatesTo(adapter)
++  }
++
++  private fun applyItemUpdatesNow(update: PendingItemUpdates) {
++    snapshotGeneration += 1
++    val changed = applyListItemPatch(
++      items,
++      update.indices,
++      update.items,
++      sameDescriptor = { existing, descriptor -> existing.descriptor == descriptor },
++      replace = { existing, descriptor -> CellItem(descriptor, existing.stableId, existing.viewType) },
++    )
+     recyclerView.itemAnimator?.endAnimations()
 -    if (snapshot.animated) {
--      recyclerView.itemAnimator = itemAnimator
--    } else {
--      recyclerView.itemAnimator = null
--    }
++    if (update.animated) {
+       recyclerView.itemAnimator = itemAnimator
+     } else {
+       recyclerView.itemAnimator = null
+     }
 -    items = next
 -    updateAnchorPosition()
 -    cellRenderer = snapshot.renderer
 -    snapshotCompletion = snapshot.onApplied
-+    }, detectMoves)
-     difference.dispatchUpdatesTo(adapter)
+-    difference.dispatchUpdatesTo(adapter)
++    cellRenderer = update.renderer
++    snapshotCompletion = update.onApplied
++    forEachContiguousRange(changed) { start, count ->
++      adapter.notifyItemRangeChanged(start, count)
++    }
    }
  
-@@ -430,7 +721,10 @@ class HybridListView private constructor(
+   private fun completeSnapshot(generation: Long) {
+@@ -430,7 +778,10 @@ class HybridListView private constructor(
      onScroll = null
      trackedFirst.holder = null
      trackedLast.holder = null
@@ -2997,7 +3203,22 @@ index 9450810..993c57b 100644
      clearRefreshControl()
      clearDataSource()
      RuntimeResources.unregister(this)
-@@ -543,9 +837,12 @@ class HybridListView private constructor(
+@@ -509,6 +860,14 @@ class HybridListView private constructor(
+     val onApplied: Callback<() -> Unit>,
+   )
+ 
++  private data class PendingItemUpdates(
++    val indices: DoubleArray,
++    val items: Array<ListItemDescriptor>,
++    val animated: Boolean,
++    val renderer: Callback<(Double, HybridViewSpec, String, Double) -> Unit>,
++    val onApplied: Callback<() -> Unit>,
++  )
++
+   private class CellHolder(
+     view: CellView,
+     val container: HybridView,
+@@ -543,9 +902,12 @@ class HybridListView private constructor(
      }
    }
  
@@ -3011,7 +3232,7 @@ index 9450810..993c57b 100644
  
      override fun onMeasure(widthMeasureSpec: Int, heightMeasureSpec: Int) {
        val width = MeasureSpec.getSize(widthMeasureSpec)
-@@ -554,8 +851,16 @@ class HybridListView private constructor(
+@@ -554,8 +916,16 @@ class HybridListView private constructor(
      }
  
      override fun onLayout(changed: Boolean, l: Int, t: Int, r: Int, b: Int) {
@@ -3063,6 +3284,55 @@ index c9b2da4..29d782f 100644
        editor.gravity =
          if (multiline) Gravity.TOP or Gravity.START else Gravity.CENTER_VERTICAL or Gravity.START
        val measure = textMeasure(editor)
+diff --git a/android/src/main/java/com/margelo/nitro/renderer/ListItemPatch.kt b/android/src/main/java/com/margelo/nitro/renderer/ListItemPatch.kt
+new file mode 100644
+index 0000000..efacc93
+--- /dev/null
++++ b/android/src/main/java/com/margelo/nitro/renderer/ListItemPatch.kt
+@@ -0,0 +1,43 @@
++package com.margelo.nitro.renderer
++
++/**
++ * Applies in-place row content updates and returns the changed positions in
++ * ascending order. [replace] keeps each row's identity fields, such as its
++ * stable ID and view type, while swapping in the new descriptor.
++ */
++internal inline fun <T, D> applyListItemPatch(
++  items: MutableList<T>,
++  indices: DoubleArray,
++  descriptors: Array<D>,
++  sameDescriptor: (T, D) -> Boolean,
++  replace: (T, D) -> T,
++): IntArray {
++  val changed = IntArray(indices.size)
++  var changedCount = 0
++  for (i in indices.indices) {
++    val position = indices[i].toInt()
++    val descriptor = descriptors[i]
++    val existing = items[position]
++    if (sameDescriptor(existing, descriptor)) continue
++    items[position] = replace(existing, descriptor)
++    changed[changedCount++] = position
++  }
++  val result = changed.copyOf(changedCount)
++  result.sort()
++  return result
++}
++
++/** Groups sorted row positions into contiguous ranges for adapter notifications. */
++internal inline fun forEachContiguousRange(positions: IntArray, action: (start: Int, count: Int) -> Unit) {
++  var index = 0
++  while (index < positions.size) {
++    val start = positions[index]
++    var end = index + 1
++    while (end < positions.size && positions[end] <= positions[end - 1] + 1) {
++      end += 1
++    }
++    val last = positions[end - 1]
++    action(start, last - start + 1)
++    index = end
++  }
++}
 diff --git a/android/src/main/java/com/margelo/nitro/renderer/NativeTextInputView.kt b/android/src/main/java/com/margelo/nitro/renderer/NativeTextInputView.kt
 index dddd9ca..bd738b7 100644
 --- a/android/src/main/java/com/margelo/nitro/renderer/NativeTextInputView.kt
@@ -4232,6 +4502,146 @@ index 4f2fbcc..a56379d 100644
      setVisible(next)
    }
  
+diff --git a/nitrogen/generated/android/c++/JHybridListViewSpec.cpp b/nitrogen/generated/android/c++/JHybridListViewSpec.cpp
+index f8a0a8a..6313c8c 100644
+--- a/nitrogen/generated/android/c++/JHybridListViewSpec.cpp
++++ b/nitrogen/generated/android/c++/JHybridListViewSpec.cpp
+@@ -24,6 +24,7 @@
+ #include <NitroUIRenderer/private/JHybridViewSpec.hpp>
+ #include <NitroModules/JNIConverter+HybridObject.hpp>
+ #include <NitroModules/JSIConverter+JHybridObject.hpp>
++#include <NitroModules/JSIConverter+JPrimitiveArray.hpp>
+ #include <NitroUIRenderer/private/JCallback_void_Callback_void___.hpp>
+ #include <memory>
+ 
+@@ -49,6 +50,7 @@ namespace margelo::nitro::renderer {
+       clazz.registerHybridMethod("setAnchorItemId", &JHybridListViewSpec::setAnchorItemId);
+       clazz.registerHybridMethod("setContentPadding", &JHybridListViewSpec::setContentPadding);
+       clazz.registerHybridMethod("applySnapshot", &JHybridListViewSpec::applySnapshot);
++      clazz.registerHybridMethod("applyItemUpdates", &JHybridListViewSpec::applyItemUpdates);
+       clazz.registerHybridMethod("clearDataSource", &JHybridListViewSpec::clearDataSource);
+       clazz.registerHybridConstructor(&JHybridListViewSpec::constructor);
+     });
+@@ -141,6 +143,10 @@ namespace margelo::nitro::renderer {
+     static const auto __method = CxxPart::getClass()->getNonvirtualMethod<void(jni::alias_ref<jni::JArrayClass<JListItemDescriptor>> /* items */, jboolean /* animated */, jni::alias_ref<JCallback<margelo::nitro::renderer::JCallback_void_double_std__shared_ptr_HybridViewSpec__std__string_double::JavaPart>> /* renderer */, jni::alias_ref<JCallback<margelo::nitro::renderer::JCallback_void::JavaPart>> /* onApplied */)>("applySnapshot");
+     __method(_javaPart, CxxPart::getClass(), items, animated, renderer, onApplied);
+   }
++  void JHybridListViewSpec::applyItemUpdates(const jni::local_ref<jni::JArrayDouble>& indices, const jni::local_ref<jni::JArrayClass<JListItemDescriptor>>& items, jboolean animated, const jni::local_ref<JCallback<margelo::nitro::renderer::JCallback_void_double_std__shared_ptr_HybridViewSpec__std__string_double::JavaPart>>& renderer, const jni::local_ref<JCallback<margelo::nitro::renderer::JCallback_void::JavaPart>>& onApplied) {
++    static const auto __method = CxxPart::getClass()->getNonvirtualMethod<void(jni::alias_ref<jni::JArrayDouble> /* indices */, jni::alias_ref<jni::JArrayClass<JListItemDescriptor>> /* items */, jboolean /* animated */, jni::alias_ref<JCallback<margelo::nitro::renderer::JCallback_void_double_std__shared_ptr_HybridViewSpec__std__string_double::JavaPart>> /* renderer */, jni::alias_ref<JCallback<margelo::nitro::renderer::JCallback_void::JavaPart>> /* onApplied */)>("applyItemUpdates");
++    __method(_javaPart, CxxPart::getClass(), indices, items, animated, renderer, onApplied);
++  }
+   void JHybridListViewSpec::clearDataSource() {
+     static const auto __method = CxxPart::getClass()->getNonvirtualMethod<void()>("clearDataSource");
+     __method(_javaPart, CxxPart::getClass());
+diff --git a/nitrogen/generated/android/c++/include/NitroUIRenderer/private/JHybridListViewSpec.hpp b/nitrogen/generated/android/c++/include/NitroUIRenderer/private/JHybridListViewSpec.hpp
+index ee52576..2763674 100644
+--- a/nitrogen/generated/android/c++/include/NitroUIRenderer/private/JHybridListViewSpec.hpp
++++ b/nitrogen/generated/android/c++/include/NitroUIRenderer/private/JHybridListViewSpec.hpp
+@@ -30,6 +30,7 @@
+ #include <NitroUIRenderer/private/JHybridViewSpecJavaPart.hpp>
+ #include <NitroModules/JNIConverter+HybridObject.hpp>
+ #include <NitroModules/JSIConverter+JHybridObject.hpp>
++#include <NitroModules/JSIConverter+JPrimitiveArray.hpp>
+ #include <NitroUIRenderer/private/JCallback_void_Callback_void___.hpp>
+ #include <NitroUIRenderer/private/JHybridListViewSpec.hpp>
+ #include <memory>
+@@ -96,6 +97,7 @@ namespace margelo::nitro::renderer {
+     void setAnchorItemId(const jni::local_ref<JOptional<jni::JString>>& id, const jni::local_ref<JOptional<jni::JDouble>>& alignment);
+     void setContentPadding(const jni::local_ref<JEdgeInsets>& padding);
+     void applySnapshot(const jni::local_ref<jni::JArrayClass<JListItemDescriptor>>& items, jboolean animated, const jni::local_ref<JCallback<margelo::nitro::renderer::JCallback_void_double_std__shared_ptr_HybridViewSpec__std__string_double::JavaPart>>& renderer, const jni::local_ref<JCallback<margelo::nitro::renderer::JCallback_void::JavaPart>>& onApplied);
++    void applyItemUpdates(const jni::local_ref<jni::JArrayDouble>& indices, const jni::local_ref<jni::JArrayClass<JListItemDescriptor>>& items, jboolean animated, const jni::local_ref<JCallback<margelo::nitro::renderer::JCallback_void_double_std__shared_ptr_HybridViewSpec__std__string_double::JavaPart>>& renderer, const jni::local_ref<JCallback<margelo::nitro::renderer::JCallback_void::JavaPart>>& onApplied);
+     void clearDataSource();
+ 
+   public:
+diff --git a/nitrogen/generated/android/kotlin/com/margelo/nitro/renderer/HybridListViewSpec.kt b/nitrogen/generated/android/kotlin/com/margelo/nitro/renderer/HybridListViewSpec.kt
+index bf481fd..c317c8b 100644
+--- a/nitrogen/generated/android/kotlin/com/margelo/nitro/renderer/HybridListViewSpec.kt
++++ b/nitrogen/generated/android/kotlin/com/margelo/nitro/renderer/HybridListViewSpec.kt
+@@ -73,6 +73,10 @@ abstract class HybridListViewSpec: HybridViewSpec() {
+   @Keep
+   abstract fun applySnapshot(items: Array<ListItemDescriptor>, animated: Boolean, renderer: Callback<(cellId: Double, container: HybridViewSpec, itemId: String, index: Double) -> Unit>, onApplied: Callback<() -> Unit>): Unit
+ 
++  @DoNotStrip
++  @Keep
++  abstract fun applyItemUpdates(indices: DoubleArray, items: Array<ListItemDescriptor>, animated: Boolean, renderer: Callback<(cellId: Double, container: HybridViewSpec, itemId: String, index: Double) -> Unit>, onApplied: Callback<() -> Unit>): Unit
++
+   @DoNotStrip
+   @Keep
+   abstract fun clearDataSource(): Unit
+diff --git a/nitrogen/generated/apple/c++/HybridListViewSpecSwift.cpp b/nitrogen/generated/apple/c++/HybridListViewSpecSwift.cpp
+index 6ea9e3d..b92ed95 100644
+--- a/nitrogen/generated/apple/c++/HybridListViewSpecSwift.cpp
++++ b/nitrogen/generated/apple/c++/HybridListViewSpecSwift.cpp
+@@ -98,6 +98,17 @@ namespace margelo::nitro::renderer {
+     }
+   }
+ 
++  void HybridListViewSpecSwift::applyItemUpdates(const swift::Array<double>& indices, const swift::Array<::NitroUIRenderer::ListItemDescriptor>& items, bool animated, const Callback<void(double, const ::NitroUIRenderer::HybridViewSpec_cxx&, const swift::String&, double)>& renderer, const Callback<void()>& onApplied) {
++    auto __result = ([&](const void* renderer) {
++      return ([&](const void* onApplied) {
++        return _swiftPart.applyItemUpdates(indices, items, animated, renderer, onApplied);
++      })(std::addressof(onApplied));
++    })(std::addressof(renderer));
++    if (__result.hasError()) [[unlikely]] {
++      std::rethrow_exception(__result.error());
++    }
++  }
++
+   void HybridListViewSpecSwift::clearDataSource() {
+     auto __result = _swiftPart.clearDataSource();
+     if (__result.hasError()) [[unlikely]] {
+@@ -129,6 +140,7 @@ namespace margelo::nitro::renderer {
+       clazz.registerHybridMethod("setAnchorItemId", &HybridListViewSpecSwift::setAnchorItemId);
+       clazz.registerHybridMethod("setContentPadding", &HybridListViewSpecSwift::setContentPadding);
+       clazz.registerHybridMethod("applySnapshot", &HybridListViewSpecSwift::applySnapshot);
++      clazz.registerHybridMethod("applyItemUpdates", &HybridListViewSpecSwift::applyItemUpdates);
+       clazz.registerHybridMethod("clearDataSource", &HybridListViewSpecSwift::clearDataSource);
+       clazz.registerHybridConstructor(&HybridListViewSpecSwift::constructor);
+     });
+diff --git a/nitrogen/generated/apple/c++/include/NitroUIRenderer/private/HybridListViewSpecSwift.hpp b/nitrogen/generated/apple/c++/include/NitroUIRenderer/private/HybridListViewSpecSwift.hpp
+index 6785d2c..d6815ea 100644
+--- a/nitrogen/generated/apple/c++/include/NitroUIRenderer/private/HybridListViewSpecSwift.hpp
++++ b/nitrogen/generated/apple/c++/include/NitroUIRenderer/private/HybridListViewSpecSwift.hpp
+@@ -69,6 +69,7 @@ namespace margelo::nitro::renderer {
+     void setAnchorItemId(const swift::Optional<swift::String>& id, const swift::Optional<double>& alignment);
+     void setContentPadding(const ::NitroUIRenderer::EdgeInsets& padding);
+     void applySnapshot(const swift::Array<::NitroUIRenderer::ListItemDescriptor>& items, bool animated, const Callback<void(double, const ::NitroUIRenderer::HybridViewSpec_cxx&, const swift::String&, double)>& renderer, const Callback<void()>& onApplied);
++    void applyItemUpdates(const swift::Array<double>& indices, const swift::Array<::NitroUIRenderer::ListItemDescriptor>& items, bool animated, const Callback<void(double, const ::NitroUIRenderer::HybridViewSpec_cxx&, const swift::String&, double)>& renderer, const Callback<void()>& onApplied);
+     void clearDataSource();
+     // Constructor
+     static ::NitroUIRenderer::HybridListViewSpec_cxx constructor(const Callback<void(const Callback<void()>&)>& queueMicrotask);
+diff --git a/nitrogen/generated/apple/swift/HybridListViewSpec.swift b/nitrogen/generated/apple/swift/HybridListViewSpec.swift
+index 3933c53..34b894b 100644
+--- a/nitrogen/generated/apple/swift/HybridListViewSpec.swift
++++ b/nitrogen/generated/apple/swift/HybridListViewSpec.swift
+@@ -25,6 +25,7 @@ public protocol HybridListViewSpec_protocol: HybridListViewSpec_base, HybridObje
+   func setAnchorItemId(id: String?, alignment: Double?) throws -> Void
+   func setContentPadding(padding: EdgeInsets) throws -> Void
+   func applySnapshot(items: [ListItemDescriptor], animated: Bool, renderer: any Callback<(/* cellId */ Double, /* container */ (any HybridViewSpec), /* itemId */ String, /* index */ Double), Void>, onApplied: any Callback<(), Void>) throws -> Void
++  func applyItemUpdates(indices: [Double], items: [ListItemDescriptor], animated: Bool, renderer: any Callback<(/* cellId */ Double, /* container */ (any HybridViewSpec), /* itemId */ String, /* index */ Double), Void>, onApplied: any Callback<(), Void>) throws -> Void
+   func clearDataSource() throws -> Void
+ 
+   // Static Properties
+diff --git a/nitrogen/generated/apple/swift/HybridListViewSpec_cxx.swift b/nitrogen/generated/apple/swift/HybridListViewSpec_cxx.swift
+index 544162e..62f5b59 100644
+--- a/nitrogen/generated/apple/swift/HybridListViewSpec_cxx.swift
++++ b/nitrogen/generated/apple/swift/HybridListViewSpec_cxx.swift
+@@ -225,6 +225,15 @@ public final class HybridListViewSpec_cxx: HybridViewSpec_cxx {
+     }
+   }
+ 
++  public final func applyItemUpdates(indices: [Double], items: [ListItemDescriptor], animated: Bool, renderer: UnsafeRawPointer, onApplied: UnsafeRawPointer) -> bridge.Result_void {
++    do {
++      try __implementation.applyItemUpdates(indices: indices, items: items, animated: animated, renderer: renderer.load(as: margelo.nitro.renderer.swift_bridge.Callback_void_double___NitroUIRenderer__HybridViewSpec_cxx_swift__String_double.self), onApplied: onApplied.load(as: margelo.nitro.renderer.swift_bridge.Callback_void.self))
++      return bridge.Result_void.withValue()
++    } catch {
++      return bridge.Result_void.withError(error.toCpp())
++    }
++  }
++
+   public final func clearDataSource() -> bridge.Result_void {
+     do {
+       try __implementation.clearDataSource()
 diff --git a/src/AndroidFastPath.ts b/src/AndroidFastPath.ts
 new file mode 100644
 index 0000000..dc1f05d
@@ -5527,7 +5937,7 @@ index de99141..b447d87 100644
    image(view, propValue) {
      view.image = propValue;
 diff --git a/src/components/List/List.tsx b/src/components/List/List.tsx
-index 3956d4e..9d845d1 100644
+index 3956d4e..e60b56e 100644
 --- a/src/components/List/List.tsx
 +++ b/src/components/List/List.tsx
 @@ -1,4 +1,4 @@
@@ -5597,21 +6007,242 @@ index 3956d4e..9d845d1 100644
  /** A recycling native list driven by stable, typed data-source snapshots. */
  export function List<Types>(props: ListProps<Types>) {
    const estimate = props.estimatedItemSize
-@@ -197,24 +223,23 @@ function ListInstance<Types>(props: ListProps<Types>) {
-         if (entry === undefined) {
-           throw new Error(`Native List requested an item outside its snapshot: ${itemId}`)
-         }
-+        const existing = slots.get(cellId)
-+        const previous = existing?.getBinding()
-+        if (existing !== undefined && previous?.entry === entry && previous.index === index) {
-+          renderer.layoutPortal?.(existing.container)
-+          return
+@@ -124,16 +150,183 @@ function ListInstance<Types>(props: ListProps<Types>) {
+     let applying = false
+     let appliedEntries: readonly ListDataSourceEntry<Types>[] | undefined
+     let pending: ListDataSourceSnapshot<Types> | undefined
++    let pendingAllowsPatch = true
+     // Payloads from an equivalent replacement that native never received.
+     let refreshedEntries: readonly ListDataSourceEntry<Types>[] | undefined
++    let entries = new Map<string, ListDataSourceEntry<Types>>()
++    // UIKit can ask for outgoing cells while an animated snapshot is applying.
++    // Those are rare, so the lookup of previous rows is built only on the first miss.
++    let outgoingEntries: readonly ListDataSourceEntry<Types>[] | undefined
++    let outgoing: Map<string, ListDataSourceEntry<Types>> | undefined
++
++    function findEntry(itemId: string, index: number): ListDataSourceEntry<Types> | undefined {
++      const refreshed = refreshedEntries?.[index]
++      if (refreshed !== undefined && refreshed.id === itemId) {
++        return refreshed
++      }
++      const entry = entries.get(itemId)
++      if (entry !== undefined || outgoingEntries === undefined) {
++        return entry
++      }
++      if (outgoing === undefined) {
++        outgoing = new Map()
++        for (const previous of outgoingEntries) {
++          outgoing.set(previous.id, previous)
 +        }
-+        const targetContainer: ReactRoot = existing?.container ?? { rootView: content }
-         const start = __DEV__ ? performance.now() : 0
-         renderer.flushSync(() => {
++      }
++      return outgoing.get(itemId)
++    }
++
++    const renderCell = (cellId: number, content: ReactRoot['rootView'], itemId: string, index: number) => {
++      if (connected === false) {
++        return
++      }
++      const entry = findEntry(itemId, index)
++      if (entry === undefined) {
++        throw new Error(`Native List requested an item outside its snapshot: ${itemId}`)
++      }
++      const existing = slots.get(cellId)
++      const previous = existing?.getBinding()
++      if (existing !== undefined && previous?.entry === entry && previous.index === index) {
++        renderer.layoutPortal?.(existing.container)
++        return
++      }
++      const targetContainer: ReactRoot = existing?.container ?? { rootView: content }
++      const start = __DEV__ ? performance.now() : 0
++      renderer.flushSync(() => {
++        if (existing === undefined) {
++          const slot = new CellSlot(cellId, targetContainer, { entry, index })
++          slots.set(cellId, slot)
++          setRevision((revision) => revision + 1)
++        } else {
++          existing.bind({ entry, index })
++        }
++      }, targetContainer)
++      if (__DEV__ && warnedTypes !== undefined) {
++        const elapsed = performance.now() - start
++        const type = entry.item.type
++        if (elapsed > 1000 / 120 && !warnedTypes.has(type)) {
++          warnedTypes.add(type)
++          const duration = elapsed.toFixed(1)
++          console.warn(
++            `[List] Binding row type "${type}" at index ${index} took ${duration} ms on the UI thread. ` +
++            'A frame at 120 Hz is 8.3 ms. Profile the row render and commit in a Release build, ' +
++            'and move repeated work out of the row render.',
++          )
++        }
++      }
++    }
++
++    function applyPending() {
++      applying = false
++      const next = pending
++      pending = undefined
++      if (next !== undefined) {
++        const allowPatch = pendingAllowsPatch
++        pendingAllowsPatch = true
++        apply(next, allowPatch)
++      }
++    }
++
++    function finishApply(snapshot: ListDataSourceSnapshot<Types>, removeStaleSlots: boolean) {
++      if (connected === false) {
++        return
++      }
++      appliedEntries = snapshot.entries
++      outgoingEntries = undefined
++      outgoing = undefined
++      if (removeStaleSlots) {
++        let removedSlot = false
++        for (const [cellId, slot] of slots) {
++          if (entries.has(slot.getBinding().entry.id) === false) {
++            slots.delete(cellId)
++            removedSlot = true
++          }
++        }
++        if (removedSlot) {
++          setRevision((revision) => revision + 1)
++        }
++      }
++      applyPending()
++    }
+ 
+-    function apply(snapshot: ListDataSourceSnapshot<Types>) {
++    function applyPatch(
++      snapshot: ListDataSourceSnapshot<Types>,
++      patch: NonNullable<ListDataSourceSnapshot<Types>['patch']>,
++    ): boolean {
++      const incoming = snapshot.entries
++      const indices = patch.indices
++      const patchEntries = patch.entries
++      if (indices.length !== patchEntries.length) {
++        return false
++      }
++      // The data source only emits patch metadata when row identities stay in
++      // order, so validating the changed positions keeps this O(changed rows).
++      for (let i = 0; i < indices.length; i += 1) {
++        const index = indices[i]
++        const entry = patchEntries[i]
++        const previous = index === undefined ? undefined : appliedEntries?.[index]
++        if (
++          index === undefined ||
++          entry === undefined ||
++          Number.isInteger(index) === false ||
++          index < 0 ||
++          index >= incoming.length ||
++          incoming[index] !== entry ||
++          previous === undefined ||
++          previous.id !== entry.id
++        ) {
++          return false
++        }
++      }
++      applying = true
++      refreshedEntries = incoming
++      outgoingEntries = undefined
++      outgoing = undefined
++      if (indices.length === 0) {
++        // Native already has these IDs, versions and order. Refresh payloads
++        // for cells that bind later without crossing JNI.
++        appliedEntries = incoming
++        applyPending()
++        return true
++      }
++      const descriptors: ListItemDescriptor[] = []
++      for (const entry of patchEntries) {
++        entries.set(entry.id, entry)
++        descriptors.push({
++          id: entry.id,
++          type: entry.item.type,
++          version: entry.version,
++          width: entry.item.width,
++          height: entry.item.height,
++        })
++      }
++      list.applyItemUpdates(indices, descriptors, snapshot.animated, renderCell, () => {
++        finishApply(snapshot, false)
++      })
++      return true
++    }
++
++    function apply(snapshot: ListDataSourceSnapshot<Types>, allowPatch = true) {
+       if (applying) {
++        if (pending !== undefined) {
++          // The newer patch is relative to the snapshot this replaces.
++          pendingAllowsPatch = false
++        }
+         pending = snapshot
+         return
+       }
+       const previous = appliedEntries
+       const incoming = snapshot.entries
++      if (
++        allowPatch &&
++        snapshot.patch !== undefined &&
++        previous !== undefined &&
++        previous.length === incoming.length &&
++        applyPatch(snapshot, snapshot.patch)
++      ) {
++        return
++      }
+       if (previous !== undefined && previous.length === incoming.length) {
+         // This runs for every replacement. An indexed loop avoids a callback per row.
+         let equivalent = true
+@@ -156,30 +349,11 @@ function ListInstance<Types>(props: ListProps<Types>) {
+ 
+       applying = true
+       refreshedEntries = undefined
+-      const entries = new Map<string, ListDataSourceEntry<Types>>()
+-      // UIKit can ask for outgoing cells while an animated snapshot is applying.
+-      // Those are rare, so the lookup of previous rows is built only on the first miss.
+-      let outgoingEntries: readonly ListDataSourceEntry<Types>[] | undefined = appliedEntries
+-      let outgoing: Map<string, ListDataSourceEntry<Types>> | undefined
+-      function findEntry(itemId: string, index: number): ListDataSourceEntry<Types> | undefined {
+-        const refreshed = refreshedEntries?.[index]
+-        if (refreshed !== undefined && refreshed.id === itemId) {
+-          return refreshed
+-        }
+-        const entry = entries.get(itemId)
+-        if (entry !== undefined || outgoingEntries === undefined) {
+-          return entry
+-        }
+-        if (outgoing === undefined) {
+-          outgoing = new Map()
+-          for (const previous of outgoingEntries) {
+-            outgoing.set(previous.id, previous)
+-          }
+-        }
+-        return outgoing.get(itemId)
+-      }
++      entries = new Map<string, ListDataSourceEntry<Types>>()
++      outgoingEntries = appliedEntries
++      outgoing = undefined
+       const descriptors: ListItemDescriptor[] = []
+-      for (const entry of snapshot.entries) {
++      for (const entry of incoming) {
+         entries.set(entry.id, entry)
+         descriptors.push({
+           id: entry.id,
+@@ -189,68 +363,8 @@ function ListInstance<Types>(props: ListProps<Types>) {
+           height: entry.item.height,
+         })
+       }
+-      list.applySnapshot(descriptors, snapshot.animated, (cellId, content, itemId, index) => {
+-        if (connected === false) {
+-          return
+-        }
+-        const entry = findEntry(itemId, index)
+-        if (entry === undefined) {
+-          throw new Error(`Native List requested an item outside its snapshot: ${itemId}`)
+-        }
+-        const start = __DEV__ ? performance.now() : 0
+-        renderer.flushSync(() => {
 -          const existing = slots.get(cellId)
-           if (existing === undefined) {
+-          if (existing === undefined) {
 -            const container: ReactRoot = { rootView: content }
 -            const slot: CellSlot<Types> = {
 -              id: cellId,
@@ -5619,30 +6250,55 @@ index 3956d4e..9d845d1 100644
 -              index: index,
 -              container: container,
 -            }
-+            const slot = new CellSlot(cellId, targetContainer, { entry, index })
-             slots.set(cellId, slot)
-+            setRevision((revision) => revision + 1)
-           } else {
+-            slots.set(cellId, slot)
+-          } else {
 -            existing.entry = entry
 -            existing.index = index
-+            existing.bind({ entry, index })
-           }
+-          }
 -          setRevision((revision) => revision + 1)
 -        })
-+        }, targetContainer)
-         if (__DEV__ && warnedTypes !== undefined) {
-           const elapsed = performance.now() - start
-           const type = entry.item.type
-@@ -237,7 +262,7 @@ function ListInstance<Types>(props: ListProps<Types>) {
-         outgoing = undefined
-         let removedSlot = false
-         for (const [cellId, slot] of slots) {
+-        if (__DEV__ && warnedTypes !== undefined) {
+-          const elapsed = performance.now() - start
+-          const type = entry.item.type
+-          if (elapsed > 1000 / 120 && !warnedTypes.has(type)) {
+-            warnedTypes.add(type)
+-            const duration = elapsed.toFixed(1)
+-            console.warn(
+-              `[List] Binding row type "${type}" at index ${index} took ${duration} ms on the UI thread. ` +
+-              'A frame at 120 Hz is 8.3 ms. Profile the row render and commit in a Release build, ' +
+-              'and move repeated work out of the row render.',
+-            )
+-          }
+-        }
+-      }, () => {
+-        if (connected === false) {
+-          return
+-        }
+-        appliedEntries = snapshot.entries
+-        outgoingEntries = undefined
+-        outgoing = undefined
+-        let removedSlot = false
+-        for (const [cellId, slot] of slots) {
 -          if (entries.has(slot.entry.id) === false) {
-+          if (entries.has(slot.getBinding().entry.id) === false) {
-             slots.delete(cellId)
-             removedSlot = true
-           }
-@@ -270,10 +295,7 @@ function ListInstance<Types>(props: ListProps<Types>) {
+-            slots.delete(cellId)
+-            removedSlot = true
+-          }
+-        }
+-        if (removedSlot) {
+-          setRevision((revision) => revision + 1)
+-        }
+-        applying = false
+-        const next = pending
+-        pending = undefined
+-        if (next !== undefined) {
+-          apply(next)
+-        }
++      list.applySnapshot(descriptors, snapshot.animated, renderCell, () => {
++        finishApply(snapshot, true)
+       })
+     }
+ 
+@@ -270,10 +384,7 @@ function ListInstance<Types>(props: ListProps<Types>) {
  
    const portals: ReactNode[] = []
    for (const slot of slots.values()) {
@@ -5655,7 +6311,7 @@ index 3956d4e..9d845d1 100644
  
    return (
 diff --git a/src/components/List/ListDataSource.ts b/src/components/List/ListDataSource.ts
-index c0210c4..9d0e150 100644
+index c0210c4..c3da63c 100644
 --- a/src/components/List/ListDataSource.ts
 +++ b/src/components/List/ListDataSource.ts
 @@ -17,7 +17,12 @@ export type ListItem<
@@ -5671,6 +6327,200 @@ index c0210c4..9d0e150 100644
    const identity = [type, key]
    return JSON.stringify(identity)
  }
+@@ -47,10 +52,17 @@ export interface ListDataSourceEntry<Types> {
+   readonly version: number
+ }
+ 
++/** @internal Changed rows relative to the previous snapshot when row identities stayed in order. */
++export interface ListDataSourcePatch<Types> {
++  readonly indices: number[]
++  readonly entries: readonly ListDataSourceEntry<Types>[]
++}
++
+ /** @internal A committed revision read by a List's native snapshot controller. */
+ export interface ListDataSourceSnapshot<Types> {
+   readonly entries: readonly ListDataSourceEntry<Types>[]
+   readonly animated: boolean
++  readonly patch?: ListDataSourcePatch<Types>
+ }
+ 
+ /**
+@@ -129,7 +141,7 @@ export class ListDataSource<Types> {
+       entries.push({ id: id, item: item, version: version })
+     }
+     this.nextVersion = nextVersion
+-    this.publish(entries, animated)
++    this.publish(entries, animated, this.buildPatch(this.snapshot.entries, entries))
+   }
+ 
+   /** Inserts a row before index, or appends at {@linkcode itemCount}. Animates the change. */
+@@ -154,21 +166,123 @@ export class ListDataSource<Types> {
+     this.ensureActive()
+     this.validateIndex(index, false)
+     const id = this.validateItem(item)
+-    this.validateUniqueIdentity(id, index)
+     const existing = this.snapshot.entries[index]
+     if (existing === undefined) {
+       throw new Error('ListDataSource item is missing at a valid index.')
+     }
++    const identityChanged = existing.id !== id
++    if (identityChanged) {
++      this.validateUniqueIdentity(id, index)
++    }
+     let version: number
+-    if (existing.id === id && this.isContentEqual(existing.item, item)) {
++    if (identityChanged === false && this.isContentEqual(existing.item, item)) {
+       version = existing.version
+     } else {
+       version = this.nextVersion
+       this.nextVersion += 1
+     }
++    const entry: ListDataSourceEntry<Types> = { id: id, item: item, version: version }
+     const entries = [...this.snapshot.entries]
+-    entries[index] = { id: id, item: item, version: version }
+-    this.publish(entries, true)
++    entries[index] = entry
++    const patch: ListDataSourcePatch<Types> | undefined = identityChanged
++      ? undefined
++      : version === existing.version
++        ? { indices: [], entries: [] }
++        : { indices: [index], entries: [entry] }
++    this.publish(entries, true, patch)
++  }
++
++  /**
++   * Updates multiple rows and publishes one snapshot. Updates are applied in order,
++   * so a later update to the same index wins and versions match sequential
++   * {@linkcode updateItem} calls.
++   */
++  public updateItems(
++    updates: ReadonlyArray<{ readonly index: number; readonly item: ListItem<Types> }>,
++  ): void {
++    this.ensureActive()
++    if (updates.length === 0) {
++      return
++    }
++    const current = this.snapshot.entries
++    const ids = updates.map((update) => {
++      this.validateIndex(update.index, false)
++      return this.validateItem(update.item)
++    })
++    let identityChanged = false
++    for (let i = 0; i < updates.length; i += 1) {
++      const update = updates[i]
++      const id = ids[i]
++      if (update === undefined || id === undefined) {
++        continue
++      }
++      const existing = current[update.index]
++      if (existing === undefined) {
++        throw new Error('ListDataSource item is missing at a valid index.')
++      }
++      if (existing.id !== id) {
++        identityChanged = true
++        break
++      }
++    }
++    let idOwners: Map<string, number> | undefined
++    if (identityChanged) {
++      idOwners = new Map()
++      for (let index = 0; index < current.length; index += 1) {
++        const entry = current[index]
++        if (entry !== undefined) {
++          idOwners.set(entry.id, index)
++        }
++      }
++    }
++    const entries = [...current]
++    const touched = new Set<number>()
++    let nextVersion = this.nextVersion
++    for (let i = 0; i < updates.length; i += 1) {
++      const update = updates[i]
++      const id = ids[i]
++      if (update === undefined || id === undefined) {
++        continue
++      }
++      const index = update.index
++      const existing = entries[index]
++      if (existing === undefined) {
++        throw new Error('ListDataSource item is missing at a valid index.')
++      }
++      if (existing.id !== id && idOwners !== undefined) {
++        const owner = idOwners.get(id)
++        if (owner !== undefined && owner !== index) {
++          throw new Error(`ListDataSource contains a duplicate type and key: ${id}.`)
++        }
++        idOwners.delete(existing.id)
++        idOwners.set(id, index)
++      }
++      let version: number
++      if (existing.id === id && this.isContentEqual(existing.item, update.item)) {
++        version = existing.version
++      } else {
++        version = nextVersion
++        nextVersion += 1
++      }
++      entries[index] = { id: id, item: update.item, version: version }
++      touched.add(index)
++    }
++    this.nextVersion = nextVersion
++    let patch: ListDataSourcePatch<Types> | undefined
++    if (identityChanged === false) {
++      const indices: number[] = []
++      const changedEntries: ListDataSourceEntry<Types>[] = []
++      for (const index of [...touched].sort((a, b) => a - b)) {
++        const entry = entries[index]
++        const oldEntry = current[index]
++        if (entry !== undefined && oldEntry !== undefined && entry.version !== oldEntry.version) {
++          indices.push(index)
++          changedEntries.push(entry)
++        }
++      }
++      patch = { indices, entries: changedEntries }
++    }
++    this.publish(entries, true, patch)
+   }
+ 
+   /** Removes the row at index. Animates the change. */
+@@ -272,8 +386,36 @@ export class ListDataSource<Types> {
+     return compare(oldItem, newItem)
+   }
+ 
+-  private publish(entries: readonly ListDataSourceEntry<Types>[], animated: boolean): void {
+-    const snapshot: ListDataSourceSnapshot<Types> = { entries: entries, animated: animated }
++  private buildPatch(
++    previous: readonly ListDataSourceEntry<Types>[],
++    next: readonly ListDataSourceEntry<Types>[],
++  ): ListDataSourcePatch<Types> | undefined {
++    if (previous.length !== next.length) {
++      return undefined
++    }
++    const indices: number[] = []
++    const entries: ListDataSourceEntry<Types>[] = []
++    for (let index = 0; index < next.length; index += 1) {
++      const entry = next[index]
++      const oldEntry = previous[index]
++      if (entry === undefined || oldEntry === undefined || entry.id !== oldEntry.id) {
++        return undefined
++      }
++      if (entry.version !== oldEntry.version) {
++        indices.push(index)
++        entries.push(entry)
++      }
++    }
++    return { indices, entries }
++  }
++
++  private publish(
++    entries: readonly ListDataSourceEntry<Types>[],
++    animated: boolean,
++    patch?: ListDataSourcePatch<Types>,
++  ): void {
++    const snapshot: ListDataSourceSnapshot<Types> =
++      patch === undefined ? { entries: entries, animated: animated } : { entries: entries, animated: animated, patch: patch }
+     this.snapshot = snapshot
+     const listeners = [...this.listeners]
+     for (const listener of listeners) {
 diff --git a/src/components/Text.tsx b/src/components/Text.tsx
 index eac6310..3503613 100644
 --- a/src/components/Text.tsx
@@ -5921,4 +6771,24 @@ index 1202f93..bda6c50 100644
 +
 +export function setCachedViewLayoutNode(view: View, node: NLNodeRef): void {
 +  layoutNodeCache.set(view, node)
+ }
+diff --git a/src/specs/ListView.nitro.ts b/src/specs/ListView.nitro.ts
+index 0fbe868..26b7f76 100644
+--- a/src/specs/ListView.nitro.ts
++++ b/src/specs/ListView.nitro.ts
+@@ -57,6 +57,15 @@ export declare class ListView extends View {
+     onApplied: () => void,
+   ): void
+ 
++  /** Applies in-place row updates when item identities and order did not change. */
++  applyItemUpdates(
++    indices: number[],
++    items: ListItemDescriptor[],
++    animated: boolean,
++    renderer: (cellId: number, container: View, itemId: string, index: number) => void,
++    onApplied: () => void,
++  ): void
++
+   /** Disconnects the borrowed data source and releases its renderer callbacks. */
+   clearDataSource(): void
  }

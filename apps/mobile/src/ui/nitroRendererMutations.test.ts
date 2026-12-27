@@ -121,6 +121,8 @@ class FakeListView extends FakeView {
     | ((cellId: number, container: FakeView, itemId: string, index: number) => void)
     | undefined;
   snapshotItems: any[] = [];
+  snapshotCalls = 0;
+  patchCalls: Array<{ indices: number[]; items: any[]; animated: boolean }> = [];
   constructor(_queueMicrotask: (fn: () => void) => void) {
     super();
   }
@@ -137,11 +139,36 @@ class FakeListView extends FakeView {
     this.snapshotRenderer = undefined;
   }
   applySnapshot(items: any[], _animated: boolean, renderer: any, onApplied: () => void) {
+    this.snapshotCalls++;
     this.snapshotItems = items;
     this.snapshotRenderer = renderer;
     queueMicrotask(() => {
       for (let index = 0; index < items.length; index++) {
         const item = items[index];
+        const container = new FakeView();
+        renderer(index + 1, container, item.id, index);
+      }
+      onApplied();
+    });
+  }
+  applyItemUpdates(
+    indices: number[],
+    items: any[],
+    animated: boolean,
+    renderer: any,
+    onApplied: () => void,
+  ) {
+    this.patchCalls.push({
+      indices: [...indices],
+      items: items.map((item) => ({ ...item })),
+      animated,
+    });
+    this.snapshotRenderer = renderer;
+    queueMicrotask(() => {
+      for (let i = 0; i < indices.length; i++) {
+        const index = indices[i]!;
+        const item = items[i]!;
+        this.snapshotItems[index] = item;
         const container = new FakeView();
         renderer(index + 1, container, item.id, index);
       }
@@ -443,5 +470,250 @@ describe("nitro renderer layout mutations", () => {
     expect(counters.solves).toBe(solves1 + 1);
     expect(counters.rootSolves).toBe(root1 + 1);
     expect(rootView.children.length).toBe(0);
+  });
+});
+
+type TestListTypes = { readonly row: { readonly value: string } };
+type TestRow = { key: string; type: "row"; data: { value: string } };
+
+function testRow(key: string, value: string): TestRow {
+  return { key, type: "row", data: { value } };
+}
+
+const testRowConfig = {
+  isContentEqualByType: { row: (a: TestRow, b: TestRow) => a.data.value === b.data.value },
+};
+
+describe("nitro renderer ListDataSource updates", () => {
+  const row = testRow;
+
+  it("matches sequential updateItem versions and publishes one patch snapshot", async () => {
+    const { ListDataSource } = await import("nitro-ui-renderer");
+    const initial = [row("a", "a0"), row("b", "b0"), row("c", "c0")];
+    const sequential = new ListDataSource<TestListTypes>(testRowConfig);
+    const batched = new ListDataSource<TestListTypes>(testRowConfig);
+    sequential.replaceData(initial);
+    batched.replaceData(initial);
+    const updates = [
+      { index: 2, item: row("c", "c1") },
+      { index: 0, item: row("a", "a1") },
+      { index: 2, item: row("c", "c2") },
+      { index: 1, item: row("b", "b0") },
+    ];
+    for (const update of updates) {
+      sequential.updateItem(update.index, update.item);
+    }
+    let publishes = 0;
+    batched.subscribe(() => {
+      publishes++;
+    });
+    batched.updateItems(updates);
+    expect(publishes).toBe(1);
+    expect(batched.getSnapshot().entries).toEqual(sequential.getSnapshot().entries);
+    const snapshot = batched.getSnapshot();
+    expect(snapshot.patch?.indices).toEqual([0, 2]);
+    expect(snapshot.patch?.entries.map((entry: any) => entry.id)).toEqual([
+      snapshot.entries[0]!.id,
+      snapshot.entries[2]!.id,
+    ]);
+    sequential.updateItem(1, row("b", "b2"));
+    batched.updateItem(1, row("b", "b2"));
+    expect(batched.getSnapshot().entries).toEqual(sequential.getSnapshot().entries);
+
+    const before = batched.getSnapshot();
+    batched.updateItems([]);
+    expect(batched.getSnapshot()).toBe(before);
+    expect(publishes).toBe(2);
+  });
+
+  it("skips duplicate identity scans when updateItem keeps the row identity", async () => {
+    const { ListDataSource } = await import("nitro-ui-renderer");
+    const dataSource = new ListDataSource<TestListTypes>(testRowConfig);
+    dataSource.replaceData([row("a", "a0"), row("b", "b0")]);
+    let publishes = 0;
+    dataSource.subscribe(() => {
+      publishes++;
+    });
+    const validate = vi.fn(() => {
+      throw new Error("duplicate scan");
+    });
+    (dataSource as any).validateUniqueIdentity = validate;
+    dataSource.updateItem(0, row("a", "a0"));
+    expect(validate).not.toHaveBeenCalled();
+    expect(publishes).toBe(1);
+    expect(dataSource.getSnapshot().patch).toEqual({ indices: [], entries: [] });
+    expect(() => dataSource.updateItem(0, row("c", "c0"))).toThrow("duplicate scan");
+    expect(validate).toHaveBeenCalledTimes(1);
+    expect(publishes).toBe(1);
+  });
+
+  it("rejects duplicate identities only when a batch changes identities", async () => {
+    const { ListDataSource } = await import("nitro-ui-renderer");
+    const dataSource = new ListDataSource<TestListTypes>();
+    dataSource.replaceData([row("a", "a0"), row("b", "b0"), row("c", "c0")]);
+    const snapshots: any[] = [];
+    dataSource.subscribe((snapshot: any) => {
+      snapshots.push(snapshot);
+    });
+    const validate = vi.fn(() => {
+      throw new Error("duplicate scan");
+    });
+    (dataSource as any).validateUniqueIdentity = validate;
+    dataSource.updateItems([
+      { index: 0, item: row("a", "a1") },
+      { index: 1, item: row("b", "b1") },
+    ]);
+    expect(validate).not.toHaveBeenCalled();
+    expect(snapshots).toHaveLength(1);
+    expect(snapshots[0].patch?.indices).toEqual([0, 1]);
+
+    const before = dataSource.getSnapshot();
+    expect(() =>
+      dataSource.updateItems([
+        { index: 0, item: row("a", "a2") },
+        { index: 2, item: row("a", "dup") },
+      ]),
+    ).toThrow(/duplicate/);
+    expect(dataSource.getSnapshot()).toBe(before);
+    expect(snapshots).toHaveLength(1);
+
+    const sequential = new ListDataSource<TestListTypes>();
+    const batched = new ListDataSource<TestListTypes>();
+    const initial = [row("a", "a0"), row("b", "b0"), row("c", "c0")];
+    sequential.replaceData(initial);
+    batched.replaceData(initial);
+    const identityUpdates = [
+      { index: 0, item: row("x", "x0") },
+      { index: 2, item: row("a", "moved") },
+    ];
+    for (const update of identityUpdates) {
+      sequential.updateItem(update.index, update.item);
+    }
+    batched.updateItems(identityUpdates);
+    expect(batched.getSnapshot().entries).toEqual(sequential.getSnapshot().entries);
+    expect(batched.getSnapshot().patch).toBeUndefined();
+  });
+
+  it("emits patch metadata for same-order replaceData and falls back structurally", async () => {
+    const { ListDataSource } = await import("nitro-ui-renderer");
+    const dataSource = new ListDataSource<TestListTypes>(testRowConfig);
+    dataSource.replaceData([row("a", "a0"), row("b", "b0"), row("c", "c0")]);
+    dataSource.replaceData([row("a", "a0"), row("b", "b1"), row("c", "c0")]);
+    const changed = dataSource.getSnapshot();
+    expect(changed.patch?.indices).toEqual([1]);
+    expect(changed.patch?.entries.map((entry: any) => entry.id)).toEqual([changed.entries[1]!.id]);
+
+    dataSource.replaceData([row("a", "a0"), row("b", "b1"), row("c", "c0")]);
+    expect(dataSource.getSnapshot().patch).toEqual({ indices: [], entries: [] });
+
+    dataSource.replaceData([row("c", "c0"), row("b", "b1"), row("a", "a0")]);
+    expect(dataSource.getSnapshot().patch).toBeUndefined();
+    dataSource.replaceData([row("c", "c0"), row("b", "b1"), row("a", "a0"), row("d", "d0")]);
+    expect(dataSource.getSnapshot().patch).toBeUndefined();
+    dataSource.removeItem(0);
+    expect(dataSource.getSnapshot().patch).toBeUndefined();
+  });
+});
+
+describe("nitro renderer List patch updates", () => {
+  const row = testRow;
+
+  async function mountList(dataSource: any) {
+    resetHarness();
+    const React = await import("react");
+    const rendererMod: any = await import("nitro-ui-renderer");
+    const { List, View, renderRoot } = rendererMod;
+    const rootView = new FakeView();
+    mainRootNode = rootView.layoutNode;
+    renderRoot(
+      React.createElement(List, {
+        dataSource,
+        renderers: {
+          row: () =>
+            React.createElement(View, {
+              layout: { width: 100, height: 40 },
+              style: { opacity: 1 },
+            }),
+        },
+      }),
+      { view: rootView, addOnSizeChangedListener() {} },
+    );
+    await flushMicrotasks();
+    return fakeViews.find((view) => view instanceof FakeListView) as FakeListView;
+  }
+
+  it("uses native patches for same-order updates and falls back on structural changes", async () => {
+    const { ListDataSource } = await import("nitro-ui-renderer");
+    const dataSource = new ListDataSource<TestListTypes>(testRowConfig);
+    const list = await mountList(dataSource);
+    dataSource.replaceData([row("a", "a0"), row("b", "b0"), row("c", "c0"), row("d", "d0")]);
+    await flushMicrotasks();
+    const initialSnapshots = list.snapshotCalls;
+    expect(list.patchCalls).toHaveLength(0);
+    expect(list.snapshotItems).toHaveLength(4);
+
+    dataSource.updateItems([
+      { index: 2, item: row("c", "c1") },
+      { index: 1, item: row("b", "b1") },
+    ]);
+    await flushMicrotasks();
+    expect(list.patchCalls).toHaveLength(1);
+    expect(list.patchCalls[0]?.indices).toEqual([1, 2]);
+    expect(list.patchCalls[0]?.items.map((item: any) => item.id)).toEqual([
+      list.snapshotItems[1]!.id,
+      list.snapshotItems[2]!.id,
+    ]);
+    expect(list.snapshotCalls).toBe(initialSnapshots);
+
+    dataSource.replaceData([row("a", "a0"), row("b", "b2"), row("c", "c1"), row("d", "d0")]);
+    await flushMicrotasks();
+    expect(list.patchCalls).toHaveLength(2);
+    expect(list.patchCalls[1]?.indices).toEqual([1]);
+    expect(list.snapshotCalls).toBe(initialSnapshots);
+
+    dataSource.updateItem(0, row("a", "a0"));
+    await flushMicrotasks();
+    expect(list.patchCalls).toHaveLength(2);
+    expect(list.snapshotCalls).toBe(initialSnapshots);
+
+    dataSource.insertItem(2, row("x", "x0"));
+    await flushMicrotasks();
+    expect(list.snapshotCalls).toBe(initialSnapshots + 1);
+    expect(list.snapshotItems).toHaveLength(5);
+
+    dataSource.moveItem(0, 4);
+    await flushMicrotasks();
+    expect(list.snapshotCalls).toBe(initialSnapshots + 2);
+
+    dataSource.removeItem(1);
+    await flushMicrotasks();
+    expect(list.snapshotCalls).toBe(initialSnapshots + 3);
+    expect(list.snapshotItems).toHaveLength(4);
+
+    dataSource.updateItem(0, row("z", "z0"));
+    await flushMicrotasks();
+    expect(list.snapshotCalls).toBe(initialSnapshots + 4);
+    expect(list.patchCalls).toHaveLength(2);
+  });
+
+  it("falls back to a full snapshot when a newer patch supersedes a pending patch", async () => {
+    const { ListDataSource } = await import("nitro-ui-renderer");
+    const dataSource = new ListDataSource<TestListTypes>();
+    const list = await mountList(dataSource);
+    dataSource.replaceData([row("a", "a0"), row("b", "b0"), row("c", "c0")]);
+    await flushMicrotasks();
+    const initialSnapshots = list.snapshotCalls;
+
+    dataSource.updateItems([{ index: 0, item: row("a", "a1") }]);
+    dataSource.updateItems([{ index: 1, item: row("b", "b1") }]);
+    dataSource.updateItems([{ index: 2, item: row("c", "c1") }]);
+    await flushMicrotasks();
+    await flushMicrotasks();
+    expect(list.patchCalls).toHaveLength(1);
+    expect(list.snapshotCalls).toBe(initialSnapshots + 1);
+    const finalEntries = dataSource.getSnapshot().entries;
+    expect(list.snapshotItems.map((item: any) => item.version)).toEqual(
+      finalEntries.map((entry: any) => entry.version),
+    );
   });
 });

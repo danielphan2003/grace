@@ -368,28 +368,18 @@ export function writeStoredTapArtworkSideToSeek(enabled: boolean): void {
   gracePlatform().setItem(STORAGE_TAP_ARTWORK_SEEK, enabled ? "1" : "0");
 }
 
-function readPolicyManagedPins(): Set<string> {
-  const raw = gracePlatform().getItem(PREF_POLICY_PINS_KEY);
-  if (!raw) return new Set();
-  try {
-    const parsed = JSON.parse(raw) as unknown;
-    return Array.isArray(parsed)
-      ? new Set(parsed.filter((item): item is string => typeof item === "string"))
-      : new Set();
-  } catch {
-    return new Set();
-  }
-}
-
 let policyManagedPinsPersister: PolicyManagedPinsPersister | null = null;
 
 function getPolicyManagedPinsPersister(): PolicyManagedPinsPersister {
   if (policyManagedPinsPersister === null) {
     policyManagedPinsPersister = new PolicyManagedPinsPersister({
-      initialIds: readPolicyManagedPins(),
-      write: (ids) => {
-        gracePlatform().setItem(PREF_POLICY_PINS_KEY, JSON.stringify([...ids]));
+      storage: {
+        getItem: (key) => gracePlatform().getItem(key) ?? null,
+        setItem: (key, value) => gracePlatform().setItem(key, value),
+        removeItem: (key) => gracePlatform().removeItem(key),
       },
+      manifestKey: PREF_POLICY_PINS_KEY,
+      chunkKeyPrefix: `${PREF_POLICY_PINS_KEY}.chunk.`,
     });
   }
   return policyManagedPinsPersister;

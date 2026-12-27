@@ -6,7 +6,9 @@ import {
   computeOfflinePolicySignature,
   filterPendingPinsByCooldown,
   planOfflinePolicyReconcile,
+  POLICY_MANAGED_PINS_CHUNK_KEY_PREFIX,
   POLICY_MANAGED_PINS_FLUSH_BATCH,
+  POLICY_MANAGED_PINS_MANIFEST_KEY,
   PolicyManagedPinsPersister,
   runBoundedPool,
 } from "./offlinePolicy.logic.ts";
@@ -22,6 +24,85 @@ const makeTrack = (id: string, title: string): Track => ({
   hasLyrics: true,
   updatedAtMs: 1_700_000_000_000,
 });
+
+const sortedIds = (ids: Iterable<string>): Array<string> => [...ids].sort();
+
+const expectIds = (actual: Iterable<string>, expected: Array<string>): void => {
+  expect(sortedIds(actual)).toEqual(sortedIds(expected));
+};
+
+class MemoryPolicyStorage {
+  readonly values: Map<string, string>;
+  readonly setCalls: Array<{ readonly key: string; readonly value: string }> = [];
+  readonly removeCalls: Array<string> = [];
+  onBeforeSet: ((key: string, value: string) => void) | null = null;
+  onAfterSet: ((key: string, value: string) => void) | null = null;
+  onBeforeRemove: ((key: string) => void) | null = null;
+
+  constructor(initial?: Iterable<readonly [string, string]>) {
+    this.values = new Map(initial ?? []);
+  }
+
+  getItem(key: string): string | null {
+    return this.values.get(key) ?? null;
+  }
+
+  setItem(key: string, value: string): void {
+    this.onBeforeSet?.(key, value);
+    this.values.set(key, value);
+    this.setCalls.push({ key, value });
+    this.onAfterSet?.(key, value);
+  }
+
+  removeItem(key: string): void {
+    this.onBeforeRemove?.(key);
+    this.removeCalls.push(key);
+    this.values.delete(key);
+  }
+
+  copy(): MemoryPolicyStorage {
+    return new MemoryPolicyStorage(this.values);
+  }
+
+  bytesWritten(): number {
+    let total = 0;
+    for (const call of this.setCalls) {
+      total += new TextEncoder().encode(call.value).byteLength;
+    }
+    return total;
+  }
+
+  chunkKeys(): Array<string> {
+    return [...this.values.keys()].filter((key) =>
+      key.startsWith(POLICY_MANAGED_PINS_CHUNK_KEY_PREFIX),
+    );
+  }
+}
+
+const makePersister = (
+  storage: MemoryPolicyStorage,
+  options: { readonly chunkSize?: number; readonly flushBatch?: number } = {},
+): PolicyManagedPinsPersister =>
+  new PolicyManagedPinsPersister({
+    storage,
+    manifestKey: POLICY_MANAGED_PINS_MANIFEST_KEY,
+    chunkKeyPrefix: POLICY_MANAGED_PINS_CHUNK_KEY_PREFIX,
+    ...options,
+  });
+
+const seedCommitted = (
+  ids: Array<string>,
+  options: { readonly chunkSize: number; readonly flushBatch?: number },
+): MemoryPolicyStorage => {
+  const storage = new MemoryPolicyStorage();
+  const persister = makePersister(storage, {
+    chunkSize: options.chunkSize,
+    flushBatch: options.flushBatch ?? POLICY_MANAGED_PINS_FLUSH_BATCH,
+  });
+  for (const id of ids) persister.add(id);
+  persister.flush();
+  return storage;
+};
 
 describe("mobile offlinePolicy.logic", () => {
   it("skips unupgraded od_* tracks until they upgrade to a library FLAC track and updates the signature", () => {
@@ -200,50 +281,80 @@ describe("mobile offlinePolicy.logic", () => {
   });
 
   it("does not rewrite managed pins at the old 10-pin threshold", () => {
-    const writes: Array<Array<string>> = [];
-    const persister = new PolicyManagedPinsPersister({
-      write: (ids) => writes.push([...ids]),
-    });
+    const storage = new MemoryPolicyStorage();
+    const persister = makePersister(storage);
 
     for (let i = 0; i < 10; i += 1) {
       persister.add(`trk_${i}`);
     }
 
-    expect(writes).toHaveLength(0);
+    expect(storage.setCalls).toHaveLength(0);
     persister.flush();
-    expect(writes).toEqual([Array.from({ length: 10 }, (_, i) => `trk_${i}`)]);
+    expect(
+      storage.setCalls.some((call) => call.key.startsWith(POLICY_MANAGED_PINS_CHUNK_KEY_PREFIX)),
+    ).toBe(true);
+    const reloaded = makePersister(storage.copy());
+    expectIds(
+      reloaded.ids,
+      Array.from({ length: 10 }, (_, i) => `trk_${i}`),
+    );
   });
 
-  it("checkpoints 10k managed pins and flushes the complete set", () => {
-    const writes: Array<string> = [];
-    const persister = new PolicyManagedPinsPersister({
-      initialIds: new Set(["trk_existing"]),
-      write: (ids) => writes.push(JSON.stringify([...ids])),
-    });
-
+  it("checkpoints 10k managed pins as bounded immutable chunks and reloads the exact set", () => {
+    const storage = new MemoryPolicyStorage();
+    const persister = makePersister(storage);
     const total = 10_000;
     for (let i = 0; i < total; i += 1) {
-      persister.add(`trk_${i}`);
+      persister.add(`trk_${String(i).padStart(8, "0")}`);
     }
     persister.flush();
 
-    expect(writes.length).toBeLessThanOrEqual(
+    const chunkWrites = storage.setCalls.filter((call) =>
+      call.key.startsWith(POLICY_MANAGED_PINS_CHUNK_KEY_PREFIX),
+    );
+    expect(chunkWrites.length).toBeLessThanOrEqual(
       Math.ceil(total / POLICY_MANAGED_PINS_FLUSH_BATCH) + 1,
     );
-    const finalIds = JSON.parse(writes.at(-1)!) as Array<string>;
-    expect(finalIds).toHaveLength(total + 1);
-    expect(new Set(finalIds)).toEqual(
-      new Set(["trk_existing", ...Array.from({ length: total }, (_, i) => `trk_${i}`)]),
+    for (const write of chunkWrites) {
+      const parsed = JSON.parse(write.value) as { readonly ids: Array<string> };
+      expect(parsed.ids.length).toBeLessThanOrEqual(POLICY_MANAGED_PINS_FLUSH_BATCH);
+    }
+    const reloaded = makePersister(storage.copy());
+    expectIds(
+      reloaded.ids,
+      Array.from({ length: total }, (_, i) => `trk_${String(i).padStart(8, "0")}`),
     );
+  });
+
+  it("bounds chunk storage writes and bytes for 50k managed pins", () => {
+    const storage = new MemoryPolicyStorage();
+    const persister = makePersister(storage);
+    const total = 50_000;
+    for (let i = 0; i < total; i += 1) {
+      persister.add(`trk_${String(i).padStart(8, "0")}`);
+    }
+    persister.flush();
+
+    const chunkWrites = storage.setCalls.filter((call) =>
+      call.key.startsWith(POLICY_MANAGED_PINS_CHUNK_KEY_PREFIX),
+    );
+    const manifestWrites = storage.setCalls.length - chunkWrites.length;
+    expect(chunkWrites.length).toBeLessThanOrEqual(
+      Math.ceil(total / POLICY_MANAGED_PINS_FLUSH_BATCH) + 1,
+    );
+    expect(manifestWrites).toBe(chunkWrites.length);
+    expect(storage.bytesWritten()).toBeLessThan(2_000_000);
+    const reloaded = makePersister(storage.copy());
+    expect(reloaded.ids.size).toBe(total);
+    expect(reloaded.ids.has("trk_00000000")).toBe(true);
+    expect(reloaded.ids.has("trk_00049999")).toBe(true);
   });
 
   it("flushes dirty pins once for cancel, epoch change, error, and background", () => {
     const scenarios = ["cancel", "epoch change", "error", "background"] as const;
     for (const scenario of scenarios) {
-      const writes: Array<Array<string>> = [];
-      const persister = new PolicyManagedPinsPersister({
-        write: (ids) => writes.push([...ids]),
-      });
+      const storage = new MemoryPolicyStorage();
+      const persister = makePersister(storage);
       persister.add("trk_a");
       persister.add("trk_b");
 
@@ -259,42 +370,232 @@ describe("mobile offlinePolicy.logic", () => {
         persister.flush();
       }
 
-      expect(writes, scenario).toEqual([["trk_a", "trk_b"]]);
+      expect(storage.setCalls.length, scenario).toBeGreaterThan(0);
+      const reloaded = makePersister(storage.copy());
+      expectIds(reloaded.ids, ["trk_a", "trk_b"]);
+      const writesBefore = storage.setCalls.length;
       persister.flush();
-      expect(writes, scenario).toHaveLength(1);
+      expect(storage.setCalls.length, scenario).toBe(writesBefore);
     }
   });
 
-  it("keeps dirty pins after a failed write so a later flush retries", () => {
-    let failWrite = true;
-    const writes: Array<Array<string>> = [];
-    const persister = new PolicyManagedPinsPersister({
-      write: (ids) => {
-        if (failWrite) throw new Error("storage unavailable");
-        writes.push([...ids]);
-      },
-    });
+  it("keeps dirty pins after a failed chunk or manifest write so a later flush retries", () => {
+    for (const failKeyKind of ["chunk", "manifest"] as const) {
+      let failWrite = true;
+      const storage = new MemoryPolicyStorage();
+      storage.onBeforeSet = (key) => {
+        const matches =
+          failKeyKind === "manifest"
+            ? key === POLICY_MANAGED_PINS_MANIFEST_KEY
+            : key.startsWith(POLICY_MANAGED_PINS_CHUNK_KEY_PREFIX);
+        if (failWrite && matches) {
+          failWrite = false;
+          throw new Error("storage unavailable");
+        }
+      };
+      const persister = makePersister(storage);
+      persister.add("trk_retry");
 
-    persister.add("trk_retry");
-    expect(() => persister.flush()).toThrow("storage unavailable");
-    failWrite = false;
-    persister.flush();
+      expect(() => persister.flush(), failKeyKind).toThrow("storage unavailable");
+      storage.onBeforeSet = null;
+      persister.flush();
 
-    expect(writes).toEqual([["trk_retry"]]);
+      const reloaded = makePersister(storage.copy());
+      expectIds(reloaded.ids, ["trk_retry"]);
+      expect(
+        storage.removeCalls.every((key) => key.startsWith(POLICY_MANAGED_PINS_CHUNK_KEY_PREFIX)),
+      ).toBe(true);
+    }
   });
 
-  it("marks deletions dirty and flushes the reduced managed set", () => {
-    const writes: Array<Array<string>> = [];
-    const persister = new PolicyManagedPinsPersister({
-      initialIds: ["trk_keep", "trk_remove"],
-      write: (ids) => writes.push([...ids]),
+  it("recovers an exact old or new set from process death at every flush write point", () => {
+    const initialIds = ["trk_keep", "trk_remove"];
+    const finalIds = ["trk_keep", "trk_add_0", "trk_add_1", "trk_add_2"];
+    const seeded = seedCommitted(initialIds, { chunkSize: 2 });
+
+    const dryStorage = seeded.copy();
+    const dryPersister = makePersister(dryStorage, { chunkSize: 2, flushBatch: 100 });
+    dryPersister.delete("trk_remove");
+    for (const id of finalIds.slice(1)) dryPersister.add(id);
+    dryPersister.flush();
+    const writeCount = dryStorage.setCalls.length;
+    expect(writeCount).toBeGreaterThanOrEqual(2);
+
+    for (const failAfterApply of [false, true]) {
+      for (let failIndex = 0; failIndex < writeCount; failIndex += 1) {
+        const storage = seeded.copy();
+        const persister = makePersister(storage, { chunkSize: 2, flushBatch: 100 });
+        persister.delete("trk_remove");
+        for (const id of finalIds.slice(1)) persister.add(id);
+        let setCount = 0;
+        const trigger = (): void => {
+          const shouldFail = setCount === failIndex;
+          setCount += 1;
+          if (shouldFail) throw new Error("process killed");
+        };
+        if (failAfterApply) {
+          storage.onAfterSet = trigger;
+        } else {
+          storage.onBeforeSet = trigger;
+        }
+        try {
+          persister.flush();
+        } catch {
+          // Simulated abrupt process death.
+        }
+        const reloaded = makePersister(storage.copy(), { chunkSize: 2, flushBatch: 100 });
+        const actual = sortedIds(reloaded.ids);
+        const oldSet = sortedIds(initialIds);
+        const newSet = sortedIds(finalIds);
+        expect(
+          [oldSet, newSet],
+          `${failAfterApply}:${failIndex}:${actual.join(",")}`,
+        ).toContainEqual(actual);
+      }
+    }
+  });
+
+  it("drops corrupted, truncated, or misplaced committed chunks and repairs the manifest", () => {
+    const seeded = seedCommitted(["trk_a", "trk_b", "trk_c", "trk_d"], {
+      chunkSize: 2,
+      flushBatch: 100,
     });
+    const manifest = JSON.parse(seeded.getItem(POLICY_MANAGED_PINS_MANIFEST_KEY)!) as {
+      readonly chunks: Array<number>;
+    };
+    expect(manifest.chunks).toHaveLength(2);
+    const corruptKey = `${POLICY_MANAGED_PINS_CHUNK_KEY_PREFIX}${manifest.chunks[1]}`;
+    const originalChunk = seeded.getItem(corruptKey)!;
+    const corruptions: Array<[string, string]> = [
+      ["truncated", originalChunk.slice(0, Math.floor(originalChunk.length / 2))],
+      ["not-json", "{"],
+      ["wrong-hash", originalChunk.replace(/"h":"[0-9a-f]+"/u, '"h":"deadbeef"')],
+      ["wrong-key", originalChunk.replace(/"k":\d+/u, '"k":999')],
+      ["empty-ids", JSON.stringify({ v: 1, k: manifest.chunks[1], ids: [], h: "0" })],
+    ];
+    for (const [label, corruptValue] of corruptions) {
+      const storage = seeded.copy();
+      storage.values.set(corruptKey, corruptValue);
+      const recovered = makePersister(storage, { chunkSize: 2, flushBatch: 100 });
+      expectIds(recovered.ids, ["trk_a", "trk_b"]);
+      recovered.flush();
+      expect(storage.values.has(corruptKey), label).toBe(false);
+      const afterRepair = makePersister(storage.copy(), { chunkSize: 2, flushBatch: 100 });
+      expectIds(afterRepair.ids, ["trk_a", "trk_b"]);
+      recovered.add("trk_e");
+      recovered.flush();
+      const withNew = makePersister(storage.copy(), { chunkSize: 2, flushBatch: 100 });
+      expectIds(withNew.ids, ["trk_a", "trk_b", "trk_e"]);
+    }
+  });
 
-    persister.delete("trk_remove");
-    persister.delete("trk_missing");
-    expect(writes).toHaveLength(0);
+  it("ignores chunks missing from the manifest and recovers when the manifest is absent", () => {
+    const seeded = seedCommitted(["trk_a", "trk_b"], { chunkSize: 2, flushBatch: 100 });
+    const secondStorage = seeded.copy();
+    const persister2 = makePersister(secondStorage, { chunkSize: 2, flushBatch: 100 });
+    persister2.add("trk_c");
+    persister2.add("trk_d");
+    persister2.flush();
+    const manifest = JSON.parse(seeded.getItem(POLICY_MANAGED_PINS_MANIFEST_KEY)!) as {
+      readonly chunks: Array<number>;
+    };
+    const unstagedChunk = `${POLICY_MANAGED_PINS_CHUNK_KEY_PREFIX}${manifest.chunks[0]! + 1}`;
+    const validSecondChunk = secondStorage.getItem(
+      `${POLICY_MANAGED_PINS_CHUNK_KEY_PREFIX}${manifest.chunks[0]! + 1}`,
+    )!;
+    seeded.values.set(unstagedChunk, validSecondChunk);
+    const unfilteredStorage = seeded.copy();
+    const loaded = makePersister(unfilteredStorage, { chunkSize: 2, flushBatch: 100 });
+    expectIds(loaded.ids, ["trk_a", "trk_b"]);
+    loaded.add("trk_e");
+    loaded.flush();
+    const reloaded = makePersister(unfilteredStorage.copy(), { chunkSize: 2, flushBatch: 100 });
+    expectIds(reloaded.ids, ["trk_a", "trk_b", "trk_e"]);
+
+    const missingManifest = seeded.copy();
+    missingManifest.values.delete(POLICY_MANAGED_PINS_MANIFEST_KEY);
+    const orphanId = manifest.chunks[0]! + 50;
+    missingManifest.values.set(
+      `${POLICY_MANAGED_PINS_CHUNK_KEY_PREFIX}${orphanId}`,
+      validSecondChunk,
+    );
+    const fresh = makePersister(missingManifest, { chunkSize: 2, flushBatch: 100 });
+    expectIds(fresh.ids, []);
+    fresh.add("trk_new");
+    fresh.flush();
+    const afterFresh = makePersister(missingManifest.copy(), { chunkSize: 2, flushBatch: 100 });
+    expectIds(afterFresh.ids, ["trk_new"]);
+  });
+
+  it("migrates the legacy full-array manifest to chunked storage", () => {
+    const storage = new MemoryPolicyStorage([
+      [POLICY_MANAGED_PINS_MANIFEST_KEY, JSON.stringify(["trk_legacy_0", "trk_legacy_1"])],
+    ]);
+    const persister = makePersister(storage, { chunkSize: 1, flushBatch: 100 });
+    expectIds(persister.ids, ["trk_legacy_0", "trk_legacy_1"]);
     persister.flush();
+    const rawManifest = storage.getItem(POLICY_MANAGED_PINS_MANIFEST_KEY)!;
+    expect(rawManifest.trimStart().startsWith("{")).toBe(true);
+    const reloaded = makePersister(storage.copy(), { chunkSize: 1, flushBatch: 100 });
+    expectIds(reloaded.ids, ["trk_legacy_0", "trk_legacy_1"]);
+  });
 
-    expect(writes).toEqual([["trk_keep"]]);
+  it("treats a corrupt manifest as empty and rewrites a valid manifest on flush", () => {
+    const storage = new MemoryPolicyStorage([[POLICY_MANAGED_PINS_MANIFEST_KEY, "{not-valid"]]);
+    const persister = makePersister(storage);
+    expectIds(persister.ids, []);
+    persister.flush();
+    expect(storage.getItem(POLICY_MANAGED_PINS_MANIFEST_KEY)).toContain('"version":2');
+    persister.add("trk_after");
+    persister.flush();
+    const reloaded = makePersister(storage.copy());
+    expectIds(reloaded.ids, ["trk_after"]);
+  });
+
+  it("removes replaced chunks on delete and all chunks when cleared", () => {
+    const storage = seedCommitted(["trk_a", "trk_b", "trk_c", "trk_d"], {
+      chunkSize: 2,
+      flushBatch: 100,
+    });
+    const initialChunkKeys = storage.chunkKeys();
+    expect(initialChunkKeys).toHaveLength(2);
+    const persister = makePersister(storage, { chunkSize: 2, flushBatch: 100 });
+    persister.delete("trk_a");
+    persister.delete("trk_missing");
+    persister.flush();
+    expect(storage.chunkKeys().length).toBeLessThanOrEqual(2);
+    expect(storage.removeCalls.length).toBeGreaterThanOrEqual(1);
+    const deleteStorage = storage.copy();
+    const afterDelete = makePersister(deleteStorage, { chunkSize: 2, flushBatch: 100 });
+    expectIds(afterDelete.ids, ["trk_b", "trk_c", "trk_d"]);
+
+    afterDelete.clear();
+    afterDelete.flush();
+    const afterClear = makePersister(deleteStorage.copy(), { chunkSize: 2, flushBatch: 100 });
+    expectIds(afterClear.ids, []);
+    expect(deleteStorage.chunkKeys()).toHaveLength(0);
+    expect(JSON.parse(deleteStorage.getItem(POLICY_MANAGED_PINS_MANIFEST_KEY)!)).toEqual({
+      version: 2,
+      chunks: [],
+    });
+  });
+
+  it("flushes reentrant additions and deletions made during a storage write", () => {
+    const storage = new MemoryPolicyStorage();
+    const persister = makePersister(storage, { chunkSize: 2, flushBatch: 100 });
+    persister.add("trk_a");
+    persister.add("trk_b");
+    persister.add("trk_c");
+    let mutated = false;
+    storage.onAfterSet = (key) => {
+      if (mutated || !key.startsWith(POLICY_MANAGED_PINS_CHUNK_KEY_PREFIX)) return;
+      mutated = true;
+      persister.add("trk_late");
+      persister.delete("trk_a");
+    };
+    persister.flush();
+    expectIds(persister.ids, ["trk_b", "trk_c", "trk_late"]);
+    const reloaded = makePersister(storage.copy(), { chunkSize: 2, flushBatch: 100 });
+    expectIds(reloaded.ids, ["trk_b", "trk_c", "trk_late"]);
   });
 });

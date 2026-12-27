@@ -25,11 +25,16 @@ class RecognizeWaitSignal {
     }
   }
 
-  fun awaitWhile(condition: () -> Boolean, timeoutMs: Long = 0L): Boolean {
+  fun awaitWhile(
+    condition: () -> Boolean,
+    timeoutMs: Long = 0L,
+    onBeforeAwait: (() -> Unit)? = null,
+  ): Boolean {
     lock.lock()
     try {
       if (timeoutMs <= 0L) {
         while (condition()) {
+          onBeforeAwait?.invoke()
           try {
             changed.await()
           } catch (_: InterruptedException) {
@@ -39,15 +44,23 @@ class RecognizeWaitSignal {
         }
         return true
       }
-      var remainingNanos = timeoutMs * 1_000_000L
+      val timeoutNanos =
+        if (timeoutMs > Long.MAX_VALUE / 1_000_000L) {
+          Long.MAX_VALUE
+        } else {
+          timeoutMs * 1_000_000L
+        }
+      var remainingNanos = timeoutNanos
       while (condition()) {
         if (remainingNanos <= 0L) return false
-        remainingNanos = try {
-          changed.awaitNanos(remainingNanos)
-        } catch (_: InterruptedException) {
-          Thread.currentThread().interrupt()
-          return false
-        }
+        onBeforeAwait?.invoke()
+        remainingNanos =
+          try {
+            changed.awaitNanos(remainingNanos)
+          } catch (_: InterruptedException) {
+            Thread.currentThread().interrupt()
+            return false
+          }
       }
       return true
     } finally {

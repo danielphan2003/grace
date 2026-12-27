@@ -14,22 +14,54 @@ const fallbackSvgCache = new Map<string, string>();
 
 export function fallbackCoverSrc(
   track: Pick<Track, "album" | "artist" | "title"> | undefined,
+  compact = true,
 ): string {
   const input: { album: string; artist?: string; title?: string } = track ?? { album: "Grace" };
-  const key = `${input.album}\0${input.artist ?? ""}\0${input.album ? "" : (input.title ?? "")}`;
+  const key = `${compact ? "" : "full\0"}${input.album}\0${input.artist ?? ""}\0${input.album ? "" : (input.title ?? "")}`;
   const cached = fallbackSvgCache.get(key);
   if (cached !== undefined) {
     fallbackSvgCache.delete(key);
     fallbackSvgCache.set(key, cached);
     return cached;
   }
-  const src = `data:image/svg+xml;charset=utf-8,${encodeURIComponent(renderCoverArtSvg(input))}`;
+  const src = `data:image/svg+xml;charset=utf-8,${encodeURIComponent(
+    renderCoverArtSvg({ ...input, compact }),
+  )}`;
   if (fallbackSvgCache.size >= FALLBACK_SVG_CACHE_LIMIT) {
     const oldest = fallbackSvgCache.keys().next().value;
     if (oldest !== undefined) fallbackSvgCache.delete(oldest);
   }
   fallbackSvgCache.set(key, src);
   return src;
+}
+
+export function resolveCoverImage({
+  track,
+  hash,
+  onDemandArtwork,
+  failed,
+  resolvedRemoteOrLocal,
+  onDemandUrl,
+  compact = true,
+}: {
+  track: Pick<Track, "album" | "artist" | "title"> | undefined;
+  hash: string | undefined;
+  onDemandArtwork: string | undefined;
+  failed: string | undefined;
+  resolvedRemoteOrLocal: string | undefined;
+  onDemandUrl: string | undefined;
+  compact?: boolean;
+}) {
+  const coverKey = hash ?? onDemandArtwork;
+  const original = Boolean(coverKey && coverKey !== failed);
+  const fallback = () => fallbackCoverSrc(track, compact);
+  const src =
+    original && hash
+      ? (resolvedRemoteOrLocal ?? fallback())
+      : original && onDemandUrl
+        ? onDemandUrl
+        : fallback();
+  return { src, original, coverKey };
 }
 
 export function DiscoveryCover({
@@ -74,14 +106,15 @@ export function CoverArt({
   const resolvedThumb = useSyncExternalStore(subscribeCoverUrls, () =>
     large ? resolveCoverArtSrc(hash, 128, resolvedEnvId) : undefined,
   );
-  const coverKey = hash ?? onDemandArtwork;
-  const original = Boolean(coverKey && coverKey !== failed);
-  const src =
-    original && hash
-      ? (resolvedRemoteOrLocal ?? fallbackCoverSrc(track))
-      : original && onDemandUrl
-        ? onDemandUrl
-        : fallbackCoverSrc(track);
+  const { src, original, coverKey } = resolveCoverImage({
+    track,
+    hash,
+    onDemandArtwork,
+    failed,
+    resolvedRemoteOrLocal,
+    onDemandUrl,
+    compact: !large,
+  });
   const thumbFallback =
     large && original && resolvedThumb
       ? {

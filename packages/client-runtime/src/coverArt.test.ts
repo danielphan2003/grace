@@ -52,4 +52,24 @@ describe("record sleeves", () => {
       renderCoverArtSvg({ album: "Grace" }),
     );
   });
+
+  it("renders a compact deterministic SVG from the album hue and initial", () => {
+    const input = { album: "Paper Sun", artist: "June Ash" };
+    const svg = renderCoverArtSvg({ ...input, compact: true });
+    expect(svg).toBe(renderCoverArtSvg({ ...input, title: "Other track", compact: true }));
+    expect(svg).toMatch(
+      /^<svg xmlns="http:\/\/www\.w3\.org\/2000\/svg" width="128" height="128" viewBox="0 0 72 72">.*<\/svg>$/,
+    );
+    expect(svg).toContain(`hsl(${coverArtHue(input.album, input.artist)},42%,28%)`);
+    expect(svg).toContain(">P</text>");
+    expect(svg).not.toMatch(/<pattern|grain|<script|NaN|undefined|Infinity/);
+    expect(svg.length).toBeLessThan(700);
+
+    const escaped = renderCoverArtSvg({ album: "<&>\u0000", compact: true });
+    expect(escaped).toContain("&lt;");
+    expect(escaped).not.toMatch(/<script|\u0000|NaN|undefined/);
+    expect(renderCoverArtSvg({ album: "Grace", compact: true, size: 46 })).toContain(
+      'width="46" height="46"',
+    );
+  });
 });

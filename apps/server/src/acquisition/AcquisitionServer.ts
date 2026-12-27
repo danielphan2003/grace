@@ -63,6 +63,16 @@ type CatalogSong = {
   readonly youtubeVideoId?: string;
 };
 
+class AcquisitionHttpError extends Error {
+  readonly status: number;
+
+  constructor(status: number, message: string) {
+    super(message);
+    this.name = "AcquisitionHttpError";
+    this.status = status;
+  }
+}
+
 const MAX_QUERY_LENGTH = 200;
 const MAX_OUTPUT_BYTES = 4 * 1024 * 1024;
 const MAX_AUDIO_BYTES = 64 * 1024 * 1024;
@@ -2242,7 +2252,7 @@ const downloadYoutubeAudio = async (
   cacheDir = config.youtubeCacheDir,
   formatId?: string,
 ): Promise<CachedAudio> => {
-  if (!YOUTUBE_ID.test(id)) throw new Error("invalid video id");
+  if (!YOUTUBE_ID.test(id)) throw new AcquisitionHttpError(400, "invalid video id");
   const now = Date.now();
   const formatMatches = (entry: { readonly itag?: string }): boolean =>
     formatId === undefined || entry.itag === formatId;
@@ -2344,7 +2354,7 @@ const fetchCoverImage = async (rawUrl: string): Promise<CachedCover> => {
     parsed.port !== "" ||
     !ALLOWED_COVER_HOSTS.some((pattern) => pattern.test(parsed.hostname))
   ) {
-    throw new Error("disallowed cover host");
+    throw new AcquisitionHttpError(400, "disallowed cover host");
   }
   const href = parsed.href;
   const now = Date.now();
@@ -2363,18 +2373,20 @@ const fetchCoverImage = async (rawUrl: string): Promise<CachedCover> => {
     });
     if (!response.ok) {
       if (response.status === 404 || response.status === 410) {
-        throw new Error("cover not found");
+        throw new AcquisitionHttpError(404, "cover not found");
       }
       throw new Error("cover fetch failed");
     }
     const rawContentType = response.headers.get("content-type") ?? "";
     const mediaType = rawContentType.split(";")[0]?.trim().toLowerCase() ?? "";
-    if (!ALLOWED_COVER_MIME_TYPES.has(mediaType)) throw new Error("invalid cover content type");
+    if (!ALLOWED_COVER_MIME_TYPES.has(mediaType)) {
+      throw new AcquisitionHttpError(415, "invalid cover content type");
+    }
     const contentLengthHeader = response.headers.get("content-length");
     if (contentLengthHeader !== null) {
       const declaredBytes = Number.parseInt(contentLengthHeader, 10);
       if (Number.isFinite(declaredBytes) && declaredBytes > MAX_COVER_BYTES) {
-        throw new Error("cover too large");
+        throw new AcquisitionHttpError(413, "cover too large");
       }
     }
     const contentType = mediaType === "image/jpg" ? "image/jpeg" : mediaType;
@@ -2383,7 +2395,7 @@ const fetchCoverImage = async (rawUrl: string): Promise<CachedCover> => {
       throw new Error("cover size out of bounds");
     }
     if (data.byteLength > MAX_COVER_BYTES) {
-      throw new Error("cover too large");
+      throw new AcquisitionHttpError(413, "cover too large");
     }
     const settledAt = Date.now();
     const entry: CachedCover = {
@@ -2931,18 +2943,11 @@ const handleAcquisitionRequest = async (
         );
         return;
       }
-      const rawMessage = error instanceof Error ? error.message : "";
-      const mappedError: readonly [string, number] =
-        rawMessage === "invalid video id" || rawMessage === "disallowed cover host"
-          ? [rawMessage, 400]
-          : rawMessage === "cover not found"
-            ? [rawMessage, 404]
-            : rawMessage === "cover too large"
-              ? [rawMessage, 413]
-              : rawMessage === "invalid cover content type"
-                ? [rawMessage, 415]
-                : ["provider unavailable", 502];
-      json(response, { error: mappedError[0] }, mappedError[1]);
+      if (error instanceof AcquisitionHttpError) {
+        json(response, { error: error.message }, error.status);
+        return;
+      }
+      json(response, { error: "provider unavailable" }, 502);
     } else {
       response.destroy();
     }

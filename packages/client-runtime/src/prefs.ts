@@ -228,6 +228,9 @@ export function shuffleTracksWithConfig<T extends Track>(
     readonly skipScoreByTrackId?: ReadonlyMap<TrackId, number>;
     readonly shuffleScoreByTrackId?: ReadonlyMap<TrackId, number>;
     readonly tasteBoostByTrackId?: ReadonlyMap<TrackId, number>;
+    readonly skipScores?: Float64Array;
+    readonly shuffleScores?: Float64Array;
+    readonly tasteBoosts?: Float64Array;
   },
 ): ReadonlyArray<T> {
   if (tracks.length <= 1) return tracks;

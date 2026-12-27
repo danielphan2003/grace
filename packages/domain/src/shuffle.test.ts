@@ -503,5 +503,58 @@ describe("shuffle", () => {
     expect(emptyVectors.map((item) => item.id)).toEqual(
       deterministicShuffle(tracks, 7).map((item) => item.id),
     );
+
+    const partialSkipMap = new Map<TrackId, number>();
+    const partialShuffleMap = new Map<TrackId, number>();
+    const partialTasteMap = new Map<TrackId, number>();
+    for (let i = 0; i < 40; i += 1) {
+      const item = tracks[i]!;
+      partialSkipMap.set(item.id, skipScoreByTrackId.get(item.id)!);
+      partialShuffleMap.set(item.id, shuffleScoreByTrackId.get(item.id)!);
+      partialTasteMap.set(item.id, tasteBoostByTrackId.get(item.id)!);
+    }
+    const partialSkipScores = Float64Array.from(tracks.slice(0, 40), (item) =>
+      partialSkipMap.get(item.id)!,
+    );
+    const partialShuffleScores = Float64Array.from(tracks.slice(0, 40), (item) =>
+      partialShuffleMap.get(item.id)!,
+    );
+    const partialTasteBoosts = Float64Array.from(tracks.slice(0, 40), (item) =>
+      partialTasteMap.get(item.id)!,
+    );
+    for (const config of configs) {
+      for (const seed of [3, 19]) {
+        const baseOptions = { config, favoriteIds, favoriteAddedAtMs, seed, nowMs };
+        const mapOrder = applyTieredShuffle(tracks, {
+          ...baseOptions,
+          skipScoreByTrackId: partialSkipMap,
+          shuffleScoreByTrackId: partialShuffleMap,
+          tasteBoostByTrackId: partialTasteMap,
+        });
+        const vectorOrder = applyTieredShuffle(tracks, {
+          ...baseOptions,
+          skipScores: partialSkipScores,
+          shuffleScores: partialShuffleScores,
+          tasteBoosts: partialTasteBoosts,
+        });
+        expect(vectorOrder.map((item) => item.id)).toEqual(mapOrder.map((item) => item.id));
+        expect(vectorOrder.every((item, index) => item === mapOrder[index])).toBe(true);
+      }
+    }
+
+    const smartOff = { ...classic, smartSkipAvoidance: false };
+    const vectorsIgnored = applyTieredShuffle(tracks, {
+      config: smartOff,
+      favoriteIds,
+      favoriteAddedAtMs,
+      seed: 11,
+      nowMs,
+      skipScores,
+      shuffleScores,
+      tasteBoosts,
+    });
+    expect(vectorsIgnored.map((item) => item.id)).toEqual(
+      deterministicShuffle(tracks, 11).map((item) => item.id),
+    );
   });
 });

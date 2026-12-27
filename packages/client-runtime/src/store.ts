@@ -37,6 +37,7 @@ import {
   shouldKeepLiveConnection,
   type DomainRepeatMode,
   type ShuffleConfig,
+  type ShuffleScoreVectors,
   type SkipFrequencyReport,
   type TrackSkipPrediction,
   type TrackSuggestion,
@@ -4503,11 +4504,11 @@ export class GraceClientStore {
     tracks: ReadonlyArray<Track>,
     config: ShuffleConfig,
     ignoreTiering: boolean,
-  ): ReturnType<PlaybackTelemetryEngine["scoreTracksForShuffle"]> | null {
+  ): ShuffleScoreVectors | null {
     const useSmartShuffle =
       !ignoreTiering && this.state.mlSettings.smartShuffle && config.smartSkipAvoidance !== false;
     return useSmartShuffle
-      ? this.telemetry.scoreTracksForShuffle(tracks, {
+      ? this.telemetry.scoreShuffleVectors(tracks, {
           favoriteIds: this.state.favoriteIds,
           favoriteAddedAtMs: this.state.favoriteAddedAtMs,
         })
@@ -4530,9 +4531,9 @@ export class GraceClientStore {
       ignoreTiering,
       ...(scores
         ? {
-            skipScoreByTrackId: scores.skipScoreByTrackId,
-            shuffleScoreByTrackId: scores.shuffleScoreByTrackId,
-            tasteBoostByTrackId: scores.tasteBoostByTrackId,
+            skipScores: scores.skipScores,
+            shuffleScores: scores.shuffleScores,
+            tasteBoosts: scores.tasteBoosts,
           }
         : {}),
     };

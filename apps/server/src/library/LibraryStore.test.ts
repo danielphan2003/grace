@@ -1206,6 +1206,53 @@ describe("@grace/server/library/LibraryStore performance paths", () => {
   );
 
   it.effect(
+    "listTracksMissingLyrics excludes cooled IDs before limit and keyset-paginates past them",
+    () =>
+      Effect.gen(function* () {
+        const store = yield* LibraryStore.LibraryStore;
+        const sql = yield* SqlClient.SqlClient;
+        const total = 80;
+        for (let index = 0; index < total; index += 1) {
+          const suffix = String(index).padStart(3, "0");
+          yield* store.upsertTrack({
+            track: makeTrack(`trk_lyrics_${suffix}`, { updatedAtMs: 1_000 + index }),
+            filePath: `lyrics-${suffix}.flac`,
+          });
+        }
+        const excluded = Array.from({ length: 10 }, (_, offset) =>
+          TrackId.make(`trk_lyrics_${String(total - 1 - offset).padStart(3, "0")}`),
+        );
+
+        const firstPage = yield* store.listTracksMissingLyrics(64, {
+          excludeTrackIds: excluded,
+        });
+        expect(firstPage).toHaveLength(64);
+        expect(firstPage[0]?.track.id).toBe(TrackId.make("trk_lyrics_069"));
+        expect(firstPage[63]?.track.id).toBe(TrackId.make("trk_lyrics_006"));
+        expect(firstPage.some((row) => excluded.includes(row.track.id))).toBe(false);
+
+        const allEligible = yield* store.listTracksMissingLyrics(70, {
+          excludeTrackIds: excluded,
+        });
+        expect(allEligible).toHaveLength(70);
+        expect(allEligible[0]?.track.id).toBe(TrackId.make("trk_lyrics_069"));
+        expect(allEligible[69]?.track.id).toBe(TrackId.make("trk_lyrics_000"));
+
+        const keysetPlan = yield* sql<{ readonly detail: string }>`
+          EXPLAIN QUERY PLAN
+          SELECT id FROM tracks
+          WHERE has_lyrics = 0 AND file_path NOT LIKE 'youtube://%'
+            AND (updated_at_ms < 1_500 OR (updated_at_ms = 1_500 AND rowid > 1))
+          ORDER BY updated_at_ms DESC, rowid ASC
+          LIMIT 64
+        `;
+        expect(keysetPlan.map((row) => row.detail).join("\n")).toContain(
+          "idx_tracks_missing_lyrics_updated",
+        );
+      }).pipe(Effect.provide(testServicesLayer)),
+  );
+
+  it.effect(
     "allows multiple on-demand tracks to share a youtube:// file_path while keeping physical paths unique",
     () =>
       Effect.gen(function* () {

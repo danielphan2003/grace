@@ -2,7 +2,6 @@
 import type { LyricsDocument, TrackId } from "@grace/contracts";
 import * as Clock from "effect/Clock";
 import * as Context from "effect/Context";
-import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
@@ -22,8 +21,9 @@ import * as DrainableWorker from "../util/DrainableWorker.ts";
 const MISS_COOLDOWN_MS = 6 * 60 * 60_000;
 const ERROR_COOLDOWN_MS = 15 * 60_000;
 const UPGRADE_RETRY_MS = 6 * 60 * 60_000;
-const BATCH_SPACING_MS = 1_500;
 const DEFAULT_BATCH_LIMIT = 12;
+const DEFAULT_BATCH_CONCURRENCY = 4;
+const MAX_BATCH_CONCURRENCY = 8;
 
 interface UpstreamLyricsPayload {
   readonly level?: string;
@@ -53,12 +53,20 @@ export const createCooldownTracker = (maxEntries = 4_096) => {
   const cooldownUntil = new Map<string, number>();
   return {
     get: (trackId: string): number | undefined => cooldownUntil.get(trackId),
-    set: (trackId: string, ms: number): void => {
-      cooldownUntil.set(trackId, Date.now() + ms);
+    set: (trackId: string, ms: number, now = Date.now()): void => {
+      cooldownUntil.set(trackId, now + ms);
       if (cooldownUntil.size > maxEntries) {
         const oldest = cooldownUntil.keys().next().value;
         if (oldest !== undefined) cooldownUntil.delete(oldest);
       }
+    },
+    activeIds: (now: number): ReadonlyArray<TrackId> => {
+      const active: Array<TrackId> = [];
+      for (const [trackId, until] of cooldownUntil) {
+        if (until > now) active.push(trackId as TrackId);
+        else cooldownUntil.delete(trackId);
+      }
+      return active;
     },
     delete: (trackId: string): void => {
       cooldownUntil.delete(trackId);
@@ -89,9 +97,13 @@ export const layer = Layer.effect(
     const hub = yield* SyncHub.SyncHub;
     const acquisitionBaseUrl = Option.getOrUndefined(config.acquisitionUrl ?? Option.none());
     const importBaseUrl = Option.getOrUndefined(config.importUrl ?? Option.none());
+    const configuredConcurrency = config.lyricsEnrichConcurrency;
+    const batchConcurrency =
+      configuredConcurrency === undefined || !Number.isFinite(configuredConcurrency)
+        ? DEFAULT_BATCH_CONCURRENCY
+        : Math.max(1, Math.min(Math.floor(configuredConcurrency), MAX_BATCH_CONCURRENCY));
 
     const cooldownUntil = createCooldownTracker();
-    const setCooldown = cooldownUntil.set;
 
     const fetchUpstream = (
       artist: string,
@@ -190,11 +202,11 @@ export const layer = Layer.effect(
       const t = foundFile.value.track;
       const upstream = yield* fetchUpstream(t.artist, t.title, t.album, t.durationMs);
       if (upstream === null) {
-        setCooldown(trackId, ERROR_COOLDOWN_MS);
+        cooldownUntil.set(trackId, ERROR_COOLDOWN_MS, now);
         return usableCached !== null ? Option.some(usableCached) : Option.none<LyricsDocument>();
       }
       if (typeof upstream.content !== "string" || upstream.content.trim().length === 0) {
-        setCooldown(trackId, MISS_COOLDOWN_MS);
+        cooldownUntil.set(trackId, MISS_COOLDOWN_MS, now);
         return usableCached !== null ? Option.some(usableCached) : Option.none<LyricsDocument>();
       }
 
@@ -207,7 +219,7 @@ export const layer = Layer.effect(
         artist: t.artist,
       });
       if (parsed.lines.length === 0) {
-        setCooldown(trackId, MISS_COOLDOWN_MS);
+        cooldownUntil.set(trackId, MISS_COOLDOWN_MS, now);
         return usableCached !== null ? Option.some(usableCached) : Option.none<LyricsDocument>();
       }
 
@@ -238,7 +250,7 @@ export const layer = Layer.effect(
         .upsertLyricsAndMarkTrack(parsed, now)
         .pipe(Effect.option);
       if (Option.isNone(persistedCursor)) {
-        setCooldown(trackId, ERROR_COOLDOWN_MS);
+        cooldownUntil.set(trackId, ERROR_COOLDOWN_MS, now);
         yield* Effect.logWarning("Lyrics enrichment persistence failed").pipe(
           Effect.annotateLogs({ trackId }),
         );
@@ -256,31 +268,26 @@ export const layer = Layer.effect(
     const enrichMissingBatch = Effect.fn("LyricsEnricher.enrichMissingBatch")(function* (
       limit = DEFAULT_BATCH_LIMIT,
     ) {
-      if (acquisitionBaseUrl === undefined) {
+      if (acquisitionBaseUrl === undefined || limit <= 0) {
         return { checked: 0, enriched: 0 };
       }
-      const missing = yield* store
-        .listTracksMissingLyrics(Math.max(limit * 3, limit))
-        .pipe(Effect.orElseSucceed(() => []));
       const now = yield* Clock.currentTimeMillis;
-      let checked = 0;
-      let enriched = 0;
-      for (const item of missing) {
-        if (checked >= limit) break;
-        const until = cooldownUntil.get(item.track.id);
-        if (until !== undefined && until > now) continue;
-        if (checked > 0) {
-          yield* Effect.sleep(Duration.millis(BATCH_SPACING_MS));
-        }
-        checked += 1;
-        const result = yield* enrichTrack(item.track.id);
-        if (Option.isSome(result)) enriched += 1;
-      }
-      if (checked > 0) {
-        yield* Effect.log("Background lyrics enrichment batch finished").pipe(
-          Effect.annotateLogs({ checked, enriched }),
-        );
-      }
+      const missing = yield* store
+        .listTracksMissingLyrics(limit, { excludeTrackIds: cooldownUntil.activeIds(now) })
+        .pipe(Effect.orElseSucceed(() => []));
+      const checked = missing.length;
+      if (checked === 0) return { checked: 0, enriched: 0 };
+      const results = yield* Effect.all(
+        missing.map((item) => enrichTrack(item.track.id)),
+        { concurrency: batchConcurrency },
+      );
+      const enriched = results.reduce(
+        (total, result) => total + (Option.isSome(result) ? 1 : 0),
+        0,
+      );
+      yield* Effect.log("Background lyrics enrichment batch finished").pipe(
+        Effect.annotateLogs({ checked, enriched }),
+      );
       return { checked, enriched };
     });
 

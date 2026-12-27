@@ -412,7 +412,12 @@ export class LibraryStore extends Context.Service<
       doc: LyricsDocument,
       sourceMtimeMs: number,
     ) => Effect.Effect<SyncCursor, LibraryStoreError>;
-    readonly listTracksMissingLyrics: (limit: number) => Effect.Effect<
+    readonly listTracksMissingLyrics: (
+      limit: number,
+      options?: {
+        readonly excludeTrackIds?: ReadonlyArray<TrackId>;
+      },
+    ) => Effect.Effect<
       ReadonlyArray<{
         readonly track: Track;
         readonly filePath: string;
@@ -2978,19 +2983,48 @@ const make = Effect.gen(function* () {
 
   const listTracksMissingLyrics = Effect.fn("LibraryStore.listTracksMissingLyrics")(function* (
     limit: number,
+    options?: { readonly excludeTrackIds?: ReadonlyArray<TrackId> },
   ) {
     const safeLimit = clampLimit(Math.floor(limit), 200);
-    const rows = yield* reader
-      .unsafe(
-        `SELECT ${TRACK_COLUMNS}, file_path, mtime_ms
-         FROM tracks
-         WHERE has_lyrics = 0 AND file_path NOT LIKE 'youtube://%'
-         ORDER BY updated_at_ms DESC
-         LIMIT ?`,
-        [safeLimit],
-      )
-      .pipe(Effect.flatMap(decodeTrackFileRows));
-    return rows.map((row) => ({
+    const excluded = new Set<string>(options?.excludeTrackIds ?? []);
+    const pageSize = Math.max(safeLimit, 64);
+    const collected: Array<typeof TrackFileRow.Type> = [];
+    let cursorUpdatedAtMs: number | undefined;
+    let cursorRowId: number | undefined;
+    while (collected.length < safeLimit) {
+      const page = yield* (
+        cursorUpdatedAtMs === undefined
+          ? reader.unsafe(
+              `SELECT ${TRACK_COLUMNS}, file_path, mtime_ms, rowid AS cursor_rowid
+               FROM tracks
+               WHERE has_lyrics = 0 AND file_path NOT LIKE 'youtube://%'
+               ORDER BY updated_at_ms DESC, rowid ASC
+               LIMIT ?`,
+              [pageSize],
+            )
+          : reader.unsafe(
+              `SELECT ${TRACK_COLUMNS}, file_path, mtime_ms, rowid AS cursor_rowid
+               FROM tracks
+               WHERE has_lyrics = 0 AND file_path NOT LIKE 'youtube://%'
+                 AND (updated_at_ms < ? OR (updated_at_ms = ? AND rowid > ?))
+               ORDER BY updated_at_ms DESC, rowid ASC
+               LIMIT ?`,
+              [cursorUpdatedAtMs, cursorUpdatedAtMs, cursorRowId, pageSize],
+            )
+      ).pipe(Effect.flatMap(decodeTrackFileRows));
+      if (page.length === 0) break;
+      for (const row of page) {
+        if (!excluded.has(row.id)) {
+          collected.push(row);
+          if (collected.length >= safeLimit) break;
+        }
+      }
+      const last = page[page.length - 1];
+      if (last === undefined || page.length < pageSize) break;
+      cursorUpdatedAtMs = last.updated_at_ms;
+      cursorRowId = (last as typeof last & { readonly cursor_rowid: number }).cursor_rowid;
+    }
+    return collected.map((row) => ({
       track: rowToTrack(row),
       filePath: row.file_path,
       mtimeMs: row.mtime_ms,

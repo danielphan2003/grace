@@ -86,6 +86,25 @@ function stubIdleCallback() {
   return { callbacks, requestIdleCallback, cancelIdleCallback };
 }
 
+function stubDocumentVisibility(initialHidden: boolean) {
+  const listeners = new Set<() => void>();
+  const doc = {
+    hidden: initialHidden,
+    addEventListener: vi.fn((type: string, listener: () => void) => {
+      if (type === "visibilitychange") listeners.add(listener);
+    }),
+    removeEventListener: vi.fn((type: string, listener: () => void) => {
+      if (type === "visibilitychange") listeners.delete(listener);
+    }),
+  };
+  vi.stubGlobal("document", doc);
+  const setHidden = (hidden: boolean) => {
+    doc.hidden = hidden;
+    for (const listener of listeners) listener();
+  };
+  return { doc, listeners, setHidden };
+}
+
 afterEach(() => {
   vi.restoreAllMocks();
   vi.unstubAllGlobals();
@@ -293,6 +312,147 @@ describe("deferred Library suggestions", () => {
     expect(() => vi.advanceTimersByTime(0)).not.toThrow();
     expect(onResult).not.toHaveBeenCalled();
     cleanup();
+  });
+
+  it("waits for visibility before scoring and does not rescore when visibility returns after completion", () => {
+    const { callbacks, requestIdleCallback } = stubIdleCallback();
+    const { doc, listeners, setHidden } = stubDocumentVisibility(true);
+    const source = makeSource();
+    const picks = [suggestion("a", "First")];
+    const compute = vi.fn(() => picks);
+    const onResult = vi.fn();
+    const cleanup = scheduleDeferredSuggestions(true, source, compute, onResult);
+
+    expect(requestIdleCallback).not.toHaveBeenCalled();
+    expect(compute).not.toHaveBeenCalled();
+    expect(doc.addEventListener).toHaveBeenCalledWith("visibilitychange", expect.any(Function));
+    expect(listeners.size).toBe(1);
+
+    setHidden(false);
+    expect(requestIdleCallback).toHaveBeenCalledTimes(1);
+    const callback = [...callbacks.values()][0]!;
+    callback();
+    expect(compute).toHaveBeenCalledTimes(1);
+    expect(onResult).toHaveBeenCalledWith({ ...source, picks });
+    expect(listeners.size).toBe(0);
+
+    setHidden(true);
+    setHidden(false);
+    expect(requestIdleCallback).toHaveBeenCalledTimes(1);
+    expect(compute).toHaveBeenCalledTimes(1);
+    cleanup();
+  });
+
+  it("cancels pending idle work on hide and ignores the canceled callback after visible reschedule", () => {
+    const { callbacks, cancelIdleCallback } = stubIdleCallback();
+    const { setHidden } = stubDocumentVisibility(false);
+    const source = makeSource();
+    const compute = vi.fn(() => [suggestion("a", "First")]);
+    const onResult = vi.fn();
+    const cleanup = scheduleDeferredSuggestions(true, source, compute, onResult);
+    const [firstHandle, firstCallback] = [...callbacks.entries()][0]!;
+
+    setHidden(true);
+    expect(cancelIdleCallback).toHaveBeenCalledWith(firstHandle);
+    setHidden(false);
+    expect(callbacks.size).toBe(1);
+    firstCallback();
+    expect(compute).not.toHaveBeenCalled();
+
+    const secondCallback = [...callbacks.values()][0]!;
+    secondCallback();
+    expect(compute).toHaveBeenCalledTimes(1);
+    expect(onResult).toHaveBeenCalledTimes(1);
+    cleanup();
+  });
+
+  it("skips fallback timers while hidden and schedules them when visible", () => {
+    vi.useFakeTimers();
+    vi.stubGlobal("requestIdleCallback", undefined);
+    vi.stubGlobal("cancelIdleCallback", undefined);
+    const { setHidden } = stubDocumentVisibility(true);
+    const source = makeSource();
+    const picks = [suggestion("a", "First")];
+    const compute = vi.fn(() => picks);
+    const onResult = vi.fn();
+    const cleanup = scheduleDeferredSuggestions(true, source, compute, onResult);
+
+    expect(vi.getTimerCount()).toBe(0);
+    setHidden(false);
+    expect(vi.getTimerCount()).toBe(1);
+    vi.advanceTimersByTime(0);
+    expect(compute).toHaveBeenCalledTimes(1);
+    expect(onResult).toHaveBeenCalledWith({ ...source, picks });
+    cleanup();
+  });
+
+  it("keeps validated stale picks when a later scoring pass throws without an error handler", () => {
+    const { callbacks } = stubIdleCallback();
+    const tracks = [track("a", "First"), track("b", "Second"), track("c", "Third")];
+    const priorResult: SuggestionsResult = {
+      ...makeSource({ tracks, telemetryRevision: 1 }),
+      picks: [pickFor(tracks[0]!, "Fresh favorite"), pickFor(tracks[1]!, "Matches vibe")],
+    };
+    const currentSource = makeSource({
+      tracks,
+      favoriteIds: new Set<TrackId>([tid("a")]),
+      telemetryRevision: 2,
+    });
+    let result: SuggestionsResult | null = priorResult;
+    const compute = vi.fn(() => {
+      throw new Error("scoring failed");
+    });
+    const cleanup = scheduleDeferredSuggestions(true, currentSource, compute, (next) => {
+      result = next;
+    });
+    const callback = [...callbacks.values()][0]!;
+
+    expect(() => callback()).not.toThrow();
+    expect(compute).toHaveBeenCalledTimes(1);
+    expect(result).toBe(priorResult);
+    expect(
+      resolveSuggestionPicks(result, currentSource, true)?.map((pick) => pick.track.id),
+    ).toEqual([tid("a"), tid("b")]);
+    cleanup();
+  });
+
+  it("does not retry or emit after a scoring error when visibility changes", () => {
+    const { callbacks } = stubIdleCallback();
+    const { setHidden } = stubDocumentVisibility(false);
+    const failure = new Error("scoring failed");
+    const compute = vi.fn(() => {
+      throw failure;
+    });
+    const onResult = vi.fn();
+    const onError = vi.fn();
+    const cleanup = scheduleDeferredSuggestions(true, makeSource(), compute, onResult, onError);
+    const callback = [...callbacks.values()][0]!;
+
+    callback();
+    expect(onError).toHaveBeenCalledWith(failure);
+    expect(compute).toHaveBeenCalledTimes(1);
+
+    setHidden(true);
+    setHidden(false);
+    expect(compute).toHaveBeenCalledTimes(1);
+    expect(onResult).not.toHaveBeenCalled();
+    cleanup();
+  });
+
+  it("discards a result when cleanup runs during scoring", () => {
+    const { callbacks } = stubIdleCallback();
+    let cleanup = () => {};
+    const compute = vi.fn(() => {
+      cleanup();
+      return [suggestion("a", "First")];
+    });
+    const onResult = vi.fn();
+    cleanup = scheduleDeferredSuggestions(true, makeSource(), compute, onResult);
+    const callback = [...callbacks.values()][0]!;
+
+    callback();
+    expect(compute).toHaveBeenCalledTimes(1);
+    expect(onResult).not.toHaveBeenCalled();
   });
 
   it("matches every suggestion input by reference or value", () => {

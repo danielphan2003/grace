@@ -527,29 +527,75 @@ export function scheduleDeferredSuggestions(
 ): () => void {
   if (!enabled) return () => {};
   let cancelled = false;
+  let settled = false;
+  let cancelPending: (() => void) | null = null;
+  let scheduleGeneration = 0;
+  const isHidden = () => typeof document !== "undefined" && document.hidden === true;
+  const clearPending = () => {
+    scheduleGeneration += 1;
+    const cancel = cancelPending;
+    cancelPending = null;
+    cancel?.();
+  };
+  const removeVisibilityListener = () => {
+    if (typeof document !== "undefined" && typeof document.removeEventListener === "function") {
+      document.removeEventListener("visibilitychange", onVisibilityChange);
+    }
+  };
+  const finish = () => {
+    settled = true;
+    removeVisibilityListener();
+  };
   const run = () => {
-    if (cancelled) return;
+    if (cancelled || settled) return;
+    cancelPending = null;
+    if (isHidden()) return;
     let picks: ReadonlyArray<TrackSuggestion<Track>>;
     try {
       picks = compute();
     } catch (error) {
-      if (!cancelled) onError?.(error);
+      if (!cancelled && !settled) {
+        finish();
+        onError?.(error);
+      }
       return;
     }
-    if (cancelled) return;
+    if (cancelled || settled) return;
+    finish();
     onResult({ ...source, picks });
   };
-  let cancel: () => void;
-  if (typeof requestIdleCallback === "function" && typeof cancelIdleCallback === "function") {
-    const handle = requestIdleCallback(run, { timeout: SUGGESTION_IDLE_TIMEOUT_MS });
-    cancel = () => cancelIdleCallback(handle);
-  } else {
-    const handle = setTimeout(run, 0);
-    cancel = () => clearTimeout(handle);
+  const schedule = () => {
+    if (cancelled || settled || cancelPending !== null || isHidden()) return;
+    const generation = ++scheduleGeneration;
+    const generationRun = () => {
+      if (cancelled || settled || generation !== scheduleGeneration) return;
+      run();
+    };
+    if (typeof requestIdleCallback === "function" && typeof cancelIdleCallback === "function") {
+      const handle = requestIdleCallback(generationRun, { timeout: SUGGESTION_IDLE_TIMEOUT_MS });
+      cancelPending = () => cancelIdleCallback(handle);
+    } else {
+      const handle = setTimeout(generationRun, 0);
+      cancelPending = () => clearTimeout(handle);
+    }
+  };
+  const onVisibilityChange = () => {
+    if (cancelled || settled) return;
+    if (isHidden()) clearPending();
+    else schedule();
+  };
+  if (
+    typeof document !== "undefined" &&
+    typeof document.addEventListener === "function" &&
+    typeof document.removeEventListener === "function"
+  ) {
+    document.addEventListener("visibilitychange", onVisibilityChange);
   }
+  schedule();
   return () => {
     cancelled = true;
-    cancel();
+    clearPending();
+    removeVisibilityListener();
   };
 }
 
@@ -737,6 +783,7 @@ export function Library(props: Props) {
   const [dragActive, setDragActive] = useState(false);
   const suggestionsEnabled =
     root &&
+    !hidden &&
     !selection.length &&
     tab === "Songs" &&
     state.mlSettings.smartSuggestions &&
@@ -758,7 +805,6 @@ export function Library(props: Props) {
         suggestionSource,
         () => player.getSuggestions(SUGGESTION_LIMIT),
         setSuggestionResult,
-        () => setSuggestionResult(null),
       ),
     [
       suggestionsEnabled,

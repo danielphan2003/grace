@@ -1,0 +1,344 @@
+// @effect-diagnostics globalDate:off -- immutable favorite set views over copy-on-write order overlays.
+import type { TrackId } from "@grace/contracts";
+
+const ORDERED_SET_FLATTEN_DEPTH = 24;
+
+interface OrderedSetOp<T> {
+  readonly value: T;
+  readonly present: boolean;
+}
+
+const flattenLimitForSize = (size: number): number => Math.max(64, Math.min(2_048, size >> 3));
+
+const iterateSetLike = <U>(other: ReadonlySetLike<U>, visit: (value: U) => void): void => {
+  const iterator = other.keys();
+  while (true) {
+    const next = iterator.next();
+    if (next.done === true) break;
+    visit(next.value);
+  }
+};
+
+class ImmutableOrderedSet<T> implements ReadonlySet<T> {
+  readonly base: ReadonlySet<T>;
+  readonly ops: ReadonlyArray<OrderedSetOp<T>>;
+  readonly membership: ReadonlyMap<T, boolean>;
+  readonly size: number;
+  readonly depth: number;
+  private ordered: Set<T> | null = null;
+
+  constructor(
+    base: ReadonlySet<T>,
+    ops: ReadonlyArray<OrderedSetOp<T>>,
+    membership: ReadonlyMap<T, boolean>,
+    size: number,
+    depth: number,
+  ) {
+    this.base = base;
+    this.ops = ops;
+    this.membership = membership;
+    this.size = size;
+    this.depth = depth;
+  }
+
+  has(value: T): boolean {
+    const own = this.membership.get(value);
+    if (own !== undefined) return own;
+    return this.base.has(value);
+  }
+
+  materialize(): Set<T> {
+    if (this.ordered !== null) return this.ordered;
+    const baseOrdered =
+      this.base instanceof ImmutableOrderedSet ? this.base.materialize() : this.base;
+    const result = new Set<T>(baseOrdered);
+    for (const op of this.ops) {
+      if (op.present) result.add(op.value);
+      else result.delete(op.value);
+    }
+    this.ordered = result;
+    return result;
+  }
+
+  forEach(callbackfn: (value: T, value2: T, set: ReadonlySet<T>) => void, thisArg?: unknown): void {
+    for (const value of this.materialize()) {
+      callbackfn.call(thisArg, value, value, this);
+    }
+  }
+
+  entries(): SetIterator<[T, T]> {
+    return this.materialize().entries();
+  }
+
+  keys(): SetIterator<T> {
+    return this.materialize().keys();
+  }
+
+  values(): SetIterator<T> {
+    return this.materialize().values();
+  }
+
+  [Symbol.iterator](): SetIterator<T> {
+    return this.materialize().values();
+  }
+
+  union<U>(other: ReadonlySetLike<U>): Set<T | U> {
+    const result = new Set<T | U>(this.materialize());
+    iterateSetLike(other, (value) => result.add(value));
+    return result;
+  }
+
+  intersection<U>(other: ReadonlySetLike<U>): Set<T & U> {
+    const result = new Set<T & U>();
+    for (const value of this.materialize()) {
+      if (other.has(value as unknown as U)) result.add(value as T & U);
+    }
+    return result;
+  }
+
+  difference<U>(other: ReadonlySetLike<U>): Set<T> {
+    const result = new Set<T>();
+    for (const value of this.materialize()) {
+      if (!other.has(value as unknown as U)) result.add(value);
+    }
+    return result;
+  }
+
+  symmetricDifference<U>(other: ReadonlySetLike<U>): Set<T | U> {
+    const result = new Set<T | U>(this.materialize());
+    iterateSetLike(other, (value) => {
+      if (this.has(value as unknown as T)) result.delete(value);
+      else result.add(value);
+    });
+    return result;
+  }
+
+  isSubsetOf(other: ReadonlySetLike<unknown>): boolean {
+    for (const value of this.materialize()) {
+      if (!other.has(value)) return false;
+    }
+    return true;
+  }
+
+  isSupersetOf(other: ReadonlySetLike<unknown>): boolean {
+    let result = true;
+    iterateSetLike(other, (value) => {
+      if (!this.has(value as T)) result = false;
+    });
+    return result;
+  }
+
+  isDisjointFrom(other: ReadonlySetLike<unknown>): boolean {
+    for (const value of this.materialize()) {
+      if (other.has(value)) return false;
+    }
+    return true;
+  }
+}
+
+const collapsedRootLayer = <T>(
+  base: ImmutableOrderedSet<T>,
+): {
+  readonly root: ReadonlySet<T>;
+  readonly ops: Array<OrderedSetOp<T>>;
+  readonly membership: Map<T, boolean>;
+} => {
+  const layers: Array<ImmutableOrderedSet<T>> = [];
+  let node: ReadonlySet<T> = base;
+  while (node instanceof ImmutableOrderedSet) {
+    layers.push(node);
+    node = node.base;
+  }
+  const ops: Array<OrderedSetOp<T>> = [];
+  const membership = new Map<T, boolean>();
+  for (let index = layers.length - 1; index >= 0; index -= 1) {
+    const layer = layers[index]!;
+    for (const op of layer.ops) ops.push(op);
+    for (const [key, present] of layer.membership) membership.set(key, present);
+  }
+  return { root: node, ops, membership };
+};
+
+const appendOrderedOp = <T>(base: ReadonlySet<T>, value: T, present: boolean): ReadonlySet<T> => {
+  const size = base.size + (present ? 1 : -1);
+  let root: ReadonlySet<T> = base;
+  let ops: Array<OrderedSetOp<T>> = [{ value, present }];
+  let membership = new Map<T, boolean>([[value, present]]);
+  let depth = 1;
+  if (base instanceof ImmutableOrderedSet) {
+    if (base.depth >= ORDERED_SET_FLATTEN_DEPTH) {
+      const collapsed = collapsedRootLayer(base);
+      root = collapsed.root;
+      ops = [...collapsed.ops, { value, present }];
+      membership = collapsed.membership;
+      membership.set(value, present);
+    } else {
+      depth = base.depth + 1;
+    }
+  }
+  if (ops.length >= flattenLimitForSize(size)) {
+    const flattened = new Set<T>(root);
+    for (const op of ops) {
+      if (op.present) flattened.add(op.value);
+      else flattened.delete(op.value);
+    }
+    return flattened;
+  }
+  return new ImmutableOrderedSet(root, ops, membership, size, depth);
+};
+
+export const orderedSetAdd = <T>(set: ReadonlySet<T>, value: T): ReadonlySet<T> => {
+  if (set.has(value)) return set;
+  return appendOrderedOp(set, value, true);
+};
+
+export const orderedSetDelete = <T>(set: ReadonlySet<T>, value: T): ReadonlySet<T> => {
+  if (!set.has(value)) return set;
+  return appendOrderedOp(set, value, false);
+};
+
+export const emptyOrderedSet = <T>(): ReadonlySet<T> => new Set<T>();
+
+export class SingleSessionFavoriteSet implements ReadonlySet<TrackId> {
+  readonly size: number;
+  private readonly localOrder: ReadonlySet<TrackId>;
+  private readonly sessionOrder: ReadonlySet<TrackId>;
+  private readonly pendingAdded: ReadonlyArray<TrackId>;
+  private readonly pendingRemoved: ReadonlySet<TrackId>;
+  private readonly pendingAddedSet: ReadonlySet<TrackId>;
+  private readonly virtualIds: ReadonlyArray<TrackId>;
+  private readonly virtualSet: ReadonlySet<TrackId>;
+  private ordered: Set<TrackId> | null = null;
+
+  constructor(args: {
+    readonly localOrder: ReadonlySet<TrackId>;
+    readonly sessionOrder: ReadonlySet<TrackId>;
+    readonly pendingAdded: ReadonlyArray<TrackId>;
+    readonly pendingRemoved: ReadonlySet<TrackId>;
+    readonly virtualIds: ReadonlyArray<TrackId>;
+  }) {
+    this.localOrder = args.localOrder;
+    this.sessionOrder = args.sessionOrder;
+    this.pendingAdded = args.pendingAdded;
+    this.pendingRemoved = args.pendingRemoved;
+    this.pendingAddedSet = new Set(args.pendingAdded);
+    this.virtualIds = args.virtualIds;
+    this.virtualSet = new Set(args.virtualIds);
+    let overlaySize = args.sessionOrder.size;
+    for (const id of args.pendingRemoved) {
+      if (args.sessionOrder.has(id)) overlaySize -= 1;
+    }
+    for (const id of args.pendingAdded) {
+      if (!args.sessionOrder.has(id)) overlaySize += 1;
+    }
+    let size = overlaySize;
+    for (const id of args.localOrder) {
+      if (!this.overlayHas(id)) size += 1;
+    }
+    for (const id of args.virtualIds) {
+      if (!this.overlayHas(id) && !args.localOrder.has(id)) size += 1;
+    }
+    this.size = size;
+  }
+
+  private overlayHas(id: TrackId): boolean {
+    return (
+      this.pendingAddedSet.has(id) || (this.sessionOrder.has(id) && !this.pendingRemoved.has(id))
+    );
+  }
+
+  has(id: TrackId): boolean {
+    return this.localOrder.has(id) || this.overlayHas(id) || this.virtualSet.has(id);
+  }
+
+  materialize(): Set<TrackId> {
+    if (this.ordered !== null) return this.ordered;
+    const result = new Set<TrackId>();
+    for (const id of this.localOrder) result.add(id);
+    for (const id of this.pendingAdded) result.add(id);
+    for (const id of this.sessionOrder) {
+      if (!this.pendingRemoved.has(id)) result.add(id);
+    }
+    for (const id of this.virtualIds) result.add(id);
+    this.ordered = result;
+    return result;
+  }
+
+  forEach(
+    callbackfn: (value: TrackId, value2: TrackId, set: ReadonlySet<TrackId>) => void,
+    thisArg?: unknown,
+  ): void {
+    for (const value of this.materialize()) {
+      callbackfn.call(thisArg, value, value, this);
+    }
+  }
+
+  entries(): SetIterator<[TrackId, TrackId]> {
+    return this.materialize().entries();
+  }
+
+  keys(): SetIterator<TrackId> {
+    return this.materialize().keys();
+  }
+
+  values(): SetIterator<TrackId> {
+    return this.materialize().values();
+  }
+
+  [Symbol.iterator](): SetIterator<TrackId> {
+    return this.materialize().values();
+  }
+
+  union<U>(other: ReadonlySetLike<U>): Set<TrackId | U> {
+    const result = new Set<TrackId | U>(this.materialize());
+    iterateSetLike(other, (value) => result.add(value));
+    return result;
+  }
+
+  intersection<U>(other: ReadonlySetLike<U>): Set<TrackId & U> {
+    const result = new Set<TrackId & U>();
+    for (const value of this.materialize()) {
+      if (other.has(value as unknown as U)) result.add(value as TrackId & U);
+    }
+    return result;
+  }
+
+  difference<U>(other: ReadonlySetLike<U>): Set<TrackId> {
+    const result = new Set<TrackId>();
+    for (const value of this.materialize()) {
+      if (!other.has(value as unknown as U)) result.add(value);
+    }
+    return result;
+  }
+
+  symmetricDifference<U>(other: ReadonlySetLike<U>): Set<TrackId | U> {
+    const result = new Set<TrackId | U>(this.materialize());
+    iterateSetLike(other, (value) => {
+      if (this.has(value as unknown as TrackId)) result.delete(value);
+      else result.add(value);
+    });
+    return result;
+  }
+
+  isSubsetOf(other: ReadonlySetLike<unknown>): boolean {
+    for (const value of this.materialize()) {
+      if (!other.has(value)) return false;
+    }
+    return true;
+  }
+
+  isSupersetOf(other: ReadonlySetLike<unknown>): boolean {
+    let result = true;
+    iterateSetLike(other, (value) => {
+      if (!this.has(value as TrackId)) result = false;
+    });
+    return result;
+  }
+
+  isDisjointFrom(other: ReadonlySetLike<unknown>): boolean {
+    for (const value of this.materialize()) {
+      if (other.has(value)) return false;
+    }
+    return true;
+  }
+}

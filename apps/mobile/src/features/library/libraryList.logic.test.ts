@@ -1103,4 +1103,71 @@ describe("libraryList.logic", () => {
       }
     }
   });
+
+  it("keeps the suggested card row untouched when only active track and play state change", () => {
+    const t1 = makeTrack({ id: "t1", title: "Alpha" });
+    const t2 = makeTrack({ id: "t2", title: "Beta" });
+    const card: LibrarySuggestedCard = {
+      title: "Suggested for now",
+      subtitle: "Fresh spin · Alpha",
+      first: t1,
+      second: t2,
+    };
+    const initialFlags: TrackRowFlagInputs = {
+      activeTrackId: null,
+      isPlaying: false,
+      favoriteIds: new Set<TrackId>(),
+      pinnedTrackIds: new Set<TrackId>(),
+      pinningTrackIds: new Set<TrackId>(),
+      unavailableTrackIds: new Set<TrackId>(),
+    };
+    const baseItems: ReadonlyArray<ListItem<LibraryListTypes>> = [
+      { key: "top:Songs", type: "top", data: { filter: "Songs" } },
+      {
+        key: "suggestions:1",
+        type: "suggestions",
+        data: {
+          title: card.title,
+          subtitle: card.subtitle,
+          first: card.first,
+          second: card.second,
+          themeKey: "theme",
+        },
+      },
+      {
+        key: "trk:t1",
+        type: "track",
+        data: { track: t1, index: 0, ...trackRowFlags(initialFlags, t1.id), themeKey: "theme" },
+      },
+      {
+        key: "trk:t2",
+        type: "track",
+        data: { track: t2, index: 1, ...trackRowFlags(initialFlags, t2.id), themeKey: "theme" },
+      },
+      { key: "bottom-spacer", type: "spacer", data: { height: 20 } },
+    ];
+    const state = createLibraryListRowState({
+      baseItems,
+      flags: initialFlags,
+      suggestedCard: card,
+      bottomSpacerHeight: 20,
+      themeKey: "theme",
+    });
+    const nextFlags: TrackRowFlagInputs = {
+      ...initialFlags,
+      activeTrackId: t1.id,
+      isPlaying: true,
+    };
+    const operation = reconcileLibraryListRows(state, {
+      baseItems,
+      flags: nextFlags,
+      suggestedCard: card,
+      bottomSpacerHeight: 20,
+      themeKey: "theme",
+    });
+    expect(operation.kind).toBe("incremental");
+    if (operation.kind !== "incremental") return;
+    expect(operation.state.rowsIndex.rows[1]).toBe(baseItems[1]);
+    expect(operation.updates.map((update) => update.index)).toEqual([2]);
+  });
 });

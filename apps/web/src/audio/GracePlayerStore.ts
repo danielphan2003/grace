@@ -822,7 +822,6 @@ export class GracePlayerStore {
     readonly tracks: ReadonlyArray<Track>;
     readonly favoriteIds: ReadonlySet<TrackId>;
     readonly favoriteAddedAtMs: ReadonlyMap<TrackId, number>;
-    readonly currentTrackId: TrackId | null;
     readonly telemetryRevision: number;
     readonly mlSettings: PlaybackMlSettings;
     readonly limit: number;
@@ -3821,40 +3820,46 @@ export class GracePlayerStore {
 
   getSuggestions(limit = 8): ReadonlyArray<TrackSuggestion<Track>> {
     const { tracks, favoriteIds, favoriteAddedAtMs, mlSettings } = this.state;
-    const currentTrackId = this.state.currentTrack?.id ?? null;
     const telemetryRevision = this.telemetry.getRevision();
     const cached = this.cachedSuggestionsState;
+    let ranked: ReadonlyArray<TrackSuggestion<Track>>;
     if (
       cached !== null &&
       cached.tracks === tracks &&
       cached.favoriteIds === favoriteIds &&
       cached.favoriteAddedAtMs === favoriteAddedAtMs &&
-      cached.currentTrackId === currentTrackId &&
       cached.telemetryRevision === telemetryRevision &&
       cached.mlSettings === mlSettings &&
       cached.limit === limit
     ) {
-      return cached.suggestions;
+      ranked = cached.suggestions;
+    } else {
+      ranked = this.telemetry.suggestTracks(tracks, {
+        limit: limit + 1,
+        favoriteIds,
+        favoriteAddedAtMs,
+      });
+      this.cachedSuggestionsState = {
+        tracks,
+        favoriteIds,
+        favoriteAddedAtMs,
+        telemetryRevision,
+        mlSettings,
+        limit,
+        suggestions: ranked,
+      };
     }
-    const exclude = new Set<TrackId>();
-    if (currentTrackId !== null) exclude.add(currentTrackId);
-    const suggestions = this.telemetry.suggestTracks(tracks, {
-      limit,
-      excludeTrackIds: exclude,
-      favoriteIds,
-      favoriteAddedAtMs,
-    });
-    this.cachedSuggestionsState = {
-      tracks,
-      favoriteIds,
-      favoriteAddedAtMs,
-      currentTrackId,
-      telemetryRevision,
-      mlSettings,
-      limit,
-      suggestions,
-    };
-    return suggestions;
+    const currentTrackId = this.state.currentTrack?.id ?? null;
+    if (currentTrackId === null) {
+      return ranked.length <= limit ? ranked : ranked.slice(0, limit);
+    }
+    const filtered: Array<TrackSuggestion<Track>> = [];
+    for (let i = 0; i < ranked.length && filtered.length < limit; i += 1) {
+      const suggestion = ranked[i]!;
+      if (suggestion.track.id === currentTrackId) continue;
+      filtered.push(suggestion);
+    }
+    return filtered;
   }
 
   async playSuggestions(startIndex = 0): Promise<void> {

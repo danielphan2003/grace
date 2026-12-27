@@ -54,6 +54,8 @@ import {
   getGraceHttpApiUrlBuilder,
   getGraceHttpClient,
   GraceHttpError,
+  INTERNAL_BASE_URL,
+  requestGraceConditionalJson,
   runGraceEffect,
   withGraceRequestOptions,
   type GraceApiErrorContext,
@@ -65,6 +67,7 @@ import {
   type OnDemandCatalogSong,
   type OnDemandUpgradeStatus,
   type OnDemandYoutubeCandidate,
+  parseHistoryMlPriorsResponse,
 } from "./parsers.ts";
 import {
   graceRpcErrorStatus,
@@ -118,6 +121,19 @@ const trimTrailingSlashes = (url: string): string => {
   while (end > 0 && url.charCodeAt(end - 1) === 47) end -= 1;
   return url.slice(0, end);
 };
+
+const URL_QUERY_ESCAPES: Readonly<Record<string, string>> = {
+  "!": "%21",
+  "'": "%27",
+  "(": "%28",
+  ")": "%29",
+  "~": "%7E",
+};
+
+const encodeUrlQueryValue = (value: string): string =>
+  encodeURIComponent(value).replace(/[!'()~]|%20/g, (match) =>
+    match === "%20" ? "+" : (URL_QUERY_ESCAPES[match] ?? match),
+  );
 
 const toWebSocketUrl = (httpUrl: string): string => {
   if (httpUrl.startsWith("https://")) return `wss://${httpUrl.slice(8)}`;
@@ -275,17 +291,54 @@ export class GraceApiClient {
     ).catch(() => {});
   }
 
+  private readonly historyMlPriorsCache = new Map<
+    number,
+    { readonly etag: string; readonly priors: HistoryMlPriorsResponse }
+  >();
+  private directUrlBaseCache: { readonly base: string; readonly usable: boolean } | null = null;
+
+  private directUrlBase(): string | null {
+    const base = this.baseUrl();
+    const cached = this.directUrlBaseCache;
+    if (cached !== null && cached.base === base) {
+      return cached.usable ? base : null;
+    }
+    const usable =
+      base.length === 0 ||
+      this.urlBuilder().sync.ws({ query: { ticket: "probe" } }) === `${base}/api/ws?ticket=probe`;
+    this.directUrlBaseCache = { base, usable };
+    return usable ? base : null;
+  }
+
   onDemandStreamUrl(videoId: string): string {
+    const base = this.directUrlBase();
+    if (
+      base !== null &&
+      typeof videoId === "string" &&
+      videoId.length > 0 &&
+      videoId !== "." &&
+      videoId !== ".."
+    ) {
+      return `${base}/api/discovery/youtube/${encodeURIComponent(videoId)}/stream`;
+    }
     return this.urlBuilder().media.youtubeStream({ params: { id: videoId } });
   }
 
   onDemandCoverUrl(url: string | undefined): string | null {
     if (!url) return null;
     if (url.startsWith("/api/")) return this.resolveUrl(url);
+    const base = this.directUrlBase();
+    if (base !== null && typeof url === "string") {
+      return `${base}/api/discovery/cover?url=${encodeUrlQueryValue(url)}`;
+    }
     return this.urlBuilder().media.discoveryCover({ query: { url } });
   }
 
   wsUrl(ticket: string): string {
+    const base = this.directUrlBase();
+    if (base !== null && typeof ticket === "string") {
+      return toWebSocketUrl(`${base}/api/ws?ticket=${encodeUrlQueryValue(ticket)}`);
+    }
     const httpUrl = this.urlBuilder().sync.ws({ query: { ticket } });
     return toWebSocketUrl(httpUrl);
   }
@@ -629,12 +682,35 @@ export class GraceApiClient {
     tzOffsetMin: number,
     signal?: GraceAbortSignal,
   ): Promise<HistoryMlPriorsResponse> {
-    const { playback } = this.clients();
-    return this.runWithSignal(
-      playback.historyMlPriors({ query: { tzOffsetMin: Math.round(tzOffsetMin) } }),
-      signal,
-      { label: "Could not load history ML priors" },
-    );
+    const normalizedTz = Math.round(tzOffsetMin);
+    const cached = this.historyMlPriorsCache.get(normalizedTz);
+    const path = getGraceHttpApiUrlBuilder("").playback.historyMlPriors({
+      query: { tzOffsetMin: normalizedTz },
+    });
+    const result = await requestGraceConditionalJson({
+      host: this.host,
+      url: `${INTERNAL_BASE_URL}${path}`,
+      ...(cached !== undefined ? { ifNoneMatch: cached.etag } : {}),
+      ...(signal !== undefined ? { signal } : {}),
+      parse: parseHistoryMlPriorsResponse,
+      context: { label: "Could not load history ML priors" },
+    });
+    if (result.status === 304) {
+      if (cached !== undefined) return cached.priors;
+      throw new Error("Could not load history ML priors");
+    }
+    if (result.value === null) {
+      throw new Error("Could not load history ML priors");
+    }
+    if (result.etag !== null && result.etag.length > 0) {
+      this.historyMlPriorsCache.set(normalizedTz, {
+        etag: result.etag,
+        priors: result.value,
+      });
+    } else {
+      this.historyMlPriorsCache.delete(normalizedTz);
+    }
+    return result.value;
   }
 
   async recordPlay(trackId: TrackId, positionMs: number): Promise<void> {

@@ -730,6 +730,19 @@ export function useSleepTimer(): number {
   );
 }
 
+const responseHeadersToRecord = (
+  headers: Headers | undefined,
+): Record<string, string> | undefined => {
+  if (headers === undefined || headers === null || typeof headers.forEach !== "function") {
+    return undefined;
+  }
+  const out: Record<string, string> = {};
+  headers.forEach((value, key) => {
+    out[key] = value;
+  });
+  return out;
+};
+
 export function getGraceStore(): GraceClientStore {
   if (storeInstance !== null) return storeInstance;
 
@@ -745,9 +758,11 @@ export function getGraceStore(): GraceClientStore {
         ...(init?.headers ? { headers: init.headers } : {}),
         ...(init?.body !== undefined ? { body: init.body } : {}),
       });
+      const headers = responseHeadersToRecord(response.headers);
       return {
         ok: response.ok,
         status: response.status,
+        ...(headers !== undefined ? { headers } : {}),
         json: () => response.json(),
         text: () => response.text(),
         arrayBuffer: () => response.arrayBuffer(),

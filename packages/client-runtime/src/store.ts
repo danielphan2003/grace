@@ -362,6 +362,15 @@ export class GraceClientStore {
   private pendingNavDirection: "next" | "previous" | null = null;
   private telemetrySyncInFlight: Promise<boolean> | null = null;
   private telemetryFlushTimer: unknown = undefined;
+  private cachedSuggestionsState: {
+    readonly tracks: ReadonlyArray<Track>;
+    readonly favoriteIds: ReadonlySet<TrackId>;
+    readonly favoriteAddedAtMs: ReadonlyMap<TrackId, number>;
+    readonly telemetryRevision: number;
+    readonly mlSettings: PlaybackMlSettings;
+    readonly limit: number;
+    readonly suggestions: ReadonlyArray<TrackSuggestion<Track>>;
+  } | null = null;
 
   constructor(options: GraceClientStoreOptions) {
     this.storage = options.storage;
@@ -4374,14 +4383,47 @@ export class GraceClientStore {
   }
 
   getSuggestions(limit = 8): ReadonlyArray<TrackSuggestion<Track>> {
-    const exclude = new Set<TrackId>();
-    if (this.state.currentTrack) exclude.add(this.state.currentTrack.id);
-    return this.telemetry.suggestTracks(this.state.tracks, {
-      limit,
-      excludeTrackIds: exclude,
-      favoriteIds: this.state.favoriteIds,
-      favoriteAddedAtMs: this.state.favoriteAddedAtMs,
-    });
+    const { tracks, favoriteIds, favoriteAddedAtMs, mlSettings } = this.state;
+    const telemetryRevision = this.telemetry.getRevision();
+    const cached = this.cachedSuggestionsState;
+    let ranked: ReadonlyArray<TrackSuggestion<Track>>;
+    if (
+      cached !== null &&
+      cached.tracks === tracks &&
+      cached.favoriteIds === favoriteIds &&
+      cached.favoriteAddedAtMs === favoriteAddedAtMs &&
+      cached.telemetryRevision === telemetryRevision &&
+      cached.mlSettings === mlSettings &&
+      cached.limit === limit
+    ) {
+      ranked = cached.suggestions;
+    } else {
+      ranked = this.telemetry.suggestTracks(tracks, {
+        limit: limit + 1,
+        favoriteIds,
+        favoriteAddedAtMs,
+      });
+      this.cachedSuggestionsState = {
+        tracks,
+        favoriteIds,
+        favoriteAddedAtMs,
+        telemetryRevision,
+        mlSettings,
+        limit,
+        suggestions: ranked,
+      };
+    }
+    const currentTrackId = this.state.currentTrack?.id ?? null;
+    if (currentTrackId === null) {
+      return ranked.length <= limit ? ranked : ranked.slice(0, limit);
+    }
+    const filtered: Array<TrackSuggestion<Track>> = [];
+    for (let i = 0; i < ranked.length && filtered.length < limit; i += 1) {
+      const suggestion = ranked[i]!;
+      if (suggestion.track.id === currentTrackId) continue;
+      filtered.push(suggestion);
+    }
+    return filtered;
   }
 
   playSuggestions(startIndex = 0): void {

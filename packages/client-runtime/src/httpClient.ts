@@ -8,6 +8,7 @@ import * as Effect from "effect/Effect";
 import * as Headers from "effect/http/Headers";
 import * as HttpClient from "effect/http/HttpClient";
 import * as HttpClientError from "effect/http/HttpClientError";
+import * as HttpClientRequest from "effect/http/HttpClientRequest";
 import * as HttpClientResponse from "effect/http/HttpClientResponse";
 import * as Inspectable from "effect/Inspectable";
 import * as HttpIncomingMessage from "effect/http/HttpIncomingMessage";
@@ -85,7 +86,7 @@ export class GraceRequestTimeout extends Context.Reference<number | undefined>(
   { defaultValue: () => undefined },
 ) {}
 
-const INTERNAL_BASE_URL = "https://grace.invalid";
+export const INTERNAL_BASE_URL = "https://grace.invalid";
 
 const trimTrailingSlashes = (url: string): string => {
   let end = url.length;
@@ -734,6 +735,75 @@ export const runGraceEffect = async <A, E>(
   } catch (error) {
     throw await mapGraceThrownError(error, context);
   }
+};
+
+export interface GraceConditionalJsonResult<A> {
+  readonly status: number;
+  readonly etag: string | null;
+  readonly value: A | null;
+}
+
+export const requestGraceConditionalJson = async <A>(options: {
+  readonly host: GraceHttpHost;
+  readonly url: string;
+  readonly ifNoneMatch?: string | undefined;
+  readonly signal?: GraceAbortSignal | undefined;
+  readonly timeoutMs?: number | undefined;
+  readonly parse: (raw: unknown) => A;
+  readonly context?: GraceApiErrorContext | undefined;
+}): Promise<GraceConditionalJsonResult<A>> => {
+  const request =
+    options.ifNoneMatch !== undefined
+      ? HttpClientRequest.get(options.url).pipe(
+          HttpClientRequest.setHeader("If-None-Match", options.ifNoneMatch),
+        )
+      : HttpClientRequest.get(options.url);
+  const effect = Effect.gen(function* () {
+    const response = yield* getGraceHttpClient(options.host).execute(request);
+    if (response.status === 304) {
+      return {
+        status: response.status,
+        etag: response.headers.etag ?? null,
+        raw: null,
+      };
+    }
+    if (response.status < 200 || response.status >= 300) {
+      const text = yield* Effect.promise(() => readResponseText(response));
+      const fallback = `${options.context?.label ?? "HTTP request failed"} (${response.status})`;
+      return yield* Effect.fail(
+        new GraceHttpError(extractErrorMessage(text, fallback), response.status),
+      );
+    }
+    const raw = yield* response.json;
+    return {
+      status: response.status,
+      etag: response.headers.etag ?? null,
+      raw,
+    };
+  });
+  const result = await runGraceEffect(
+    withGraceRequestOptions(effect, {
+      ...(options.signal !== undefined ? { signal: options.signal } : {}),
+      ...(options.timeoutMs !== undefined ? { timeoutMs: options.timeoutMs } : {}),
+    }),
+    options.context,
+  );
+  if (result.raw === null) {
+    return { status: result.status, etag: result.etag, value: null };
+  }
+  let value: A;
+  try {
+    value = options.parse(result.raw);
+  } catch (cause) {
+    if (valueLooksLikeHtml(result.raw) || schemaErrorHasHtmlInput(cause)) {
+      throw new Error(HTML_SIGN_IN_MESSAGE, { cause });
+    }
+    throw new Error(
+      options.context?.invalidMessage ?? options.context?.label ?? "Invalid server response",
+      { cause },
+    );
+  }
+  return { status: result.status, etag: result.etag, value };
 };
 
 export const withGraceRequestOptions = <A, E, R>(

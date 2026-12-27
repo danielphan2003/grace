@@ -470,4 +470,225 @@ describe("Grace Effect HttpClient adapter", () => {
       expect(yield* response.json).toEqual(payload);
     }),
   );
+
+  it.effect(
+    "caches history ML priors per tz offset with ETag revalidation and refetches on changed ETags",
+    () =>
+      Effect.gen(function* () {
+        const makePriors = (totalPlays: number) => ({
+          totalPlays,
+          earliestPlayAtMs: 100,
+          latestPlayAtMs: 200,
+          daypartPlays: [1, 0, 0, 0, 0, 0, 0, 0],
+          dayOfWeekPlays: [1, 0, 0, 0, 0, 0, 0],
+          quarterPlays: [1, 0, 0, 0],
+          tracks: [],
+          artists: [],
+        });
+        const requests: Array<{
+          readonly url: string;
+          readonly headers: Record<string, string>;
+          readonly signal: GraceAbortSignal | undefined;
+        }> = [];
+        let etag = '"priors-1"';
+        let payload = makePriors(1);
+        const host: GraceHttpHost = {
+          getConnection: () => ({ serverUrl: "https://grace.c-137.me/base", token: "tok_priors" }),
+          fetch: async (url, init) => {
+            requests.push({
+              url,
+              headers: { ...init?.headers },
+              signal: init?.signal,
+            });
+            if (init?.headers?.["If-None-Match"] === etag) {
+              return makeResponse(undefined, 304, { ETag: etag });
+            }
+            return makeResponse(payload, 200, { ETag: etag, "content-type": "application/json" });
+          },
+        };
+        const api = new GraceApiClient(host);
+        const signal: GraceAbortSignal = { aborted: false };
+
+        const first = yield* Effect.promise(() => api.getHistoryMlPriors(420, signal));
+        expect(first.totalPlays).toBe(1);
+        expect(requests[0]?.url).toBe(
+          "https://grace.c-137.me/base/api/history/ml-priors?tzOffsetMin=420",
+        );
+        expect(requests[0]?.headers.Authorization).toBe("Bearer tok_priors");
+        expect(requests[0]?.headers["If-None-Match"]).toBeUndefined();
+        expect(requests[0]?.signal).toBeDefined();
+        expect(requests[0]?.signal?.aborted).toBe(false);
+
+        const second = yield* Effect.promise(() => api.getHistoryMlPriors(420));
+        expect(second).toBe(first);
+        expect(requests[1]?.headers["If-None-Match"]).toBe('"priors-1"');
+
+        etag = '"priors-2"';
+        payload = makePriors(2);
+        const third = yield* Effect.promise(() => api.getHistoryMlPriors(420));
+        expect(third.totalPlays).toBe(2);
+        expect(requests[2]?.headers["If-None-Match"]).toBe('"priors-1"');
+
+        const otherOffset = yield* Effect.promise(() => api.getHistoryMlPriors(-300));
+        expect(otherOffset.totalPlays).toBe(2);
+        expect(requests[3]?.url).toBe(
+          "https://grace.c-137.me/base/api/history/ml-priors?tzOffsetMin=-300",
+        );
+        expect(requests[3]?.headers["If-None-Match"]).toBeUndefined();
+
+        const fourth = yield* Effect.promise(() => api.getHistoryMlPriors(420));
+        expect(fourth.totalPlays).toBe(2);
+        expect(requests[4]?.headers["If-None-Match"]).toBe('"priors-2"');
+      }),
+  );
+
+  it.effect("preserves history ML priors 404, HTML, invalid payload, and network errors", () =>
+    Effect.gen(function* () {
+      const captureError = (fn: () => Promise<unknown>) =>
+        Effect.promise(() =>
+          fn().then(
+            () => null,
+            (error: unknown) => error,
+          ),
+        );
+      const baseUrl = { serverUrl: "https://grace.c-137.me", token: "tok_priors_err" };
+      const notFound = yield* captureError(() =>
+        new GraceApiClient({
+          getConnection: () => baseUrl,
+          fetch: async () => makeResponse({ error: "priors unavailable" }, 404),
+        }).getHistoryMlPriors(420),
+      );
+      expect(notFound).toBeInstanceOf(GraceHttpError);
+      if (notFound instanceof GraceHttpError) {
+        expect(notFound.status).toBe(404);
+        expect(notFound.message).toBe("Priors unavailable");
+      }
+
+      const htmlError = yield* captureError(() =>
+        new GraceApiClient({
+          getConnection: () => baseUrl,
+          fetch: async () =>
+            makeResponse("<!doctype html><html><body>Sign in</body></html>", 200, {
+              "content-type": "text/html",
+            }),
+        }).getHistoryMlPriors(420),
+      );
+      expect(htmlError).toBeInstanceOf(Error);
+      if (htmlError instanceof Error) {
+        expect(htmlError.message).toContain("Server returned an HTML sign-in page");
+      }
+
+      const invalid = yield* captureError(() =>
+        new GraceApiClient({
+          getConnection: () => baseUrl,
+          fetch: async () => makeResponse({ totalPlays: -1 }, 200),
+        }).getHistoryMlPriors(420),
+      );
+      expect(invalid).toBeInstanceOf(Error);
+      if (invalid instanceof Error) {
+        expect(invalid.message).toBe("Could not load history ML priors");
+      }
+
+      const network = yield* captureError(() =>
+        new GraceApiClient({
+          getConnection: () => baseUrl,
+          fetch: async () => {
+            throw new Error("network down");
+          },
+        }).getHistoryMlPriors(420),
+      );
+      expect(network).toBeInstanceOf(Error);
+      if (network instanceof Error) {
+        expect(network.message).toBe("network down");
+      }
+    }),
+  );
+
+  it("fast-paths on-demand and ws URLs with exact contract URL builder parity", async () => {
+    const { getGraceHttpApiUrlBuilder } = await import("./httpClient.ts");
+    const bases = [
+      "",
+      "https://grace.c-137.me",
+      "https://grace.c-137.me/",
+      "https://grace.c-137.me/base",
+      "HTTPS://Example.COM:443",
+      "http://localhost:8080/",
+    ];
+    const values = [
+      "dQw4w9WgXcQ",
+      "a/b",
+      "a b",
+      "café",
+      "星",
+      "a?b",
+      "a#b",
+      "a%20b",
+      "a'b(c)*!~",
+      "a+b",
+      "a&b",
+      "a=b",
+      "~!*'()",
+      "émoji 🎵",
+      ".",
+      "..",
+      "",
+      "a\\b",
+      "a:b",
+      "a@b",
+      "a$b",
+      "a,b",
+      "a;b",
+      "a[b]",
+    ];
+    const toWsUrl = (httpUrl: string): string =>
+      httpUrl.startsWith("https://")
+        ? `wss://${httpUrl.slice(8)}`
+        : httpUrl.startsWith("http://")
+          ? `ws://${httpUrl.slice(7)}`
+          : httpUrl;
+    for (const base of bases) {
+      const host: GraceHttpHost = {
+        getConnection: () => (base.length > 0 ? { serverUrl: base, token: "tok_urls" } : null),
+        fetch: async () => makeResponse({}),
+      };
+      const api = new GraceApiClient(host);
+      const builder = getGraceHttpApiUrlBuilder(base);
+      for (const value of values) {
+        if (value.length === 0) {
+          expect(api.onDemandCoverUrl(value)).toBeNull();
+        } else {
+          expect(api.onDemandCoverUrl(value)).toBe(
+            builder.media.discoveryCover({ query: { url: value } }),
+          );
+        }
+        expect(api.wsUrl(value)).toBe(toWsUrl(builder.sync.ws({ query: { ticket: value } })));
+        if (value === "" || value === "." || value === "..") {
+          expect(() => api.onDemandStreamUrl(value)).toThrow();
+        } else {
+          expect(api.onDemandStreamUrl(value)).toBe(
+            builder.media.youtubeStream({ params: { id: value } }),
+          );
+        }
+      }
+    }
+    expect(
+      new GraceApiClient({
+        getConnection: () => ({ serverUrl: "https://grace.c-137.me", token: "tok_urls" }),
+        fetch: async () => makeResponse({}),
+      }).onDemandCoverUrl(undefined),
+    ).toBeNull();
+    for (const base of [
+      "",
+      "https://grace.c-137.me",
+      "https://grace.c-137.me/",
+      "https://grace.c-137.me/base",
+    ]) {
+      const api = new GraceApiClient({
+        getConnection: () => (base.length > 0 ? { serverUrl: base, token: "tok_urls" } : null),
+        fetch: async () => makeResponse({}),
+      });
+      const expectedBase = base.replace(/\/+$/u, "");
+      expect(api.onDemandCoverUrl("/api/covers/abc")).toBe(`${expectedBase}/api/covers/abc`);
+    }
+  });
 });

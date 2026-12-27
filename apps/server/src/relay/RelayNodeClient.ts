@@ -58,6 +58,7 @@ import {
   decodeRelayBinaryFrame,
   encodeRelayBinaryFrame,
   RELAY_FEATURE_HTTP_ACK,
+  RELAY_FEATURE_HTTP_ACK_SEQ,
   RELAY_FEATURE_LARGE_FRAMES,
 } from "./RelayFraming.ts";
 
@@ -215,13 +216,17 @@ interface HttpFlowState {
   sent: number;
   acked: number;
   readonly windowFrames: number;
+  readonly ackSeq: boolean;
   waiters: Array<() => void>;
 }
 
-export const creditHttpAck = (
-  flow: { readonly sent: number; acked: number },
-  frames: number,
-): boolean => {
+export interface HttpFlowCreditState {
+  readonly sent: number;
+  acked: number;
+  readonly ackSeq?: boolean;
+}
+
+export const creditHttpAck = (flow: HttpFlowCreditState, frames: number): boolean => {
   if (!Number.isFinite(frames)) return false;
   const credit = Math.floor(frames);
   if (credit <= 0) return false;
@@ -229,6 +234,23 @@ export const creditHttpAck = (
   if (outstanding <= 0) return false;
   flow.acked += Math.min(outstanding, credit);
   return true;
+};
+
+export const creditHttpAckSeq = (flow: HttpFlowCreditState, seq: number): boolean => {
+  if (!Number.isInteger(seq)) return false;
+  if (seq <= flow.acked || seq > flow.sent) return false;
+  flow.acked = seq;
+  return true;
+};
+
+export const applyHttpAck = (
+  flow: HttpFlowCreditState,
+  ack: { readonly frames?: unknown; readonly seq?: unknown },
+): boolean => {
+  if (flow.ackSeq === true) {
+    return typeof ack.seq === "number" && creditHttpAckSeq(flow, ack.seq);
+  }
+  return typeof ack.frames === "number" && creditHttpAck(flow, ack.frames);
 };
 
 const waitForFlowWindow = (flow: HttpFlowState, signal: AbortSignal): Promise<boolean> => {
@@ -404,6 +426,7 @@ function startRelayNodeClient(options: RelayNodeClientOptions): RelayNodeHandle 
   let stopped = false;
   let connected = false;
   let flowControlSupported = false;
+  let ackSeqSupported = false;
   let largeFramesSupported = false;
   let retryAttempt = 0;
   let currentWs: WebSocket | null = null;
@@ -550,6 +573,7 @@ function startRelayNodeClient(options: RelayNodeClientOptions): RelayNodeHandle 
       sent: 0,
       acked: 0,
       windowFrames: responseWindowFrames,
+      ackSeq: flowControlSupported && ackSeqSupported,
       waiters: [],
     };
     inflightFlow.set(reqId, flow);
@@ -913,6 +937,7 @@ function startRelayNodeClient(options: RelayNodeClientOptions): RelayNodeHandle 
       }
       connected = true;
       flowControlSupported = false;
+      ackSeqSupported = false;
       largeFramesSupported = false;
       retryAttempt = 0;
       if (keepaliveTimer !== undefined) {
@@ -965,17 +990,18 @@ function startRelayNodeClient(options: RelayNodeClientOptions): RelayNodeHandle 
         case "relay_capabilities": {
           const features = Array.isArray(msg.features) ? msg.features : [];
           flowControlSupported = features.includes(RELAY_FEATURE_HTTP_ACK);
+          ackSeqSupported = flowControlSupported && features.includes(RELAY_FEATURE_HTTP_ACK_SEQ);
           largeFramesSupported =
             flowControlSupported && features.includes(RELAY_FEATURE_LARGE_FRAMES);
           return;
         }
         case "http_ack": {
-          if (typeof msg.reqId !== "string" || typeof msg.frames !== "number") {
+          if (typeof msg.reqId !== "string") {
             return;
           }
           const flow = inflightFlow.get(msg.reqId);
           if (flow === undefined) return;
-          if (!creditHttpAck(flow, msg.frames)) return;
+          if (!applyHttpAck(flow, { frames: msg.frames, seq: msg.seq })) return;
           const waiters = flow.waiters;
           flow.waiters = [];
           for (const wake of waiters) {
@@ -1038,6 +1064,7 @@ function startRelayNodeClient(options: RelayNodeClientOptions): RelayNodeHandle 
       if (ws !== currentWs) return;
       connected = false;
       flowControlSupported = false;
+      ackSeqSupported = false;
       largeFramesSupported = false;
       currentWs = null;
       if (keepaliveTimer !== undefined) {

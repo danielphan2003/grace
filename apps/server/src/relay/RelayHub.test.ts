@@ -199,11 +199,12 @@ describe("RelayHub backpressure", () => {
       expect(receivedFrames).toBe(frameCount);
       expect(receivedBytes).toBe(frameCount * chunkBytes);
       const ackMessages = controlMessages
-        .map((message) => JSON.parse(message) as { type?: string; frames?: number })
+        .map((message) => JSON.parse(message) as { type?: string; frames?: number; seq?: number })
         .filter((msg) => msg.type === "http_ack");
       expect(ackMessages.length).toBeGreaterThanOrEqual(6);
       expect(ackMessages.length).toBeLessThan(frameCount);
       expect(ackMessages.every((msg) => msg.frames === 4)).toBe(true);
+      expect(ackMessages.every((msg, index) => msg.seq === (index + 1) * 4)).toBe(true);
     }).pipe(Effect.provide(RelayServer.layer)),
   );
 
@@ -499,10 +500,11 @@ describe("RelayHub backpressure", () => {
       expect(receivedFrames).toBe(frameCount);
       expect(receivedBytes).toBe(frameCount * chunkBytes);
       const ackMessages = controlMessages
-        .map((message) => JSON.parse(message) as { type?: string; frames?: number })
+        .map((message) => JSON.parse(message) as { type?: string; frames?: number; seq?: number })
         .filter((msg) => msg.type === "http_ack");
       expect(ackMessages.length).toBeGreaterThanOrEqual(3);
       expect(ackMessages.every((msg) => msg.frames === 4)).toBe(true);
+      expect(ackMessages.every((msg, index) => msg.seq === (index + 1) * 4)).toBe(true);
     }).pipe(Effect.provide(RelayServer.layer)),
   );
 

@@ -4,6 +4,7 @@ export const BIN_OP_HTTP_REQ = 0x01;
 export const BIN_OP_HTTP_FRAME = 0x02;
 
 export const RELAY_FEATURE_HTTP_ACK = "http_ack";
+export const RELAY_FEATURE_HTTP_ACK_SEQ = "http_ack_seq";
 export const RELAY_FEATURE_LARGE_FRAMES = "http_large_frames";
 
 export const encodeRelayBinaryFrame = (

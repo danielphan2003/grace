@@ -36,6 +36,7 @@ import {
   decodeRelayBinaryFrame,
   encodeRelayBinaryFrame,
   RELAY_FEATURE_HTTP_ACK,
+  RELAY_FEATURE_HTTP_ACK_SEQ,
   RELAY_FEATURE_LARGE_FRAMES,
 } from "./RelayFraming.ts";
 
@@ -336,9 +337,14 @@ const makeHub = Effect.sync(() => {
     }
   };
 
-  const notifyNodeAck = (node: RegisteredNode, reqId: string, frames: number): void => {
+  const notifyNodeAck = (
+    node: RegisteredNode,
+    reqId: string,
+    frames: number,
+    seq: number,
+  ): void => {
     if (nodes.get(node.nodeId) === node) {
-      node.sendToNode(JSON.stringify({ type: "http_ack", reqId, frames }));
+      node.sendToNode(JSON.stringify({ type: "http_ack", reqId, frames, seq }));
     }
   };
 
@@ -605,16 +611,18 @@ const makeHub = Effect.sync(() => {
       Effect.onInterrupt(() => Effect.sync(() => entry.cleanup())),
     );
     let unackedConsumed = 0;
+    let consumedFrames = 0;
     const rest = Stream.fromQueue(queue).pipe(
       Stream.takeWhile((item): item is Uint8Array => item !== TUNNEL_END),
       Stream.tap((item) =>
         Effect.sync(() => {
           entry.queuedBytes = Math.max(0, entry.queuedBytes - item.byteLength);
+          consumedFrames += 1;
           entry.noteConsumed();
           if (!entry.settled) {
             unackedConsumed += 1;
             if (unackedConsumed >= HTTP_ACK_BATCH_FRAMES) {
-              notifyNodeAck(node, reqId, unackedConsumed);
+              notifyNodeAck(node, reqId, unackedConsumed, consumedFrames);
               unackedConsumed = 0;
             }
           }
@@ -864,7 +872,7 @@ const relayRoutes = Effect.gen(function* () {
     registered.sendToNode(
       JSON.stringify({
         type: "relay_capabilities",
-        features: [RELAY_FEATURE_HTTP_ACK, RELAY_FEATURE_LARGE_FRAMES],
+        features: [RELAY_FEATURE_HTTP_ACK, RELAY_FEATURE_HTTP_ACK_SEQ, RELAY_FEATURE_LARGE_FRAMES],
       }),
     );
 

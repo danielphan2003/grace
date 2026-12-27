@@ -15,6 +15,7 @@ import * as Clock from "effect/Clock";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
+import * as Predicate from "effect/Predicate";
 import type * as Scope from "effect/Scope";
 import * as Schema from "effect/Schema";
 import * as Stream from "effect/Stream";
@@ -22,6 +23,7 @@ import * as HttpEffect from "effect/http/HttpEffect";
 import * as HttpRouter from "effect/http/HttpRouter";
 import type * as HttpServerRequest from "effect/http/HttpServerRequest";
 
+import * as HttpConditional from "../http/HttpConditional.ts";
 import {
   base64ToBytes,
   base64UrlToBytes,
@@ -55,6 +57,8 @@ import {
   BIN_OP_HTTP_REQ,
   decodeRelayBinaryFrame,
   encodeRelayBinaryFrame,
+  RELAY_FEATURE_HTTP_ACK,
+  RELAY_FEATURE_LARGE_FRAMES,
 } from "./RelayFraming.ts";
 
 registerNativeAesGcmBackend({
@@ -86,8 +90,12 @@ registerNativeAesGcmBackend({
   },
 });
 
-const MAX_RESPONSE_CHUNK_BYTES = 512 * 1024;
-const HTTP_RESPONSE_WINDOW_FRAMES = 4;
+// Legacy nodes/relays use 128 KB frames and a 16-frame flow window. Only use
+// the larger framing and tighter window when the relay advertises both features.
+const LEGACY_RESPONSE_CHUNK_BYTES = 128 * 1024;
+const LEGACY_HTTP_RESPONSE_WINDOW_FRAMES = 16;
+const LARGE_RESPONSE_CHUNK_BYTES = 512 * 1024;
+const LARGE_HTTP_RESPONSE_WINDOW_FRAMES = 4;
 const MAX_WS_BUFFERED_AMOUNT = 8 * 1024 * 1024;
 const WS_DRAIN_POLL_INTERVAL_MS = 5;
 const WS_DRAIN_TIMEOUT_MS = 30_000;
@@ -96,81 +104,9 @@ const INITIAL_RECONNECT_DELAY_MS = 1_000;
 const MAX_RECONNECT_DELAY_MS = 30_000;
 const KEEPALIVE_INTERVAL_MS = 25_000;
 
-const isCompressibleContentType = (contentType: string | undefined): boolean => {
-  if (contentType === undefined) return false;
-  const lower = contentType.toLowerCase();
-  return (
-    lower.startsWith("application/json") ||
-    lower.startsWith("text/") ||
-    lower.startsWith("application/javascript") ||
-    lower.startsWith("application/xml") ||
-    lower.startsWith("image/svg+xml")
-  );
-};
-
-export interface RelayWsBufferLike {
-  readonly bufferedAmount: number;
-}
-
-export const waitForWsDrain = (
-  ws: RelayWsBufferLike,
-  isSendable: () => boolean,
-  signal: AbortSignal,
-  maxBufferedAmount: number = MAX_WS_BUFFERED_AMOUNT,
-  timeoutMs: number = WS_DRAIN_TIMEOUT_MS,
-  pollIntervalMs: number = WS_DRAIN_POLL_INTERVAL_MS,
-): Promise<boolean> => {
-  if (signal.aborted || !isSendable()) return Promise.resolve(false);
-  if (ws.bufferedAmount <= maxBufferedAmount) return Promise.resolve(true);
-  return new Promise<boolean>((resolve) => {
-    let settled = false;
-    let pollTimer: ReturnType<typeof setTimeout> | undefined;
-    const finish = (ok: boolean) => {
-      if (settled) return;
-      settled = true;
-      if (pollTimer !== undefined) clearTimeout(pollTimer);
-      signal.removeEventListener("abort", onAbort);
-      resolve(ok);
-    };
-    const onAbort = () => finish(false);
-    const deadline = Date.now() + timeoutMs;
-    const check = () => {
-      if (signal.aborted || !isSendable()) {
-        finish(false);
-        return;
-      }
-      if (ws.bufferedAmount <= maxBufferedAmount) {
-        finish(true);
-        return;
-      }
-      if (Date.now() >= deadline) {
-        finish(false);
-        return;
-      }
-      pollTimer = setTimeout(check, pollIntervalMs);
-    };
-    signal.addEventListener("abort", onAbort, { once: true });
-    pollTimer = setTimeout(check, pollIntervalMs);
-  });
-};
-
-export const gzipRelayBody = (bytes: Uint8Array): Promise<Uint8Array> =>
-  new Promise((resolve, reject) => {
-    NodeZlib.gzip(bytes, { level: 6 }, (err, compressed) => {
-      if (err !== null) {
-        reject(err);
-        return;
-      }
-      resolve(new Uint8Array(compressed.buffer, compressed.byteOffset, compressed.byteLength));
-    });
-  });
-
 const decodeWsClientMessageJson = Schema.decodeUnknownEffect(
   Schema.fromJsonString(WsClientMessage),
 );
-
-const isRecord = (value: unknown): value is Record<string, unknown> =>
-  typeof value === "object" && value !== null && !Array.isArray(value);
 
 const slugifyNodeId = (raw: string): string => {
   const cleaned = raw
@@ -200,7 +136,7 @@ export function loadOrCreateRelayIdentity(
     const rawText = NodeFS.readFileSync(keyPath, "utf8");
     const parsed = JSON.parse(rawText) as unknown;
     if (
-      isRecord(parsed) &&
+      Predicate.isObject(parsed) &&
       typeof parsed.nodeId === "string" &&
       parsed.nodeId.trim().length > 0 &&
       typeof parsed.e2eeKey === "string"
@@ -276,12 +212,13 @@ interface RelayedWsSession {
 interface HttpFlowState {
   sent: number;
   acked: number;
+  readonly windowFrames: number;
   waiters: Array<() => void>;
 }
 
 const waitForFlowWindow = (flow: HttpFlowState, signal: AbortSignal): Promise<boolean> => {
   if (signal.aborted) return Promise.resolve(false);
-  if (flow.sent - flow.acked < HTTP_RESPONSE_WINDOW_FRAMES) return Promise.resolve(true);
+  if (flow.sent - flow.acked < flow.windowFrames) return Promise.resolve(true);
   return new Promise<boolean>((resolve) => {
     let settled = false;
     const onAbort = () => {
@@ -297,7 +234,7 @@ const waitForFlowWindow = (flow: HttpFlowState, signal: AbortSignal): Promise<bo
         resolve(false);
         return;
       }
-      if (flow.sent - flow.acked < HTTP_RESPONSE_WINDOW_FRAMES) {
+      if (flow.sent - flow.acked < flow.windowFrames) {
         settled = true;
         signal.removeEventListener("abort", onAbort);
         resolve(true);
@@ -323,7 +260,7 @@ const SKIPPED_RESPONSE_HEADERS = new Set(["connection", "transfer-encoding"]);
 function parseRequestEnvelope(plainBytes: Uint8Array): RelayHttpRequestEnvelope {
   const parsed = JSON.parse(utf8Decode(plainBytes)) as unknown;
   if (
-    !isRecord(parsed) ||
+    !Predicate.isObject(parsed) ||
     typeof parsed.method !== "string" ||
     typeof parsed.path !== "string" ||
     !parsed.path.startsWith("/")
@@ -331,7 +268,7 @@ function parseRequestEnvelope(plainBytes: Uint8Array): RelayHttpRequestEnvelope 
     throw new Error("Invalid relay HTTP request envelope");
   }
   const headers: Record<string, string> = {};
-  if (isRecord(parsed.headers)) {
+  if (Predicate.isObject(parsed.headers)) {
     for (const [key, val] of Object.entries(parsed.headers)) {
       if (typeof val === "string" && !SKIPPED_REQUEST_HEADERS.has(key.toLowerCase())) {
         headers[key] = val;
@@ -347,6 +284,96 @@ function parseRequestEnvelope(plainBytes: Uint8Array): RelayHttpRequestEnvelope 
   };
 }
 
+export interface RelayWsBufferLike {
+  readonly bufferedAmount: number;
+}
+
+export const waitForWsDrain = (
+  ws: RelayWsBufferLike,
+  isSendable: () => boolean,
+  signal: AbortSignal,
+  maxBufferedAmount: number = MAX_WS_BUFFERED_AMOUNT,
+  timeoutMs: number = WS_DRAIN_TIMEOUT_MS,
+  pollIntervalMs: number = WS_DRAIN_POLL_INTERVAL_MS,
+): Promise<boolean> => {
+  if (signal.aborted || !isSendable()) return Promise.resolve(false);
+  if (ws.bufferedAmount <= maxBufferedAmount) return Promise.resolve(true);
+  return new Promise<boolean>((resolve) => {
+    let settled = false;
+    let pollTimer: ReturnType<typeof setTimeout> | undefined;
+    const finish = (ok: boolean) => {
+      if (settled) return;
+      settled = true;
+      if (pollTimer !== undefined) clearTimeout(pollTimer);
+      signal.removeEventListener("abort", onAbort);
+      resolve(ok);
+    };
+    const onAbort = () => finish(false);
+    const deadline = Date.now() + timeoutMs;
+    const check = () => {
+      if (signal.aborted || !isSendable()) {
+        finish(false);
+        return;
+      }
+      if (ws.bufferedAmount <= maxBufferedAmount) {
+        finish(true);
+        return;
+      }
+      if (Date.now() >= deadline) {
+        finish(false);
+        return;
+      }
+      pollTimer = setTimeout(check, pollIntervalMs);
+    };
+    signal.addEventListener("abort", onAbort, { once: true });
+    pollTimer = setTimeout(check, pollIntervalMs);
+  });
+};
+
+export const gzipRelayBody = (bytes: Uint8Array, signal?: AbortSignal): Promise<Uint8Array> =>
+  new Promise((resolve, reject) => {
+    if (signal?.aborted === true) {
+      reject(new Error("gzip aborted"));
+      return;
+    }
+    const gzip = NodeZlib.createGzip({ level: 6 });
+    const chunks: Array<Uint8Array> = [];
+    let total = 0;
+    let settled = false;
+    const cleanup = () => {
+      signal?.removeEventListener("abort", onAbort);
+    };
+    const fail = (err: unknown) => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      gzip.destroy();
+      reject(err);
+    };
+    const onAbort = () => {
+      fail(new Error("gzip aborted"));
+    };
+    gzip.on("data", (chunk: Uint8Array) => {
+      chunks.push(chunk);
+      total += chunk.byteLength;
+    });
+    gzip.on("error", fail);
+    gzip.on("end", () => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      const out = new Uint8Array(total);
+      let offset = 0;
+      for (const chunk of chunks) {
+        out.set(chunk, offset);
+        offset += chunk.byteLength;
+      }
+      resolve(out);
+    });
+    signal?.addEventListener("abort", onAbort, { once: true });
+    gzip.end(bytes);
+  });
+
 function startRelayNodeClient(options: RelayNodeClientOptions): RelayNodeHandle {
   const { identity } = options;
   const { encKey, nodeAuthProof, clientAuthProof, keyFingerprint } = identity.keys;
@@ -355,6 +382,7 @@ function startRelayNodeClient(options: RelayNodeClientOptions): RelayNodeHandle 
   let stopped = false;
   let connected = false;
   let flowControlSupported = false;
+  let largeFramesSupported = false;
   let retryAttempt = 0;
   let currentWs: WebSocket | null = null;
   let reconnectTimer: ReturnType<typeof setTimeout> | undefined;
@@ -482,7 +510,19 @@ function startRelayNodeClient(options: RelayNodeClientOptions): RelayNodeHandle 
 
     const controller = new AbortController();
     inflightAbort.set(reqId, controller);
-    const flow: HttpFlowState = { sent: 0, acked: 0, waiters: [] };
+    const useLargeFrames = flowControlSupported && largeFramesSupported;
+    const responseChunkBytes = useLargeFrames
+      ? LARGE_RESPONSE_CHUNK_BYTES
+      : LEGACY_RESPONSE_CHUNK_BYTES;
+    const responseWindowFrames = useLargeFrames
+      ? LARGE_HTTP_RESPONSE_WINDOW_FRAMES
+      : LEGACY_HTTP_RESPONSE_WINDOW_FRAMES;
+    const flow: HttpFlowState = {
+      sent: 0,
+      acked: 0,
+      windowFrames: responseWindowFrames,
+      waiters: [],
+    };
     inflightFlow.set(reqId, flow);
 
     try {
@@ -514,7 +554,8 @@ function startRelayNodeClient(options: RelayNodeClientOptions): RelayNodeHandle 
         envelope.method !== "HEAD" &&
         envelope.acceptTunnelEncoding === "gzip" &&
         !alreadyEncoded &&
-        isCompressibleContentType(contentType);
+        contentType !== undefined &&
+        HttpConditional.isCompressibleContentType(contentType);
 
       let bufferedBody: Uint8Array | undefined;
       let tunnelEncoding: "gzip" | undefined;
@@ -522,7 +563,7 @@ function startRelayNodeClient(options: RelayNodeClientOptions): RelayNodeHandle 
         const rawBody = new Uint8Array(await localResponse.arrayBuffer());
         if (controller.signal.aborted || ws !== currentWs) return;
         if (rawBody.byteLength >= TUNNEL_GZIP_MIN_BYTES) {
-          const compressed = await gzipRelayBody(rawBody);
+          const compressed = await gzipRelayBody(rawBody, controller.signal);
           if (controller.signal.aborted || ws !== currentWs) return;
           if (compressed.byteLength < rawBody.byteLength) {
             bufferedBody = compressed;
@@ -563,12 +604,12 @@ function startRelayNodeClient(options: RelayNodeClientOptions): RelayNodeHandle 
 
       let seq = 0;
       const emitChunk = async (chunk: Uint8Array): Promise<boolean> => {
-        for (let offset = 0; offset < chunk.byteLength; offset += MAX_RESPONSE_CHUNK_BYTES) {
+        for (let offset = 0; offset < chunk.byteLength; offset += responseChunkBytes) {
           if (controller.signal.aborted || ws !== currentWs) {
             controller.abort();
             return false;
           }
-          if (flowControlSupported && flow.sent - flow.acked >= HTTP_RESPONSE_WINDOW_FRAMES) {
+          if (flowControlSupported && flow.sent - flow.acked >= responseWindowFrames) {
             const ready = await waitForFlowWindow(flow, controller.signal);
             if (!ready || controller.signal.aborted || ws !== currentWs) {
               controller.abort();
@@ -577,7 +618,7 @@ function startRelayNodeClient(options: RelayNodeClientOptions): RelayNodeHandle 
           }
           const slice = chunk.subarray(
             offset,
-            Math.min(offset + MAX_RESPONSE_CHUNK_BYTES, chunk.byteLength),
+            Math.min(offset + responseChunkBytes, chunk.byteLength),
           );
           const encrypted = encryptRelayFrameForVersion(
             encKey,
@@ -741,7 +782,7 @@ function startRelayNodeClient(options: RelayNodeClientOptions): RelayNodeHandle 
             return;
           }
           if (
-            !isRecord(authPayload) ||
+            !Predicate.isObject(authPayload) ||
             authPayload.type !== "auth" ||
             typeof authPayload.ticket !== "string"
           ) {
@@ -839,6 +880,7 @@ function startRelayNodeClient(options: RelayNodeClientOptions): RelayNodeHandle 
       }
       connected = true;
       flowControlSupported = false;
+      largeFramesSupported = false;
       retryAttempt = 0;
       if (keepaliveTimer !== undefined) {
         clearInterval(keepaliveTimer);
@@ -874,15 +916,16 @@ function startRelayNodeClient(options: RelayNodeClientOptions): RelayNodeHandle 
       } catch {
         return;
       }
-      if (!isRecord(msg) || typeof msg.type !== "string") return;
+      if (!Predicate.isObject(msg) || typeof msg.type !== "string") return;
 
       switch (msg.type) {
         case "pong":
           return;
         case "relay_capabilities": {
-          if (Array.isArray(msg.features) && msg.features.includes("http_ack")) {
-            flowControlSupported = true;
-          }
+          const features = Array.isArray(msg.features) ? msg.features : [];
+          flowControlSupported = features.includes(RELAY_FEATURE_HTTP_ACK);
+          largeFramesSupported =
+            flowControlSupported && features.includes(RELAY_FEATURE_LARGE_FRAMES);
           return;
         }
         case "http_ack": {
@@ -941,6 +984,7 @@ function startRelayNodeClient(options: RelayNodeClientOptions): RelayNodeHandle 
       if (ws !== currentWs) return;
       connected = false;
       flowControlSupported = false;
+      largeFramesSupported = false;
       currentWs = null;
       if (keepaliveTimer !== undefined) {
         clearInterval(keepaliveTimer);

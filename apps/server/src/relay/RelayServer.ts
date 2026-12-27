@@ -10,6 +10,7 @@ import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
 import * as Fiber from "effect/Fiber";
 import * as Layer from "effect/Layer";
+import * as Predicate from "effect/Predicate";
 import * as Queue from "effect/Queue";
 import * as Schema from "effect/Schema";
 import * as Socket from "effect/socket/Socket";
@@ -34,6 +35,8 @@ import {
   BIN_OP_HTTP_REQ,
   decodeRelayBinaryFrame,
   encodeRelayBinaryFrame,
+  RELAY_FEATURE_HTTP_ACK,
+  RELAY_FEATURE_LARGE_FRAMES,
 } from "./RelayFraming.ts";
 
 const MAX_NODES = 64;
@@ -44,6 +47,8 @@ const MAX_TUNNEL_REQUEST_BYTES = 16 * 1024 * 1024;
 // absorbing bursts from legacy nodes that do not implement http_ack flow control.
 const HTTP_TUNNEL_QUEUE_CAPACITY = 64;
 const HTTP_TUNNEL_QUEUE_BYTE_LIMIT = 8 * 1024 * 1024;
+// 512 KB plaintext chunks plus AEAD nonce/tag and binary frame headers stay far below 1 MB.
+const MAX_TUNNEL_FRAME_BYTES = 1024 * 1024;
 const HTTP_ACK_BATCH_FRAMES = 4;
 const TUNNEL_DRAIN_CHECK_INTERVAL_MS = 5_000;
 const TUNNEL_DRAIN_TIMEOUT_MS = 30_000;
@@ -71,9 +76,6 @@ class PayloadTooLargeError extends Schema.TaggedError<PayloadTooLargeError>()(
     return "Relay tunnel request exceeds 16 MB limit.";
   }
 }
-
-const isRecord = (value: unknown): value is Record<string, unknown> =>
-  typeof value === "object" && value !== null && !Array.isArray(value);
 
 const isValidAuthProof = (value: string | undefined): value is string =>
   typeof value === "string" && /^[0-9a-f]{64}$/iu.test(value);
@@ -298,6 +300,10 @@ const makeHub = Effect.sync(() => {
   const deliverHttpFrame = (entry: RegisteredNode, reqId: string, frameBytes: Uint8Array): void => {
     const req = entry.inflightHttp.get(reqId);
     if (req === undefined || req.settled) return;
+    if (frameBytes.byteLength > MAX_TUNNEL_FRAME_BYTES) {
+      req.fail(502, "oversized_node_frame");
+      return;
+    }
     req.resetIdleTimer();
     const framed = encodeLengthPrefixedFrame(frameBytes);
     if (!req.started) {
@@ -322,6 +328,9 @@ const makeHub = Effect.sync(() => {
         deliverHttpFrame(entry, frame.reqId, frame.payload);
         return;
       }
+      if (raw.byteLength > 0 && raw[0] === BIN_OP_HTTP_FRAME) {
+        return;
+      }
     }
     const text = typeof raw === "string" ? raw : textDecoder.decode(raw);
     let msg: unknown;
@@ -330,7 +339,7 @@ const makeHub = Effect.sync(() => {
     } catch {
       return;
     }
-    if (!isRecord(msg) || typeof msg.type !== "string") return;
+    if (!Predicate.isObject(msg) || typeof msg.type !== "string") return;
 
     switch (msg.type) {
       case "ping": {
@@ -341,6 +350,10 @@ const makeHub = Effect.sync(() => {
         if (typeof msg.reqId !== "string" || typeof msg.frameBase64 !== "string") return;
         const req = entry.inflightHttp.get(msg.reqId);
         if (req === undefined || req.settled) return;
+        if (msg.frameBase64.length > Math.ceil(MAX_TUNNEL_FRAME_BYTES / 3) * 4) {
+          req.fail(502, "oversized_node_frame");
+          return;
+        }
         let frameBytes: Uint8Array<ArrayBuffer>;
         try {
           frameBytes = base64ToBytes(msg.frameBase64);
@@ -788,7 +801,12 @@ const relayRoutes = Effect.gen(function* () {
         }),
       );
 
-    registered.sendToNode(JSON.stringify({ type: "relay_capabilities", features: ["http_ack"] }));
+    registered.sendToNode(
+      JSON.stringify({
+        type: "relay_capabilities",
+        features: [RELAY_FEATURE_HTTP_ACK, RELAY_FEATURE_LARGE_FRAMES],
+      }),
+    );
 
     yield* Effect.scoped(
       Effect.gen(function* () {

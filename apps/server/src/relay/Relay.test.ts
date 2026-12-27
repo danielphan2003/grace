@@ -1,4 +1,4 @@
-// @effect-diagnostics nodeBuiltinImport:off globalFetch:off globalFetchInEffect:off -- Relay tests inspect relay-key.json POSIX permissions and execute client-runtime fetch adapters against the ephemeral local relay server.
+// @effect-diagnostics nodeBuiltinImport:off globalFetch:off globalFetchInEffect:off globalTimers:off -- Relay tests inspect relay-key.json POSIX permissions, execute client-runtime fetch adapters against the ephemeral local relay server, and verify drain polling timers are cleared on abort.
 import * as NodeFS from "node:fs";
 import * as NodePath from "node:path";
 import * as NodeZlib from "node:zlib";
@@ -29,9 +29,11 @@ import {
   type GraceHttpRequestInit,
 } from "../../../../packages/client-runtime/src/host.ts";
 import {
+  base64ToBytes,
   base64UrlToBytes,
   bytesToBase64Url,
   decryptRelayFrame,
+  encodeLengthPrefixedFrame,
   encryptRelayFrame,
   encryptRelayFrameForVersion,
   generateRelayKey,
@@ -58,6 +60,14 @@ import * as FlacParser from "../scanner/FlacParser.ts";
 import * as LibraryScanner from "../scanner/LibraryScanner.ts";
 import { FIXTURES_TRACKS_DIR, testHttpLayer } from "../testing/app.testkit.ts";
 import { describe, expect, it } from "../testing/effectTest.ts";
+import {
+  BIN_OP_HTTP_FRAME,
+  BIN_OP_HTTP_REQ,
+  decodeRelayBinaryFrame,
+  encodeRelayBinaryFrame,
+  RELAY_FEATURE_HTTP_ACK,
+  RELAY_FEATURE_LARGE_FRAMES,
+} from "./RelayFraming.ts";
 import * as RelayNodeClient from "./RelayNodeClient.ts";
 
 function padFlacFixtureOver64Kb(srcPath: string, destPath: string, paddingBytes: number): void {
@@ -189,6 +199,348 @@ const makeDeterministicBytes = (length: number): Uint8Array => {
     out[index] = (index * 131 + (index >>> 8) * 17 + (index >>> 16) * 29) & 0xff;
   }
   return out;
+};
+
+const createAbortController = (): AbortController => new AbortController();
+
+const LEGACY_CHUNK_BYTES = 128 * 1024;
+const RELAY_CRYPTO_OVERHEAD_BYTES = 1 + 12 + 16;
+
+const startLegacyRelayServer = (options: {
+  readonly features?: ReadonlyArray<string>;
+  readonly sendAcks?: boolean;
+}) => {
+  const stats = {
+    frameCount: 0,
+    maxFramePayloadBytes: 0,
+    acksSent: 0,
+    nodeClosed: 0,
+    tunnelRequests: 0,
+  };
+  type LegacyTunnel = {
+    readonly controller: ReadableStreamDefaultController<Uint8Array>;
+    frameIndex: number;
+  };
+  const inflight = new Map<string, LegacyTunnel>();
+  let nodeSocket: { readonly send: (data: string | Uint8Array) => void } | null = null;
+  let reqCounter = 0;
+
+  const closeTunnel = (reqId: string, error?: Error) => {
+    const tunnel = inflight.get(reqId);
+    if (tunnel === undefined) return;
+    inflight.delete(reqId);
+    if (error === undefined) {
+      tunnel.controller.close();
+    } else {
+      tunnel.controller.error(error);
+    }
+  };
+
+  const server = Bun.serve({
+    hostname: "127.0.0.1",
+    port: 0,
+    async fetch(req, upgradeServer) {
+      const url = new URL(req.url);
+      if (url.pathname.startsWith("/api/relay/node/")) {
+        if (upgradeServer.upgrade(req)) return undefined;
+        return new Response("upgrade required", { status: 426 });
+      }
+      if (url.pathname.startsWith("/api/relay/tunnel/") && req.method === "POST") {
+        if (nodeSocket === null) return new Response("offline", { status: 503 });
+        stats.tunnelRequests += 1;
+        const reqId = `legacy-${reqCounter}`;
+        reqCounter += 1;
+        const body = new Uint8Array(await req.arrayBuffer());
+        const stream = new ReadableStream<Uint8Array>({
+          start(controller) {
+            inflight.set(reqId, { controller, frameIndex: 0 });
+          },
+          cancel() {
+            if (inflight.delete(reqId)) {
+              nodeSocket?.send(JSON.stringify({ type: "http_cancel", reqId }));
+            }
+          },
+        });
+        nodeSocket.send(encodeRelayBinaryFrame(BIN_OP_HTTP_REQ, reqId, body));
+        return new Response(stream, {
+          status: 200,
+          headers: { "content-type": "application/octet-stream" },
+        });
+      }
+      return new Response("not found", { status: 404 });
+    },
+    websocket: {
+      open(ws) {
+        nodeSocket = ws;
+        if (options.features !== undefined) {
+          ws.send(JSON.stringify({ type: "relay_capabilities", features: options.features }));
+        }
+      },
+      message(ws, rawMessage) {
+        if (typeof rawMessage === "string") {
+          let msg: unknown;
+          try {
+            msg = JSON.parse(rawMessage) as unknown;
+          } catch {
+            return;
+          }
+          if (typeof msg !== "object" || msg === null) return;
+          const record = msg as Record<string, unknown>;
+          if (typeof record.reqId !== "string") return;
+          if (record.type === "http_end") {
+            closeTunnel(record.reqId);
+          } else if (record.type === "http_err") {
+            closeTunnel(
+              record.reqId,
+              new Error(typeof record.message === "string" ? record.message : "node_error"),
+            );
+          }
+          return;
+        }
+        const bytes =
+          rawMessage instanceof Uint8Array
+            ? rawMessage
+            : new Uint8Array(rawMessage as unknown as ArrayBuffer);
+        const frame = decodeRelayBinaryFrame(bytes, BIN_OP_HTTP_FRAME);
+        if (frame === undefined) return;
+        stats.frameCount += 1;
+        stats.maxFramePayloadBytes = Math.max(stats.maxFramePayloadBytes, frame.payload.byteLength);
+        const tunnel = inflight.get(frame.reqId);
+        if (tunnel === undefined) return;
+        tunnel.controller.enqueue(encodeLengthPrefixedFrame(frame.payload));
+        tunnel.frameIndex += 1;
+        if (options.sendAcks === true && tunnel.frameIndex > 1) {
+          const dataFrames = tunnel.frameIndex - 1;
+          if (dataFrames % 4 === 0) {
+            stats.acksSent += 1;
+            ws.send(JSON.stringify({ type: "http_ack", reqId: frame.reqId, frames: 4 }));
+          }
+        }
+      },
+      close() {
+        stats.nodeClosed += 1;
+        nodeSocket = null;
+      },
+    },
+  });
+
+  return { server, url: `http://127.0.0.1:${server.port}`, stats };
+};
+
+const LEGACY_NODE_WINDOW_FRAMES = 16;
+
+const startLegacyNodeClient = (options: {
+  readonly relayUrl: string;
+  readonly identity: RelayNodeClient.RelayNodeIdentity;
+  readonly handler: (request: Request) => Promise<Response>;
+  readonly onCapabilities?: (features: ReadonlyArray<string>) => void;
+  readonly onClosed?: () => void;
+}) => {
+  const { identity } = options;
+  const stats = {
+    ackMessages: 0,
+    ackedFrames: 0,
+    maxChunkSentBytes: 0,
+    streamErrors: 0,
+    closed: 0,
+    capabilities: [] as ReadonlyArray<string>,
+  };
+  type LegacyNodeState = {
+    sent: number;
+    acked: number;
+    waiters: Array<() => void>;
+    readonly abort: AbortController;
+  };
+  const states = new Map<string, LegacyNodeState>();
+  const randomBytes = (len: number): Uint8Array => {
+    const out = new Uint8Array(len);
+    crypto.getRandomValues(out);
+    return out;
+  };
+  const wsUrl = `${options.relayUrl.replace(/^http/u, "ws")}/api/relay/node/${encodeURIComponent(identity.nodeId)}?nodeAuth=${identity.keys.nodeAuthProof}&clientAuth=${identity.keys.clientAuthProof}`;
+  const ws = new WebSocket(wsUrl, {
+    headers: {
+      [RELAY_HEADER_CLIENT_AUTH]: identity.keys.clientAuthProof,
+      "x-grace-relay-node-auth": identity.keys.nodeAuthProof,
+    },
+  });
+  ws.binaryType = "arraybuffer";
+
+  const sendBinaryFrame = (reqId: string, payload: Uint8Array) => {
+    if (ws.readyState !== WebSocket.OPEN) return false;
+    ws.send(encodeRelayBinaryFrame(BIN_OP_HTTP_FRAME, reqId, payload));
+    return true;
+  };
+
+  const waitWindow = (state: LegacyNodeState): Promise<boolean> => {
+    if (state.abort.signal.aborted) return Promise.resolve(false);
+    if (state.sent - state.acked < LEGACY_NODE_WINDOW_FRAMES) return Promise.resolve(true);
+    return new Promise<boolean>((resolve) => {
+      let settled = false;
+      const finish = (ok: boolean) => {
+        if (settled) return;
+        settled = true;
+        state.abort.signal.removeEventListener("abort", onAbort);
+        resolve(ok);
+      };
+      const onAbort = () => finish(false);
+      const wake = () => {
+        if (state.sent - state.acked < LEGACY_NODE_WINDOW_FRAMES) {
+          finish(true);
+        } else {
+          state.waiters.push(wake);
+        }
+      };
+      state.abort.signal.addEventListener("abort", onAbort, { once: true });
+      state.waiters.push(wake);
+    });
+  };
+
+  const handleRequest = async (reqId: string, frameBytes: Uint8Array) => {
+    const state: LegacyNodeState = { sent: 0, acked: 0, waiters: [], abort: new AbortController() };
+    states.set(reqId, state);
+    try {
+      const plain = decryptRelayFrame(identity.keys.encKey, frameBytes, "req");
+      const envelope = JSON.parse(utf8Decode(plain)) as {
+        readonly method: string;
+        readonly path: string;
+        readonly headers?: Record<string, string>;
+        readonly bodyBase64?: string;
+      };
+      const body =
+        envelope.bodyBase64 !== undefined ? base64ToBytes(envelope.bodyBase64) : undefined;
+      const localRequest = new Request(`http://legacy-node.local${envelope.path}`, {
+        method: envelope.method,
+        ...(envelope.headers !== undefined ? { headers: envelope.headers } : {}),
+        ...(body !== undefined ? { body } : {}),
+        signal: state.abort.signal,
+      });
+      const response = await options.handler(localRequest);
+      if (state.abort.signal.aborted) return;
+      const headers: Record<string, string> = {};
+      response.headers.forEach((value, key) => {
+        if (key !== "connection" && key !== "transfer-encoding") headers[key] = value;
+      });
+      const headFrame = encryptRelayFrame(
+        identity.keys.encKey,
+        utf8Encode(JSON.stringify({ status: response.status, headers })),
+        "res-head",
+        undefined,
+        randomBytes,
+      );
+      if (!sendBinaryFrame(reqId, headFrame)) return;
+      const bodyBytes = new Uint8Array(await response.arrayBuffer());
+      let seq = 0;
+      for (let offset = 0; offset < bodyBytes.byteLength; offset += LEGACY_CHUNK_BYTES) {
+        if (!(await waitWindow(state)) || state.abort.signal.aborted) return;
+        const slice = bodyBytes.subarray(
+          offset,
+          Math.min(offset + LEGACY_CHUNK_BYTES, bodyBytes.byteLength),
+        );
+        stats.maxChunkSentBytes = Math.max(stats.maxChunkSentBytes, slice.byteLength);
+        const encrypted = encryptRelayFrame(
+          identity.keys.encKey,
+          slice,
+          `res-chunk:${seq}`,
+          undefined,
+          randomBytes,
+        );
+        seq += 1;
+        state.sent += 1;
+        if (!sendBinaryFrame(reqId, encrypted)) return;
+      }
+      const eofFrame = encryptRelayFrame(
+        identity.keys.encKey,
+        new Uint8Array(0),
+        `res-chunk:${seq}`,
+        undefined,
+        randomBytes,
+      );
+      if (!sendBinaryFrame(reqId, eofFrame)) return;
+      if (ws.readyState === WebSocket.OPEN) {
+        ws.send(JSON.stringify({ type: "http_end", reqId }));
+      }
+    } catch {
+      if (!state.abort.signal.aborted && ws.readyState === WebSocket.OPEN) {
+        ws.send(JSON.stringify({ type: "http_err", reqId, message: "legacy_node_error" }));
+      }
+    } finally {
+      states.delete(reqId);
+    }
+  };
+
+  ws.addEventListener("message", (event) => {
+    const data: unknown = event.data;
+    if (typeof data === "string") {
+      let msg: unknown;
+      try {
+        msg = JSON.parse(data) as unknown;
+      } catch {
+        return;
+      }
+      if (typeof msg !== "object" || msg === null) return;
+      const record = msg as Record<string, unknown>;
+      if (record.type === "relay_capabilities") {
+        const features = Array.isArray(record.features)
+          ? record.features.filter((item): item is string => typeof item === "string")
+          : [];
+        stats.capabilities = features;
+        options.onCapabilities?.(features);
+      } else if (record.type === "http_ack") {
+        if (
+          typeof record.reqId !== "string" ||
+          typeof record.frames !== "number" ||
+          !Number.isFinite(record.frames)
+        ) {
+          return;
+        }
+        const state = states.get(record.reqId);
+        if (state === undefined) return;
+        stats.ackMessages += 1;
+        const frames = Math.max(0, Math.floor(record.frames));
+        stats.ackedFrames += frames;
+        state.acked += frames;
+        const waiters = state.waiters;
+        state.waiters = [];
+        for (const wake of waiters) wake();
+      } else if (record.type === "http_cancel" && typeof record.reqId === "string") {
+        states.get(record.reqId)?.abort.abort();
+      } else if (record.type === "ping" && ws.readyState === WebSocket.OPEN) {
+        ws.send(JSON.stringify({ type: "pong" }));
+      }
+      return;
+    }
+    const bytes =
+      data instanceof ArrayBuffer
+        ? new Uint8Array(data)
+        : data instanceof Uint8Array
+          ? data
+          : new Uint8Array(0);
+    const frame = decodeRelayBinaryFrame(bytes, BIN_OP_HTTP_REQ);
+    if (frame !== undefined) {
+      void handleRequest(frame.reqId, frame.payload);
+    }
+  });
+  ws.addEventListener("error", () => {
+    stats.streamErrors += 1;
+  });
+  ws.addEventListener("close", () => {
+    stats.closed += 1;
+    for (const state of states.values()) state.abort.abort();
+    states.clear();
+    options.onClosed?.();
+  });
+
+  return {
+    stats,
+    close: () => {
+      try {
+        ws.close();
+      } catch {
+        // Ignore close errors during cleanup.
+      }
+    },
+  };
 };
 
 describe("Grace E2EE Relay and Node", () => {
@@ -1043,8 +1395,20 @@ describe("Grace E2EE Relay and Node", () => {
       const compressed = await compressedPromise;
       expect(tickedWhileCompressing).toBe(true);
       expect(compressed.byteLength).toBeLessThan(jsonBody.byteLength / 2);
+      const expectedLevel6 = NodeZlib.gzipSync(jsonBody, { level: 6 });
+      expect(Buffer.compare(Buffer.from(compressed), expectedLevel6)).toBe(0);
       const inflated = NodeZlib.gunzipSync(compressed);
       expect(Buffer.compare(inflated, Buffer.from(jsonBody))).toBe(0);
+
+      const preAborted = new AbortController();
+      preAborted.abort();
+      await expect(RelayNodeClient.gzipRelayBody(jsonBody, preAborted.signal)).rejects.toThrow(
+        "gzip aborted",
+      );
+      const abortDuring = new AbortController();
+      const abortedCompression = RelayNodeClient.gzipRelayBody(jsonBody, abortDuring.signal);
+      abortDuring.abort();
+      await expect(abortedCompression).rejects.toThrow("gzip aborted");
 
       const maxBuffered = 8 * 1024 * 1024;
       const fakeWs = { bufferedAmount: maxBuffered + 1 };
@@ -1100,6 +1464,569 @@ describe("Grace E2EE Relay and Node", () => {
           1,
         ),
       ).toBe(false);
+
+      // Aborting a drain wait clears its polling timer and stops reading bufferedAmount.
+      let bufferedReads = 0;
+      const trackedWs = {
+        get bufferedAmount() {
+          bufferedReads += 1;
+          return maxBuffered + 1;
+        },
+      };
+      const stopController = new AbortController();
+      const stoppedWait = RelayNodeClient.waitForWsDrain(
+        trackedWs,
+        () => true,
+        stopController.signal,
+        maxBuffered,
+        1_000,
+        2,
+      );
+      // oxlint-disable-next-line grace/no-real-time-wait-in-tests -- allows the real drain poll timer to tick once before aborting it.
+      await new Promise((resolve) => setTimeout(resolve, 10));
+      stopController.abort();
+      expect(await stoppedWait).toBe(false);
+      const readsAtAbort = bufferedReads;
+      // oxlint-disable-next-line grace/no-real-time-wait-in-tests -- ensures a leaked drain poll timer would have fired again.
+      await new Promise((resolve) => setTimeout(resolve, 25));
+      expect(bufferedReads).toBe(readsAtAbort);
     }),
+  );
+
+  it.live(
+    "falls back to legacy 128 KB frames against an old relay without capabilities, for grace and web adapters",
+    () =>
+      Effect.scoped(
+        Effect.gen(function* () {
+          const fs = yield* FileSystem.FileSystem;
+          const tempDir = yield* fs.makeTempDirectoryScoped({
+            prefix: "grace-relay-legacy-server-",
+          });
+          const legacy = yield* Effect.acquireRelease(
+            Effect.sync(() => startLegacyRelayServer({})),
+            (started) => Effect.promise(() => started.server.stop(true)),
+          );
+          const expectedBin = makeDeterministicBytes(1_500_000);
+          const expectedJson = JSON.stringify({
+            items: Array.from({ length: 4_000 }, (_, index) => ({
+              id: index,
+              title: "Legacy relay compression sample ".repeat(2),
+            })),
+          });
+          const handler = async (request: Request): Promise<Response> => {
+            const url = new URL(request.url);
+            if (url.pathname === "/legacy/bin") {
+              return new Response(expectedBin, {
+                status: 200,
+                headers: { "content-type": "application/octet-stream" },
+              });
+            }
+            if (url.pathname === "/legacy/json") {
+              return new Response(expectedJson, {
+                status: 200,
+                headers: { "content-type": "application/json" },
+              });
+            }
+            return new Response("not found", { status: 404 });
+          };
+
+          const connected = yield* Deferred.make<void>();
+          const nodeHandle = yield* RelayNodeClient.acquireWithHandler({
+            handler,
+            onConnected: () => {
+              Deferred.doneUnsafe(connected, Exit.succeed(undefined));
+            },
+          }).pipe(Effect.provide(makeRelayNodeTestContext(legacy.url, tempDir)));
+          if (nodeHandle === undefined) {
+            return yield* Effect.die(new Error("Expected relay node handle"));
+          }
+          yield* Deferred.await(connected).pipe(Effect.timeout("5 seconds"));
+
+          const identity = RelayNodeClient.loadOrCreateRelayIdentity(tempDir, "desk-node");
+          const relayConfig = {
+            relayUrl: legacy.url,
+            nodeId: identity.nodeId,
+            e2eeKey: identity.e2eeKey,
+          };
+          const relayGraceFetch = createRelayGraceFetch(relayConfig, toGraceFetch());
+          const relayWebFetch = createRelayWebFetch(relayConfig, fetch);
+
+          const graceBin = yield* Effect.promise(() => relayGraceFetch("/legacy/bin")).pipe(
+            Effect.timeout("15 seconds"),
+          );
+          expect(graceBin.status).toBe(200);
+          const graceBinBytes = new Uint8Array(
+            yield* Effect.promise(() => graceBin.arrayBuffer!()),
+          );
+          expect(Buffer.compare(Buffer.from(graceBinBytes), Buffer.from(expectedBin))).toBe(0);
+          const graceJson = yield* Effect.promise(() => relayGraceFetch("/legacy/json")).pipe(
+            Effect.timeout("15 seconds"),
+          );
+          expect(graceJson.status).toBe(200);
+          expect(yield* Effect.promise(() => graceJson.text())).toBe(expectedJson);
+
+          const webBin = yield* Effect.promise(() =>
+            relayWebFetch(`https://grace-relay.local/${identity.nodeId}/legacy/bin`, {}),
+          ).pipe(Effect.timeout("15 seconds"));
+          expect(webBin.status).toBe(200);
+          const webBinBytes = new Uint8Array(yield* Effect.promise(() => webBin.arrayBuffer()));
+          expect(Buffer.compare(Buffer.from(webBinBytes), Buffer.from(expectedBin))).toBe(0);
+          const webJson = yield* Effect.promise(() =>
+            relayWebFetch(`https://grace-relay.local/${identity.nodeId}/legacy/json`, {}),
+          ).pipe(Effect.timeout("15 seconds"));
+          expect(webJson.status).toBe(200);
+          expect(yield* Effect.promise(() => webJson.text())).toBe(expectedJson);
+
+          expect(legacy.stats.maxFramePayloadBytes).toBeLessThanOrEqual(
+            LEGACY_CHUNK_BYTES + RELAY_CRYPTO_OVERHEAD_BYTES,
+          );
+          expect(legacy.stats.frameCount).toBeGreaterThan(20);
+          expect(legacy.stats.nodeClosed).toBe(0);
+          expect(nodeHandle.isConnected()).toBe(true);
+        }).pipe(Effect.provide(BunServices.layer)),
+      ),
+  );
+
+  it.live(
+    "falls back to the legacy 16-frame flow window when a relay advertises only http_ack",
+    () =>
+      Effect.scoped(
+        Effect.gen(function* () {
+          const fs = yield* FileSystem.FileSystem;
+          const tempDir = yield* fs.makeTempDirectoryScoped({ prefix: "grace-relay-ack-only-" });
+          const legacy = yield* Effect.acquireRelease(
+            Effect.sync(() =>
+              startLegacyRelayServer({ features: [RELAY_FEATURE_HTTP_ACK], sendAcks: true }),
+            ),
+            (started) => Effect.promise(() => started.server.stop(true)),
+          );
+          const expectedBin = makeDeterministicBytes(3_000_000);
+          const handler = async (request: Request): Promise<Response> => {
+            const url = new URL(request.url);
+            if (url.pathname === "/legacy-ack/bin") {
+              return new Response(expectedBin, {
+                status: 200,
+                headers: { "content-type": "application/octet-stream" },
+              });
+            }
+            return new Response("not found", { status: 404 });
+          };
+          const connected = yield* Deferred.make<void>();
+          const nodeHandle = yield* RelayNodeClient.acquireWithHandler({
+            handler,
+            onConnected: () => {
+              Deferred.doneUnsafe(connected, Exit.succeed(undefined));
+            },
+          }).pipe(Effect.provide(makeRelayNodeTestContext(legacy.url, tempDir)));
+          if (nodeHandle === undefined) {
+            return yield* Effect.die(new Error("Expected relay node handle"));
+          }
+          yield* Deferred.await(connected).pipe(Effect.timeout("5 seconds"));
+
+          const identity = RelayNodeClient.loadOrCreateRelayIdentity(tempDir, "desk-node");
+          const relayConfig = {
+            relayUrl: legacy.url,
+            nodeId: identity.nodeId,
+            e2eeKey: identity.e2eeKey,
+          };
+          const relayGraceFetch = createRelayGraceFetch(relayConfig, toGraceFetch());
+          const relayWebFetch = createRelayWebFetch(relayConfig, fetch);
+
+          const graceRes = yield* Effect.promise(() => relayGraceFetch("/legacy-ack/bin")).pipe(
+            Effect.timeout("15 seconds"),
+          );
+          const graceBytes = new Uint8Array(yield* Effect.promise(() => graceRes.arrayBuffer!()));
+          expect(Buffer.compare(Buffer.from(graceBytes), Buffer.from(expectedBin))).toBe(0);
+
+          const webRes = yield* Effect.promise(() =>
+            relayWebFetch(`https://grace-relay.local/${identity.nodeId}/legacy-ack/bin`, {}),
+          ).pipe(Effect.timeout("15 seconds"));
+          const webBytes = new Uint8Array(yield* Effect.promise(() => webRes.arrayBuffer()));
+          expect(Buffer.compare(Buffer.from(webBytes), Buffer.from(expectedBin))).toBe(0);
+
+          expect(legacy.stats.maxFramePayloadBytes).toBeLessThanOrEqual(
+            LEGACY_CHUNK_BYTES + RELAY_CRYPTO_OVERHEAD_BYTES,
+          );
+          expect(legacy.stats.acksSent).toBeGreaterThan(0);
+          expect(legacy.stats.nodeClosed).toBe(0);
+          expect(nodeHandle.isConnected()).toBe(true);
+        }).pipe(Effect.provide(BunServices.layer)),
+      ),
+  );
+
+  it.live(
+    "serves legacy 128 KB window-16 relay nodes through the new relay for grace and web adapters",
+    () =>
+      Effect.scoped(
+        Effect.gen(function* () {
+          const fs = yield* FileSystem.FileSystem;
+          const tempDir = yield* fs.makeTempDirectoryScoped({ prefix: "grace-relay-legacy-node-" });
+          const { relayUrl } = yield* startTestRelayServer;
+          const expectedBin = makeDeterministicBytes(4 * 1024 * 1024);
+          const identity = RelayNodeClient.loadOrCreateRelayIdentity(tempDir, "legacy-node");
+          const capabilities = yield* Deferred.make<void>();
+          let closedEvents = 0;
+
+          const handler = async (request: Request): Promise<Response> => {
+            const url = new URL(request.url);
+            if (url.pathname === "/legacy-node/bin") {
+              return new Response(expectedBin, {
+                status: 200,
+                headers: {
+                  "content-type": "application/octet-stream",
+                  "content-length": String(expectedBin.byteLength),
+                },
+              });
+            }
+            return new Response("not found", { status: 404 });
+          };
+
+          const legacyNode = yield* Effect.acquireRelease(
+            Effect.sync(() =>
+              startLegacyNodeClient({
+                relayUrl,
+                identity,
+                handler,
+                onCapabilities: (features) => {
+                  if (features.includes(RELAY_FEATURE_HTTP_ACK)) {
+                    Deferred.doneUnsafe(capabilities, Exit.succeed(undefined));
+                  }
+                },
+                onClosed: () => {
+                  closedEvents += 1;
+                },
+              }),
+            ),
+            (started) => Effect.sync(() => started.close()),
+          );
+          yield* Deferred.await(capabilities).pipe(Effect.timeout("5 seconds"));
+          expect(legacyNode.stats.capabilities).toContain(RELAY_FEATURE_HTTP_ACK);
+          expect(legacyNode.stats.capabilities).toContain(RELAY_FEATURE_LARGE_FRAMES);
+
+          const relayConfig = {
+            relayUrl,
+            nodeId: identity.nodeId,
+            e2eeKey: identity.e2eeKey,
+          };
+          const relayGraceFetch = createRelayGraceFetch(relayConfig, toGraceFetch());
+          const relayWebFetch = createRelayWebFetch(relayConfig, fetch);
+
+          const graceRes = yield* Effect.promise(() => relayGraceFetch("/legacy-node/bin")).pipe(
+            Effect.timeout("15 seconds"),
+          );
+          expect(graceRes.status).toBe(200);
+          const graceBytes = new Uint8Array(yield* Effect.promise(() => graceRes.arrayBuffer!()));
+          expect(Buffer.compare(Buffer.from(graceBytes), Buffer.from(expectedBin))).toBe(0);
+
+          const webRes = yield* Effect.promise(() =>
+            relayWebFetch(`https://grace-relay.local/${identity.nodeId}/legacy-node/bin`, {}),
+          ).pipe(Effect.timeout("15 seconds"));
+          expect(webRes.status).toBe(200);
+          const webBytes = new Uint8Array(yield* Effect.promise(() => webRes.arrayBuffer()));
+          expect(Buffer.compare(Buffer.from(webBytes), Buffer.from(expectedBin))).toBe(0);
+
+          expect(legacyNode.stats.maxChunkSentBytes).toBe(LEGACY_CHUNK_BYTES);
+          expect(legacyNode.stats.ackMessages).toBeGreaterThan(0);
+          expect(legacyNode.stats.ackedFrames).toBe(legacyNode.stats.ackMessages * 4);
+          expect(legacyNode.stats.closed).toBe(0);
+          expect(closedEvents).toBe(0);
+          const statusRes = yield* Effect.promise(() =>
+            fetch(`${relayUrl}/api/relay/status/${encodeURIComponent(identity.nodeId)}`, {
+              headers: { [RELAY_HEADER_CLIENT_AUTH]: identity.keys.clientAuthProof },
+            }),
+          );
+          expect(statusRes.status).toBe(200);
+          expect(
+            ((yield* Effect.promise(() => statusRes.json())) as { online: boolean }).online,
+          ).toBe(true);
+        }).pipe(Effect.provide(BunServices.layer)),
+      ),
+  );
+
+  it.live(
+    "backpressures a slow loopback reader while a concurrent fast client stays byte-exact",
+    () =>
+      Effect.scoped(
+        Effect.gen(function* () {
+          const fs = yield* FileSystem.FileSystem;
+          const tempDir = yield* fs.makeTempDirectoryScoped({ prefix: "grace-relay-slow-reader-" });
+          const { relayUrl } = yield* startTestRelayServer;
+          const totalBytes = 16 * 1024 * 1024;
+          const expected = makeDeterministicBytes(totalBytes);
+          let slowProducedBytes = 0;
+          let streamCancels = 0;
+
+          const handler = async (request: Request): Promise<Response> => {
+            const url = new URL(request.url);
+            if (url.pathname === "/bp/slow" || url.pathname === "/bp/fast") {
+              let offset = 0;
+              const body = new ReadableStream<Uint8Array>({
+                pull(controller) {
+                  if (offset >= totalBytes) {
+                    controller.close();
+                    return;
+                  }
+                  const end = Math.min(offset + 200_000, totalBytes);
+                  if (url.pathname === "/bp/slow") {
+                    slowProducedBytes = Math.max(slowProducedBytes, end);
+                  }
+                  controller.enqueue(expected.subarray(offset, end));
+                  offset = end;
+                },
+                cancel() {
+                  streamCancels += 1;
+                },
+              });
+              return new Response(body, {
+                status: 200,
+                headers: {
+                  "content-type": "application/octet-stream",
+                  "content-length": String(totalBytes),
+                },
+              });
+            }
+            return new Response("not found", { status: 404 });
+          };
+
+          const connected = yield* Deferred.make<void>();
+          const nodeHandle = yield* RelayNodeClient.acquireWithHandler({
+            handler,
+            onConnected: () => {
+              Deferred.doneUnsafe(connected, Exit.succeed(undefined));
+            },
+          }).pipe(Effect.provide(makeRelayNodeTestContext(relayUrl, tempDir)));
+          if (nodeHandle === undefined) {
+            return yield* Effect.die(new Error("Expected relay node handle"));
+          }
+          yield* Deferred.await(connected).pipe(Effect.timeout("5 seconds"));
+
+          const identity = RelayNodeClient.loadOrCreateRelayIdentity(tempDir, "desk-node");
+          const relayConfig = {
+            relayUrl,
+            nodeId: identity.nodeId,
+            e2eeKey: identity.e2eeKey,
+          };
+
+          let releaseSlow: (() => void) | undefined;
+          const slowGate = new Promise<void>((resolve) => {
+            releaseSlow = resolve;
+          });
+          let throttlePaused = false;
+          const throttledBaseFetch = async (input: string, init?: Record<string, unknown>) => {
+            const res = await fetch(input, init as RequestInit);
+            if (!input.includes("/api/relay/tunnel/") || res.body === null) {
+              return res;
+            }
+            const source = res.body.getReader();
+            const stream = new ReadableStream<Uint8Array>({
+              async pull(controller) {
+                if (throttlePaused) await slowGate;
+                const next = await source.read();
+                if (next.done) {
+                  controller.close();
+                  return;
+                }
+                controller.enqueue(next.value);
+              },
+              async cancel(reason) {
+                await source.cancel(reason).catch(() => {});
+              },
+            });
+            return new Response(stream, { status: res.status, headers: res.headers });
+          };
+          const slowWebFetch = createRelayWebFetch(
+            relayConfig,
+            throttledBaseFetch as unknown as typeof fetch,
+          );
+          const fastGraceFetch = createRelayGraceFetch(relayConfig, toGraceFetch());
+
+          try {
+            const slowRes = yield* Effect.promise(() =>
+              slowWebFetch(`https://grace-relay.local/${identity.nodeId}/bp/slow`, {}),
+            ).pipe(Effect.timeout("10 seconds"));
+            expect(slowRes.status).toBe(200);
+            const slowBody = slowRes.body;
+            if (slowBody === null) {
+              return yield* Effect.die(new Error("Expected streaming response body"));
+            }
+            const slowReader = slowBody.getReader();
+            const firstChunk = yield* Effect.promise(() => slowReader.read());
+            expect(firstChunk.done).toBe(false);
+            throttlePaused = true;
+
+            // The fast transfer completes while the slow reader stays stalled,
+            // giving backpressure time to propagate without a wall-clock sleep.
+            const fastRes = yield* Effect.promise(() => fastGraceFetch("/bp/fast")).pipe(
+              Effect.timeout("10 seconds"),
+            );
+            expect(fastRes.status).toBe(200);
+            const fastBytes = new Uint8Array(yield* Effect.promise(() => fastRes.arrayBuffer!()));
+            expect(Buffer.compare(Buffer.from(fastBytes), Buffer.from(expected))).toBe(0);
+            expect(slowProducedBytes).toBeGreaterThan(0);
+            expect(slowProducedBytes).toBeLessThan(totalBytes);
+            expect(slowProducedBytes).toBeLessThanOrEqual(10 * 1024 * 1024);
+
+            releaseSlow?.();
+            const slowChunks: Array<Uint8Array> = [];
+            if (!firstChunk.done) slowChunks.push(firstChunk.value);
+            for (;;) {
+              const next = yield* Effect.promise(() => slowReader.read());
+              if (next.done) break;
+              slowChunks.push(next.value);
+            }
+            const combined = new Uint8Array(totalBytes);
+            let offset = 0;
+            for (const chunk of slowChunks) {
+              combined.set(chunk, offset);
+              offset += chunk.byteLength;
+            }
+            expect(offset).toBe(totalBytes);
+            expect(Buffer.compare(Buffer.from(combined), Buffer.from(expected))).toBe(0);
+            expect(streamCancels).toBe(0);
+            expect(nodeHandle.isConnected()).toBe(true);
+          } finally {
+            releaseSlow?.();
+          }
+        }).pipe(Effect.provide(BunServices.layer)),
+      ),
+  );
+
+  it.live(
+    "cancels relayed streams and aborts node handlers on client abort and reader cancel",
+    () =>
+      Effect.scoped(
+        Effect.gen(function* () {
+          const fs = yield* FileSystem.FileSystem;
+          const tempDir = yield* fs.makeTempDirectoryScoped({ prefix: "grace-relay-cancel-" });
+          const { relayUrl } = yield* startTestRelayServer;
+          const firstChunkBytes = makeDeterministicBytes(200_000);
+          const abortHandled = yield* Deferred.make<void>();
+          const dropAborted = yield* Deferred.make<void>();
+          const dropCanceled = yield* Deferred.make<void>();
+
+          const streamResponse = (request: Request, onCancel?: () => void): Response => {
+            let sentFirst = false;
+            const body = new ReadableStream<Uint8Array>({
+              pull(controller) {
+                if (!sentFirst) {
+                  sentFirst = true;
+                  controller.enqueue(firstChunkBytes);
+                  return;
+                }
+                return new Promise<void>((resolve) => {
+                  if (request.signal.aborted) {
+                    resolve();
+                    return;
+                  }
+                  request.signal.addEventListener("abort", () => resolve(), { once: true });
+                });
+              },
+              cancel() {
+                onCancel?.();
+              },
+            });
+            return new Response(body, {
+              status: 200,
+              headers: { "content-type": "application/octet-stream" },
+            });
+          };
+
+          const handler = async (request: Request): Promise<Response> => {
+            const url = new URL(request.url);
+            if (url.pathname === "/cancel/abort") {
+              request.signal.addEventListener(
+                "abort",
+                () => {
+                  Deferred.doneUnsafe(abortHandled, Exit.succeed(undefined));
+                },
+                { once: true },
+              );
+              return streamResponse(request);
+            }
+            if (url.pathname === "/cancel/drop") {
+              request.signal.addEventListener(
+                "abort",
+                () => {
+                  Deferred.doneUnsafe(dropAborted, Exit.succeed(undefined));
+                },
+                { once: true },
+              );
+              return streamResponse(request, () => {
+                Deferred.doneUnsafe(dropCanceled, Exit.succeed(undefined));
+              });
+            }
+            if (url.pathname === "/cancel/health") {
+              return new Response("healthy", {
+                status: 200,
+                headers: { "content-type": "text/plain" },
+              });
+            }
+            return new Response("not found", { status: 404 });
+          };
+
+          const connected = yield* Deferred.make<void>();
+          const nodeHandle = yield* RelayNodeClient.acquireWithHandler({
+            handler,
+            onConnected: () => {
+              Deferred.doneUnsafe(connected, Exit.succeed(undefined));
+            },
+          }).pipe(Effect.provide(makeRelayNodeTestContext(relayUrl, tempDir)));
+          if (nodeHandle === undefined) {
+            return yield* Effect.die(new Error("Expected relay node handle"));
+          }
+          yield* Deferred.await(connected).pipe(Effect.timeout("5 seconds"));
+
+          const identity = RelayNodeClient.loadOrCreateRelayIdentity(tempDir, "desk-node");
+          const relayConfig = {
+            relayUrl,
+            nodeId: identity.nodeId,
+            e2eeKey: identity.e2eeKey,
+          };
+          const relayWebFetch = createRelayWebFetch(relayConfig, fetch);
+          const relayGraceFetch = createRelayGraceFetch(relayConfig, toGraceFetch());
+          const virtualBase = `https://grace-relay.local/${identity.nodeId}`;
+
+          const abortController = createAbortController();
+          const abortedRes = yield* Effect.promise(() =>
+            relayWebFetch(`${virtualBase}/cancel/abort`, { signal: abortController.signal }),
+          ).pipe(Effect.timeout("5 seconds"));
+          const abortedBody = abortedRes.body;
+          if (abortedBody === null) {
+            return yield* Effect.die(new Error("Expected streaming response body"));
+          }
+          const abortedReader = abortedBody.getReader();
+          const abortedFirst = yield* Effect.promise(() => abortedReader.read());
+          expect(abortedFirst.done).toBe(false);
+          abortController.abort();
+          yield* Effect.promise(() => abortedReader.cancel().catch(() => {}));
+          yield* Deferred.await(abortHandled).pipe(Effect.timeout("5 seconds"));
+
+          const cancelRes = yield* Effect.promise(() =>
+            relayWebFetch(`${virtualBase}/cancel/drop`, {}),
+          ).pipe(Effect.timeout("5 seconds"));
+          const cancelBody = cancelRes.body;
+          if (cancelBody === null) {
+            return yield* Effect.die(new Error("Expected streaming response body"));
+          }
+          const cancelReader = cancelBody.getReader();
+          const cancelFirst = yield* Effect.promise(() => cancelReader.read());
+          expect(cancelFirst.done).toBe(false);
+          yield* Effect.promise(() => cancelReader.cancel("test_cancel"));
+          yield* Deferred.await(dropAborted).pipe(Effect.timeout("5 seconds"));
+          yield* Deferred.await(dropCanceled).pipe(Effect.timeout("5 seconds"));
+
+          const healthWeb = yield* Effect.promise(() =>
+            relayWebFetch(`${virtualBase}/cancel/health`, {}),
+          ).pipe(Effect.timeout("5 seconds"));
+          expect(healthWeb.status).toBe(200);
+          expect(yield* Effect.promise(() => healthWeb.text())).toBe("healthy");
+          const healthGrace = yield* Effect.promise(() => relayGraceFetch("/cancel/health")).pipe(
+            Effect.timeout("5 seconds"),
+          );
+          expect(healthGrace.status).toBe(200);
+          expect(yield* Effect.promise(() => healthGrace.text())).toBe("healthy");
+          expect(nodeHandle.isConnected()).toBe(true);
+        }).pipe(Effect.provide(BunServices.layer)),
+      ),
   );
 });

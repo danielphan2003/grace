@@ -280,8 +280,8 @@ describe("@grace/server/library/LibraryStore getListeningStats streak skip-scan"
             params,
           );
           const details = plan.map((row) => row.detail).join("\n");
-          expect(details).toContain(
-            "SEARCH play_events USING COVERING INDEX idx_play_events_user_played_at (user_id=? AND played_at_ms>?)",
+          expect(details).toMatch(
+            /SEARCH play_events USING COVERING INDEX idx_play_events_user_played_at(?:_id)? \(user_id=\? AND played_at_ms>\?\)/,
           );
           expect(details).toContain(
             "SEARCH p EXISTS USING COVERING INDEX idx_play_events_user_played_at (user_id=? AND played_at_ms>? AND played_at_ms<?)",

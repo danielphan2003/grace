@@ -12,6 +12,7 @@ import * as Migrations from "./Migrations.ts";
 import Migration0025 from "./Migrations/025_CoverOptimizeAttemptedAndPartialIndexes.ts";
 import Migration0029 from "./Migrations/029_UpgraderAndCoverIndexes.ts";
 import Migration0030 from "./Migrations/030_NormalizeArtistCredits.ts";
+import Migration0033 from "./Migrations/033_PlayEventUserPlayedAtIndex.ts";
 import * as Sqlite from "./Sqlite.ts";
 
 const bunDriver: Sqlite.SqliteDriver = {
@@ -818,6 +819,79 @@ describe("@grace/server/persistence/Sqlite", () => {
             SELECT entity_id FROM sync_events WHERE event_tag = 'TrackUpserted'
           `;
           expect(syncEventsAfterRerun).toEqual(syncEvents);
+        }).pipe(Effect.provide(sqliteLayer));
+      }).pipe(Effect.provide(baseLayer)),
+  );
+
+  it.effect(
+    "applies migration 33 idempotently and priors queries use idx_play_events_user_played_at_id",
+    () =>
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const dir = yield* fs.makeTempDirectoryScoped({ prefix: "grace-m33-test-" });
+        const dbPath = path.join(dir, "grace.sqlite");
+        const sqliteLayer = Sqlite.makeLayer(bunDriver, {
+          filename: dbPath,
+          backgroundMaintenance: false,
+        }).pipe(Layer.provide(baseLayer));
+
+        yield* Effect.gen(function* () {
+          const writer = yield* SqlClient.SqlClient;
+          const applied = yield* writer<{ readonly migration_id: number; readonly name: string }>`
+            SELECT migration_id, name
+            FROM effect_sql_migrations
+            WHERE migration_id = 33
+          `;
+          expect(applied.map((row) => [row.migration_id, row.name])).toEqual([
+            [33, "PlayEventUserPlayedAtIndex"],
+          ]);
+
+          yield* Migration0033;
+
+          const created = yield* writer<{ readonly name: string }>`
+            SELECT name FROM sqlite_schema
+            WHERE type = 'index' AND name = 'idx_play_events_user_played_at_id'
+          `;
+          expect(created.map((row) => row.name)).toEqual(["idx_play_events_user_played_at_id"]);
+
+          yield* writer`
+            INSERT INTO users (id, username, display_name, role, created_at_ms)
+            VALUES ('user_m33', 'm33', 'M33', 'member', 1)
+          `;
+          yield* writer`
+            WITH RECURSIVE seq(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM seq WHERE n < 100)
+            INSERT INTO play_events (
+              user_id, track_id, title, artist, album, duration_ms, played_at_ms, position_ms, source
+            )
+            SELECT 'user_m33', NULL, 'Title', 'Artist', 'Album', 1000, 1000 + n, 0, 'grace'
+            FROM seq
+          `;
+          yield* writer`ANALYZE`;
+
+          const fullPlan = yield* writer<{ readonly detail: string }>`
+            EXPLAIN QUERY PLAN
+            SELECT p.id, p.track_id, p.artist, p.played_at_ms
+            FROM play_events p
+            WHERE p.user_id = ${"user_m33"} AND p.played_at_ms > 0
+            ORDER BY p.played_at_ms ASC, p.id ASC
+          `;
+          const fullDetails = fullPlan.map((row) => row.detail).join("\n");
+          expect(fullDetails).toContain("SEARCH p USING INDEX idx_play_events_user_played_at_id");
+          expect(fullDetails).not.toContain("USE TEMP B-TREE");
+          expect(fullDetails).not.toContain("idx_play_events_user_played_at (");
+
+          const deltaPlan = yield* writer<{ readonly detail: string }>`
+            EXPLAIN QUERY PLAN
+            SELECT p.id, p.track_id, p.artist, p.played_at_ms
+            FROM play_events p NOT INDEXED
+            WHERE p.user_id = ${"user_m33"} AND p.id > ${1} AND p.played_at_ms > 0
+            ORDER BY p.id ASC
+          `;
+          const deltaDetails = deltaPlan.map((row) => row.detail).join("\n");
+          expect(deltaDetails).toContain("INTEGER PRIMARY KEY");
+          expect(deltaDetails).not.toContain("idx_play_events_user_played_at_id");
+          expect(deltaDetails).not.toContain("USE TEMP B-TREE");
         }).pipe(Effect.provide(sqliteLayer));
       }).pipe(Effect.provide(baseLayer)),
   );

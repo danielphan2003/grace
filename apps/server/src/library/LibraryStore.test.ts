@@ -1,3 +1,11 @@
+import * as BunServices from "@effect/platform-bun/BunServices";
+import * as Context from "effect/Context";
+import * as Layer from "effect/Layer";
+import * as Reactivity from "effect/reactivity/Reactivity";
+
+import * as Sqlite from "../persistence/Sqlite.ts";
+import { bunSqliteDriver, makeTestConfigLayer } from "../testing/app.testkit.ts";
+
 import {
   Track,
   TrackId,
@@ -30,6 +38,53 @@ const makeTrack = (id: string, overrides: Partial<Parameters<typeof Track.make>[
     updatedAtMs: 1_796_880_000_000,
     ...overrides,
   });
+
+const makeSpySqlClient = (base: SqlClient.SqlClient, queries: string[]): SqlClient.SqlClient => {
+  const recordTemplate = (strings: TemplateStringsArray) => {
+    queries.push(strings.join("?").replace(/\s+/gu, " ").trim());
+  };
+  return new Proxy(base, {
+    apply(target, thisArg, argArray) {
+      if (Array.isArray(argArray[0]) && "raw" in argArray[0]) {
+        recordTemplate(argArray[0] as TemplateStringsArray);
+      }
+      return Reflect.apply(target, thisArg, argArray);
+    },
+    get(target, prop, receiver) {
+      if (prop === "unsafe") {
+        return (sql: string, params?: ReadonlyArray<unknown>) => {
+          queries.push(sql.replace(/\s+/gu, " ").trim());
+          return target.unsafe(sql, params as ReadonlyArray<never>);
+        };
+      }
+      return Reflect.get(target, prop, receiver);
+    },
+  });
+};
+
+const makeSpiedStoreLayer = (queries: string[]) => {
+  const baseSqlite = Sqlite.makeLayer(bunSqliteDriver, {
+    filename: ":memory:",
+    backgroundMaintenance: false,
+  });
+  const spySqlite = Layer.effectContext(
+    Effect.gen(function* () {
+      const baseWriter = yield* SqlClient.SqlClient;
+      const baseReader = yield* Sqlite.ReadOnlySql;
+      return Context.empty().pipe(
+        Context.add(SqlClient.SqlClient, makeSpySqlClient(baseWriter, queries)),
+        Context.add(Sqlite.ReadOnlySql, makeSpySqlClient(baseReader, queries)),
+      );
+    }),
+  ).pipe(Layer.provide(baseSqlite));
+
+  return LibraryStore.layer.pipe(
+    Layer.provideMerge(spySqlite),
+    Layer.provideMerge(Reactivity.layer),
+    Layer.provideMerge(makeTestConfigLayer()),
+    Layer.provideMerge(BunServices.layer),
+  );
+};
 
 describe("@grace/server/library/LibraryStore performance paths", () => {
   it.effect(
@@ -933,6 +988,72 @@ describe("@grace/server/library/LibraryStore performance paths", () => {
         expect(details).not.toContain("idx_play_events_user_track");
         expect(details).not.toContain("SCAN play_events");
       }).pipe(Effect.provide(testServicesLayer)),
+  );
+
+  it.effect(
+    "priors and taste queries avoid LEFT JOIN tracks and reuse the catalog artist map",
+    () => {
+      const queries: string[] = [];
+      return Effect.gen(function* () {
+        const store = yield* LibraryStore.LibraryStore;
+        const user = yield* store.upsertUser({
+          username: "artist-spy-user",
+          displayName: "Artist Spy User",
+          role: "member",
+        });
+        const track = makeTrack("trk_spy_a", {
+          title: "Spy A",
+          artist: "Spy Artist",
+        });
+        yield* store.upsertTrack({ track, filePath: "spy-a.flac" });
+        yield* store.recordPlay(user.id, {
+          trackId: track.id,
+          positionMs: 0,
+          playedAtMs: 1_796_880_050_000,
+        });
+
+        queries.length = 0;
+        yield* store.getHistoryMlPriors(user.id, 0);
+        const coldPriorsQueries = queries.filter((query) => query.includes("FROM play_events p"));
+        expect(coldPriorsQueries).toHaveLength(1);
+        expect(coldPriorsQueries[0]).toContain("ORDER BY p.played_at_ms ASC, p.id ASC");
+        expect(coldPriorsQueries[0]).not.toContain("LEFT JOIN tracks");
+        expect(
+          queries.filter((query) => query.includes("SELECT id, artist FROM tracks")),
+        ).toHaveLength(1);
+        expect(queries.some((query) => query.includes("LEFT JOIN tracks"))).toBe(false);
+
+        yield* store.recordPlay(user.id, {
+          trackId: track.id,
+          positionMs: 0,
+          playedAtMs: 1_796_880_060_000,
+        });
+        queries.length = 0;
+        const incremental = yield* store.getHistoryMlPriors(user.id, 0);
+        expect(incremental.totalPlays).toBe(2);
+        const deltaPriorsQueries = queries.filter((query) => query.includes("FROM play_events p"));
+        expect(deltaPriorsQueries).toHaveLength(1);
+        expect(deltaPriorsQueries[0]).toContain("NOT INDEXED");
+        expect(deltaPriorsQueries[0]).not.toContain("LEFT JOIN tracks");
+        expect(queries.some((query) => query.includes("SELECT id, artist FROM tracks"))).toBe(
+          false,
+        );
+
+        queries.length = 0;
+        const taste = yield* store.getUserTasteProfile(user.id);
+        expect(taste.artistPlayCounts.get("spy artist")).toBe(2);
+        const historyQueries = queries.filter((query) =>
+          query.includes("FROM listening_history h"),
+        );
+        expect(historyQueries).toHaveLength(1);
+        expect(historyQueries[0]).not.toContain("LEFT JOIN");
+        expect(historyQueries[0]).not.toContain("tracks");
+        expect(queries.some((query) => query.includes("LEFT JOIN tracks"))).toBe(false);
+        expect(queries.some((query) => query.includes("SELECT id, artist FROM tracks"))).toBe(
+          false,
+        );
+      }).pipe(Effect.provide(makeSpiedStoreLayer(queries)));
+    },
   );
 
   it.effect(

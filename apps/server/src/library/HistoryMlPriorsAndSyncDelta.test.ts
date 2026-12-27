@@ -267,6 +267,132 @@ describe("@grace/server/library/HistoryMlPriorsAndSyncDelta", () => {
   );
 
   it.effect(
+    "getHistoryMlPriors and getUserTasteProfile match LEFT JOIN reference after rename and missing track",
+    () =>
+      Effect.gen(function* () {
+        const store = yield* LibraryStore.LibraryStore;
+        const sql = yield* SqlClient.SqlClient;
+        const user = yield* store.upsertUser({
+          username: "artist-cache-parity",
+          displayName: "Artist Cache Parity",
+          role: "member",
+        });
+        const trackA = makeTrack("trk_parity_a", {
+          title: "Parity A",
+          artist: "Alpha Quartet",
+        });
+        const trackB = makeTrack("trk_parity_b", {
+          title: "Parity B",
+          artist: "Beta Trio",
+        });
+        yield* store.upsertTrack({ track: trackA, filePath: "parity/a.flac" });
+        yield* store.upsertTrack({ track: trackB, filePath: "parity/b.flac" });
+        yield* store.recordPlay(user.id, {
+          trackId: trackA.id,
+          positionMs: 0,
+          playedAtMs: BASE_TS,
+        });
+        yield* store.recordPlay(user.id, {
+          trackId: trackB.id,
+          positionMs: 0,
+          playedAtMs: BASE_TS + 10 * MINUTE_MS,
+        });
+
+        const missingTrackId = "trk_parity_missing";
+        const missingPlayedAtMs = BASE_TS + 15 * MINUTE_MS;
+        yield* sql`
+          INSERT INTO play_events (
+            user_id, track_id, title, artist, album, duration_ms, played_at_ms, position_ms, source
+          ) VALUES (
+            ${user.id}, ${missingTrackId}, 'Missing Song', 'Snapshot Ghost', 'Ghost Album',
+            180000, ${missingPlayedAtMs}, 0, 'import'
+          )
+        `;
+        yield* sql`
+          INSERT INTO listening_history (
+            user_id, track_id, last_played_at_ms, last_position_ms, play_count
+          ) VALUES (${user.id}, ${missingTrackId}, ${missingPlayedAtMs}, 0, 1)
+        `;
+
+        const sortedEntries = (map: ReadonlyMap<string, number>) =>
+          [...map.entries()].sort(([a], [b]) => a.localeCompare(b));
+
+        const checkParity = Effect.fn("checkArtistParity")(function* () {
+          const priorRows = yield* sql<{ readonly artist: string }>`
+            SELECT COALESCE(t.artist, p.artist) AS artist
+            FROM play_events p
+            LEFT JOIN tracks t ON t.id = p.track_id
+            WHERE p.user_id = ${user.id} AND p.played_at_ms > 0
+          `;
+          const expectedPriors = new Map<string, number>();
+          for (const row of priorRows) {
+            const key = row.artist.trim().toLowerCase();
+            if (key.length > 0) expectedPriors.set(key, (expectedPriors.get(key) ?? 0) + 1);
+          }
+          const tasteRows = yield* sql<{
+            readonly artist: string | null;
+            readonly play_count: number;
+          }>`
+            SELECT t.artist, h.play_count
+            FROM listening_history h
+            LEFT JOIN tracks t ON t.id = h.track_id
+            WHERE h.user_id = ${user.id} AND h.play_count > 0
+          `;
+          const expectedTaste = new Map<string, number>();
+          for (const row of tasteRows) {
+            const key = row.artist?.trim().toLowerCase();
+            if (key !== undefined && key.length > 0) {
+              expectedTaste.set(key, (expectedTaste.get(key) ?? 0) + row.play_count);
+            }
+          }
+
+          const priors = yield* store.getHistoryMlPriors(user.id, 0);
+          const actualPriors = new Map(
+            priors.artists.map((artist) => [artist.artist.trim().toLowerCase(), artist.plays]),
+          );
+          expect(sortedEntries(actualPriors)).toEqual(sortedEntries(expectedPriors));
+          const taste = yield* store.getUserTasteProfile(user.id);
+          expect(sortedEntries(taste.artistPlayCounts)).toEqual(sortedEntries(expectedTaste));
+          return { priors: actualPriors, taste: taste.artistPlayCounts };
+        });
+
+        const initial = yield* checkParity();
+        expect(initial.priors.get("alpha quartet")).toBe(1);
+        expect(initial.priors.get("beta trio")).toBe(1);
+        expect(initial.priors.get("snapshot ghost")).toBe(1);
+        expect(initial.taste.get("alpha quartet")).toBe(1);
+        expect(initial.taste.get("beta trio")).toBe(1);
+        expect(initial.taste.has("snapshot ghost")).toBe(false);
+
+        yield* store.applyTrackMetadataUpdate({
+          id: trackA.id,
+          title: trackA.title,
+          artist: "Renamed Alpha",
+          artists: ["Renamed Alpha"],
+          album: trackA.album,
+          verifiedAtMs: null,
+          source: "manual",
+          updatedAtMs: BASE_TS + 30 * MINUTE_MS,
+        });
+        const renamed = yield* checkParity();
+        expect(renamed.priors.has("alpha quartet")).toBe(false);
+        expect(renamed.priors.get("renamed alpha")).toBe(1);
+        expect(renamed.priors.get("snapshot ghost")).toBe(1);
+        expect(renamed.taste.has("alpha quartet")).toBe(false);
+        expect(renamed.taste.get("renamed alpha")).toBe(1);
+        expect(renamed.taste.has("snapshot ghost")).toBe(false);
+
+        yield* store.removeTrackById(trackB.id);
+        const removed = yield* checkParity();
+        expect(removed.priors.get("beta trio")).toBe(1);
+        expect(removed.priors.get("snapshot ghost")).toBe(1);
+        expect(removed.taste.has("beta trio")).toBe(false);
+        expect(removed.taste.get("renamed alpha")).toBe(1);
+        expect(removed.taste.has("snapshot ghost")).toBe(false);
+      }).pipe(Effect.provide(testServicesLayer)),
+  );
+
+  it.effect(
     "syncDelta unchecked construction matches Effect Schema JSON key order and optional omission",
     () =>
       Effect.gen(function* () {

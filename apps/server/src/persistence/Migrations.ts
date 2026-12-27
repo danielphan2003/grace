@@ -34,6 +34,7 @@ import Migration0029 from "./Migrations/029_UpgraderAndCoverIndexes.ts";
 import Migration0030 from "./Migrations/030_NormalizeArtistCredits.ts";
 import Migration0031 from "./Migrations/031_TrackBrowseSortIndex.ts";
 import Migration0032 from "./Migrations/032_StreamTickets.ts";
+import Migration0033 from "./Migrations/033_PlayEventUserPlayedAtIndex.ts";
 
 const migrationEntries = [
   [1, "InitialLibrary", Migration0001],
@@ -68,6 +69,7 @@ const migrationEntries = [
   [30, "NormalizeArtistCredits", Migration0030],
   [31, "TrackBrowseSortIndex", Migration0031],
   [32, "StreamTickets", Migration0032],
+  [33, "PlayEventUserPlayedAtIndex", Migration0033],
 ] as const;
 
 export const migrationManifest = migrationEntries.map(([id, name]) => [id, name] as const);

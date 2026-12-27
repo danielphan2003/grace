@@ -1654,6 +1654,9 @@ const make = Effect.gen(function* () {
   let cachedKnownArtistNames:
     | { readonly generation: number; readonly names: ReadonlySet<string> }
     | undefined = undefined;
+  let cachedTrackArtistById:
+    | { readonly generation: number; readonly artists: ReadonlyMap<string, string> }
+    | undefined = undefined;
   let cachedMemoryCount: number | undefined = undefined;
   let memoryCountGeneration = 0;
   let userMutationEpoch = 0;
@@ -1844,6 +1847,7 @@ const make = Effect.gen(function* () {
     cachedCatalogCounts = undefined;
     cachedSongCatalog = undefined;
     cachedSongCatalogGen = -1;
+    cachedTrackArtistById = undefined;
     cachedHistoryMlPriors.clear();
     invalidateStats();
   };
@@ -2175,6 +2179,25 @@ const make = Effect.gen(function* () {
       cachedKnownArtistNames = { generation, names };
     }
     return new Set(names);
+  });
+
+  // Untraced helper: internal cache loader covered by getHistoryMlPriors/getUserTasteProfile spans.
+  const loadTrackArtistById = Effect.fnUntraced(function* () {
+    const generation = catalogCountsGeneration;
+    if (cachedTrackArtistById !== undefined && cachedTrackArtistById.generation === generation) {
+      return cachedTrackArtistById.artists;
+    }
+    const rows = yield* reader<{ readonly id: string; readonly artist: string }>`
+      SELECT id, artist FROM tracks
+    `;
+    const artists = new Map<string, string>();
+    for (const row of rows) {
+      artists.set(row.id, row.artist);
+    }
+    if (catalogCountsGeneration === generation) {
+      cachedTrackArtistById = { generation, artists };
+    }
+    return artists;
   });
 
   const resolveTrackArtists = (
@@ -6640,11 +6663,9 @@ const make = Effect.gen(function* () {
     const histRows = yield* reader<{
       readonly track_id: string;
       readonly play_count: number;
-      readonly artist: string | null;
     }>`
-      SELECT h.track_id, h.play_count, t.artist
+      SELECT h.track_id, h.play_count
       FROM listening_history h
-      LEFT JOIN tracks t ON t.id = h.track_id
       WHERE h.user_id = ${userId} AND h.play_count > 0
     `;
     const recentRows = yield* reader<{
@@ -6658,12 +6679,13 @@ const make = Effect.gen(function* () {
         AND played_at_ms >= ${recentCutoffMs}
     `;
 
+    const artistById = histRows.length > 0 ? yield* loadTrackArtistById() : undefined;
     const favoriteTrackIds = new Set(favRows.map((row) => row.track_id));
     const trackPlayCounts = new Map<string, number>();
     const artistPlayCounts = new Map<string, number>();
     for (const row of histRows) {
       trackPlayCounts.set(row.track_id, row.play_count);
-      const artistKey = row.artist?.trim().toLowerCase();
+      const artistKey = artistById?.get(row.track_id)?.trim().toLowerCase();
       if (artistKey !== undefined && artistKey.length > 0) {
         artistPlayCounts.set(artistKey, (artistPlayCounts.get(artistKey) ?? 0) + row.play_count);
       }
@@ -6758,6 +6780,7 @@ const make = Effect.gen(function* () {
     acc: HistoryMlPriorsCacheEntry,
     row: HistoryMlPlayEventRow,
     clampedTz: number,
+    artistById: ReadonlyMap<string, string> | undefined,
   ): void => {
     const ts = row.played_at_ms;
     // Check gap from the prior latest play before mutating recentTail so pre-silence
@@ -6822,7 +6845,9 @@ const make = Effect.gen(function* () {
       entry.daypartPlays[dpIdx] = (entry.daypartPlays[dpIdx] ?? 0) + 1;
     }
 
-    const trimmedArtist = row.artist.trim();
+    const artist =
+      (row.track_id !== null ? artistById?.get(row.track_id) : undefined) ?? row.artist;
+    const trimmedArtist = artist.trim();
     const artistKey = trimmedArtist.length > 0 ? trimmedArtist.toLowerCase() : null;
     if (artistKey !== null) {
       const existing = acc.artistMap.get(artistKey);
@@ -6977,10 +7002,9 @@ const make = Effect.gen(function* () {
         SELECT
           p.id,
           p.track_id,
-          COALESCE(t.artist, p.artist) AS artist,
+          p.artist,
           p.played_at_ms
         FROM play_events p NOT INDEXED
-        LEFT JOIN tracks t ON t.id = p.track_id
         WHERE p.user_id = ${userId} AND p.id > ${existing.lastPlayEventId} AND p.played_at_ms > 0
         ORDER BY p.id ASC
       `;
@@ -6999,12 +7023,15 @@ const make = Effect.gen(function* () {
           prevTs = row.played_at_ms;
         }
         if (monotonic) {
-          for (const row of deltaRows) {
-            foldHistoryMlEvent(existing, row, clampedTz);
+          const artistById = yield* loadTrackArtistById();
+          if (generation === statsGeneration) {
+            for (const row of deltaRows) {
+              foldHistoryMlEvent(existing, row, clampedTz, artistById);
+            }
+            existing.response = buildHistoryMlPriorsResponse(existing, clampedTz);
+            existing.dirty = false;
+            return existing.response;
           }
-          existing.response = buildHistoryMlPriorsResponse(existing, clampedTz);
-          existing.dirty = false;
-          return existing.response;
         }
       }
     }
@@ -7014,17 +7041,17 @@ const make = Effect.gen(function* () {
       SELECT
         p.id,
         p.track_id,
-        COALESCE(t.artist, p.artist) AS artist,
+        p.artist,
         p.played_at_ms
       FROM play_events p
-      LEFT JOIN tracks t ON t.id = p.track_id
       WHERE p.user_id = ${userId} AND p.played_at_ms > 0
       ORDER BY p.played_at_ms ASC, p.id ASC
     `;
+    const artistById = rows.length > 0 ? yield* loadTrackArtistById() : undefined;
 
     const acc = createEmptyHistoryMlAcc();
     for (const row of rows) {
-      foldHistoryMlEvent(acc, row, clampedTz);
+      foldHistoryMlEvent(acc, row, clampedTz, artistById);
     }
     const response = buildHistoryMlPriorsResponse(acc, clampedTz);
     acc.response = response;

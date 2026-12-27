@@ -65,6 +65,8 @@ type CatalogSong = {
   readonly youtubeVideoId?: string;
 };
 
+const MAX_QUERY_LENGTH = 200;
+
 const metadataEnrichmentDeadlineMs = (): number => {
   const raw = process.env.GRACE_METADATA_ENRICHMENT_DEADLINE_MS?.trim();
   if (raw === undefined || raw.length === 0) return METADATA_ENRICHMENT_DEADLINE_MS;
@@ -72,8 +74,6 @@ const metadataEnrichmentDeadlineMs = (): number => {
   const parsed = Number(raw);
   return Number.isFinite(parsed) && parsed > 0 ? parsed : METADATA_ENRICHMENT_DEADLINE_MS;
 };
-
-const MAX_QUERY_LENGTH = 200;
 const MAX_OUTPUT_BYTES = 4 * 1024 * 1024;
 const MAX_AUDIO_BYTES = 64 * 1024 * 1024;
 const MAX_AUDIO_CACHE_BYTES = 96 * 1024 * 1024;

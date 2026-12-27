@@ -63,6 +63,7 @@ import {
   fetchWithEnvAuth,
   fetchWithRemoteAuth,
   resolveCoverArtSrc,
+  resolveCoverArtSrcForMediaSession,
   webApiClient,
 } from "./webHost.ts";
 import {
@@ -887,7 +888,7 @@ export class GracePlayerStore {
           const envId = this.localDuplicateMap.has(track.id)
             ? LOCAL_ENVIRONMENT_ID
             : origin.environmentId;
-          return resolveCoverArtSrc(track.coverHash, 512, envId);
+          return resolveCoverArtSrcForMediaSession(track.coverHash, envId);
         },
       },
     );
@@ -3752,30 +3753,34 @@ export class GracePlayerStore {
   private prewarmAdjacentMedia(index: number): void {
     const queue = this.state.queue;
     const current = queue[index];
+    const nextOne = this.queueTrackAtOffset(queue, index, 1);
     const neighbors = [
-      this.queueTrackAtOffset(queue, index, 1),
+      nextOne,
       this.queueTrackAtOffset(queue, index, 2),
       this.queueTrackAtOffset(queue, index, 3),
       this.queueTrackAtOffset(queue, index, -1),
     ];
-    if (typeof Image !== "undefined") {
-      const seen = new Set<string>();
-      for (const neighbor of neighbors) {
-        if (
-          neighbor?.coverHash &&
-          !isLocalCoverHash(neighbor.coverHash) &&
-          !seen.has(neighbor.coverHash)
-        ) {
-          const neighborEnvId = this.getTrackEnvironmentId(neighbor.id);
-          const cacheKey = `${neighborEnvId}:${neighbor.coverHash}`;
-          seen.add(cacheKey);
-          const resolved = resolveCoverArtSrc(neighbor.coverHash, 1024, neighborEnvId);
-          if (resolved !== undefined) {
-            const img = new Image();
-            img.decoding = "async";
-            img.src = resolved;
-          }
-        }
+    const connection =
+      typeof navigator !== "undefined"
+        ? (
+            navigator as Navigator & {
+              readonly connection?: { readonly saveData?: boolean };
+            }
+          ).connection
+        : undefined;
+    if (
+      typeof Image !== "undefined" &&
+      getNetworkProfile() === "lan-wifi" &&
+      connection?.saveData !== true &&
+      nextOne?.coverHash &&
+      !isLocalCoverHash(nextOne.coverHash)
+    ) {
+      const neighborEnvId = this.getTrackEnvironmentId(nextOne.id);
+      const resolved = resolveCoverArtSrc(nextOne.coverHash, 1024, neighborEnvId);
+      if (resolved !== undefined) {
+        const img = new Image();
+        img.decoding = "async";
+        img.src = resolved;
       }
     }
     if (

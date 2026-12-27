@@ -675,15 +675,15 @@ export function Listen(props: Props) {
     >
       {prevTrack && (
         <div className="peek-cover prev" aria-hidden="true">
-          <CoverArt track={prevTrack} large />
+          <CoverArt track={prevTrack} large defer={mini} />
         </div>
       )}
       <div className="artwork-frame">
-        <CoverArt track={track} large />
+        <CoverArt track={track} large defer={mini} />
       </div>
       {nextTrack && (
         <div className="peek-cover next" aria-hidden="true">
-          <CoverArt track={nextTrack} large />
+          <CoverArt track={nextTrack} large defer={mini} />
         </div>
       )}
       {seekFeedback && (

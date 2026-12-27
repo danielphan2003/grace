@@ -158,9 +158,25 @@ const remoteCoverFailures = new Map<string, number>();
 const remoteCoverInflight = new Set<string>();
 const pendingLocalCoverReads = new Set<string>();
 const coverUrlListeners = new Set<() => void>();
+const requestedLargeCoverKeys = new Set<string>();
+const REQUESTED_LARGE_COVER_LIMIT = 128;
 let remoteCoverCacheBytes = 0;
 let lastServerFingerprints = new Map<string, string>();
 let remoteCoverEpoch = 0;
+
+const coverArtRequestKey = (coverHash: string, envId?: EnvironmentId): string =>
+  `${envId === undefined || envId === LOCAL_ENVIRONMENT_ID ? "" : envId}|${coverHash}`;
+
+const rememberLargeCoverRequest = (coverHash: string, envId?: EnvironmentId): void => {
+  const key = coverArtRequestKey(coverHash, envId);
+  requestedLargeCoverKeys.delete(key);
+  requestedLargeCoverKeys.add(key);
+  while (requestedLargeCoverKeys.size > REQUESTED_LARGE_COVER_LIMIT) {
+    const oldest = requestedLargeCoverKeys.values().next().value;
+    if (oldest === undefined) break;
+    requestedLargeCoverKeys.delete(oldest);
+  }
+};
 
 const emitCoverUrls = (): void => {
   for (const listener of coverUrlListeners) {
@@ -314,6 +330,7 @@ export const resolveCoverArtSrc = (
   envId?: EnvironmentId,
 ): string | undefined => {
   if (!coverHash) return undefined;
+  if (width === 1024) rememberLargeCoverRequest(coverHash, envId);
   if (isLocalCoverHash(coverHash)) {
     const cached = localLibrary.getCoverObjectUrl(coverHash);
     if (cached !== undefined) return cached;
@@ -333,6 +350,16 @@ export const resolveCoverArtSrc = (
 
   const path = `/api/covers/${encodeURIComponent(coverHash)}?w=${width}`;
   return resolveRemoteCoverSrc(path, `${coverHash}|${width}`, envId);
+};
+
+export const resolveCoverArtSrcForMediaSession = (
+  coverHash: string | undefined,
+  envId?: EnvironmentId,
+): string | undefined => {
+  if (!coverHash) return undefined;
+  if (isLocalCoverHash(coverHash)) return resolveCoverArtSrc(coverHash, 512, envId);
+  const width = requestedLargeCoverKeys.has(coverArtRequestKey(coverHash, envId)) ? 1024 : 512;
+  return resolveCoverArtSrc(coverHash, width, envId);
 };
 
 export const resolveDiscoveryCoverSrc = (

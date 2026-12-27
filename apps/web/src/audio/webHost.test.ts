@@ -1,7 +1,7 @@
 import { STORAGE_KEY_LINKED_ENVIRONMENTS } from "@grace/client-runtime";
 import { afterEach, describe, expect, it, vi } from "vite-plus/test";
 import { disconnectRemote } from "./webAuth.ts";
-import { resolveCoverArtSrc } from "./webHost.ts";
+import { resolveCoverArtSrc, resolveCoverArtSrcForMediaSession } from "./webHost.ts";
 
 const FIXED_NOW_MS = 1_700_000_000_000;
 
@@ -160,5 +160,20 @@ describe("webHost remote cover cache", () => {
     expect(revokeObjectURL).toHaveBeenCalledTimes(1);
     expect(revokeObjectURL).toHaveBeenCalledWith("blob:remote-1");
     expect(resolveCoverArtSrc("cover-big-16", 512)).toBe("blob:remote-17");
+  });
+
+  it("reuses a requested large cover for Media Session instead of requesting 512", () => {
+    const { fetchMock } = setupRemoteCoverEnv();
+
+    expect(resolveCoverArtSrcForMediaSession("cover-session-small")).toBeUndefined();
+    expect(resolveCoverArtSrc("cover-session-large", 1024)).toBeUndefined();
+    expect(resolveCoverArtSrcForMediaSession("cover-session-large")).toBeUndefined();
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+    expect(fetchMock.mock.calls[0]?.[0]).toBe(
+      "https://cover.c-137.me/api/covers/cover-session-small?w=512",
+    );
+    expect(fetchMock.mock.calls[1]?.[0]).toBe(
+      "https://cover.c-137.me/api/covers/cover-session-large?w=1024",
+    );
   });
 });

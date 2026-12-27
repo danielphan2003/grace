@@ -1826,6 +1826,7 @@ interface PendingIdbWrite {
 export class LocalLibrary {
   private static readonly META_FLUSH_DEBOUNCE_MS = 250;
   private readonly memoryTracks = new Map<TrackId, LocalTrackRecord>();
+  private tracksLoaded = false;
   private readonly memoryCovers = new Map<string, StoredCoverRecord>();
   private readonly memoryAudio = new Map<string, StoredAudioBlobRecord>();
   private readonly memoryLyrics = new LruCache<TrackId, LyricsDocument>(LYRICS_CACHE_MAX_ENTRIES);
@@ -1958,11 +1959,11 @@ export class LocalLibrary {
     );
   }
 
-  private idbGetAll<T>(storeName: string): Promise<ReadonlyArray<T>> {
-    return this.idbRead<ReadonlyArray<T>>(
+  private idbGetAll<T>(storeName: string): Promise<ReadonlyArray<T> | null> {
+    return this.idbRead<ReadonlyArray<T> | null>(
       storeName,
       (store) => store.getAll(),
-      [],
+      null,
       (result) => (Array.isArray(result) ? (result as ReadonlyArray<T>) : []),
     );
   }
@@ -2232,10 +2233,17 @@ export class LocalLibrary {
   }
 
   async loadTracks(): Promise<ReadonlyArray<Track>> {
-    const stored = await this.idbGetAll<{ readonly id: TrackId } & LocalTrackRecord>(STORE_TRACKS);
-    for (const item of stored) {
-      if (!item?.track?.id) continue;
-      this.memoryTracks.set(item.track.id, item);
+    if (!this.tracksLoaded) {
+      const stored = await this.idbGetAll<{ readonly id: TrackId } & LocalTrackRecord>(
+        STORE_TRACKS,
+      );
+      if (stored !== null) {
+        for (const item of stored) {
+          if (!item?.track?.id) continue;
+          this.memoryTracks.set(item.track.id, item);
+        }
+        this.tracksLoaded = true;
+      }
     }
     return [...this.memoryTracks.values()]
       .sort((a, b) => b.addedAtMs - a.addedAtMs || a.track.id.localeCompare(b.track.id))
@@ -2535,6 +2543,7 @@ export class LocalLibrary {
         this.memoryAudio.set(trackId, record);
       }
     }
+    this.tracksLoaded = true;
     return { importedTracks, skippedCount, updatedLyricsCount };
   }
 
@@ -2574,6 +2583,7 @@ export class LocalLibrary {
         await this.idbDelete(STORE_COVERS, removedCoverHash);
       }
     }
+    this.tracksLoaded = true;
   }
 
   private async readMeta<T>(key: string, lsKey: string): Promise<T | null> {

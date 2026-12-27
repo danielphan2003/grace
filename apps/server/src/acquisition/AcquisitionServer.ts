@@ -69,6 +69,7 @@ const MAX_COVER_CACHE_BYTES = 32 * 1024 * 1024;
 const COVER_CACHE_TTL_MS = 60 * 60_000;
 const LYRICS_CACHE_TTL_MS = 30 * 60_000;
 const YOUTUBE_ID = /^[A-Za-z0-9_-]{11}$/u;
+const DEFAULT_YOUTUBE_AUDIO_FORMAT = "bestaudio[ext=webm]/bestaudio[ext=m4a]/bestaudio";
 
 const ALLOWED_COVER_HOSTS = [
   /^is\d+-ssl\.mzstatic\.com$/u,
@@ -1325,12 +1326,29 @@ const serveDiskYoutubeAudio = (
     stream.pipe(response);
   });
 
+const waitForResponseDrain = (
+  response: NodeHttp.ServerResponse,
+  signal: AbortSignal,
+): Promise<void> =>
+  new Promise<void>((resolve) => {
+    const onDone = (): void => {
+      response.off("drain", onDone);
+      response.off("close", onDone);
+      signal.removeEventListener("abort", onDone);
+      resolve();
+    };
+    response.once("drain", onDone);
+    response.once("close", onDone);
+    signal.addEventListener("abort", onDone, { once: true });
+  });
+
 const pipeWebBodyToResponse = async (
   body: ReadableStream<Uint8Array>,
   response: NodeHttp.ServerResponse,
   signal: AbortSignal,
-): Promise<boolean> => {
+): Promise<{ readonly ok: boolean; readonly bytesWritten: number }> => {
   const reader = body.getReader();
+  let bytesWritten = 0;
   const onAbort = (): void => {
     void reader.cancel().catch(() => {});
   };
@@ -1338,29 +1356,35 @@ const pipeWebBodyToResponse = async (
   try {
     while (!signal.aborted && !response.writableEnded) {
       const { done, value } = await reader.read();
-      if (done) return true;
+      if (done) return { ok: !signal.aborted && !response.destroyed, bytesWritten };
       if (value === undefined || value.byteLength === 0) continue;
-      if (!response.write(value)) {
-        await new Promise<void>((resolve) => {
-          const onDone = (): void => {
-            response.off("drain", onDone);
-            response.off("close", onDone);
-            signal.removeEventListener("abort", onDone);
-            resolve();
-          };
-          response.once("drain", onDone);
-          response.once("close", onDone);
-          signal.addEventListener("abort", onDone, { once: true });
-        });
+      const accepted = response.write(value);
+      bytesWritten += value.byteLength;
+      if (!accepted) {
+        await waitForResponseDrain(response, signal);
+        if (signal.aborted || response.destroyed) return { ok: false, bytesWritten };
       }
     }
-    return !signal.aborted;
+    return { ok: !signal.aborted && !response.destroyed && !response.writableEnded, bytesWritten };
   } catch {
-    return false;
+    return { ok: false, bytesWritten };
   } finally {
     signal.removeEventListener("abort", onAbort);
     reader.releaseLock();
   }
+};
+
+const writeBufferToResponse = async (
+  data: Uint8Array,
+  response: NodeHttp.ServerResponse,
+  signal: AbortSignal,
+): Promise<boolean> => {
+  if (data.byteLength === 0) return !signal.aborted && !response.destroyed;
+  if (signal.aborted || response.destroyed || response.writableEnded) return false;
+  if (!response.write(data)) {
+    await waitForResponseDrain(response, signal);
+  }
+  return !signal.aborted && !response.destroyed;
 };
 
 export const proxyDirectYoutubeStream = async (
@@ -1370,9 +1394,12 @@ export const proxyDirectYoutubeStream = async (
   deps: {
     readonly getYoutube?: () => Promise<YoutubeProvider>;
     readonly fetch?: (input: string | URL | Request, init?: RequestInit) => Promise<Response>;
+    readonly cacheDir?: string;
+    readonly download?: (id: string, cacheDir: string, formatId: string) => Promise<CachedAudio>;
   } = {},
 ): Promise<boolean> => {
   const fetchFn = deps.fetch ?? fetch;
+  const cacheDir = deps.cacheDir ?? config.youtubeCacheDir;
   const skipped = new Set<string>();
   const clientAbort = new AbortController();
   const onClientClose = (): void => {
@@ -1399,6 +1426,8 @@ export const proxyDirectYoutubeStream = async (
       }
       if (clientAbort.signal.aborted) return true;
       if (resolved === null) return false;
+      const hybridDownload =
+        resolved.itag !== undefined && resolved.itag.length > 0 ? deps.download : undefined;
 
       const total = resolved.contentLength;
       if (total !== undefined && total > 0) {
@@ -1449,11 +1478,11 @@ export const proxyDirectYoutubeStream = async (
         };
 
         // googlevideo client URLs can be capped to a leading window (the iOS client stops at
-        // 1 MiB). Probe the tail of the requested range in parallel with the first chunk before
-        // sending headers so we never commit to a URL that truncates mid-response or switch to
-        // another client's container and byte length halfway through.
+        // 1 MiB). Without a matching background download, probe the tail before committing to
+        // a URL that would truncate mid-response. With a background download, serve the first
+        // chunk immediately and continue from the downloaded file once the direct URL stops.
         const probeStart = Math.max(range.start, range.end - YT_RANGE_PROBE_BYTES + 1);
-        if (probeStart > firstSliceEnd) {
+        if (probeStart > firstSliceEnd && hybridDownload === undefined) {
           let probeOk = false;
           try {
             const probe = await fetchFn(resolved.url, {
@@ -1516,60 +1545,120 @@ export const proxyDirectYoutubeStream = async (
         if (range.kind === "partial") {
           outHeaders["content-range"] = `bytes ${range.start}-${range.end}/${total}`;
         }
+        let localPromise: Promise<CachedAudio> | undefined;
+        if (hybridDownload !== undefined && resolved.itag !== undefined) {
+          localPromise = hybridDownload(id, cacheDir, resolved.itag);
+          void localPromise.catch(() => {});
+        }
+
         response.writeHead(range.kind === "partial" ? 206 : 200, outHeaders);
 
-        const firstOk = await pipeWebBodyToResponse(
+        const firstPiped = await pipeWebBodyToResponse(
           firstUpstream.body,
           response,
           clientAbort.signal,
         );
-        if (!firstOk) {
+        if (clientAbort.signal.aborted || response.destroyed) return true;
+        if (!firstPiped.ok && localPromise === undefined) {
+          if (!response.writableEnded) response.destroy();
+          return true;
+        }
+        let offset = range.start + firstPiped.bytesWritten;
+        let useLocal = !firstPiped.ok || firstPiped.bytesWritten === 0;
+        if (useLocal && localPromise === undefined) {
           if (!response.writableEnded) response.destroy();
           return true;
         }
 
-        // Stream remaining bytes in bounded 1 MiB slices so googlevideo never throttles.
-        let offset = firstSliceEnd + 1;
+        // Stream bounded direct slices; when the direct URL stops (capped or transient
+        // failure), continue from the background yt-dlp download of the same itag.
         while (offset <= range.end && !clientAbort.signal.aborted && !response.writableEnded) {
-          const sliceEnd = Math.min(range.end, offset + YT_STREAM_CHUNK_BYTES - 1);
-          try {
-            const fetchSlice = () =>
-              fetchFn(resolved.url, {
-                redirect: "error",
-                headers: {
-                  "user-agent": resolved.userAgent,
-                  accept: "*/*",
-                  range: `bytes=${offset}-${sliceEnd}`,
-                },
-                signal: AbortSignal.any([clientAbort.signal, AbortSignal.timeout(15_000)]),
-              });
-            let nextUpstream = await fetchSlice();
-            if (
-              (nextUpstream.status !== 200 && nextUpstream.status !== 206) ||
-              nextUpstream.body === null
-            ) {
-              void nextUpstream.body?.cancel().catch(() => {});
-              // Retry the same format once for a transient googlevideo blip. Never switch to
-              // another client here: headers and the container are already on the wire.
-              nextUpstream = await fetchSlice();
+          if (!useLocal) {
+            const sliceStart = offset;
+            const sliceEnd = Math.min(range.end, sliceStart + YT_STREAM_CHUNK_BYTES - 1);
+            let fallback = false;
+            try {
+              const fetchSlice = () =>
+                fetchFn(resolved.url, {
+                  redirect: "error",
+                  headers: {
+                    "user-agent": resolved.userAgent,
+                    accept: "*/*",
+                    range: `bytes=${sliceStart}-${sliceEnd}`,
+                  },
+                  signal: AbortSignal.any([clientAbort.signal, AbortSignal.timeout(15_000)]),
+                });
+              let nextUpstream = await fetchSlice();
+              if (
+                (nextUpstream.status !== 200 && nextUpstream.status !== 206) ||
+                nextUpstream.body === null
+              ) {
+                void nextUpstream.body?.cancel().catch(() => {});
+                // Retry the same format once for a transient googlevideo blip.
+                nextUpstream = await fetchSlice();
+              }
+              if (
+                (nextUpstream.status !== 200 && nextUpstream.status !== 206) ||
+                nextUpstream.body === null
+              ) {
+                void nextUpstream.body?.cancel().catch(() => {});
+                fallback = true;
+              } else {
+                const piped = await pipeWebBodyToResponse(
+                  nextUpstream.body,
+                  response,
+                  clientAbort.signal,
+                );
+                offset += piped.bytesWritten;
+                const expected = sliceEnd - sliceStart + 1;
+                if (piped.ok && piped.bytesWritten === expected) {
+                  offset = sliceEnd + 1;
+                } else {
+                  fallback = true;
+                }
+              }
+            } catch {
+              fallback = true;
             }
-            if (
-              (nextUpstream.status !== 200 && nextUpstream.status !== 206) ||
-              nextUpstream.body === null
-            ) {
-              void nextUpstream.body?.cancel().catch(() => {});
-              response.destroy();
-              return true;
+            if (clientAbort.signal.aborted || response.destroyed) return true;
+            if (fallback) {
+              if (localPromise === undefined) {
+                if (!response.writableEnded) response.destroy();
+                return true;
+              }
+              useLocal = true;
             }
-            const ok = await pipeWebBodyToResponse(nextUpstream.body, response, clientAbort.signal);
-            if (!ok) {
+          }
+
+          if (useLocal) {
+            if (localPromise === undefined) {
               if (!response.writableEnded) response.destroy();
               return true;
             }
-            offset = sliceEnd + 1;
-          } catch {
-            if (!response.writableEnded) response.destroy();
-            return true;
+            let local: CachedAudio;
+            try {
+              local = await localPromise;
+            } catch {
+              if (!response.writableEnded) response.destroy();
+              return true;
+            }
+            if (clientAbort.signal.aborted || response.destroyed || response.writableEnded) {
+              return true;
+            }
+            if (local.data.byteLength !== total) {
+              if (!response.writableEnded) response.destroy();
+              return true;
+            }
+            const written = await writeBufferToResponse(
+              local.data.subarray(offset, range.end + 1),
+              response,
+              clientAbort.signal,
+            );
+            if (!written) {
+              if (!response.writableEnded) response.destroy();
+              return true;
+            }
+            offset = range.end + 1;
           }
         }
         if (!response.writableEnded) response.end();
@@ -1614,7 +1703,11 @@ export const proxyDirectYoutubeStream = async (
         const contentRange = upstream.headers.get("content-range");
         if (contentRange !== null) outHeaders["content-range"] = contentRange;
         response.writeHead(upstream.status, outHeaders);
-        await pipeWebBodyToResponse(upstream.body, response, clientAbort.signal);
+        const piped = await pipeWebBodyToResponse(upstream.body, response, clientAbort.signal);
+        if (!piped.ok) {
+          if (!response.writableEnded) response.destroy();
+          return true;
+        }
         if (!response.writableEnded) response.end();
         return true;
       } catch {
@@ -1869,6 +1962,7 @@ const prefetchYoutubeAudio = (id: string, cacheDir = config.youtubeCacheDir): vo
 const downloadYoutubeAudio = async (
   id: string,
   cacheDir = config.youtubeCacheDir,
+  formatId?: string,
 ): Promise<CachedAudio> => {
   if (!YOUTUBE_ID.test(id)) throw new Error("invalid video id");
   const now = Date.now();
@@ -1890,23 +1984,30 @@ const downloadYoutubeAudio = async (
         .then((bytes) => Buffer.from(bytes.buffer, bytes.byteOffset, bytes.byteLength));
 
     const executable = await optionalYtDlp();
-    const data = executable
-      ? await runBoundedBytes(
-          executable,
-          [
-            "--no-warnings",
-            "--no-progress",
-            "--no-playlist",
-            "--format",
-            "bestaudio[ext=webm]/bestaudio[ext=m4a]/bestaudio",
-            "-o",
-            "-",
-            `https://www.youtube.com/watch?v=${id}`,
-          ],
-          90_000,
-          MAX_AUDIO_BYTES,
-        ).catch(async () => downloadViaSabr())
-      : await downloadViaSabr();
+    const downloadViaYtDlp = async (): Promise<Buffer> => {
+      if (executable === undefined) throw new Error("yt-dlp unavailable");
+      return runBoundedBytes(
+        executable,
+        [
+          "--no-warnings",
+          "--no-progress",
+          "--no-playlist",
+          "--format",
+          formatId ?? DEFAULT_YOUTUBE_AUDIO_FORMAT,
+          "-o",
+          "-",
+          `https://www.youtube.com/watch?v=${id}`,
+        ],
+        90_000,
+        MAX_AUDIO_BYTES,
+      );
+    };
+    const data =
+      formatId !== undefined
+        ? await downloadViaYtDlp()
+        : executable !== undefined
+          ? await downloadViaYtDlp().catch(async () => downloadViaSabr())
+          : await downloadViaSabr();
     if (data.byteLength === 0) throw new Error("empty audio stream");
     const detected = detectAudioFormat(data);
     const entry: CachedAudio = {
@@ -2408,7 +2509,16 @@ const handleAcquisitionRequest = async (
         await serveDiskYoutubeAudio(request, response, diskAudio);
         return;
       }
-      const streamed = await proxyDirectYoutubeStream(videoId, request, response);
+      if (youtubeAudioInflight.has(videoId)) {
+        const audio = await downloadYoutubeAudio(videoId, cacheDir);
+        serveBufferedYoutubeAudio(request, response, audio);
+        return;
+      }
+      const ytDlpAvailable = (await optionalYtDlp()) !== undefined;
+      const streamed = await proxyDirectYoutubeStream(videoId, request, response, {
+        cacheDir,
+        ...(ytDlpAvailable ? { download: downloadYoutubeAudio } : {}),
+      });
       if (streamed) {
         prefetchYoutubeAudio(videoId, cacheDir);
         return;

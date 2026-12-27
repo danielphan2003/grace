@@ -97,6 +97,7 @@ interface DirectStream {
   contentLength: number | undefined;
   contentType: string;
   codec: string;
+  itag?: string;
   clientName: Profile;
   userAgent: string;
   expiresAt: number;
@@ -451,6 +452,7 @@ export class YoutubeProvider implements MusicProvider {
             contentType: format.mime_type.split(";")[0]!,
             contentLength: format.content_length,
             codec: format.mime_type.includes("opus") ? "opus" : "aac",
+            itag: String(format.itag),
             clientName: profile,
             userAgent:
               "USER_AGENT" in config ? config.USER_AGENT : client.session.context.client.userAgent,

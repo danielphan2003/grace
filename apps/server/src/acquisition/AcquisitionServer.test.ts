@@ -370,6 +370,7 @@ describe("@grace/server/acquisition/AcquisitionServer proxyDirectYoutubeStream",
       readonly contentLength: number;
       readonly contentType: string;
       readonly codec: string;
+      readonly itag?: string;
       readonly clientName: "IOS" | "ANDROID_VR";
       readonly userAgent: string;
       readonly expiresAt: number;
@@ -487,6 +488,69 @@ describe("@grace/server/acquisition/AcquisitionServer proxyDirectYoutubeStream",
     expect(res.headers.get("x-grace-youtube-client")).toBe("ANDROID_VR");
     expect(body).toEqual(payload);
     expect(probeCancelled).toBe(true);
+  });
+
+  it("streams the first direct chunk immediately and continues from the matching background download", async () => {
+    const payload = makePayload(TOTAL_SIZE);
+    const seenRanges: Array<string> = [];
+    const downloadCalls: Array<{ id: string; cacheDir: string; formatId: string }> = [];
+    let downloadStarted = false;
+
+    const mockFetch: (
+      input: string | URL | Request,
+      init?: RequestInit,
+    ) => Promise<Response> = async (_input, init) => {
+      const range = new Headers(init?.headers).get("range") ?? "";
+      seenRanges.push(range);
+      if (range === `bytes=0-${FIRST_CHUNK - 1}`) {
+        return new Response(makeTrackedBody(payload.slice(0, FIRST_CHUNK)), {
+          status: 206,
+          headers: { "content-range": `bytes 0-${FIRST_CHUNK - 1}/${TOTAL_SIZE}` },
+        });
+      }
+      return new Response("forbidden", { status: 403 });
+    };
+
+    const cacheDir = "/tmp/grace-yt-hybrid-test";
+    const { res, body } = await runProxy({
+      getYoutube: async () =>
+        makeMockProvider([
+          {
+            url: "https://rr1.googlevideo.com/capped-direct",
+            contentLength: TOTAL_SIZE,
+            contentType: "audio/webm",
+            codec: "opus",
+            itag: "251",
+            clientName: "ANDROID_VR",
+            userAgent: "test-agent",
+            expiresAt: EXPIRES_AT,
+          },
+        ]),
+      fetch: mockFetch,
+      cacheDir,
+      download: async (id, dir, formatId) => {
+        downloadCalls.push({ id, cacheDir: dir, formatId });
+        downloadStarted = true;
+        return {
+          data: Buffer.from(payload),
+          contentType: "audio/webm",
+          codec: "opus",
+          expiresAt: EXPIRES_AT,
+        };
+      },
+    });
+
+    expect(downloadStarted).toBe(true);
+    expect(downloadCalls).toEqual([{ id: VIDEO_ID, cacheDir, formatId: "251" }]);
+    expect(seenRanges).not.toContain(`bytes=${PROBE_START}-${TOTAL_SIZE - 1}`);
+    expect(seenRanges).toContain(`bytes=0-${FIRST_CHUNK - 1}`);
+    expect(seenRanges).toContain(
+      `bytes=${FIRST_CHUNK}-${Math.min(TOTAL_SIZE - 1, FIRST_CHUNK + 1024 * 1024 - 1)}`,
+    );
+    expect(res.status).toBe(200);
+    expect(res.headers.get("content-length")).toBe(String(TOTAL_SIZE));
+    expect(res.headers.get("x-grace-youtube-client")).toBe("ANDROID_VR");
+    expect(body).toEqual(payload);
   });
 
   it("cancels and aborts in-flight first chunk when probe fails and falls back to next client", async () => {

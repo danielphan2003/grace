@@ -147,6 +147,18 @@ describe("native offline host pinned-set gating", () => {
     expect(mock.getGetLocalAudioUriCalls()).toBe(1);
   });
 
+  it("drops a pinned id from the fast-path set after a local playback failure", () => {
+    const mock = makePlatform(["trk_bad"]);
+    const host = createNativeOfflineHost(mock.platform);
+    expect(host.getLocalAudioUri("trk_bad")).toBe("file:///offline/trk_bad.audio");
+    expect(mock.getGetLocalAudioUriCalls()).toBe(1);
+
+    host.invalidateLocalAudioUri?.("trk_bad");
+    expect(host.isTrackPinned("trk_bad")).toBe(false);
+    expect(host.getLocalAudioUri("trk_bad")).toBeNull();
+    expect(mock.getGetLocalAudioUriCalls()).toBe(1);
+  });
+
   it("does not cache a failed pin or unpin", async () => {
     const mock = makePlatform(["trk_keep"]);
     const host = createNativeOfflineHost(mock.platform);

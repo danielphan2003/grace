@@ -1875,6 +1875,15 @@ export class GraceClientStore {
       nextTrack = this.state.queue[snapshot.currentIndex] ?? null;
     }
 
+    if (
+      snapshot.error !== null &&
+      snapshot.error !== prevAudio.error &&
+      nextTrack &&
+      this.state.pinnedTrackIds.has(nextTrack.id)
+    ) {
+      this.offline?.invalidateLocalAudioUri?.(nextTrack.id);
+    }
+
     const trackChanged = (nextTrack?.id ?? null) !== prevTrackId;
     const playingChanged = snapshot.isPlaying !== prevAudio.isPlaying;
     const discreteAudioChanged =

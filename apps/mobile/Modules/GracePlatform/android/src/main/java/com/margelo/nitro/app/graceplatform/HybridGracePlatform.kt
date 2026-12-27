@@ -32,6 +32,7 @@ import java.util.concurrent.CompletableFuture
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicLong
 import javax.crypto.Cipher
@@ -79,6 +80,8 @@ class HybridGracePlatform : HybridGracePlatformSpec() {
   private var pinIndexFlushScheduled = false
   private var pinIndexFlushQueued = false
   private val pinIndexFlushLock = Any()
+  private val pinIndexValidationQueued = AtomicBoolean(false)
+  @Volatile private var pinIndexValidationDone = false
   private val coverBaseNamesLock = Any()
   private var coverBaseNames: MutableSet<String>? = null
   private val localAudioUriCache = ConcurrentHashMap<String, String>()
@@ -86,10 +89,6 @@ class HybridGracePlatform : HybridGracePlatformSpec() {
   @Volatile private var offlineHasUnindexedAudio = false
   @Volatile private var offlineUnindexedFlagReady = false
 
-  init {
-    activeInstanceRef = WeakReference(this)
-    runCatching { refreshUnindexedAudioFlag() }
-  }
   private val baseDownloadHttp = OkHttpClient.Builder()
     .connectTimeout(15, TimeUnit.SECONDS)
     .readTimeout(30, TimeUnit.SECONDS)
@@ -98,6 +97,11 @@ class HybridGracePlatform : HybridGracePlatformSpec() {
   private val downloadHttp = baseDownloadHttp.newBuilder()
     .addInterceptor(RelayE2eeInterceptor(baseDownloadHttp) { context() })
     .build()
+
+  init {
+    activeInstanceRef = WeakReference(this)
+    kvWriteExecutor.execute { runCatching { refreshUnindexedAudioFlag() } }
+  }
 
   private fun context(): Context =
     appContext ?: AndroidHost.context.applicationContext.also { appContext = it }
@@ -187,6 +191,7 @@ class HybridGracePlatform : HybridGracePlatformSpec() {
       }
     }
     cachedPinIndex = out
+    pinIndexValidationDone = false
     if (raw != null && !blobFile.isFile && raw.isNotEmpty()) {
       markPinIndexDirtyLocked()
     }
@@ -426,23 +431,89 @@ class HybridGracePlatform : HybridGracePlatformSpec() {
 
   override fun listPinnedTrackIds(): Array<String> {
     migrateLegacyComposeOfflineIfNeeded(context())
+    val ids = synchronized(this) {
+      OfflinePinIndex.pinnedTrackIds(readPinIndex())
+    }
+    schedulePinIndexValidation(force = true)
+    return ids.toTypedArray()
+  }
+
+  private fun schedulePinIndexValidation(force: Boolean = false) {
+    if (!force && pinIndexValidationDone) return
+    if (!pinIndexValidationQueued.compareAndSet(false, true)) return
+    kvWriteExecutor.execute {
+      try {
+        var attempts = 0
+        while (!validatePinIndexOnDisk() && attempts < PIN_INDEX_VALIDATION_MAX_ATTEMPTS) {
+          attempts += 1
+        }
+        pinIndexValidationDone = true
+      } finally {
+        pinIndexValidationQueued.set(false)
+      }
+    }
+  }
+
+  /**
+   * Validates pin index entries and cached cover names against disk without holding a lock
+   * across file stats. Returns false when the pin index mutated concurrently and the caller
+   * should retry against the new snapshot.
+   */
+  private fun validatePinIndexOnDisk(): Boolean {
     val dir = offlineDir()
-    val valid = mutableListOf<String>()
-    synchronized(this) {
-      val index = readPinIndex()
-      var dirty = false
-      for ((trackId, fileName) in index.entries.toList()) {
+    val (snapshot, gen) = synchronized(this) {
+      val index = cachedPinIndex
+      (if (index == null) null else HashMap(index)) to pinIndexGeneration.get()
+    }
+    val staleEntries = if (snapshot != null) {
+      OfflinePinIndex.staleEntries(snapshot) { fileName ->
         val f = File(dir, fileName)
-        if (f.isFile && f.length() > 0L) {
-          valid.add(trackId)
-        } else {
-          index.remove(trackId)
-          dirty = true
+        f.isFile && f.length() > 0L
+      }
+    } else {
+      emptyList()
+    }
+    val staleCovers = staleCoverNamesOnDisk()
+
+    var retry = false
+    var removedIds: List<String>? = null
+    if (staleEntries.isNotEmpty()) {
+      synchronized(this) {
+        val index = cachedPinIndex
+        if (index != null && pinIndexGeneration.get() == gen) {
+          val removed = mutableListOf<String>()
+          for ((trackId, fileName) in staleEntries) {
+            if (OfflinePinIndex.removeIfUnchanged(index, trackId, fileName)) {
+              removed.add(trackId)
+            }
+          }
+          if (removed.isNotEmpty()) {
+            removedIds = removed
+            markPinIndexDirtyLocked()
+          }
+        } else if (index != null) {
+          retry = true
         }
       }
-      if (dirty) markPinIndexDirtyLocked()
     }
-    return valid.toTypedArray()
+    removedIds?.forEach { localAudioUriCache.remove(it) }
+    if (staleCovers.isNotEmpty()) {
+      synchronized(coverBaseNamesLock) {
+        coverBaseNames?.removeAll(staleCovers.toSet())
+      }
+    }
+    return !retry
+  }
+
+  private fun staleCoverNamesOnDisk(): List<String> {
+    val names = coverBaseNames ?: return emptyList()
+    val snapshot = synchronized(coverBaseNamesLock) { HashSet(names) }
+    if (snapshot.isEmpty()) return emptyList()
+    val dir = offlineCoversDir()
+    return snapshot.filter { name ->
+      val f = File(dir, name)
+      !f.isFile || f.length() <= 0L
+    }
   }
 
   private fun computeUnindexedAudioFlag(): Boolean {
@@ -491,7 +562,10 @@ class HybridGracePlatform : HybridGracePlatformSpec() {
 
   private fun invalidateOfflineAudioCaches() {
     localAudioUriCache.clear()
-    refreshUnindexedAudioFlag()
+    synchronized(offlineUnindexedFlagLock) {
+      offlineUnindexedFlagReady = false
+    }
+    kvWriteExecutor.execute { runCatching { refreshUnindexedAudioFlag() } }
   }
 
   override fun getLocalAudioUri(trackId: String): String? {
@@ -500,18 +574,24 @@ class HybridGracePlatform : HybridGracePlatformSpec() {
       return if (cached == LOCAL_AUDIO_URI_ABSENT) null else cached
     }
     val indexedName = synchronized(this) { readPinIndex()[trackId] }
-    val fileName = if (indexedName != null) {
-      indexedName
-    } else {
-      ensureUnindexedAudioFlag()
-      if (!offlineHasUnindexedAudio) {
-        cacheLocalAudioUri(trackId, LOCAL_AUDIO_URI_ABSENT)
-        return null
-      }
-      hashedFileName(trackId)
+    if (indexedName != null) {
+      val uri = OfflinePinIndex.fileUri(offlineDir(), indexedName)
+      cacheLocalAudioUri(trackId, uri)
+      schedulePinIndexValidation()
+      return uri
     }
+    ensureUnindexedAudioFlag()
+    if (!offlineHasUnindexedAudio) {
+      cacheLocalAudioUri(trackId, LOCAL_AUDIO_URI_ABSENT)
+      return null
+    }
+    val fileName = hashedFileName(trackId)
     val file = File(offlineDir(), fileName)
-    val uri = if (file.isFile && file.length() > 0L) "file://${file.absolutePath}" else null
+    val uri = if (file.isFile && file.length() > 0L) {
+      OfflinePinIndex.fileUri(offlineDir(), fileName)
+    } else {
+      null
+    }
     cacheLocalAudioUri(trackId, uri ?: LOCAL_AUDIO_URI_ABSENT)
     return uri
   }
@@ -615,16 +695,13 @@ class HybridGracePlatform : HybridGracePlatformSpec() {
   }
 
   override fun getLocalCoverUri(trackId: String): String? {
-    val fileName = "${hashedBaseName(trackId)}.cover"
-    val names = coverNames()
-    if (fileName !in names) return null
-    val file = File(offlineCoversDir(), fileName)
-    return if (file.isFile && file.length() > 0L) {
-      "file://${file.absolutePath}"
-    } else {
-      names.remove(fileName)
-      null
-    }
+    val uri = OfflinePinIndex.coverUri(
+      coverNames(),
+      hashedBaseName(trackId),
+      offlineCoversDir(),
+    ) ?: return null
+    schedulePinIndexValidation()
+    return uri
   }
 
   override fun pinCover(trackId: String, url: String, authHeader: String): Promise<String> =
@@ -1236,6 +1313,7 @@ class HybridGracePlatform : HybridGracePlatformSpec() {
     private const val COVER_CACHE_TRIM_TARGET_BYTES = 48L shl 20
     private const val MAX_CACHED_COVER_BYTES = 8 shl 20
     private const val PIN_INDEX_FLUSH_DEBOUNCE_MS = 1_000L
+    private const val PIN_INDEX_VALIDATION_MAX_ATTEMPTS = 3
     private const val REQUEST_PICK_LOCAL_AUDIO_FOLDER = 4102
     private val kvBlobCache = ConcurrentHashMap<String, String>()
     private val kvBlobWriteGen = ConcurrentHashMap<String, Long>()

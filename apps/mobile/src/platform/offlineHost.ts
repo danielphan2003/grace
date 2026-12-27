@@ -36,6 +36,9 @@ export function createNativeOfflineHost(platform: NativeOfflinePlatform): GraceO
       if (uri === null) pinned.delete(trackId);
       return uri;
     },
+    invalidateLocalAudioUri: (trackId) => {
+      ensurePinnedTrackIds().delete(trackId);
+    },
     getLocalCoverUri: (trackId) => {
       if (coverUriCache.has(trackId)) return coverUriCache.get(trackId) ?? null;
       const uri = platform.getLocalCoverUri(trackId) ?? null;

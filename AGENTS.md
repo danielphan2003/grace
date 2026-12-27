@@ -27,6 +27,7 @@ Grace is Daniel's self-hosted music platform (`projects/grace/` inside `factory`
 
 - One module per service in order: imports, errors and schemas, `Context.Service` tag with its interface inline (no standalone `*Shape` interface; consumers reference `Foo["Service"]`), private `make`, then `export const layer = Layer.effect(Foo, make)`.
 - Import Effect subpaths and service modules as namespaces (`import * as Effect from "effect/Effect"`, `import * as LibraryStore from "./LibraryStore.ts"`).
+- Use `Predicate.isObject` / `Predicate.isTagged` from `effect/Predicate`, bare `export const isFoo = Schema.is(Foo)` predicates, and shared guards from `@grace/contracts` (`packages/contracts/src/guards.ts`) instead of local `isRecord` or primitive guard clones (`grace/no-duplicate-type-guards`).
 - Keep transport handlers thin: decode input, call one service method, and map typed errors to transport responses. Business logic belongs in domain services so HTTP, WebSocket, OpenSubsonic `/rest`, and background workers share the same methods.
 - Define typed failures with `Schema.TaggedError` and fixed or attribute-derived `override get message()` (never interpolating `cause.message` or raw payloads). Catch known tags with `Effect.catchTags({ ... })`, even for one tag.
 - Use `Effect.fn("Service.operation")` for public service methods and I/O. Use `Effect.fnUntraced` only for per-row/per-chunk helpers already covered by an enclosing span, and comment why.

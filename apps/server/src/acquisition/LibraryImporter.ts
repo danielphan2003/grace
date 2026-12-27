@@ -4,6 +4,7 @@ import * as NodeCrypto from "node:crypto";
 import * as NodeFSP from "node:fs/promises";
 import * as NodeHttp from "node:http";
 import * as NodePath from "node:path";
+import * as Predicate from "effect/Predicate";
 
 import { improvesQuality, inspectAudio } from "../scanner/AudioQuality.ts";
 import { retagAudioFile, type TrackTagPatch } from "./AudioTagger.ts";
@@ -64,9 +65,7 @@ export const readJsonBody = async (
 };
 
 export const asJsonRecord = (value: unknown): Record<string, unknown> | null =>
-  typeof value === "object" && value !== null && !Array.isArray(value)
-    ? (value as Record<string, unknown>)
-    : null;
+  Predicate.isObject(value) ? value : null;
 
 const resolveLibraryAudio = async (
   musicDir: string,
@@ -89,10 +88,10 @@ const parseCoverPayload = (
 ):
   | { readonly cover: { readonly mimeType: string; readonly data: Buffer } }
   | { readonly error: "invalid cover payload" | "invalid cover payload size" } => {
-  if (typeof raw !== "object" || raw === null || Array.isArray(raw)) {
+  if (!Predicate.isObject(raw)) {
     return { error: "invalid cover payload" };
   }
-  const candidate = raw as { mimeType?: unknown; dataBase64?: unknown };
+  const candidate = raw;
   if (
     typeof candidate.mimeType !== "string" ||
     typeof candidate.dataBase64 !== "string" ||

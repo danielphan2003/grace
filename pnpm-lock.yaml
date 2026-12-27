@@ -481,6 +481,9 @@ importers:
       '@grace/contracts':
         specifier: workspace:*
         version: link:../contracts
+      effect:
+        specifier: 'catalog:'
+        version: 4.2.1
 
   packages/lyrics-alignment:
     dependencies:

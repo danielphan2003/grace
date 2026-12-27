@@ -1,4 +1,5 @@
 import { describe, expect, it } from "vite-plus/test";
+import * as Predicate from "effect/Predicate";
 import * as Schema from "effect/Schema";
 import {
   FavoritesResponse as FavoritesResponseSchema,
@@ -122,7 +123,7 @@ const baseMemory = {
 };
 
 const normalizeMemoryLikeOld = (raw: unknown): unknown => {
-  if (typeof raw !== "object" || raw === null || Array.isArray(raw)) return raw;
+  if (!Predicate.isObject(raw)) return raw;
   const out: Record<string, unknown> = {};
   for (const [key, value] of Object.entries(raw)) {
     if ((key === "trackId" || key === "placeLabel" || key === "note") && value === "") {
@@ -376,15 +377,12 @@ describe("parsers direct validator parity", () => {
       favoritedAtMs: { trk_1: 1234.6, trk_2: -5, "": 10, trk_3: Number.NaN },
     };
     const oldFavs = (raw: unknown) => {
-      const normalized =
-        typeof raw === "object" && raw !== null && !Array.isArray(raw)
-          ? {
-              trackIds: (raw as Record<string, unknown>).trackIds,
-              favoritedAtMs: sanitizeFavoriteTimestamps(
-                (raw as Record<string, unknown>).favoritedAtMs,
-              ),
-            }
-          : raw;
+      const normalized = Predicate.isObject(raw)
+        ? {
+            trackIds: raw.trackIds,
+            favoritedAtMs: sanitizeFavoriteTimestamps(raw.favoritedAtMs),
+          }
+        : raw;
       const decoded = decodeFavoritesSchema(normalized);
       return {
         trackIds: decoded.trackIds,
@@ -467,20 +465,18 @@ describe("parsers direct validator parity", () => {
 
   it("matches LyricsDocument normalization and schema for valid and invalid payloads", () => {
     const normalizeLyricsLikeOld = (raw: unknown): unknown => {
-      if (typeof raw !== "object" || raw === null || Array.isArray(raw)) return raw;
-      const obj = raw as Record<string, unknown>;
+      if (!Predicate.isObject(raw)) return raw;
+      const obj = raw;
       const lines = Array.isArray(obj.lines) ? obj.lines : [];
       const normalizedLines = lines.map((line, index) => {
-        if (typeof line !== "object" || line === null || Array.isArray(line)) return line;
-        const lineObj = line as Record<string, unknown>;
+        if (!Predicate.isObject(line)) return line;
+        const lineObj = line;
         const next = lines[index + 1];
         const nextStartMs =
-          typeof next === "object" &&
-          next !== null &&
-          !Array.isArray(next) &&
-          typeof (next as Record<string, unknown>).startMs === "number" &&
-          Number.isInteger((next as Record<string, unknown>).startMs)
-            ? ((next as Record<string, unknown>).startMs as number)
+          Predicate.isObject(next) &&
+          typeof next.startMs === "number" &&
+          Number.isInteger(next.startMs)
+            ? next.startMs
             : undefined;
         const startMs =
           typeof lineObj.startMs === "number" && Number.isInteger(lineObj.startMs)

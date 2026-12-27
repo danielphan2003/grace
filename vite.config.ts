@@ -84,6 +84,7 @@ export default defineConfig({
       "typescript/restrict-template-expressions": "off",
       "typescript/unbound-method": "off",
       "grace/namespace-node-imports": "error",
+      "grace/no-duplicate-type-guards": "error",
       "grace/no-em-dash-copy": "error",
       "grace/no-global-process-runtime": "error",
       "grace/no-inline-schema-compile": "error",
@@ -117,6 +118,12 @@ export default defineConfig({
       {
         files: ["**/*.{test,spec,testkit}.{ts,tsx}", "**/{test,tests,testkit,testing,fixtures}/**"],
         rules: { "grace/prefer-effect-fn": "off" },
+      },
+      {
+        files: ["packages/providers/src/**/*.ts"],
+        rules: {
+          "grace/no-duplicate-type-guards": "off",
+        },
       },
       {
         files: ["scripts/**/*.ts"],

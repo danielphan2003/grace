@@ -4,6 +4,7 @@ import * as NodeFS from "node:fs";
 import * as NodeFSP from "node:fs/promises";
 import * as NodeHttp from "node:http";
 import * as NodePath from "node:path";
+import * as Predicate from "effect/Predicate";
 
 import {
   AcoustIdProvider,
@@ -376,13 +377,10 @@ const recognitionProviders = buildRecognitionProviders();
 const parseRemoteRecognitionCredentials = (
   raw: unknown,
 ): RemoteRecognitionCredentials | undefined => {
-  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return undefined;
-  const obj = raw as Record<string, unknown>;
+  if (!Predicate.isObject(raw)) return undefined;
+  const obj = raw;
   const str = (value: unknown): string => (typeof value === "string" ? value.trim() : "");
-  const acrRaw =
-    obj.acrcloud && typeof obj.acrcloud === "object" && !Array.isArray(obj.acrcloud)
-      ? (obj.acrcloud as Record<string, unknown>)
-      : undefined;
+  const acrRaw = Predicate.isObject(obj.acrcloud) ? obj.acrcloud : undefined;
   const acrHost = str(acrRaw?.host);
   const acrKey = str(acrRaw?.accessKey);
   const acrSecret = str(acrRaw?.accessSecret);
@@ -390,16 +388,10 @@ const parseRemoteRecognitionCredentials = (
     acrHost && acrKey && acrSecret
       ? { host: acrHost, accessKey: acrKey, accessSecret: acrSecret }
       : undefined;
-  const auddRaw =
-    obj.audd && typeof obj.audd === "object" && !Array.isArray(obj.audd)
-      ? (obj.audd as Record<string, unknown>)
-      : undefined;
+  const auddRaw = Predicate.isObject(obj.audd) ? obj.audd : undefined;
   const auddToken = str(auddRaw?.token);
   const audd = auddToken ? { token: auddToken } : undefined;
-  const acoustRaw =
-    obj.acoustid && typeof obj.acoustid === "object" && !Array.isArray(obj.acoustid)
-      ? (obj.acoustid as Record<string, unknown>)
-      : undefined;
+  const acoustRaw = Predicate.isObject(obj.acoustid) ? obj.acoustid : undefined;
   const acoustToken = str(acoustRaw?.token);
   const acoustid = acoustToken ? { token: acoustToken } : undefined;
   if (!acrcloud && !audd && !acoustid) return undefined;
@@ -2108,8 +2100,8 @@ export const statDiskYoutubeAudio = async (
     if (metaRaw.length > 0) {
       try {
         const parsed: unknown = JSON.parse(metaRaw);
-        if (typeof parsed === "object" && parsed !== null && !Array.isArray(parsed)) {
-          meta = parsed as Record<string, unknown>;
+        if (Predicate.isObject(parsed)) {
+          meta = parsed;
         }
       } catch {
         meta = {};
@@ -2193,11 +2185,9 @@ const writeDiskYoutubeAudio = async (
         try {
           const existing: unknown = JSON.parse(existingRaw);
           if (
-            typeof existing === "object" &&
-            existing !== null &&
-            !Array.isArray(existing) &&
-            typeof (existing as Record<string, unknown>).itag === "string" &&
-            (existing as Record<string, unknown>).itag !== entry.itag
+            Predicate.isObject(existing) &&
+            typeof existing.itag === "string" &&
+            existing.itag !== entry.itag
           ) {
             return;
           }
@@ -2716,10 +2706,7 @@ const handleAcquisitionRequest = async (
 
     if (request.method === "POST" && url.pathname === "/lyrics/candidates") {
       const rawBody = await readJsonBody(request);
-      const body =
-        rawBody && typeof rawBody === "object" && !Array.isArray(rawBody)
-          ? (rawBody as Record<string, unknown>)
-          : {};
+      const body = Predicate.isObject(rawBody) ? rawBody : {};
       const query = typeof body.query === "string" ? body.query.trim() : "";
       const title = typeof body.title === "string" ? body.title.trim() : "";
       const artist = typeof body.artist === "string" ? body.artist.trim() : "";

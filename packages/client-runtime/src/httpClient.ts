@@ -15,6 +15,7 @@ import * as Inspectable from "effect/Inspectable";
 import * as HttpIncomingMessage from "effect/http/HttpIncomingMessage";
 import * as Option from "effect/Option";
 import * as Pipeable from "effect/Pipeable";
+import * as Predicate from "effect/Predicate";
 import * as Schema from "effect/Schema";
 import * as Stream from "effect/Stream";
 
@@ -562,13 +563,12 @@ const extractErrorMessage = (body: string, fallback: string): string => {
   }
   try {
     const parsed = JSON.parse(trimmed) as unknown;
-    if (typeof parsed === "object" && parsed !== null && !Array.isArray(parsed)) {
-      const record = parsed as Record<string, unknown>;
+    if (Predicate.isObject(parsed)) {
       const msg =
-        typeof record.error === "string" && record.error.length > 0
-          ? record.error
-          : typeof record.message === "string" && record.message.length > 0
-            ? record.message
+        typeof parsed.error === "string" && parsed.error.length > 0
+          ? parsed.error
+          : typeof parsed.message === "string" && parsed.message.length > 0
+            ? parsed.message
             : null;
       if (msg !== null) return capitalizeFirst(msg);
     }

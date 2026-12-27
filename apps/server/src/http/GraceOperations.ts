@@ -68,7 +68,6 @@ import {
   parseLyricsByFormat,
 } from "../scanner/LyricsParser.ts";
 import * as SyncHub from "../sync/SyncHub.ts";
-import * as HttpConditional from "./HttpConditional.ts";
 
 export class OperationBadRequestError extends Schema.TaggedError<OperationBadRequestError>()(
   "GraceOperationBadRequestError",

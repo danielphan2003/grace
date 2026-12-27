@@ -12,7 +12,6 @@ import * as Clock from "effect/Clock";
 import * as Effect from "effect/Effect";
 import * as Option from "effect/Option";
 
-import * as CoverVariants from "../library/CoverVariants.ts";
 import * as CoverStorage from "../library/CoverStorage.ts";
 import type * as LibraryStore from "../library/LibraryStore.ts";
 import type * as LibraryScanner from "../scanner/LibraryScanner.ts";

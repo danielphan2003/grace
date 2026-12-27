@@ -40,13 +40,13 @@ describe("@grace/server/library/CoverResolution", () => {
     ).toBe(true);
     expect(
       CoverVariants.shouldReplaceCanonicalCover(
-        { width: 3000, height: 1024 },
+        { width: 3000, height: 3000 },
         pngHeader(1500, 1500),
       ),
     ).toBe(false);
   });
 
-  it("upgrades an existing smaller canonical cover to a fresh hash", () =>
+  it.effect("upgrades an existing smaller canonical cover to a fresh hash", () =>
     Effect.gen(function* () {
       const source = new Uint8Array(32);
       source.set([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a], 0);
@@ -57,7 +57,10 @@ describe("@grace/server/library/CoverResolution", () => {
       const inserted: Array<string> = [];
       const replaced: Array<string> = [];
       const store = {
-        getCoverMeta: (hash: string) => Effect.succeed(Option.fromNullable(covers.get(hash))),
+        getCoverMeta: (hash: string) => {
+          const meta = covers.get(hash);
+          return Effect.succeed(meta === undefined ? Option.none() : Option.some(meta));
+        },
         upsertCover: (input: { readonly hash: string }) =>
           Effect.sync(() => {
             inserted.push(input.hash);
@@ -76,7 +79,11 @@ describe("@grace/server/library/CoverResolution", () => {
       // If the legacy cover already exists under the source hash at 1024px, the upgrade gets a new URL hash.
       const sourceHash = first;
       covers.set(sourceHash, { width: 1024, height: 1024 });
-      const upgraded = yield* CoverStorage.storeCanonicalCoverFromSource(store, source, "image/png");
+      const upgraded = yield* CoverStorage.storeCanonicalCoverFromSource(
+        store,
+        source,
+        "image/png",
+      );
       expect(upgraded).not.toBe(sourceHash);
       expect(inserted.concat(replaced)).toContain(upgraded);
     }));

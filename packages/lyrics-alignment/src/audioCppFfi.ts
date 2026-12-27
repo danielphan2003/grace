@@ -1,7 +1,7 @@
 // @effect-diagnostics nodeBuiltinImport:off -- Bun native FFI binding for pingdotgg/audio.cpp C ABI (v0.x).
 import { CString, FFIType, type Pointer, dlopen, ptr, toArrayBuffer } from "bun:ffi";
 
-import type { PcmAudio } from "./audioDecode.ts";
+import { type PcmAudio, resampleMonoLinear } from "./audioDecode.ts";
 import type { RawAlignedWord } from "./romanize.ts";
 
 export interface AudioCppAlignerSession {
@@ -19,6 +19,7 @@ export interface AudioCppAlignerSession {
 export interface AudioCppSeparatorSession {
   readonly backend: string;
   readonly separateVocals: (audio: PcmAudio) => PcmAudio;
+  readonly separateVocalsMono?: (audio: PcmAudio, targetSampleRate: number) => PcmAudio;
   readonly dispose: () => void;
 }
 
@@ -265,6 +266,28 @@ export const bindAudioCppFfi = (libraryPath: string): AudioCppFfiLibrary => {
     return { samples: copy, sampleRate, channels };
   };
 
+  const prepareVocalsMonoFromPointer = (
+    samplesAddress: bigint,
+    frames: number,
+    sampleRate: number,
+    channels: number,
+    targetSampleRate: number,
+  ): PcmAudio => {
+    const length = frames * channels;
+    if (samplesAddress === 0n || frames <= 0 || channels <= 0 || length <= 0) {
+      return { samples: new Float32Array(0), sampleRate, channels: 1 };
+    }
+    const view = new Float32Array(
+      toArrayBuffer(Number(samplesAddress) as Pointer, 0, length * Float32Array.BYTES_PER_ELEMENT),
+    );
+    const resampled = resampleMonoLinear({ samples: view, sampleRate, channels }, targetSampleRate);
+    // Guarantee an owned buffer before audiocpp_result_free invalidates the native view.
+    if (resampled.samples.buffer === view.buffer) {
+      return { samples: resampled.samples.slice(), sampleRate: resampled.sampleRate, channels: 1 };
+    }
+    return resampled;
+  };
+
   return {
     abiVersion: `${abiMajor}.${abiMinor}.${abiPatch}`,
     buildVersion: syms.audiocpp_build_version()?.toString() ?? "unknown",
@@ -346,85 +369,107 @@ export const bindAudioCppFfi = (libraryPath: string): AudioCppFfiLibrary => {
     loadSeparator(modelPath, options) {
       const { modelPtr, sessionPtr, backend } = openModelAndSession(modelPath, "sep", options);
       let sessionDisposed = false;
+      const runSeparateVocals = <T>(
+        audio: PcmAudio,
+        readResult: (
+          samplesAddress: bigint,
+          frames: number,
+          sampleRate: number,
+          channels: number,
+        ) => T,
+      ): T => {
+        const rawRequestPtr = syms.audiocpp_request_create();
+        if (!rawRequestPtr) {
+          throw new Error("audio.cpp could not allocate separation request");
+        }
+        const requestPtr = Number(rawRequestPtr) as Pointer;
+        const resultOut = new BigUint64Array(1);
+        try {
+          const frames = Math.floor(audio.samples.length / audio.channels);
+          check(
+            syms.audiocpp_request_set_audio(
+              requestPtr,
+              ptr(audio.samples),
+              BigInt(frames),
+              audio.sampleRate,
+              audio.channels,
+            ),
+            "separation audio",
+          );
+          check(syms.audiocpp_session_run(sessionPtr, requestPtr, ptr(resultOut)), "separation");
+          const resultPtr = Number(resultOut[0]) as Pointer;
+          const streamCount = Number(syms.audiocpp_result_named_audio_count(resultPtr));
+          const idOut = new BigUint64Array(1);
+          const samplesOut = new BigUint64Array(1);
+          const framesOut = new BigUint64Array(1);
+          const sampleRateOut = new Int32Array(1);
+          const channelsOut = new Int32Array(1);
+
+          if (streamCount > 0) {
+            for (let i = 0; i < streamCount; i += 1) {
+              check(
+                syms.audiocpp_result_named_audio(
+                  resultPtr,
+                  BigInt(i),
+                  ptr(idOut),
+                  ptr(samplesOut),
+                  ptr(framesOut),
+                  ptr(sampleRateOut),
+                  ptr(channelsOut),
+                ),
+                "named audio read",
+              );
+              const streamName = readCStringPtr(idOut[0]!).toLowerCase();
+              if (streamName === "vocals" || streamName.includes("vocal")) {
+                return readResult(
+                  samplesOut[0]!,
+                  Number(framesOut[0]!),
+                  sampleRateOut[0]!,
+                  channelsOut[0]!,
+                );
+              }
+            }
+            throw new Error("HTDemucs separation output did not include a vocals stem");
+          }
+
+          check(
+            syms.audiocpp_result_audio(
+              resultPtr,
+              ptr(samplesOut),
+              ptr(framesOut),
+              ptr(sampleRateOut),
+              ptr(channelsOut),
+            ),
+            "audio read",
+          );
+          return readResult(
+            samplesOut[0]!,
+            Number(framesOut[0]!),
+            sampleRateOut[0]!,
+            channelsOut[0]!,
+          );
+        } finally {
+          if (resultOut[0]! !== 0n) {
+            syms.audiocpp_result_free(Number(resultOut[0]!) as Pointer);
+          }
+          syms.audiocpp_request_free(requestPtr);
+        }
+      };
       return {
         backend,
         separateVocals(audio) {
-          const rawRequestPtr = syms.audiocpp_request_create();
-          if (!rawRequestPtr) {
-            throw new Error("audio.cpp could not allocate separation request");
-          }
-          const requestPtr = Number(rawRequestPtr) as Pointer;
-          const resultOut = new BigUint64Array(1);
-          try {
-            const frames = Math.floor(audio.samples.length / audio.channels);
-            check(
-              syms.audiocpp_request_set_audio(
-                requestPtr,
-                ptr(audio.samples),
-                BigInt(frames),
-                audio.sampleRate,
-                audio.channels,
-              ),
-              "separation audio",
-            );
-            check(syms.audiocpp_session_run(sessionPtr, requestPtr, ptr(resultOut)), "separation");
-            const resultPtr = Number(resultOut[0]) as Pointer;
-            const streamCount = Number(syms.audiocpp_result_named_audio_count(resultPtr));
-            const idOut = new BigUint64Array(1);
-            const samplesOut = new BigUint64Array(1);
-            const framesOut = new BigUint64Array(1);
-            const sampleRateOut = new Int32Array(1);
-            const channelsOut = new Int32Array(1);
-
-            if (streamCount > 0) {
-              for (let i = 0; i < streamCount; i += 1) {
-                check(
-                  syms.audiocpp_result_named_audio(
-                    resultPtr,
-                    BigInt(i),
-                    ptr(idOut),
-                    ptr(samplesOut),
-                    ptr(framesOut),
-                    ptr(sampleRateOut),
-                    ptr(channelsOut),
-                  ),
-                  "named audio read",
-                );
-                const streamName = readCStringPtr(idOut[0]!).toLowerCase();
-                if (streamName === "vocals" || streamName.includes("vocal")) {
-                  return copyAudioFromPointer(
-                    samplesOut[0]!,
-                    Number(framesOut[0]!),
-                    sampleRateOut[0]!,
-                    channelsOut[0]!,
-                  );
-                }
-              }
-              throw new Error("HTDemucs separation output did not include a vocals stem");
-            }
-
-            check(
-              syms.audiocpp_result_audio(
-                resultPtr,
-                ptr(samplesOut),
-                ptr(framesOut),
-                ptr(sampleRateOut),
-                ptr(channelsOut),
-              ),
-              "audio read",
-            );
-            return copyAudioFromPointer(
-              samplesOut[0]!,
-              Number(framesOut[0]!),
-              sampleRateOut[0]!,
-              channelsOut[0]!,
-            );
-          } finally {
-            if (resultOut[0]! !== 0n) {
-              syms.audiocpp_result_free(Number(resultOut[0]!) as Pointer);
-            }
-            syms.audiocpp_request_free(requestPtr);
-          }
+          return runSeparateVocals(audio, copyAudioFromPointer);
+        },
+        separateVocalsMono(audio, targetSampleRate) {
+          return runSeparateVocals(audio, (samplesAddress, frames, sampleRate, channels) =>
+            prepareVocalsMonoFromPointer(
+              samplesAddress,
+              frames,
+              sampleRate,
+              channels,
+              targetSampleRate,
+            ),
+          );
         },
         dispose() {
           if (sessionDisposed) return;

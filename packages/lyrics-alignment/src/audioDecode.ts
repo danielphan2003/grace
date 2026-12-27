@@ -95,20 +95,81 @@ export const downmixToMono = (audio: PcmAudio): PcmAudio => {
 };
 
 export const resampleMonoLinear = (audio: PcmAudio, targetSampleRate: number): PcmAudio => {
-  const mono = audio.channels === 1 ? audio : downmixToMono(audio);
-  if (mono.sampleRate === targetSampleRate || mono.samples.length === 0) {
-    return mono;
+  const channels = audio.channels;
+  const samples = audio.samples;
+
+  if (channels === 1) {
+    if (audio.sampleRate === targetSampleRate || samples.length === 0) {
+      return audio;
+    }
+    const ratio = audio.sampleRate / targetSampleRate;
+    const targetLength = Math.max(1, Math.round(samples.length / ratio));
+    const out = new Float32Array(targetLength);
+    const lastIdx = samples.length - 1;
+    for (let i = 0; i < targetLength; i += 1) {
+      const srcPos = i * ratio;
+      const idx = Math.floor(srcPos);
+      const frac = srcPos - idx;
+      const a = samples[Math.min(idx, lastIdx)] ?? 0;
+      const b = samples[Math.min(idx + 1, lastIdx)] ?? a;
+      out[i] = a + (b - a) * frac;
+    }
+    return { samples: out, sampleRate: targetSampleRate, channels: 1 };
   }
-  const ratio = mono.sampleRate / targetSampleRate;
-  const targetLength = Math.max(1, Math.round(mono.samples.length / ratio));
+
+  const frames = Math.floor(samples.length / channels);
+  if (audio.sampleRate === targetSampleRate || frames === 0) {
+    return downmixToMono(audio);
+  }
+
+  const ratio = audio.sampleRate / targetSampleRate;
+  const targetLength = Math.max(1, Math.round(frames / ratio));
   const out = new Float32Array(targetLength);
-  const lastIdx = mono.samples.length - 1;
+  const lastIdx = frames - 1;
+
+  if (channels === 2) {
+    // Round at the downmix boundary (Math.fround) to stay bit-exact with downmixToMono -> resample.
+    // Adding 0 first matches `let sum = 0; sum += l; sum += r;` for (-0, -0) pairs.
+    for (let i = 0; i < targetLength; i += 1) {
+      const srcPos = i * ratio;
+      const idx = Math.floor(srcPos);
+      const frac = srcPos - idx;
+      const idxA = idx < lastIdx ? idx : lastIdx;
+      const idxB = idx + 1 < lastIdx ? idx + 1 : lastIdx;
+      const baseA = idxA * 2;
+      const a = Math.fround((0 + samples[baseA]! + samples[baseA + 1]!) * 0.5);
+      let b = a;
+      if (idxB !== idxA) {
+        const baseB = idxB * 2;
+        b = Math.fround((0 + samples[baseB]! + samples[baseB + 1]!) * 0.5);
+      }
+      out[i] = a + (b - a) * frac;
+    }
+    return { samples: out, sampleRate: targetSampleRate, channels: 1 };
+  }
+
+  const invChannels = 1 / channels;
   for (let i = 0; i < targetLength; i += 1) {
     const srcPos = i * ratio;
     const idx = Math.floor(srcPos);
     const frac = srcPos - idx;
-    const a = mono.samples[Math.min(idx, lastIdx)] ?? 0;
-    const b = mono.samples[Math.min(idx + 1, lastIdx)] ?? a;
+    const idxA = idx < lastIdx ? idx : lastIdx;
+    const idxB = idx + 1 < lastIdx ? idx + 1 : lastIdx;
+    let sumA = 0;
+    const baseA = idxA * channels;
+    for (let ch = 0; ch < channels; ch += 1) {
+      sumA += samples[baseA + ch] ?? 0;
+    }
+    const a = Math.fround(sumA * invChannels);
+    let b = a;
+    if (idxB !== idxA) {
+      let sumB = 0;
+      const baseB = idxB * channels;
+      for (let ch = 0; ch < channels; ch += 1) {
+        sumB += samples[baseB + ch] ?? 0;
+      }
+      b = Math.fround(sumB * invChannels);
+    }
     out[i] = a + (b - a) * frac;
   }
   return { samples: out, sampleRate: targetSampleRate, channels: 1 };

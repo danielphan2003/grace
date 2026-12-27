@@ -619,8 +619,9 @@ export const createAlignmentWorkerEngine = (
         sampleRate: HTDEMUCS_SAMPLE_RATE,
         channels: 2,
       });
-      const vocals = separator.separateVocals(stereo44k);
-      const mono16k = resampleMonoLinear(vocals, MMS_SAMPLE_RATE);
+      const mono16k = separator.separateVocalsMono
+        ? separator.separateVocalsMono(stereo44k, MMS_SAMPLE_RATE)
+        : resampleMonoLinear(separator.separateVocals(stereo44k), MMS_SAMPLE_RATE);
       return { mono16k, usedVocals: true, separatorBackend: separator.backend };
     }
     const mono16k = await decodeAudio(options.audioPath, {

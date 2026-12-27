@@ -274,6 +274,7 @@ patchedDependencies:
   nitro-ui-navigation@0.6.1: 67ad07874e32ff9ba8c05e3ee2be744a32383f45b3424dc3f30506292e119043
   nitro-ui-renderer@0.6.1: 94b8506242fb604f17972192340a801b94ee3deb612763ef7919ed4abfe3cc0b
   nitro-ui-runtime@0.6.1: 8f0ab04c397f5a8b094bef519276c1231e21aacb16057b3cde9d571aa1a34718
+  slsk-client@2.0.2: f544b11d893804554ab7b291683a76cdc5f68d743878964bd9f61c5e11618338
 
 importers:
 
@@ -504,7 +505,7 @@ importers:
         version: 0.32.0
       slsk-client:
         specifier: 'catalog:'
-        version: 2.0.2
+        version: 2.0.2(patch_hash=f544b11d893804554ab7b291683a76cdc5f68d743878964bd9f61c5e11618338)
       youtubei.js:
         specifier: 'catalog:'
         version: 18.3.0
@@ -4701,7 +4702,7 @@ snapshots:
       mrmime: 2.0.1
       totalist: 3.0.1
 
-  slsk-client@2.0.2:
+  slsk-client@2.0.2(patch_hash=f544b11d893804554ab7b291683a76cdc5f68d743878964bd9f61c5e11618338):
     dependencies:
       debug: 4.4.3
     transitivePeerDependencies:

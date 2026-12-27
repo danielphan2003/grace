@@ -72,15 +72,22 @@ out_dir = sys.argv[1]
 tree_dir = os.path.join(out_dir, "tree")
 
 nm_roots = set()
-for dirpath, dirnames, _filenames in os.walk(tree_dir, followlinks=False):
-    rel_dir = os.path.relpath(dirpath, tree_dir)
-    if rel_dir == ".":
-        rel_dir = ""
-    parts = rel_dir.split("/") if rel_dir else []
-    if "node_modules" in parts:
-        idx = parts.index("node_modules")
-        nm_roots.add("/".join(parts[:idx + 1]))
-        dirnames[:] = []
+stack = [("", tree_dir)]
+while stack:
+    rel_dir, abs_dir = stack.pop()
+    try:
+        it = os.scandir(abs_dir)
+    except OSError:
+        continue
+    with it:
+        for entry in it:
+            if not entry.is_dir(follow_symlinks=False):
+                continue
+            rel = os.path.join(rel_dir, entry.name) if rel_dir else entry.name
+            if entry.name == "node_modules":
+                nm_roots.add(rel)
+            else:
+                stack.append((rel, entry.path))
 
 # Materialize each node_modules root as a real writable directory so tools that
 # create .vite/.cache inside node_modules never mutate the read-only TreeArtifact.
@@ -91,26 +98,31 @@ def inside_nm_root(rel_path):
 
 # Materialize ancestors of any symlink whose target escapes node_modules roots
 # (for example pnpm workspace links pointing at ../../packages/*).
-for dirpath, dirnames, filenames in os.walk(tree_dir, followlinks=False):
-    rel_dir = os.path.relpath(dirpath, tree_dir)
-    if rel_dir == ".":
-        rel_dir = ""
-    for entry in dirnames + filenames:
-        full = os.path.join(dirpath, entry)
-        if not os.path.islink(full):
-            continue
-        linkname = os.readlink(full)
-        rel = os.path.join(rel_dir, entry) if rel_dir else entry
-        if os.path.isabs(linkname):
-            target_outside = True
-        else:
-            norm = os.path.normpath(os.path.join(os.path.dirname(rel), linkname))
-            target_outside = not inside_nm_root(norm)
-        if target_outside:
-            cur = os.path.dirname(rel)
-            while cur and inside_nm_root(cur):
-                materialize.add(cur)
-                cur = os.path.dirname(cur)
+stack = [("", tree_dir)]
+while stack:
+    rel_dir, abs_dir = stack.pop()
+    try:
+        it = os.scandir(abs_dir)
+    except OSError:
+        continue
+    with it:
+        for entry in it:
+            if entry.is_symlink():
+                linkname = os.readlink(entry.path)
+                rel = os.path.join(rel_dir, entry.name) if rel_dir else entry.name
+                if os.path.isabs(linkname):
+                    target_outside = True
+                else:
+                    norm = os.path.normpath(os.path.join(os.path.dirname(rel), linkname))
+                    target_outside = not inside_nm_root(norm)
+                if target_outside:
+                    cur = os.path.dirname(rel)
+                    while cur and inside_nm_root(cur):
+                        materialize.add(cur)
+                        cur = os.path.dirname(cur)
+            elif entry.is_dir(follow_symlinks=False):
+                rel = os.path.join(rel_dir, entry.name) if rel_dir else entry.name
+                stack.append((rel, entry.path))
 
 dirs_out = sorted(materialize)
 links_out = []
@@ -118,12 +130,13 @@ for rel_dir in dirs_out:
     abs_dir = os.path.join(tree_dir, rel_dir)
     if not os.path.isdir(abs_dir):
         continue
-    for entry in sorted(os.listdir(abs_dir)):
-        rel = os.path.join(rel_dir, entry)
-        full = os.path.join(tree_dir, rel)
-        if os.path.islink(full):
-            links_out.append(["verbatim", rel, os.readlink(full)])
-        elif os.path.isdir(full) and rel in materialize:
+    with os.scandir(abs_dir) as it:
+        entries = sorted(it, key=lambda e: e.name)
+    for entry in entries:
+        rel = os.path.join(rel_dir, entry.name)
+        if entry.is_symlink():
+            links_out.append(["verbatim", rel, os.readlink(entry.path)])
+        elif entry.is_dir(follow_symlinks=False) and rel in materialize:
             continue
         else:
             links_out.append(["tree", rel])

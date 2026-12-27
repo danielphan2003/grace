@@ -149,6 +149,9 @@ export class GraceApiClient {
   private readonly host: GraceHttpHost;
   private clientsCache: GraceHttpApiClients | null = null;
   private rpcClient: GraceRpcClient | null = null;
+  private cachedAuthToken: string | null = null;
+  private cachedAuthHeaderValue: string | null = null;
+  private directMediaBaseCache: { readonly base: string; readonly usable: boolean } | null = null;
 
   constructor(host: GraceHttpHost) {
     this.host = host;
@@ -184,7 +187,26 @@ export class GraceApiClient {
 
   getAuthHeader(): string | null {
     const token = this.host.getConnection()?.token;
-    return token && token.length > 0 ? `Bearer ${token}` : null;
+    if (!token || token.length === 0) return null;
+    if (token === this.cachedAuthToken) return this.cachedAuthHeaderValue;
+    const header = `Bearer ${token}`;
+    this.cachedAuthToken = token;
+    this.cachedAuthHeaderValue = header;
+    return header;
+  }
+
+  private directMediaBase(): string | null {
+    const base = this.baseUrl();
+    const cached = this.directMediaBaseCache;
+    if (cached !== null && cached.base === base) {
+      return cached.usable ? base : null;
+    }
+    const usable =
+      base.length === 0 ||
+      this.urlBuilder().media.cover({ params: { hash: "probe" }, query: { w: 1 } }) ===
+        `${base}/api/covers/probe?w=1`;
+    this.directMediaBaseCache = { base, usable };
+    return usable ? base : null;
   }
 
   private run<T, E>(
@@ -250,13 +272,31 @@ export class GraceApiClient {
 
   coverUrl(coverId: string | undefined, width = 512): string | null {
     if (!coverId) return null;
+    const normalizedWidth = normalizeCoverWidth(width);
+    const base = this.directMediaBase();
+    if (base !== null && typeof coverId === "string" && coverId !== "." && coverId !== "..") {
+      return `${base}/api/covers/${encodeURIComponent(coverId)}?w=${normalizedWidth}`;
+    }
     return this.urlBuilder().media.cover({
       params: { hash: coverId },
-      query: { w: normalizeCoverWidth(width) },
+      query: { w: normalizedWidth },
     });
   }
 
   streamUrl(trackId: string, format?: "opus", bitrateKbps = 128): string {
+    const useOpus = format === "opus";
+    const base = this.directMediaBase();
+    if (
+      base !== null &&
+      typeof trackId === "string" &&
+      trackId.length > 0 &&
+      trackId !== "." &&
+      trackId !== ".." &&
+      (!useOpus || Number.isInteger(bitrateKbps))
+    ) {
+      const path = `${base}/api/tracks/${encodeURIComponent(trackId)}/stream`;
+      return useOpus ? `${path}?format=opus&bitrate=${bitrateKbps}` : path;
+    }
     return this.urlBuilder().media.streamTrack({
       params: { id: TrackId.make(trackId) },
       query: format === "opus" ? { format, bitrate: bitrateKbps } : {},

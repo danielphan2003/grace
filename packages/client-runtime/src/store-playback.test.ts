@@ -912,8 +912,27 @@ describe("GraceClientStore playback", () => {
       },
     });
 
+    const customCoverTrack: Track = {
+      ...sampleTrack,
+      id: "trk_build_custom_cover" as TrackId,
+      title: "Custom Cover",
+      coverHash: "cov_custom",
+    };
+    const specialTrack: Track = {
+      ...sampleTrack,
+      id: "trk build/星?x#y" as TrackId,
+      title: "Special Build",
+      coverHash: "cov 星/a?b",
+    };
+
     store.setLocalTracks([localDup], (id) => `file:///local/${id}.flac`);
-    store.setLocalCoverResolver((id) => (id === localDup.id ? `file:///covers/${id}.jpg` : null));
+    store.setLocalCoverResolver((id) =>
+      id === localDup.id
+        ? `file:///covers/${id}.jpg`
+        : id === customCoverTrack.id
+          ? "file:///custom/cover.jpg"
+          : null,
+    );
     store.setConnection({ serverUrl: "https://grace.c-137.me", token: "tok_build" });
     await store.syncAll();
 
@@ -925,6 +944,20 @@ describe("GraceClientStore playback", () => {
     expect(remoteRef.authHeader).toBe("Bearer tok_build");
     expect(remoteRef.replayGainDb).toBe(-6.5);
     expect(remoteRef.isFavorite).toBe(true);
+
+    const customCoverRef = store.buildAudioTrackRef(customCoverTrack);
+    expect(customCoverRef.streamUrl).toBe(
+      "https://grace.c-137.me/api/tracks/trk_build_custom_cover/stream?format=opus&bitrate=128",
+    );
+    expect(customCoverRef.coverUrl).toBe("file:///custom/cover.jpg");
+
+    const specialRef = store.buildAudioTrackRef(specialTrack);
+    expect(specialRef.streamUrl).toBe(
+      "https://grace.c-137.me/api/tracks/trk%20build%2F%E6%98%9F%3Fx%23y/stream?format=opus&bitrate=128",
+    );
+    expect(specialRef.coverUrl).toBe(
+      "https://grace.c-137.me/api/covers/cov%20%E6%98%9F%2Fa%3Fb?w=512",
+    );
 
     const losslessRef = store.buildAudioTrackRef(remoteTrack, { forceLossless: true });
     expect(losslessRef.streamUrl).toBe("https://grace.c-137.me/api/tracks/trk_build_remote/stream");

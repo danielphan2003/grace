@@ -6,6 +6,7 @@ import { vi } from "vite-plus/test";
 import { GraceApiClient } from "./api.ts";
 import {
   getGraceHttpApiClients,
+  getGraceHttpApiUrlBuilder,
   getGraceHttpClient,
   GraceHttpError,
   GraceRequestSignal,
@@ -302,6 +303,80 @@ describe("Grace Effect HttpClient adapter", () => {
       expect(metadata.candidates[0]?.artworkThumbUrl).toBeUndefined();
     }),
   );
+
+  it("matches the contract URL builder for media fast paths and preserves validation fallbacks", () => {
+    const bases = [
+      "",
+      "https://grace.c-137.me",
+      "https://grace.c-137.me/",
+      "https://grace.c-137.me/base",
+      "HTTPS://Example.COM:443",
+    ];
+    const ids = ["trk_01", "a/b", "a b", "café", "星", "a?b", "a#b", "a%20b", "a'b(c)*!~"];
+    const hashes = ["cov_1", ...ids];
+    for (const base of bases) {
+      const host: GraceHttpHost = {
+        getConnection: () => (base.length > 0 ? { serverUrl: base, token: "tok_parity" } : null),
+        fetch: async () => makeResponse({}),
+      };
+      const api = new GraceApiClient(host);
+      const builder = getGraceHttpApiUrlBuilder(base);
+      for (const id of ids) {
+        expect(api.streamUrl(id)).toBe(
+          builder.media.streamTrack({ params: { id: TrackId.make(id) }, query: {} }),
+        );
+        expect(api.streamUrl(id, "opus", 160)).toBe(
+          builder.media.streamTrack({
+            params: { id: TrackId.make(id) },
+            query: { format: "opus", bitrate: 160 },
+          }),
+        );
+      }
+      for (const hash of hashes) {
+        for (const width of [512, 127.6, 0, -5, Number.NaN, Number.POSITIVE_INFINITY]) {
+          const normalizedWidth = Number.isFinite(width) ? Math.max(1, Math.round(width)) : 512;
+          expect(api.coverUrl(hash, width)).toBe(
+            builder.media.cover({ params: { hash }, query: { w: normalizedWidth } }),
+          );
+        }
+      }
+      for (const id of ["", ".", ".."]) {
+        expect(() =>
+          builder.media.streamTrack({ params: { id: TrackId.make(id) }, query: {} }),
+        ).toThrow();
+        expect(() => api.streamUrl(id)).toThrow();
+      }
+      for (const hash of [".", ".."]) {
+        expect(() => builder.media.cover({ params: { hash }, query: { w: 512 } })).toThrow();
+        expect(() => api.coverUrl(hash, 512)).toThrow();
+      }
+    }
+    const api = new GraceApiClient({
+      getConnection: () => ({ serverUrl: "https://grace.c-137.me", token: "tok_parity" }),
+      fetch: async () => makeResponse({}),
+    });
+    expect(() => api.streamUrl("trk_01", "opus", 128.5)).toThrow();
+    expect(api.coverUrl(undefined)).toBeNull();
+    expect(api.coverUrl("")).toBeNull();
+    expect(api.streamUrl("trk_01")).toBe("https://grace.c-137.me/api/tracks/trk_01/stream");
+  });
+
+  it("caches the bearer auth header per token and refreshes when the connection changes", () => {
+    let token = "tok_one";
+    const host: GraceHttpHost = {
+      getConnection: () =>
+        token.length > 0 ? { serverUrl: "https://grace.c-137.me", token } : null,
+      fetch: async () => makeResponse({}),
+    };
+    const api = new GraceApiClient(host);
+    const first = api.getAuthHeader();
+    expect(first).toBe("Bearer tok_one");
+    expect(api.getAuthHeader()).toBe(first);
+    token = "tok_two";
+    expect(api.getAuthHeader()).toBe("Bearer tok_two");
+    token = "";
+    expect(api.getAuthHeader()).toBeNull();
+  });
 
   it.effect("normalizes fractional and non-finite width and durationMs values", () =>
     Effect.gen(function* () {

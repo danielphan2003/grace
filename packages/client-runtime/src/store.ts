@@ -2961,19 +2961,51 @@ export class GraceClientStore {
     track: Track,
     options?: { readonly forceLossless?: boolean },
   ): GraceAudioTrackRef {
-    const origin = this.getTrackOrigin(track.id);
-    const api = this.getApiForOrigin(origin);
+    const primaryEnvId = this.primaryRemoteEnvId;
+    const primarySession =
+      primaryEnvId !== null && this.remoteSessions.size === 1
+        ? this.remoteSessions.get(primaryEnvId)
+        : undefined;
+    const primaryOrigin = primarySession !== undefined ? this.getTrackOrigin(track.id) : null;
     let streamUrl: string;
-    if (options?.forceLossless) {
-      if (!api) {
-        streamUrl = this.streamUrlForTrackWithOrigin(track, origin, api) ?? "";
-      } else if (isOnDemandTrackId(origin.rawTrackId)) {
-        streamUrl = this.onDemandStreamUrlFor(api, track, origin);
+    let coverUrl: string | null;
+    let authHeader: string | null;
+    if (
+      primarySession !== undefined &&
+      primaryOrigin !== null &&
+      primaryOrigin.environmentId === primaryEnvId &&
+      primaryOrigin.rawTrackId === track.id &&
+      !isOnDemandTrackId(primaryOrigin.rawTrackId) &&
+      !this.localDuplicateMap.has(track.id) &&
+      !this.state.pinnedTrackIds.has(track.id)
+    ) {
+      const api = primarySession.api;
+      if (options?.forceLossless) {
+        streamUrl = api.streamUrl(primaryOrigin.rawTrackId);
+      } else if (this.shouldUseMeteredOpusForOrigin(primaryOrigin)) {
+        streamUrl = api.streamUrl(primaryOrigin.rawTrackId, "opus", 128);
       } else {
-        streamUrl = api.streamUrl(origin.rawTrackId);
+        streamUrl = api.streamUrl(primaryOrigin.rawTrackId);
       }
+      const customCover = this.localCoverUriResolver?.(track.id) ?? null;
+      coverUrl = customCover ? customCover : api.coverUrl(track.coverHash, 512);
+      authHeader = api.getAuthHeader();
     } else {
-      streamUrl = this.streamUrlForTrackWithOrigin(track, origin, api) ?? "";
+      const origin = primaryOrigin ?? this.getTrackOrigin(track.id);
+      const api = this.getApiForOrigin(origin);
+      if (options?.forceLossless) {
+        if (!api) {
+          streamUrl = this.streamUrlForTrackWithOrigin(track, origin, api) ?? "";
+        } else if (isOnDemandTrackId(origin.rawTrackId)) {
+          streamUrl = this.onDemandStreamUrlFor(api, track, origin);
+        } else {
+          streamUrl = api.streamUrl(origin.rawTrackId);
+        }
+      } else {
+        streamUrl = this.streamUrlForTrackWithOrigin(track, origin, api) ?? "";
+      }
+      coverUrl = this.coverUrlForTrackWithOrigin(track, 512, origin, api);
+      authHeader = api?.getAuthHeader() ?? null;
     }
 
     let replayGainDb: number | null = null;
@@ -2992,8 +3024,8 @@ export class GraceClientStore {
       album: track.album,
       durationMs: track.durationMs,
       streamUrl,
-      coverUrl: this.coverUrlForTrackWithOrigin(track, 512, origin, api),
-      authHeader: api?.getAuthHeader() ?? null,
+      coverUrl,
+      authHeader,
       replayGainDb,
       replayGainPeak,
       isFavorite: this.state.favoriteIds.has(track.id),

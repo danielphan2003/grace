@@ -58,6 +58,7 @@ if (typeof globalScope.FormData === "undefined") {
   globalScope.FormData = GraceFormDataShim;
 }
 
+// oxlint-disable-next-line grace/no-ad-hoc-errors -- HTTP client response boundary error carries wire status.
 export class GraceHttpError extends Error {
   readonly status: number;
 

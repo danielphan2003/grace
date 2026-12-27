@@ -91,7 +91,7 @@ declare function clearTimeout(handle: unknown): void;
 
 import {
   audioRevisionOf,
-  InvalidCapabilitiesError,
+  isInvalidCapabilitiesError,
   isOnDemandTrackId,
   type LyricsDisplayPrefs,
   type OnDemandCatalogSong,
@@ -2137,7 +2137,7 @@ export class GraceClientStore {
             reachable: true,
           };
         } catch (error) {
-          if (!(error instanceof InvalidCapabilitiesError) && !(error instanceof SyntaxError)) {
+          if (!isInvalidCapabilitiesError(error) && !(error instanceof SyntaxError)) {
             throw error;
           }
           // Server returned non-standard capabilities payload; treat as legacy server.
@@ -3685,7 +3685,7 @@ export class GraceClientStore {
       } catch (capError) {
         if (
           (capError instanceof GraceHttpError && capError.status === 404) ||
-          capError instanceof InvalidCapabilitiesError
+          isInvalidCapabilitiesError(capError)
         ) {
           const fallbackCaps =
             session.config.lastCapabilities ??

@@ -20,11 +20,8 @@ export const artworkUrlResolutionPx = (url: string | undefined): number => {
 };
 
 /**
- * Flags both under-sized covers and canonical covers that compressed so heavily
- * relative to their dimensions that they are very likely a soft/upscaled source.
- * Modern codecs (`image/avif`, `image/webp`) routinely compress crisp high-res
- * covers below the JPEG/PNG bytes-per-pixel floor, so they are checked by
- * dimensions only.
+ * Flags under-sized covers and JPEG/PNG covers below the bytes-per-pixel floor.
+ * AVIF/WebP are checked by dimensions only because crisp art compresses smaller.
  */
 export const isLikelyLowQualityCover = (
   width: number,

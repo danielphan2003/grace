@@ -54,14 +54,56 @@ const MAX_NODE_ID_LENGTH = 128;
 
 const textDecoder = new TextDecoder("utf-8");
 
+const RelayTunnelFailureCode = Schema.Literals([
+  "forbidden",
+  "relay_disabled",
+  "relay_capacity_exceeded",
+  "node_offline",
+  "node_replaced",
+  "too_many_requests",
+  "too_many_streams",
+  "tunnel_backpressure",
+  "invalid_node_frame",
+  "empty_node_response",
+  "node_error",
+  "relay_request_timeout",
+]);
+type RelayTunnelFailureCode = typeof RelayTunnelFailureCode.Type;
+
 export class RelayTunnelError extends Schema.TaggedError<RelayTunnelError>()("RelayTunnelError", {
-  status: Schema.Int,
+  code: RelayTunnelFailureCode,
   reason: Schema.String,
 }) {
   override get message(): string {
     return this.reason;
   }
 }
+
+const relayTunnelErrorStatus = (code: RelayTunnelFailureCode): number => {
+  switch (code) {
+    case "forbidden":
+      return 403;
+    case "relay_disabled":
+      return 404;
+    case "too_many_requests":
+    case "too_many_streams":
+    case "tunnel_backpressure":
+      return 429;
+    case "invalid_node_frame":
+    case "empty_node_response":
+    case "node_error":
+      return 502;
+    case "relay_capacity_exceeded":
+    case "node_offline":
+    case "node_replaced":
+      return 503;
+    case "relay_request_timeout":
+      return 504;
+  }
+};
+
+const relayTunnelErrorResponse = (err: RelayTunnelError) =>
+  json({ error: err.reason }, relayTunnelErrorStatus(err.code));
 
 class PayloadTooLargeError extends Schema.TaggedError<PayloadTooLargeError>()(
   "PayloadTooLargeError",
@@ -108,7 +150,7 @@ interface InflightHttpEntry {
   readonly resetIdleTimer: () => void;
   readonly noteQueued: () => void;
   readonly noteConsumed: () => void;
-  readonly fail: (status: number, reason: string, notifyNode?: boolean) => void;
+  readonly fail: (code: RelayTunnelFailureCode, reason?: string, notifyNode?: boolean) => void;
   readonly cleanup: () => void;
 }
 
@@ -127,7 +169,7 @@ interface RegisteredNode {
   readonly closeNode: (code: number, reason: string) => void;
   readonly inflightHttp: Map<string, InflightHttpEntry>;
   readonly clientStreams: Map<string, ClientStreamEntry>;
-  readonly cleanupChildren: (reason: string) => void;
+  readonly cleanupChildren: (code: RelayTunnelFailureCode, reason?: string) => void;
 }
 
 export class RelayHub extends Context.Service<
@@ -190,14 +232,14 @@ const makeHub = Effect.sync(() => {
     clientAuthProof: string,
   ) {
     if (!isValidAuthProof(clientAuthProof)) {
-      return yield* new RelayTunnelError({ status: 403, reason: "forbidden" });
+      return yield* new RelayTunnelError({ code: "forbidden", reason: "forbidden" });
     }
     const existing = nodes.get(nodeId);
     if (existing === undefined) {
       return { online: false };
     }
     if (!timingSafeEqualHex(clientAuthProof, existing.clientAuthProof)) {
-      return yield* new RelayTunnelError({ status: 403, reason: "forbidden" });
+      return yield* new RelayTunnelError({ code: "forbidden", reason: "forbidden" });
     }
     return { online: true, connectedAtMs: existing.connectedAtMs };
   });
@@ -209,13 +251,13 @@ const makeHub = Effect.sync(() => {
     const existing = nodes.get(nodeId);
     if (existing !== undefined) {
       if (!timingSafeEqualHex(nodeAuthProof, existing.nodeAuthProof)) {
-        return yield* new RelayTunnelError({ status: 403, reason: "forbidden" });
+        return yield* new RelayTunnelError({ code: "forbidden", reason: "forbidden" });
       }
       return;
     }
     if (nodes.size >= MAX_NODES) {
       return yield* new RelayTunnelError({
-        status: 503,
+        code: "relay_capacity_exceeded",
         reason: "relay_capacity_exceeded",
       });
     }
@@ -231,14 +273,14 @@ const makeHub = Effect.sync(() => {
     const existing = nodes.get(input.nodeId);
     if (existing !== undefined) {
       if (!timingSafeEqualHex(input.nodeAuthProof, existing.nodeAuthProof)) {
-        return yield* new RelayTunnelError({ status: 403, reason: "forbidden" });
+        return yield* new RelayTunnelError({ code: "forbidden", reason: "forbidden" });
       }
       nodes.delete(input.nodeId);
       existing.cleanupChildren("node_replaced");
       existing.closeNode(1000, "replaced");
     } else if (nodes.size >= MAX_NODES) {
       return yield* new RelayTunnelError({
-        status: 503,
+        code: "relay_capacity_exceeded",
         reason: "relay_capacity_exceeded",
       });
     }
@@ -256,9 +298,9 @@ const makeHub = Effect.sync(() => {
       closeNode: input.closeNode,
       inflightHttp,
       clientStreams,
-      cleanupChildren: (reason: string) => {
+      cleanupChildren: (code: RelayTunnelFailureCode, reason = code) => {
         for (const req of Array.from(inflightHttp.values())) {
-          req.fail(503, reason, false);
+          req.fail(code, reason, false);
         }
         inflightHttp.clear();
         for (const stream of Array.from(clientStreams.values())) {
@@ -301,7 +343,7 @@ const makeHub = Effect.sync(() => {
       req.noteQueued();
       Deferred.doneUnsafe(req.firstFrameDeferred, Effect.succeed(framed));
     } else if (!Queue.offerUnsafe(req.queue, framed)) {
-      req.fail(429, "tunnel_backpressure");
+      req.fail("tunnel_backpressure");
     } else {
       req.noteQueued();
     }
@@ -337,7 +379,7 @@ const makeHub = Effect.sync(() => {
         try {
           frameBytes = base64ToBytes(msg.frameBase64);
         } catch {
-          req.fail(502, "invalid_node_frame");
+          req.fail("invalid_node_frame");
           return;
         }
         deliverHttpFrame(entry, msg.reqId, frameBytes);
@@ -348,7 +390,7 @@ const makeHub = Effect.sync(() => {
         const req = entry.inflightHttp.get(msg.reqId);
         if (req === undefined || req.settled) return;
         if (!req.started) {
-          req.fail(502, "empty_node_response", false);
+          req.fail("empty_node_response", "empty_node_response", false);
           return;
         }
         req.settled = true;
@@ -368,7 +410,7 @@ const makeHub = Effect.sync(() => {
         if (req === undefined || req.settled) return;
         const reason =
           typeof msg.message === "string" && msg.message.length > 0 ? msg.message : "node_error";
-        req.fail(502, reason, false);
+        req.fail("node_error", reason, false);
         return;
       }
       case "ws_n2c": {
@@ -398,16 +440,19 @@ const makeHub = Effect.sync(() => {
   }) {
     const node = nodes.get(input.nodeId);
     if (node === undefined) {
-      return yield* new RelayTunnelError({ status: 503, reason: "node_offline" });
+      return yield* new RelayTunnelError({ code: "node_offline", reason: "node_offline" });
     }
     if (
       !isValidAuthProof(input.clientAuthProof) ||
       !timingSafeEqualHex(input.clientAuthProof, node.clientAuthProof)
     ) {
-      return yield* new RelayTunnelError({ status: 403, reason: "forbidden" });
+      return yield* new RelayTunnelError({ code: "forbidden", reason: "forbidden" });
     }
     if (node.inflightHttp.size >= MAX_INFLIGHT_HTTP_PER_NODE) {
-      return yield* new RelayTunnelError({ status: 429, reason: "too_many_requests" });
+      return yield* new RelayTunnelError({
+        code: "too_many_requests",
+        reason: "too_many_requests",
+      });
     }
 
     const reqId = NodeCrypto.randomBytes(12).toString("hex");
@@ -434,7 +479,7 @@ const makeHub = Effect.sync(() => {
           clearTimeout(entry.idleTimer);
         }
         entry.idleTimer = setTimeout(() => {
-          entry.fail(504, "relay_request_timeout");
+          entry.fail("relay_request_timeout");
         }, REQUEST_IDLE_TIMEOUT_MS);
       },
       noteQueued: () => {
@@ -443,7 +488,7 @@ const makeHub = Effect.sync(() => {
       noteConsumed: () => {
         consumedVersion += 1;
       },
-      fail: (status: number, reason: string, notifyNode = true) => {
+      fail: (code: RelayTunnelFailureCode, reason = code, notifyNode = true) => {
         if (entry.failed || entry.closed) return;
         entry.failed = true;
         entry.settled = true;
@@ -455,7 +500,7 @@ const makeHub = Effect.sync(() => {
         entry.watchdog = undefined;
         watchdog?.interruptUnsafe();
         node.inflightHttp.delete(reqId);
-        const err = new RelayTunnelError({ status, reason });
+        const err = new RelayTunnelError({ code, reason });
         if (!entry.started) {
           Deferred.doneUnsafe(firstFrameDeferred, Effect.fail(err));
         }
@@ -512,7 +557,7 @@ const makeHub = Effect.sync(() => {
           stalledChecks += 1;
           if (stalledChecks >= maxStalledChecks) {
             entry.watchdog = undefined;
-            entry.fail(429, "tunnel_backpressure");
+            entry.fail("tunnel_backpressure");
             return;
           }
         }
@@ -522,7 +567,7 @@ const makeHub = Effect.sync(() => {
     const sent = node.sendToNode(encodeRelayBinaryFrame(BIN_OP_HTTP_REQ, reqId, input.bodyBytes));
     if (!sent) {
       entry.cleanup();
-      return yield* new RelayTunnelError({ status: 503, reason: "node_offline" });
+      return yield* new RelayTunnelError({ code: "node_offline", reason: "node_offline" });
     }
 
     const firstFrame = yield* Deferred.await(firstFrameDeferred).pipe(
@@ -557,16 +602,19 @@ const makeHub = Effect.sync(() => {
   ) {
     const node = nodes.get(nodeId);
     if (node === undefined) {
-      return yield* new RelayTunnelError({ status: 503, reason: "node_offline" });
+      return yield* new RelayTunnelError({ code: "node_offline", reason: "node_offline" });
     }
     if (
       !isValidAuthProof(clientAuthProof) ||
       !timingSafeEqualHex(clientAuthProof, node.clientAuthProof)
     ) {
-      return yield* new RelayTunnelError({ status: 403, reason: "forbidden" });
+      return yield* new RelayTunnelError({ code: "forbidden", reason: "forbidden" });
     }
     if (node.clientStreams.size >= MAX_CLIENT_WS_PER_NODE) {
-      return yield* new RelayTunnelError({ status: 429, reason: "too_many_streams" });
+      return yield* new RelayTunnelError({
+        code: "too_many_streams",
+        reason: "too_many_streams",
+      });
     }
   });
 
@@ -578,16 +626,19 @@ const makeHub = Effect.sync(() => {
   }) {
     const node = nodes.get(input.nodeId);
     if (node === undefined) {
-      return yield* new RelayTunnelError({ status: 503, reason: "node_offline" });
+      return yield* new RelayTunnelError({ code: "node_offline", reason: "node_offline" });
     }
     if (
       !isValidAuthProof(input.clientAuthProof) ||
       !timingSafeEqualHex(input.clientAuthProof, node.clientAuthProof)
     ) {
-      return yield* new RelayTunnelError({ status: 403, reason: "forbidden" });
+      return yield* new RelayTunnelError({ code: "forbidden", reason: "forbidden" });
     }
     if (node.clientStreams.size >= MAX_CLIENT_WS_PER_NODE) {
-      return yield* new RelayTunnelError({ status: 429, reason: "too_many_streams" });
+      return yield* new RelayTunnelError({
+        code: "too_many_streams",
+        reason: "too_many_streams",
+      });
     }
     const streamId = NodeCrypto.randomBytes(12).toString("hex");
     node.clientStreams.set(streamId, {
@@ -598,7 +649,7 @@ const makeHub = Effect.sync(() => {
     const sent = node.sendToNode(JSON.stringify({ type: "ws_open", streamId }));
     if (!sent) {
       node.clientStreams.delete(streamId);
-      return yield* new RelayTunnelError({ status: 503, reason: "node_offline" });
+      return yield* new RelayTunnelError({ code: "node_offline", reason: "node_offline" });
     }
     return { node, streamId };
   });
@@ -675,7 +726,7 @@ const relayRoutes = Effect.gen(function* () {
 
   const ensureEnabled = Effect.fnUntraced(function* () {
     if (config.relayEnabled !== true) {
-      return yield* new RelayTunnelError({ status: 404, reason: "relay_disabled" });
+      return yield* new RelayTunnelError({ code: "relay_disabled", reason: "relay_disabled" });
     }
   });
 
@@ -693,7 +744,7 @@ const relayRoutes = Effect.gen(function* () {
     return json(status, 200);
   }).pipe(
     Effect.catchTags({
-      RelayTunnelError: (err) => Effect.succeed(json({ error: err.reason }, err.status)),
+      RelayTunnelError: (err) => Effect.succeed(relayTunnelErrorResponse(err)),
     }),
   );
 
@@ -771,7 +822,7 @@ const relayRoutes = Effect.gen(function* () {
             Effect.scoped(
               Effect.gen(function* () {
                 const { write } = yield* socket.writer;
-                const code = err.status === 403 ? 4003 : 4008;
+                const code = err.code === "forbidden" ? 4003 : 4008;
                 yield* write(new Socket.CloseEvent(code, err.reason)).pipe(Effect.ignore);
               }),
             ).pipe(Effect.andThen(Effect.fail(err))),
@@ -819,7 +870,7 @@ const relayRoutes = Effect.gen(function* () {
     return HttpServerResponse.empty();
   }).pipe(
     Effect.catchTags({
-      RelayTunnelError: (err) => Effect.succeed(json({ error: err.reason }, err.status)),
+      RelayTunnelError: (err) => Effect.succeed(relayTunnelErrorResponse(err)),
       HttpServerError: () => Effect.succeed(json({ error: "websocket upgrade required" }, 426)),
     }),
   );
@@ -853,7 +904,7 @@ const relayRoutes = Effect.gen(function* () {
     });
   }).pipe(
     Effect.catchTags({
-      RelayTunnelError: (err) => Effect.succeed(json({ error: err.reason }, err.status)),
+      RelayTunnelError: (err) => Effect.succeed(relayTunnelErrorResponse(err)),
       PayloadTooLargeError: (err) => Effect.succeed(json({ error: err.message }, 413)),
       HttpServerError: () => Effect.succeed(json({ error: "invalid_request_body" }, 400)),
     }),
@@ -937,7 +988,7 @@ const relayRoutes = Effect.gen(function* () {
     return HttpServerResponse.empty();
   }).pipe(
     Effect.catchTags({
-      RelayTunnelError: (err) => Effect.succeed(json({ error: err.reason }, err.status)),
+      RelayTunnelError: (err) => Effect.succeed(relayTunnelErrorResponse(err)),
       HttpServerError: () => Effect.succeed(json({ error: "websocket upgrade required" }, 426)),
     }),
   );

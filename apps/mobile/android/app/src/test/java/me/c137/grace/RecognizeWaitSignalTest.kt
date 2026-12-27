@@ -198,4 +198,95 @@ class RecognizeWaitSignalTest {
 
     assertEquals(2, state.get())
   }
+
+  @Test
+  fun updateAndSignalWakesWaiterEvenWhenBlockThrows() {
+    val signal = RecognizeWaitSignal()
+    val state = AtomicInteger(SessionState.PAUSED.ordinal)
+    val entered = CountDownLatch(1)
+    val exited = CountDownLatch(1)
+    val result = AtomicBoolean(false)
+    val worker = Thread {
+      result.set(
+        signal.awaitWhile(
+          condition = { state.get() == SessionState.PAUSED.ordinal },
+          timeoutMs = 0L,
+          onBeforeAwait = { entered.countDown() },
+        ),
+      )
+      exited.countDown()
+    }
+
+    worker.start()
+    assertTrue(entered.await(1, TimeUnit.SECONDS))
+    var threw = false
+    try {
+      signal.updateAndSignal {
+        state.set(SessionState.LISTENING.ordinal)
+        throw IllegalStateException("boom")
+      }
+    } catch (_: IllegalStateException) {
+      threw = true
+    }
+    assertTrue(threw)
+    assertTrue(exited.await(1, TimeUnit.SECONDS))
+    worker.join(1_000)
+
+    assertFalse(worker.isAlive)
+    assertTrue(result.get())
+  }
+
+  @Test
+  fun reentrantConditionChangeBeforeAwaitDoesNotLoseWakeup() {
+    val signal = RecognizeWaitSignal()
+    val state = AtomicInteger(SessionState.PAUSED.ordinal)
+    val awaits = AtomicInteger(0)
+    val entered = CountDownLatch(1)
+    val result = AtomicBoolean(false)
+    val worker = Thread {
+      result.set(
+        signal.awaitWhile(
+          condition = { state.get() == SessionState.PAUSED.ordinal },
+          timeoutMs = 0L,
+          onBeforeAwait = {
+            awaits.incrementAndGet()
+            signal.updateAndSignal { state.set(SessionState.LISTENING.ordinal) }
+            entered.countDown()
+          },
+        ),
+      )
+    }
+
+    worker.start()
+    assertTrue(entered.await(1, TimeUnit.SECONDS))
+    worker.join(1_000)
+
+    assertFalse(worker.isAlive)
+    assertTrue(result.get())
+    assertEquals(1, awaits.get())
+  }
+
+  @Test
+  fun preInterruptedWaitReturnsFalseAndPreservesInterruptStatus() {
+    val signal = RecognizeWaitSignal()
+    val result = AtomicBoolean(true)
+    val interruptedFlag = AtomicBoolean(false)
+    val worker = Thread {
+      Thread.currentThread().interrupt()
+      result.set(
+        signal.awaitWhile(
+          condition = { true },
+          timeoutMs = Long.MAX_VALUE,
+        ),
+      )
+      interruptedFlag.set(Thread.currentThread().isInterrupted)
+    }
+
+    worker.start()
+    worker.join(1_000)
+
+    assertFalse(worker.isAlive)
+    assertFalse(result.get())
+    assertTrue(interruptedFlag.get())
+  }
 }

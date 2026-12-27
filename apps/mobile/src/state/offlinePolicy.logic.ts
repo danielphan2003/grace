@@ -129,6 +129,7 @@ export function planOfflinePolicyReconcile(input: {
 }
 
 export const POLICY_MANAGED_PINS_FLUSH_BATCH = 512;
+export const POLICY_MANAGED_PINS_JOURNAL_BATCH = 32;
 export const POLICY_MANAGED_PINS_MANIFEST_KEY = "grace.offline.policy_pins.v1";
 export const POLICY_MANAGED_PINS_CHUNK_KEY_PREFIX = `${POLICY_MANAGED_PINS_MANIFEST_KEY}.chunk.`;
 
@@ -144,6 +145,8 @@ interface PolicyManagedPinsStorage {
 interface PolicyManagedPinsManifest {
   readonly version: typeof POLICY_MANAGED_PINS_MANIFEST_VERSION;
   readonly chunks: ReadonlyArray<number>;
+  readonly nextChunkKey?: number;
+  readonly retired?: ReadonlyArray<number>;
 }
 
 interface ManagedPinChunk {
@@ -170,9 +173,9 @@ function hashManagedPinChunkIds(ids: ReadonlyArray<string>): string {
 
 /**
  * Keeps the managed pin set in memory and persists additions as immutable
- * chunks referenced by a small manifest. Large policies write each pin once
- * instead of re-serializing the entire set per batch, and every chunk write
- * is retryable and crash-consistent with the manifest commit.
+ * chunks referenced by a small manifest. Small journal chunks are written
+ * between manifest checkpoints so abrupt process death loses at most one
+ * journal batch, and every chunk write is retryable and crash-consistent.
  */
 export class PolicyManagedPinsPersister {
   private readonly storage: PolicyManagedPinsStorage;
@@ -180,6 +183,7 @@ export class PolicyManagedPinsPersister {
   private readonly chunkKeyPrefix: string;
   private readonly chunkSize: number;
   private readonly flushBatch: number;
+  private readonly journalBatch: number;
   private readonly idsSet = new Set<string>();
   private readonly persistedIds = new Set<string>();
   private readonly pendingAdds = new Set<string>();
@@ -187,9 +191,11 @@ export class PolicyManagedPinsPersister {
   private readonly retiredChunkKeyIds = new Set<number>();
   private chunks: Array<ManagedPinChunk> = [];
   private highestChunkKeyId = -1;
+  private uncommittedJournalIds = 0;
   private repairNeeded = false;
+  private manifestDirty = false;
   private dirty = false;
-  private flushing = false;
+  private busy = false;
   private mutationVersion = 0;
 
   constructor(options: {
@@ -198,6 +204,7 @@ export class PolicyManagedPinsPersister {
     readonly chunkKeyPrefix?: string;
     readonly chunkSize?: number;
     readonly flushBatch?: number;
+    readonly journalBatch?: number;
   }) {
     this.storage = options.storage;
     this.manifestKey = options.manifestKey ?? POLICY_MANAGED_PINS_MANIFEST_KEY;
@@ -209,6 +216,11 @@ export class PolicyManagedPinsPersister {
     this.flushBatch = Math.max(
       1,
       Math.floor(options.flushBatch ?? POLICY_MANAGED_PINS_FLUSH_BATCH),
+    );
+    this.journalBatch = Math.min(
+      POLICY_MANAGED_PINS_FLUSH_BATCH,
+      this.flushBatch,
+      Math.max(1, Math.floor(options.journalBatch ?? POLICY_MANAGED_PINS_JOURNAL_BATCH)),
     );
     this.load();
   }
@@ -227,7 +239,7 @@ export class PolicyManagedPinsPersister {
     }
     this.mutationVersion += 1;
     this.dirty = this.hasPendingChanges();
-    if (!this.flushing && this.pendingAdds.size >= this.flushBatch) this.flush();
+    if (!this.busy) this.persistProgress();
   }
 
   delete(id: string): void {
@@ -256,16 +268,50 @@ export class PolicyManagedPinsPersister {
   }
 
   flush(): void {
-    if (this.flushing || (!this.dirty && !this.repairNeeded)) return;
-    this.flushing = true;
+    if (this.busy || (!this.dirty && !this.repairNeeded)) return;
+    this.busy = true;
     try {
-      let iterations = 0;
-      while ((this.dirty || this.repairNeeded) && iterations < 8) {
-        iterations += 1;
-        this.flushOnce();
+      this.flushLoop();
+    } finally {
+      this.busy = false;
+    }
+  }
+
+  private persistProgress(): void {
+    if (this.busy) return;
+    this.busy = true;
+    try {
+      while (true) {
+        if (this.pendingAdds.size >= this.flushBatch) {
+          this.flushLoop();
+          continue;
+        }
+        if (this.repairNeeded && this.pendingAdds.size >= this.journalBatch) {
+          this.flushLoop();
+          continue;
+        }
+        if (
+          !this.repairNeeded &&
+          this.pendingAdds.size >= this.journalBatch &&
+          this.uncommittedJournalIds < this.flushBatch
+        ) {
+          this.appendJournalChunk();
+          continue;
+        }
+        if (this.uncommittedJournalIds >= this.flushBatch) {
+          this.flushLoop();
+          continue;
+        }
+        break;
       }
     } finally {
-      this.flushing = false;
+      this.busy = false;
+    }
+  }
+
+  private flushLoop(): void {
+    while (this.dirty || this.repairNeeded) {
+      this.flushOnce();
     }
   }
 
@@ -273,16 +319,19 @@ export class PolicyManagedPinsPersister {
     return `${this.chunkKeyPrefix}${keyId}`;
   }
 
-  private encodeChunk(keyId: number, ids: ReadonlyArray<string>): string {
+  private encodeChunk(keyId: number, ids: ReadonlyArray<string>, journal = false): string {
     return JSON.stringify({
       v: POLICY_MANAGED_PINS_CHUNK_VERSION,
       k: keyId,
       ids,
       h: hashManagedPinChunkIds(ids),
+      ...(journal ? { j: true } : {}),
     });
   }
 
-  private decodeChunk(keyId: number): ReadonlyArray<string> | null {
+  private decodeChunkRecord(
+    keyId: number,
+  ): { readonly ids: ReadonlyArray<string>; readonly journal: boolean } | null {
     const raw = this.storage.getItem(this.chunkKey(keyId));
     if (raw === null || raw === undefined || raw.length === 0) return null;
     let parsed: unknown;
@@ -294,6 +343,7 @@ export class PolicyManagedPinsPersister {
     if (!Predicate.isObject(parsed)) return null;
     const obj = parsed as Record<string, unknown>;
     if (obj.v !== POLICY_MANAGED_PINS_CHUNK_VERSION || obj.k !== keyId) return null;
+    if (obj.j !== undefined && typeof obj.j !== "boolean") return null;
     if (!Array.isArray(obj.ids)) return null;
     if (obj.ids.length === 0 || obj.ids.length > POLICY_MANAGED_PINS_FLUSH_BATCH) return null;
     const ids: Array<string> = [];
@@ -304,7 +354,7 @@ export class PolicyManagedPinsPersister {
       ids.push(item);
     }
     if (obj.h !== hashManagedPinChunkIds(ids)) return null;
-    return ids;
+    return { ids, journal: obj.j === true };
   }
 
   private isManifest(value: unknown): value is PolicyManagedPinsManifest {
@@ -320,6 +370,41 @@ export class PolicyManagedPinsPersister {
       seen.add(item);
     }
     return true;
+  }
+
+  private parseRetiredList(value: unknown): ReadonlyArray<number> | null {
+    if (value === undefined) return [];
+    if (!Array.isArray(value)) return null;
+    const seen = new Set<number>();
+    const retired: Array<number> = [];
+    for (const item of value) {
+      if (typeof item !== "number" || !Number.isSafeInteger(item) || item < 0 || seen.has(item)) {
+        return null;
+      }
+      seen.add(item);
+      retired.push(item);
+    }
+    return retired;
+  }
+
+  private parseNextChunkKey(value: unknown): number | null | undefined {
+    if (value === undefined) return undefined;
+    if (typeof value !== "number" || !Number.isSafeInteger(value) || value < 0) return null;
+    return value;
+  }
+
+  private encodeManifest(
+    chunks: ReadonlyArray<ManagedPinChunk>,
+    nextChunkKey: number,
+    retired: ReadonlyArray<number>,
+  ): string {
+    const manifest: PolicyManagedPinsManifest = {
+      version: POLICY_MANAGED_PINS_MANIFEST_VERSION,
+      chunks: chunks.map((chunk) => chunk.keyId),
+      nextChunkKey,
+      ...(retired.length > 0 ? { retired } : {}),
+    };
+    return JSON.stringify(manifest);
   }
 
   private load(): void {
@@ -340,18 +425,28 @@ export class PolicyManagedPinsPersister {
           this.pendingAdds.add(item);
         }
       } else if (parsedOk && this.isManifest(parsed)) {
+        const parsedRetired = this.parseRetiredList(parsed.retired);
+        if (parsedRetired === null) {
+          this.repairNeeded = true;
+        }
+        const parsedNextChunkKey = this.parseNextChunkKey(parsed.nextChunkKey);
+        if (parsedNextChunkKey === null) {
+          this.repairNeeded = true;
+        }
+        let maxListedChunkKeyId = -1;
         for (const keyId of parsed.chunks) {
+          if (keyId > maxListedChunkKeyId) maxListedChunkKeyId = keyId;
           if (keyId > this.highestChunkKeyId) this.highestChunkKeyId = keyId;
         }
         for (const keyId of parsed.chunks) {
-          const ids = this.decodeChunk(keyId);
-          if (ids === null) {
+          const decoded = this.decodeChunkRecord(keyId);
+          if (decoded === null) {
             this.repairNeeded = true;
             this.retiredChunkKeyIds.add(keyId);
             continue;
           }
           let hasDuplicateId = false;
-          for (const id of ids) {
+          for (const id of decoded.ids) {
             if (this.idsSet.has(id)) {
               hasDuplicateId = true;
               break;
@@ -362,21 +457,91 @@ export class PolicyManagedPinsPersister {
             this.retiredChunkKeyIds.add(keyId);
             continue;
           }
-          this.chunks.push({ keyId, ids });
-          for (const id of ids) {
+          this.chunks.push({ keyId, ids: decoded.ids });
+          for (const id of decoded.ids) {
             this.idsSet.add(id);
             this.persistedIds.add(id);
+          }
+        }
+        if (parsedRetired !== null && parsedRetired.length > 0) {
+          this.repairNeeded = true;
+          const activeChunkIds = new Set(this.chunks.map((chunk) => chunk.keyId));
+          for (const keyId of parsedRetired) {
+            if (keyId > this.highestChunkKeyId) this.highestChunkKeyId = keyId;
+            if (activeChunkIds.has(keyId)) continue;
+            const rawChunk = this.storage.getItem(this.chunkKey(keyId));
+            if (rawChunk === null || rawChunk === undefined) continue;
+            try {
+              this.storage.removeItem(this.chunkKey(keyId));
+            } catch {
+              this.retiredChunkKeyIds.add(keyId);
+            }
+          }
+        }
+        if (parsedNextChunkKey !== null && parsedNextChunkKey !== undefined) {
+          if (parsedNextChunkKey <= maxListedChunkKeyId) {
+            this.repairNeeded = true;
+          }
+          if (parsedNextChunkKey - 1 > this.highestChunkKeyId) {
+            this.highestChunkKeyId = parsedNextChunkKey - 1;
           }
         }
       } else {
         this.repairNeeded = true;
       }
     }
+    this.loadUnmanifestedChunks();
     this.dirty = this.hasPendingChanges();
   }
 
+  private loadUnmanifestedChunks(): void {
+    let keyId = this.highestChunkKeyId + 1;
+    while (true) {
+      const raw = this.storage.getItem(this.chunkKey(keyId));
+      if (raw === null || raw === undefined) break;
+      const decoded = this.decodeChunkRecord(keyId);
+      if (decoded === null || !decoded.journal) {
+        this.repairNeeded = true;
+        this.retiredChunkKeyIds.add(keyId);
+      } else {
+        const uniqueIds: Array<string> = [];
+        let hasDuplicate = false;
+        for (const id of decoded.ids) {
+          if (this.idsSet.has(id)) {
+            hasDuplicate = true;
+          } else {
+            uniqueIds.push(id);
+          }
+        }
+        if (hasDuplicate) {
+          this.repairNeeded = true;
+          this.retiredChunkKeyIds.add(keyId);
+          for (const id of uniqueIds) {
+            this.idsSet.add(id);
+            this.pendingAdds.add(id);
+          }
+        } else {
+          this.chunks.push({ keyId, ids: decoded.ids });
+          for (const id of decoded.ids) {
+            this.idsSet.add(id);
+            this.persistedIds.add(id);
+          }
+          this.uncommittedJournalIds += decoded.ids.length;
+          this.manifestDirty = true;
+        }
+      }
+      this.highestChunkKeyId = keyId;
+      keyId += 1;
+    }
+  }
+
   private hasPendingChanges(): boolean {
-    return this.pendingAdds.size > 0 || this.pendingDeletes.size > 0 || this.repairNeeded;
+    return (
+      this.pendingAdds.size > 0 ||
+      this.pendingDeletes.size > 0 ||
+      this.repairNeeded ||
+      this.manifestDirty
+    );
   }
 
   private recomputePending(): void {
@@ -389,6 +554,27 @@ export class PolicyManagedPinsPersister {
       if (!this.idsSet.has(id)) this.pendingDeletes.add(id);
     }
     this.dirty = this.hasPendingChanges();
+  }
+
+  private appendJournalChunk(): void {
+    const startVersion = this.mutationVersion;
+    const group = [...this.pendingAdds].slice(0, this.journalBatch);
+    if (group.length === 0) return;
+    const keyId = this.highestChunkKeyId + 1;
+    this.storage.setItem(this.chunkKey(keyId), this.encodeChunk(keyId, group, true));
+    this.chunks.push({ keyId, ids: group });
+    for (const id of group) {
+      this.pendingAdds.delete(id);
+      this.persistedIds.add(id);
+    }
+    this.highestChunkKeyId = keyId;
+    this.uncommittedJournalIds += group.length;
+    this.manifestDirty = true;
+    if (this.mutationVersion !== startVersion) {
+      this.recomputePending();
+    } else {
+      this.dirty = this.hasPendingChanges();
+    }
   }
 
   private flushOnce(): void {
@@ -446,14 +632,19 @@ export class PolicyManagedPinsPersister {
         addedChunks.push(record);
       }
 
-      const manifest: PolicyManagedPinsManifest = {
-        version: POLICY_MANAGED_PINS_MANIFEST_VERSION,
-        chunks: nextChunks.map((chunk) => chunk.keyId),
-      };
+      const activeChunkIds = new Set(nextChunks.map((chunk) => chunk.keyId));
+      const retiredForManifest = [...retired]
+        .filter((keyId) => !activeChunkIds.has(keyId))
+        .sort((a, b) => a - b);
+      const cleanManifest = this.encodeManifest(nextChunks, nextKeyId, []);
+      const manifestPayload =
+        retiredForManifest.length > 0
+          ? this.encodeManifest(nextChunks, nextKeyId, retiredForManifest)
+          : cleanManifest;
       for (const write of staged) {
         this.storage.setItem(this.chunkKey(write.keyId), write.payload);
       }
-      this.storage.setItem(this.manifestKey, JSON.stringify(manifest));
+      this.storage.setItem(this.manifestKey, manifestPayload);
 
       this.chunks = nextChunks;
       for (const id of deleted) {
@@ -467,18 +658,33 @@ export class PolicyManagedPinsPersister {
       if (nextKeyId - 1 > this.highestChunkKeyId) {
         this.highestChunkKeyId = nextKeyId - 1;
       }
-      const activeChunkIds = new Set(nextChunks.map((chunk) => chunk.keyId));
-      for (const keyId of retired) {
-        if (activeChunkIds.has(keyId)) continue;
-        try {
-          this.storage.removeItem(this.chunkKey(keyId));
-        } catch {
-          // Orphaned chunks are unreachable once the new manifest commits.
-        }
-      }
-      this.retiredChunkKeyIds.clear();
+      this.uncommittedJournalIds = 0;
+      this.manifestDirty = false;
       this.repairNeeded = false;
       committed = true;
+
+      let removeFailed = false;
+      for (const keyId of retiredForManifest) {
+        try {
+          this.storage.removeItem(this.chunkKey(keyId));
+          this.retiredChunkKeyIds.delete(keyId);
+        } catch {
+          removeFailed = true;
+          this.retiredChunkKeyIds.add(keyId);
+        }
+      }
+      for (const keyId of this.retiredChunkKeyIds) {
+        if (activeChunkIds.has(keyId)) this.retiredChunkKeyIds.delete(keyId);
+      }
+      if (retiredForManifest.length > 0 && !removeFailed) {
+        try {
+          this.storage.setItem(this.manifestKey, cleanManifest);
+        } catch (error) {
+          this.repairNeeded = true;
+          this.dirty = true;
+          throw error;
+        }
+      }
       if (this.mutationVersion !== startVersion) {
         this.recomputePending();
       } else {

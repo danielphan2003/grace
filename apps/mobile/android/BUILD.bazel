@@ -381,10 +381,10 @@ kt_jvm_test(
 test_suite(
     name = "unit_tests",
     tests = [
+        ":wait_signal_test",
         ":artwork_hue_extractor_test",
         ":queue_diff_planner_test",
         ":recognize_audio_engine_test",
         ":volume_hold_skip_machine_test",
-        ":wait_signal_test",
     ],
 )

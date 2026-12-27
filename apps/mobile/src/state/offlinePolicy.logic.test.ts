@@ -8,6 +8,7 @@ import {
   planOfflinePolicyReconcile,
   POLICY_MANAGED_PINS_CHUNK_KEY_PREFIX,
   POLICY_MANAGED_PINS_FLUSH_BATCH,
+  POLICY_MANAGED_PINS_JOURNAL_BATCH,
   POLICY_MANAGED_PINS_MANIFEST_KEY,
   PolicyManagedPinsPersister,
   runBoundedPool,
@@ -81,7 +82,11 @@ class MemoryPolicyStorage {
 
 const makePersister = (
   storage: MemoryPolicyStorage,
-  options: { readonly chunkSize?: number; readonly flushBatch?: number } = {},
+  options: {
+    readonly chunkSize?: number;
+    readonly flushBatch?: number;
+    readonly journalBatch?: number;
+  } = {},
 ): PolicyManagedPinsPersister =>
   new PolicyManagedPinsPersister({
     storage,
@@ -312,7 +317,11 @@ describe("mobile offlinePolicy.logic", () => {
     const chunkWrites = storage.setCalls.filter((call) =>
       call.key.startsWith(POLICY_MANAGED_PINS_CHUNK_KEY_PREFIX),
     );
+    const manifestWrites = storage.setCalls.length - chunkWrites.length;
     expect(chunkWrites.length).toBeLessThanOrEqual(
+      Math.ceil(total / POLICY_MANAGED_PINS_JOURNAL_BATCH) + 1,
+    );
+    expect(manifestWrites).toBeLessThanOrEqual(
       Math.ceil(total / POLICY_MANAGED_PINS_FLUSH_BATCH) + 1,
     );
     for (const write of chunkWrites) {
@@ -326,7 +335,7 @@ describe("mobile offlinePolicy.logic", () => {
     );
   });
 
-  it("bounds chunk storage writes and bytes for 50k managed pins", () => {
+  it("bounds journal chunk writes and bytes for 50k managed pins", () => {
     const storage = new MemoryPolicyStorage();
     const persister = makePersister(storage);
     const total = 50_000;
@@ -340,10 +349,12 @@ describe("mobile offlinePolicy.logic", () => {
     );
     const manifestWrites = storage.setCalls.length - chunkWrites.length;
     expect(chunkWrites.length).toBeLessThanOrEqual(
+      Math.ceil(total / POLICY_MANAGED_PINS_JOURNAL_BATCH) + 1,
+    );
+    expect(manifestWrites).toBeLessThanOrEqual(
       Math.ceil(total / POLICY_MANAGED_PINS_FLUSH_BATCH) + 1,
     );
-    expect(manifestWrites).toBe(chunkWrites.length);
-    expect(storage.bytesWritten()).toBeLessThan(2_000_000);
+    expect(storage.bytesWritten()).toBeLessThan(1_500_000);
     const reloaded = makePersister(storage.copy());
     expect(reloaded.ids.size).toBe(total);
     expect(reloaded.ids.has("trk_00000000")).toBe(true);
@@ -509,6 +520,7 @@ describe("mobile offlinePolicy.logic", () => {
     expectIds(loaded.ids, ["trk_a", "trk_b"]);
     loaded.add("trk_e");
     loaded.flush();
+    expect(unfilteredStorage.chunkKeys().includes(unstagedChunk)).toBe(false);
     const reloaded = makePersister(unfilteredStorage.copy(), { chunkSize: 2, flushBatch: 100 });
     expectIds(reloaded.ids, ["trk_a", "trk_b", "trk_e"]);
 
@@ -577,6 +589,7 @@ describe("mobile offlinePolicy.logic", () => {
     expect(JSON.parse(deleteStorage.getItem(POLICY_MANAGED_PINS_MANIFEST_KEY)!)).toEqual({
       version: 2,
       chunks: [],
+      nextChunkKey: 3,
     });
   });
 
@@ -597,5 +610,371 @@ describe("mobile offlinePolicy.logic", () => {
     expectIds(persister.ids, ["trk_b", "trk_c", "trk_late"]);
     const reloaded = makePersister(storage.copy(), { chunkSize: 2, flushBatch: 100 });
     expectIds(reloaded.ids, ["trk_b", "trk_c", "trk_late"]);
+  });
+
+  it("writes journal chunks before manifest checkpoints and recovers them without a manifest", () => {
+    const options = { journalBatch: 4, flushBatch: 10, chunkSize: 5 };
+    const storage = new MemoryPolicyStorage();
+    const persister = makePersister(storage, options);
+    for (let i = 0; i < 6; i += 1) persister.add(`trk_${i}`);
+
+    expect(
+      storage.setCalls.filter((call) => call.key === POLICY_MANAGED_PINS_MANIFEST_KEY),
+    ).toHaveLength(0);
+    expect(
+      storage.setCalls.filter((call) => call.key.startsWith(POLICY_MANAGED_PINS_CHUNK_KEY_PREFIX)),
+    ).toHaveLength(1);
+    const reloaded = makePersister(storage.copy(), options);
+    expectIds(reloaded.ids, ["trk_0", "trk_1", "trk_2", "trk_3"]);
+    reloaded.flush();
+    const afterCommit = makePersister(storage.copy(), options);
+    expectIds(afterCommit.ids, ["trk_0", "trk_1", "trk_2", "trk_3"]);
+  });
+
+  it("recovers the durable prefix when killed at every journal and manifest write point", () => {
+    const options = { journalBatch: 2, flushBatch: 4, chunkSize: 2 };
+    const ids = Array.from({ length: 7 }, (_, i) => `trk_${i}`);
+    const dryStorage = new MemoryPolicyStorage();
+    const dryPersister = makePersister(dryStorage, options);
+    for (const id of ids) dryPersister.add(id);
+    dryPersister.flush();
+    const writeCount = dryStorage.setCalls.length;
+    expect(writeCount).toBe(6);
+    const expectedByAppliedWrites: Array<Array<string>> = [
+      [],
+      ["trk_0", "trk_1"],
+      ["trk_0", "trk_1", "trk_2", "trk_3"],
+      ["trk_0", "trk_1", "trk_2", "trk_3"],
+      ["trk_0", "trk_1", "trk_2", "trk_3", "trk_4", "trk_5"],
+      ["trk_0", "trk_1", "trk_2", "trk_3", "trk_4", "trk_5"],
+      ids,
+    ];
+
+    for (const failAfterApply of [false, true]) {
+      for (let failIndex = 0; failIndex < writeCount; failIndex += 1) {
+        const storage = new MemoryPolicyStorage();
+        let setCount = 0;
+        const trigger = (): void => {
+          const shouldFail = setCount === failIndex;
+          setCount += 1;
+          if (shouldFail) throw new Error("process killed");
+        };
+        if (failAfterApply) {
+          storage.onAfterSet = trigger;
+        } else {
+          storage.onBeforeSet = trigger;
+        }
+        try {
+          const persister = makePersister(storage, options);
+          for (const id of ids) persister.add(id);
+          persister.flush();
+        } catch {
+          // Simulated abrupt process death at this write point.
+        }
+        storage.onBeforeSet = null;
+        storage.onAfterSet = null;
+        const applied = failAfterApply ? failIndex + 1 : failIndex;
+        const expected = expectedByAppliedWrites[applied]!;
+        const reloaded = makePersister(storage, options);
+        expectIds(reloaded.ids, expected);
+        reloaded.flush();
+        const afterCleanup = makePersister(storage.copy(), options);
+        expectIds(afterCleanup.ids, expected);
+        const finalManifestRaw = storage.getItem(POLICY_MANAGED_PINS_MANIFEST_KEY);
+        if (finalManifestRaw === null) {
+          expect(storage.chunkKeys()).toHaveLength(0);
+        } else {
+          const finalManifest = JSON.parse(finalManifestRaw) as {
+            readonly chunks: Array<number>;
+          };
+          expect(sortedIds(storage.chunkKeys())).toEqual(
+            sortedIds(
+              finalManifest.chunks.map((id) => `${POLICY_MANAGED_PINS_CHUNK_KEY_PREFIX}${id}`),
+            ),
+          );
+        }
+      }
+    }
+  });
+
+  it("recovers corrupted committed chunks across killed repair writes", () => {
+    const options = { chunkSize: 2, flushBatch: 100, journalBatch: 100 };
+    const seeded = seedCommitted(["trk_a", "trk_b", "trk_c", "trk_d"], options);
+    const manifest = JSON.parse(seeded.getItem(POLICY_MANAGED_PINS_MANIFEST_KEY)!) as {
+      readonly chunks: Array<number>;
+    };
+    const corruptKey = `${POLICY_MANAGED_PINS_CHUNK_KEY_PREFIX}${manifest.chunks[1]}`;
+    seeded.values.set(corruptKey, seeded.getItem(corruptKey)!.slice(0, 10));
+    const dryStorage = seeded.copy();
+    const dryPersister = makePersister(dryStorage, options);
+    expectIds(dryPersister.ids, ["trk_a", "trk_b"]);
+    dryPersister.flush();
+    const writeCount = dryStorage.setCalls.length;
+    expect(writeCount).toBe(2);
+
+    for (const failAfterApply of [false, true]) {
+      for (let failIndex = 0; failIndex < writeCount; failIndex += 1) {
+        const storage = seeded.copy();
+        let setCount = 0;
+        const trigger = (): void => {
+          const shouldFail = setCount === failIndex;
+          setCount += 1;
+          if (shouldFail) throw new Error("process killed");
+        };
+        if (failAfterApply) storage.onAfterSet = trigger;
+        else storage.onBeforeSet = trigger;
+        try {
+          const persister = makePersister(storage, options);
+          persister.flush();
+        } catch {
+          // Simulated abrupt process death during repair.
+        }
+        storage.onBeforeSet = null;
+        storage.onAfterSet = null;
+        const reloaded = makePersister(storage, options);
+        expectIds(reloaded.ids, ["trk_a", "trk_b"]);
+        reloaded.flush();
+        expect(storage.values.has(corruptKey)).toBe(false);
+        const afterRepair = makePersister(storage.copy(), options);
+        expectIds(afterRepair.ids, ["trk_a", "trk_b"]);
+      }
+    }
+  });
+
+  it("recovers legacy manifest migration across killed migration writes", () => {
+    const legacyIds = ["trk_legacy_0", "trk_legacy_1", "trk_legacy_2"];
+    const options = { chunkSize: 2, flushBatch: 100, journalBatch: 100 };
+    const seeded = new MemoryPolicyStorage([
+      [POLICY_MANAGED_PINS_MANIFEST_KEY, JSON.stringify(legacyIds)],
+    ]);
+    const dryStorage = seeded.copy();
+    const dryPersister = makePersister(dryStorage, options);
+    expectIds(dryPersister.ids, legacyIds);
+    dryPersister.flush();
+    const writeCount = dryStorage.setCalls.length;
+    expect(writeCount).toBe(3);
+
+    for (const failAfterApply of [false, true]) {
+      for (let failIndex = 0; failIndex < writeCount; failIndex += 1) {
+        const storage = seeded.copy();
+        let setCount = 0;
+        const trigger = (): void => {
+          const shouldFail = setCount === failIndex;
+          setCount += 1;
+          if (shouldFail) throw new Error("process killed");
+        };
+        if (failAfterApply) storage.onAfterSet = trigger;
+        else storage.onBeforeSet = trigger;
+        try {
+          const persister = makePersister(storage, options);
+          persister.flush();
+        } catch {
+          // Simulated abrupt process death during migration.
+        }
+        storage.onBeforeSet = null;
+        storage.onAfterSet = null;
+        const reloaded = makePersister(storage, options);
+        expectIds(reloaded.ids, legacyIds);
+        reloaded.flush();
+        expect(storage.getItem(POLICY_MANAGED_PINS_MANIFEST_KEY)!.trimStart().startsWith("{")).toBe(
+          true,
+        );
+        const afterMigration = makePersister(storage.copy(), options);
+        expectIds(afterMigration.ids, legacyIds);
+        const orphanKeys = storage.chunkKeys().filter((key) => {
+          const id = Number(key.slice(POLICY_MANAGED_PINS_CHUNK_KEY_PREFIX.length));
+          const manifest = JSON.parse(storage.getItem(POLICY_MANAGED_PINS_MANIFEST_KEY)!) as {
+            readonly chunks: Array<number>;
+          };
+          return !manifest.chunks.includes(id);
+        });
+        expect(orphanKeys).toHaveLength(0);
+      }
+    }
+  });
+
+  it("drops corrupted manifest data and cleans orphan chunks without resurrecting them", () => {
+    const options = { chunkSize: 2, flushBatch: 100, journalBatch: 100 };
+    const seeded = seedCommitted(["trk_a", "trk_b"], options);
+    const chunkKey = `${POLICY_MANAGED_PINS_CHUNK_KEY_PREFIX}0`;
+    const truncated = new MemoryPolicyStorage([
+      [POLICY_MANAGED_PINS_MANIFEST_KEY, '{"version":2,"chunks":[0,'],
+      [chunkKey, seeded.getItem(chunkKey)!],
+    ]);
+    const persister = makePersister(truncated, options);
+    expectIds(persister.ids, []);
+    persister.flush();
+    expect(truncated.values.has(chunkKey)).toBe(false);
+    expect(JSON.parse(truncated.getItem(POLICY_MANAGED_PINS_MANIFEST_KEY)!)).toEqual({
+      version: 2,
+      chunks: [],
+      nextChunkKey: 1,
+    });
+    const reloaded = makePersister(truncated.copy(), options);
+    expectIds(reloaded.ids, []);
+  });
+
+  it("cleans retired chunks after a killed removal or failed removal", () => {
+    const options = { chunkSize: 2, flushBatch: 100, journalBatch: 100 };
+    const seeded = seedCommitted(["trk_a", "trk_b", "trk_c", "trk_d"], options);
+    const storage = seeded.copy();
+    const persister = makePersister(storage, options);
+    let removeFailed = true;
+    storage.onBeforeRemove = () => {
+      if (removeFailed) throw new Error("remove failed");
+    };
+    persister.delete("trk_a");
+    persister.flush();
+    expectIds(persister.ids, ["trk_b", "trk_c", "trk_d"]);
+    const manifestWithRetired = JSON.parse(storage.getItem(POLICY_MANAGED_PINS_MANIFEST_KEY)!) as {
+      readonly retired?: Array<number>;
+    };
+    expect(manifestWithRetired.retired).toContain(0);
+    expect(storage.values.has(`${POLICY_MANAGED_PINS_CHUNK_KEY_PREFIX}0`)).toBe(true);
+
+    removeFailed = false;
+    const reloaded = makePersister(storage, options);
+    expectIds(reloaded.ids, ["trk_b", "trk_c", "trk_d"]);
+    reloaded.flush();
+    expect(storage.values.has(`${POLICY_MANAGED_PINS_CHUNK_KEY_PREFIX}0`)).toBe(false);
+    expect(JSON.parse(storage.getItem(POLICY_MANAGED_PINS_MANIFEST_KEY)!)).not.toHaveProperty(
+      "retired",
+    );
+    const afterCleanup = makePersister(storage.copy(), options);
+    expectIds(afterCleanup.ids, ["trk_b", "trk_c", "trk_d"]);
+  });
+
+  it("ignores malformed retired metadata and repairs the manifest without losing chunks", () => {
+    const options = { chunkSize: 2, flushBatch: 100, journalBatch: 100 };
+    const seeded = seedCommitted(["trk_a", "trk_b"], options);
+    const manifest = JSON.parse(seeded.getItem(POLICY_MANAGED_PINS_MANIFEST_KEY)!) as Record<
+      string,
+      unknown
+    >;
+    seeded.values.set(
+      POLICY_MANAGED_PINS_MANIFEST_KEY,
+      JSON.stringify({ ...manifest, retired: "bad" }),
+    );
+    const persister = makePersister(seeded, options);
+    expectIds(persister.ids, ["trk_a", "trk_b"]);
+    persister.flush();
+    expect(JSON.parse(seeded.getItem(POLICY_MANAGED_PINS_MANIFEST_KEY)!)).toEqual(manifest);
+    const reloaded = makePersister(seeded.copy(), options);
+    expectIds(reloaded.ids, ["trk_a", "trk_b"]);
+  });
+
+  it("recovers later journal chunks after a truncated journal chunk", () => {
+    const options = { journalBatch: 2, flushBatch: 100, chunkSize: 2 };
+    const storage = new MemoryPolicyStorage();
+    const persister = makePersister(storage, options);
+    persister.add("trk_a");
+    persister.add("trk_b");
+    persister.add("trk_c");
+    persister.add("trk_d");
+    const firstChunkKey = `${POLICY_MANAGED_PINS_CHUNK_KEY_PREFIX}0`;
+    storage.values.set(firstChunkKey, storage.getItem(firstChunkKey)!.slice(0, 8));
+
+    const reloaded = makePersister(storage, options);
+    expectIds(reloaded.ids, ["trk_c", "trk_d"]);
+    reloaded.flush();
+    expect(storage.values.has(firstChunkKey)).toBe(false);
+    const afterRepair = makePersister(storage.copy(), options);
+    expectIds(afterRepair.ids, ["trk_c", "trk_d"]);
+  });
+
+  it("recovers journal chunks from legacy v2 manifests without nextChunkKey", () => {
+    const options = { chunkSize: 2, flushBatch: 100, journalBatch: 2 };
+    const storage = seedCommitted(["trk_a", "trk_b"], options);
+    const manifest = JSON.parse(storage.getItem(POLICY_MANAGED_PINS_MANIFEST_KEY)!) as Record<
+      string,
+      unknown
+    >;
+    delete manifest.nextChunkKey;
+    storage.values.set(POLICY_MANAGED_PINS_MANIFEST_KEY, JSON.stringify(manifest));
+
+    const persister = makePersister(storage, options);
+    persister.add("trk_c");
+    persister.add("trk_d");
+    expect(storage.getItem(`${POLICY_MANAGED_PINS_CHUNK_KEY_PREFIX}1`)).not.toBeNull();
+    const reloaded = makePersister(storage.copy(), options);
+    expectIds(reloaded.ids, ["trk_a", "trk_b", "trk_c", "trk_d"]);
+  });
+
+  it("preserves the chunk key high-water mark after deleting the highest chunk before journaling", () => {
+    const options = { chunkSize: 1, flushBatch: 100, journalBatch: 2 };
+    const storage = seedCommitted(["trk_a", "trk_b", "trk_c"], options);
+    const persister = makePersister(storage, options);
+    persister.delete("trk_c");
+    persister.flush();
+    expect(storage.getItem(`${POLICY_MANAGED_PINS_CHUNK_KEY_PREFIX}2`)).toBeNull();
+
+    const restarted = makePersister(storage, options);
+    restarted.add("trk_d");
+    restarted.add("trk_e");
+    expect(storage.getItem(`${POLICY_MANAGED_PINS_CHUNK_KEY_PREFIX}3`)).not.toBeNull();
+    const reloaded = makePersister(storage.copy(), options);
+    expectIds(reloaded.ids, ["trk_a", "trk_b", "trk_d", "trk_e"]);
+  });
+
+  it("flushes reentrant mutations during journal chunk and manifest writes", () => {
+    const options = { journalBatch: 2, flushBatch: 100, chunkSize: 2 };
+    const storage = new MemoryPolicyStorage();
+    const persister = makePersister(storage, options);
+    let mutated = false;
+    storage.onAfterSet = (key) => {
+      if (mutated || key !== `${POLICY_MANAGED_PINS_CHUNK_KEY_PREFIX}0`) return;
+      mutated = true;
+      persister.add("trk_c");
+      persister.add("trk_d");
+      persister.delete("trk_a");
+    };
+    persister.add("trk_a");
+    persister.add("trk_b");
+    persister.flush();
+    expectIds(persister.ids, ["trk_b", "trk_c", "trk_d"]);
+    const reloaded = makePersister(storage.copy(), options);
+    expectIds(reloaded.ids, ["trk_b", "trk_c", "trk_d"]);
+
+    const manifestStorage = new MemoryPolicyStorage();
+    const manifestPersister = makePersister(manifestStorage, options);
+    let manifestMutated = false;
+    manifestStorage.onAfterSet = (key) => {
+      if (manifestMutated || key !== POLICY_MANAGED_PINS_MANIFEST_KEY) return;
+      manifestMutated = true;
+      manifestPersister.add("trk_late");
+      manifestPersister.delete("trk_b");
+    };
+    manifestPersister.add("trk_a");
+    manifestPersister.add("trk_b");
+    manifestPersister.flush();
+    expectIds(manifestPersister.ids, ["trk_a", "trk_late"]);
+    const manifestReloaded = makePersister(manifestStorage.copy(), options);
+    expectIds(manifestReloaded.ids, ["trk_a", "trk_late"]);
+    const writesBefore = manifestStorage.setCalls.length;
+    manifestPersister.flush();
+    expect(manifestStorage.setCalls.length).toBe(writesBefore);
+  });
+
+  it("drains more than eight reentrant flush mutations before returning", () => {
+    const options = { journalBatch: 100, flushBatch: 100, chunkSize: 1 };
+    const storage = new MemoryPolicyStorage();
+    const persister = makePersister(storage, options);
+    let added = 0;
+    storage.onAfterSet = (key) => {
+      if (!key.startsWith(POLICY_MANAGED_PINS_CHUNK_KEY_PREFIX) || added >= 10) return;
+      added += 1;
+      persister.add(`trk_late_${added}`);
+    };
+    persister.add("trk_a");
+    persister.flush();
+    expectIds(persister.ids, [
+      "trk_a",
+      ...Array.from({ length: 10 }, (_, i) => `trk_late_${i + 1}`),
+    ]);
+    const reloaded = makePersister(storage.copy(), options);
+    expectIds(reloaded.ids, [
+      "trk_a",
+      ...Array.from({ length: 10 }, (_, i) => `trk_late_${i + 1}`),
+    ]);
   });
 });

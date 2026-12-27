@@ -9,8 +9,11 @@ class RecognizeWaitSignal {
   fun updateAndSignal(block: () -> Unit) {
     lock.lock()
     try {
-      block()
-      changed.signalAll()
+      try {
+        block()
+      } finally {
+        changed.signalAll()
+      }
     } finally {
       lock.unlock()
     }
@@ -35,6 +38,7 @@ class RecognizeWaitSignal {
       if (timeoutMs <= 0L) {
         while (condition()) {
           onBeforeAwait?.invoke()
+          if (!condition()) return true
           try {
             changed.await()
           } catch (_: InterruptedException) {
@@ -54,6 +58,7 @@ class RecognizeWaitSignal {
       while (condition()) {
         if (remainingNanos <= 0L) return false
         onBeforeAwait?.invoke()
+        if (!condition()) return true
         remainingNanos =
           try {
             changed.awaitNanos(remainingNanos)

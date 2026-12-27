@@ -177,15 +177,6 @@ const youtubeAudioCache = new Map<string, CachedAudio>();
 const youtubeAudioInflight = new Map<string, Promise<CachedAudio>>();
 const youtubeAudioInflightKey = (id: string, formatId?: string): string =>
   formatId === undefined ? id : `${id}:${formatId}`;
-const findYoutubeAudioInflight = (id: string): Promise<CachedAudio> | undefined => {
-  const exact = youtubeAudioInflight.get(id);
-  if (exact !== undefined) return exact;
-  const prefix = `${id}:`;
-  for (const [key, promise] of youtubeAudioInflight) {
-    if (key.startsWith(prefix)) return promise;
-  }
-  return undefined;
-};
 let youtubeAudioCacheBytes = 0;
 
 const artistMetadataInflight = new Map<string, Promise<ExternalArtistMetadata>>();
@@ -2665,7 +2656,7 @@ const handleAcquisitionRequest = async (
         await serveDiskYoutubeAudio(request, response, diskAudio);
         return;
       }
-      const inflightAudio = findYoutubeAudioInflight(videoId);
+      const inflightAudio = youtubeAudioInflight.get(videoId);
       if (inflightAudio !== undefined) {
         const audio = await inflightAudio;
         serveBufferedYoutubeAudio(request, response, audio);

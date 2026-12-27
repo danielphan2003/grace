@@ -315,7 +315,7 @@ function verifyAsciiSortKeyTable(collator: Intl.Collator, table: AsciiSortKeyTab
 interface KeyedSortEntry<T> {
   readonly item: T;
   readonly key: string;
-  readonly index: number;
+  index?: number;
 }
 
 interface UnkeyedSortEntry<T> {
@@ -362,11 +362,20 @@ export function sortRowsByKey<T>(
   let keyedCount = 0;
   let unkeyedPrefixLength = 0;
   let sawKeyed = false;
+  let sawUnkeyed = false;
   let hasPrefilter = false;
   for (let index = 0; index < length; index += 1) {
     const item = rows[index]!;
     const key = keyFor(item);
     if (key === null) {
+      if (!sawUnkeyed) {
+        sawUnkeyed = true;
+        if (sawKeyed) {
+          for (let prefixIndex = 0; prefixIndex < keyedCount; prefixIndex += 1) {
+            keyed![prefixIndex]!.index = prefixIndex;
+          }
+        }
+      }
       if (fallback !== undefined) {
         const prefilter = fallback.keyFor(item);
         if (prefilter !== null) {
@@ -385,7 +394,7 @@ export function sortRowsByKey<T>(
           unkeyedIndices.push(prefixIndex);
         }
       }
-      keyed![keyedCount] = { item, key, index };
+      keyed![keyedCount] = sawUnkeyed ? { item, key, index } : { item, key };
       keyedCount += 1;
     }
   }
@@ -412,7 +421,7 @@ export function sortRowsByKey<T>(
       const previous = keyedEntries[index - 1]!;
       const current = keyedEntries[index]!;
       const result = compare(previous.item, current.item);
-      if (result > 0 || (result === 0 && previous.index > current.index)) {
+      if (result > 0 || (result === 0 && previous.index! > current.index!)) {
         return rows.sort(compare);
       }
     }
@@ -456,7 +465,7 @@ export function sortRowsByKey<T>(
     const keyedEntry = keyedEntries[keyedIndex]!;
     const unkeyedEntry = unkeyed[unkeyedIndex]!;
     const result = compare(keyedEntry.item, unkeyedEntry.item);
-    if (result < 0 || (result === 0 && keyedEntry.index < unkeyedEntry.index)) {
+    if (result < 0 || (result === 0 && keyedEntry.index! < unkeyedEntry.index)) {
       rows[outputIndex] = keyedEntry.item;
       outputIndex += 1;
       keyedIndex += 1;

@@ -98,6 +98,8 @@ describe.skipIf(!artifactsReady)(
           () => navigator.mediaSession?.metadata?.artwork?.[0]?.src ?? null,
         );
         expect(miniArtwork).toContain("w=512");
+        coverWidths.length = 0;
+        coverUrls.clear();
 
         await page.locator(".mini .open").click();
         await page
@@ -114,12 +116,16 @@ describe.skipIf(!artifactsReady)(
         );
         expect(expandedArtwork).toContain("w=1024");
 
+        coverWidths.length = 0;
+        coverUrls.clear();
         await page.locator('.player-head button[aria-label="Minimize player"]').click();
         await page.locator(".mini").waitFor({ state: "visible", timeout: 10_000 });
         await page.waitForTimeout(400);
         expect(await frameThumb.getAttribute("data-dom-marker")).toBe("same-node");
         expect(await frameThumb.getAttribute("src")).toBeNull();
         expect(coverWidths).not.toContain(512);
+        expect(coverWidths).not.toContain(1024);
+        expect(coverUrls.size).toBe(0);
       } finally {
         await context.close();
       }

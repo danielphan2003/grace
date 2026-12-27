@@ -137,7 +137,10 @@ describe("Media Session artwork refresh", () => {
     expect(fetchMock.mock.calls[0]?.[0]).toBe("https://cover.c-137.me/api/covers/cover-ms-a?w=512");
     await flushMicrotasks();
     engine.refreshMediaSession();
-    let latest = metadataCalls.at(-1) as { artwork?: Array<Record<string, unknown>> };
+    let latest = metadataCalls.at(-1) as {
+      title?: string;
+      artwork?: Array<Record<string, unknown>>;
+    };
     expect(latest.artwork).toEqual([{ src: "blob:ms-1", sizes: "512x512" }]);
     expect(fetchMock).toHaveBeenCalledTimes(1);
 
@@ -152,7 +155,10 @@ describe("Media Session artwork refresh", () => {
 
     await flushMicrotasks();
     engine.refreshMediaSession();
-    latest = metadataCalls.at(-1) as { artwork?: Array<Record<string, unknown>> };
+    latest = metadataCalls.at(-1) as {
+      title?: string;
+      artwork?: Array<Record<string, unknown>>;
+    };
     expect(latest.artwork).toEqual([{ src: "blob:ms-2", sizes: "512x512" }]);
     expect(fetchMock).toHaveBeenCalledTimes(2);
 

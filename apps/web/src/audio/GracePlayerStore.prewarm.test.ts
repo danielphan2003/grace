@@ -9,7 +9,7 @@ import { GracePlayerStore } from "./GracePlayerStore.ts";
 
 const tid = (id: string) => id as TrackId;
 
-const makeTrack = (id: string, coverHash: string): Track => ({
+const makeTrack = (id: string, coverHash?: string): Track => ({
   id: tid(id),
   album: "Album",
   title: id,
@@ -19,7 +19,7 @@ const makeTrack = (id: string, coverHash: string): Track => ({
   hasLyrics: false,
   sizeBytes: 1_000,
   updatedAtMs: 0,
-  coverHash,
+  ...(coverHash !== undefined ? { coverHash } : {}),
 });
 
 interface PrewarmInternals {
@@ -262,10 +262,7 @@ describe("prewarmAdjacentMedia cover prefetch", () => {
     localInternals.prewarmAdjacentMedia(0);
     expect(sources).toEqual([]);
 
-    const missingQueue = [
-      makeTrack("cur", "cover-cur"),
-      { ...makeTrack("next", "unused"), coverHash: undefined },
-    ];
+    const missingQueue = [makeTrack("cur", "cover-cur"), makeTrack("next")];
     const missingInternals = createStore(missingQueue);
     missingInternals.prewarmAdjacentMedia(0);
     expect(sources).toEqual([]);

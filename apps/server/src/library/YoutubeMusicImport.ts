@@ -387,17 +387,17 @@ export function parseTakeout(
   };
 }
 
-function fitMonotonicLikedTimestamps(
+export function fitMonotonicLikedTimestamps(
   count: number,
   observedMs: readonly (number | undefined)[],
   ceilingMs: number,
 ): number[] {
   if (count <= 0) return [];
-  const blocks: Array<{ sum: number; count: number; indices: number[] }> = [];
+  const blocks: Array<{ sum: number; count: number; firstIdx: number; lastIdx: number }> = [];
   for (let i = 0; i < count; i++) {
     const obs = observedMs[i];
     if (obs === undefined || !Number.isFinite(obs)) continue;
-    blocks.push({ sum: obs, count: 1, indices: [i] });
+    blocks.push({ sum: obs, count: 1, firstIdx: i, lastIdx: i });
     while (blocks.length >= 2) {
       const prev = blocks[blocks.length - 2]!;
       const last = blocks[blocks.length - 1]!;
@@ -405,14 +405,18 @@ function fitMonotonicLikedTimestamps(
       blocks.pop();
       prev.sum += last.sum;
       prev.count += last.count;
-      prev.indices.push(...last.indices);
+      prev.lastIdx = last.lastIdx;
     }
   }
 
   const fitted = new Map<number, number>();
   for (const block of blocks) {
     const avg = Math.trunc(block.sum / block.count);
-    for (const idx of block.indices) fitted.set(idx, avg);
+    for (let idx = block.firstIdx; idx <= block.lastIdx; idx++) {
+      const obs = observedMs[idx];
+      if (obs === undefined || !Number.isFinite(obs)) continue;
+      fitted.set(idx, avg);
+    }
   }
 
   const known = [...fitted.keys()].sort((a, b) => a - b);

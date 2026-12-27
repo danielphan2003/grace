@@ -26,10 +26,9 @@ import {
   MINI_PLAYER_HEIGHT,
   useSafeAreaInsets,
   useTheme,
-  useWindowSize,
 } from "../../ui/theme.ts";
 import { copyText, triggerHaptic } from "../../ui/uikit.ts";
-import { computeImmersiveFadeStops } from "../player/playerMotion.logic.ts";
+import { computeDetailHeroFadeStops } from "../player/playerMotion.logic.ts";
 import {
   buildDiscographyFilterOptions,
   DiscographyGridRow,
@@ -76,7 +75,6 @@ export function ArtistDetailScreen(props: {
   const state = useGraceSelector(selectDetailTrackState, shallowEqualRecord);
   const theme = useTheme();
   const safeInsets = useSafeAreaInsets();
-  const windowSize = useWindowSize();
 
   const [detail, setDetail] = useState<ArtistDetailResponse | null>(null);
   const [showAllSongs, setShowAllSongs] = useState(false);
@@ -128,7 +126,7 @@ export function ArtistDetailScreen(props: {
     ),
   );
 
-  const fadeStops = computeImmersiveFadeStops(HERO_HEIGHT, Math.max(windowSize.height, 700));
+  const fadeStops = computeDetailHeroFadeStops();
   const bottomPadding = state.activeTrackId !== null ? MINI_PLAYER_HEIGHT + 36 : 28;
 
   // Build ordered playable tracks: prioritize matched remote top songs, then remaining library tracks

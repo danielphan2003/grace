@@ -284,8 +284,7 @@ export function ExpandablePlayer(props: ExpandablePlayerProps) {
   const sleepMinutes = useSleepTimer();
   const theme = useTheme();
   const insets = useSafeAreaInsets();
-  const lyricSettingsBottomMargin =
-    Math.max(insets.bottom + 8, 14) + PLAYER_NAV_BAR_HEIGHT + 10;
+  const lyricSettingsBottomMargin = Math.max(insets.bottom + 8, 14) + PLAYER_NAV_BAR_HEIGHT + 10;
   const windowSize = useWindowSize();
   const blurredCover = useActiveBlurredCover();
 
@@ -949,33 +948,36 @@ export function ExpandablePlayer(props: ExpandablePlayerProps) {
     return computeLyricSettingsTargetHeight(subBodyHeight);
   }, []);
 
-  const applyLyricSettingsVisuals = useCallback((height: number, targetHeight: number) => {
-    const clamped = Math.max(0, Math.round(height));
-    const changed = clamped !== lyricSettingsHeightRef.current;
-    const wrapper = lyricSettingsWrapperRef.current;
-    const host = lyricSettingsHostRef.current;
-    let nativeLayoutApplied = false;
-    if (wrapper) {
-      wrapper.setHidden(clamped <= 0);
-      if (changed && host !== null && hasNativeViewLayout()) {
-        const marginBottom = clamped > 0 ? lyricSettingsBottomMargin : 0;
-        nativeLayoutApplied = applyNativeViewLayoutHeight(wrapper, host, clamped, marginBottom);
+  const applyLyricSettingsVisuals = useCallback(
+    (height: number, targetHeight: number) => {
+      const clamped = Math.max(0, Math.round(height));
+      const changed = clamped !== lyricSettingsHeightRef.current;
+      const wrapper = lyricSettingsWrapperRef.current;
+      const host = lyricSettingsHostRef.current;
+      let nativeLayoutApplied = false;
+      if (wrapper) {
+        wrapper.setHidden(clamped <= 0);
+        if (changed && host !== null && hasNativeViewLayout()) {
+          const marginBottom = clamped > 0 ? lyricSettingsBottomMargin : 0;
+          nativeLayoutApplied = applyNativeViewLayoutHeight(wrapper, host, clamped, marginBottom);
+        }
       }
-    }
-    const card = lyricSettingsCardRef.current;
-    if (card) {
-      const denom = Math.max(1, Math.min(96, targetHeight));
-      card.opacity = clampUnit(clamped / denom);
-      const slideY = Math.max(0, targetHeight - clamped) * 0.14;
-      card.setTranslation(0, slideY, 0);
-    }
-    if (changed) {
-      lyricSettingsHeightRef.current = clamped;
-      if (!nativeLayoutApplied) {
-        setLyricSettingsHeight(clamped);
+      const card = lyricSettingsCardRef.current;
+      if (card) {
+        const denom = Math.max(1, Math.min(96, targetHeight));
+        card.opacity = clampUnit(clamped / denom);
+        const slideY = Math.max(0, targetHeight - clamped) * 0.14;
+        card.setTranslation(0, slideY, 0);
       }
-    }
-  }, [lyricSettingsBottomMargin]);
+      if (changed) {
+        lyricSettingsHeightRef.current = clamped;
+        if (!nativeLayoutApplied) {
+          setLyricSettingsHeight(clamped);
+        }
+      }
+    },
+    [lyricSettingsBottomMargin],
+  );
 
   const closeLyricSettingsImmediate = useCallback(() => {
     stopLyricSettingsSpring();

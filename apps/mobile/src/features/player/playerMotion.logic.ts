@@ -524,6 +524,30 @@ export function computeCarouselSlotTransforms(
   };
 }
 
+/**
+ * Hero fade for detail pages: keep the artwork visible through the upper portion, then
+ * melt smoothly into the screen color near the bottom edge so titles stay readable.
+ */
+export function computeDetailHeroFadeStops(): ReadonlyArray<ImmersiveFadeStop> {
+  const startFrac = 0.42;
+  const solidFrac = 0.94;
+  const span = solidFrac - startFrac;
+  const steps = 8;
+  const out: Array<ImmersiveFadeStop> = [
+    { location: 0, alpha: 0 },
+    { location: startFrac, alpha: 0 },
+  ];
+  for (let i = 1; i <= steps; i++) {
+    const t = i / steps;
+    const smooth = t * t * (3 - 2 * t);
+    const alpha = Math.round(smooth * 1000) / 1000;
+    const loc = Number((startFrac + span * t).toFixed(4));
+    out.push({ location: loc, alpha });
+  }
+  out.push({ location: 1, alpha: 1 });
+  return out;
+}
+
 export interface SubSurfaceTransitionFrame {
   readonly subOpacity: number;
   readonly subTranslateY: number;

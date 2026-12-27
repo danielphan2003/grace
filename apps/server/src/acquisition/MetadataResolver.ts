@@ -166,6 +166,24 @@ export const cleanArtistString = (artist: string): string => {
   return artist.trim();
 };
 
+const HAN_ONLY_RE = /^[\u3400-\u9fff]+$/u;
+
+const hanCharacterOverlap = (a: string, b: string): number => {
+  if (!HAN_ONLY_RE.test(a) || !HAN_ONLY_RE.test(b)) return 0;
+  if (Math.abs(a.length - b.length) > 1) return 0;
+  const counts = new Map<string, number>();
+  for (const ch of a) counts.set(ch, (counts.get(ch) ?? 0) + 1);
+  let shared = 0;
+  for (const ch of b) {
+    const remaining = counts.get(ch) ?? 0;
+    if (remaining > 0) {
+      shared += 1;
+      counts.set(ch, remaining - 1);
+    }
+  }
+  return shared / Math.max(a.length, b.length);
+};
+
 const isSameName = (a: string | null | undefined, b: string | null | undefined): boolean => {
   const wa = normalizeWords(a);
   const wb = normalizeWords(b);
@@ -180,6 +198,7 @@ const isSameName = (a: string | null | undefined, b: string | null | undefined):
     }
   }
   if (aInB) return true;
+  if (hanCharacterOverlap(wa.join(""), wb.join("")) >= 0.6) return true;
   for (const w of setB) {
     if (!setA.has(w)) return false;
   }
@@ -611,7 +630,7 @@ const parseItunesItem = (
   const album =
     stripReleaseSuffix(rawAlbum) || (options.albumFallback === "title" ? title : "Single");
   const rawArtwork = safeHttpsUrl(item.artworkUrl100) ?? safeHttpsUrl(item.artworkUrl60);
-  const artworkUrl = upgradeItunesArtworkUrl(rawArtwork, 1200);
+  const artworkUrl = upgradeItunesArtworkUrl(rawArtwork, 3000);
   const artworkThumbUrl = upgradeItunesArtworkUrl(rawArtwork, options.thumbSize);
   const durationMs =
     typeof item.trackTimeMillis === "number" && Number.isFinite(item.trackTimeMillis)

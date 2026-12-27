@@ -8,6 +8,7 @@ import {
   computeCoverSize,
   computeCrossStyleSlideFrame,
   computeHeroArtworkFrame,
+  computeDetailHeroFadeStops,
   computeImmersiveFadeStops,
   computeLyricSettingsTargetHeight,
   computeMiniExpandProgress,
@@ -534,6 +535,16 @@ describe("playerMotion.logic", () => {
     const firstOpaque = stops.find((s) => s.alpha >= 1);
     expect(firstOpaque).toBeDefined();
     expect(firstOpaque!.location).toBeLessThan(edgeFrac);
+  });
+
+  it("keeps detail hero artwork visible before melting into the bottom edge", () => {
+    const stops = computeDetailHeroFadeStops();
+    expect(stops[0]).toEqual({ location: 0, alpha: 0 });
+    expect(stops[1]).toEqual({ location: 0.42, alpha: 0 });
+    expect(stops[stops.length - 1]).toEqual({ location: 1, alpha: 1 });
+    const firstOpaque = stops.find((s) => s.alpha >= 1);
+    expect(firstOpaque).toBeDefined();
+    expect(firstOpaque!.location).toBeGreaterThanOrEqual(0.9);
   });
 
   it("computes clamped inline lyric settings target height", () => {

@@ -49,6 +49,28 @@ describe("Artist and Album metadata aggregation and routes", () => {
     expect(sanitizeExternalImageUrl("http://127.0.0.1:8080/internal")).toBeUndefined();
   });
 
+  it("does not fall back to a generic Wikipedia article when MusicBrainz has no artist match", async () => {
+    const requestedUrls: Array<string> = [];
+    const fakeFetch = (async (input: string | URL) => {
+      const url = String(input);
+      requestedUrls.push(url);
+      if (url.startsWith("https://musicbrainz.org/ws/2/artist/")) {
+        return new Response(JSON.stringify({ artists: [] }), { status: 200 });
+      }
+      if (url.includes("wikipedia.org")) {
+        return new Response(
+          JSON.stringify({ extract: "June is the sixth month of the year." }),
+          { status: 200 },
+        );
+      }
+      return new Response(JSON.stringify({}), { status: 200 });
+    }) as typeof fetch;
+
+    const metadata = await fetchArtistMetadata("june", { fetchImpl: fakeFetch });
+    expect(metadata.bio).toBeUndefined();
+    expect(requestedUrls.some((url) => url.includes("wikipedia.org"))).toBe(false);
+  });
+
   it("aggregates artist and album metadata with graceful partial degradation", async () => {
     const fakeFetch = (async (input: string | URL) => {
       const url = String(input);

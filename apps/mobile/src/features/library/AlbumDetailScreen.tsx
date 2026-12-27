@@ -18,10 +18,9 @@ import {
   MINI_PLAYER_HEIGHT,
   useSafeAreaInsets,
   useTheme,
-  useWindowSize,
 } from "../../ui/theme.ts";
 import { copyText, triggerHaptic } from "../../ui/uikit.ts";
-import { computeImmersiveFadeStops } from "../player/playerMotion.logic.ts";
+import { computeDetailHeroFadeStops } from "../player/playerMotion.logic.ts";
 import { AlbumPairRow } from "./AlbumPairRow.tsx";
 import { albumTracksFor, artistTracksFor, trackById } from "./detailIndexes.ts";
 import {
@@ -82,7 +81,6 @@ export function AlbumDetailScreen(props: {
   const state = useGraceSelector(selectDetailTrackState, shallowEqualRecord);
   const theme = useTheme();
   const safeInsets = useSafeAreaInsets();
-  const windowSize = useWindowSize();
 
   const [albumMeta, setAlbumMeta] = useState<AlbumMetadataResponse | null>(null);
   const [noteExpanded, setNoteExpanded] = useState(false);
@@ -133,10 +131,7 @@ export function AlbumDetailScreen(props: {
     ),
   );
 
-  const fadeStops = computeImmersiveFadeStops(
-    AMBIENT_WASH_HEIGHT,
-    Math.max(windowSize.height, 700),
-  );
+  const fadeStops = computeDetailHeroFadeStops();
 
   // Group tracks by disc number
   const discs = useMemo(() => {

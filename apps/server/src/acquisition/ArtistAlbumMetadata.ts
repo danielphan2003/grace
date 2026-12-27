@@ -340,14 +340,7 @@ const fetchMusicBrainzAndWikiArtist = async (
       break;
     }
   }
-  if (!matched || typeof matched.id !== "string") {
-    const directWiki = await fetchWikipediaSummary(fetchImpl, artistName).catch(() => null);
-    if (!directWiki) return null;
-    return {
-      ...(directWiki.extract ? { bio: directWiki.extract } : {}),
-      ...(directWiki.imageUrl ? { portraitUrl: directWiki.imageUrl } : {}),
-    };
-  }
+  if (!matched || typeof matched.id !== "string") return null;
 
   const beginArea = trimString(asRecord(matched["begin-area"])?.name, 100);
   const area = trimString(asRecord(matched.area)?.name, 100);
@@ -412,7 +405,7 @@ const fetchMusicBrainzAndWikiArtist = async (
 
   const wiki = wikiTitle
     ? await fetchWikipediaSummary(fetchImpl, wikiTitle).catch(() => null)
-    : await fetchWikipediaSummary(fetchImpl, artistName).catch(() => null);
+    : null;
 
   return {
     ...(origin ? { origin } : {}),

@@ -289,11 +289,11 @@ describe("@grace/server/acquisition/MetadataResolver", () => {
       expect(musicBrainzRequested).toBe(true);
       expect(result.currentLooksLikeCompilation).toBe(true);
       expect(result.candidates.length).toBe(3);
-      // Plain studio album must rank #1, with 1200x1200bb official artwork.
+      // Plain studio album must rank #1, with 3000x3000bb official artwork.
       expect(result.candidates[0]?.album).toBe("After Hours");
       expect(result.candidates[0]?.releaseType).toBe("album");
       expect(result.candidates[0]?.isDeluxe).toBe(false);
-      expect(result.candidates[0]?.artworkUrl).toContain("1200x1200bb");
+      expect(result.candidates[0]?.artworkUrl).toContain("3000x3000bb");
       // Deluxe album ranks after plain studio album, and single ranks after studio albums.
       expect(result.candidates[1]?.album).toBe("After Hours (Deluxe)");
       expect(result.candidates[2]?.album).toBe("Blinding Lights");
@@ -419,7 +419,7 @@ describe("@grace/server/acquisition/MetadataResolver", () => {
       expect(songs.length).toBe(1);
       expect(songs[0]?.id).toBe("2");
       expect(songs[0]?.album).toBe("Future Nostalgia");
-      expect(songs[0]?.artworkUrl).toContain("1200x1200bb");
+      expect(songs[0]?.artworkUrl).toContain("3000x3000bb");
     });
 
     it("queries regional iTunes storefronts for CJK scripts and keeps custom-query relevance above old unrelated albums", async () => {
@@ -487,7 +487,7 @@ describe("@grace/server/acquisition/MetadataResolver", () => {
 
       expect(requestedItunesCountries).toContain("JP");
       expect(autoResult.candidates[0]?.artist).toBe("さらさ");
-      expect(autoResult.candidates[0]?.artworkUrl).toContain("1200x1200bb");
+      expect(autoResult.candidates[0]?.artworkUrl).toContain("3000x3000bb");
 
       const customResult = await resolveMetadataCandidates(
         {

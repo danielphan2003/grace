@@ -6,9 +6,14 @@ import type {
   GraceHttpResponse,
 } from "./host.ts";
 
-export const jsonResponse = (body: unknown, status = 200): GraceHttpResponse => ({
+export const jsonResponse = (
+  body: unknown,
+  status = 200,
+  headers: Readonly<Record<string, string>> = {},
+): GraceHttpResponse => ({
   ok: status >= 200 && status < 300,
   status,
+  headers,
   json: async () => body,
   text: async () => (typeof body === "string" ? body : JSON.stringify(body)),
 });

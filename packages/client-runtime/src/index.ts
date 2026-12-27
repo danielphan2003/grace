@@ -83,6 +83,7 @@ export {
   parseArtistDetailResponse,
   parseEnvironmentCapabilities,
   parseFavoritesWithTimestamps,
+  parseHistoryMlPriorsResponse,
   parseLibraryStats,
   parseListeningHistoryEntry,
   parseListeningHistoryResponse,

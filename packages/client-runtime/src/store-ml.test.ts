@@ -238,4 +238,112 @@ describe("GraceClientStore ML", () => {
       vi.useRealTimers();
     }
   });
+
+  it("revalidates history ML priors with ETag and refits only when the server payload changes", async () => {
+    const storage = makeStorage();
+    const audio = makeFakeAudio();
+    const requests: Array<Readonly<Record<string, string>>> = [];
+    let etag = '"priors-a"';
+    let totalPlays = 5;
+    const store = new GraceClientStore({
+      storage,
+      audio: audio.host,
+      fetch: async (url, init) => {
+        if (url.includes("/api/history/ml-priors")) {
+          requests.push({ ...init?.headers });
+          if (init?.headers?.["If-None-Match"] === etag) {
+            return jsonResponse({}, 304, { ETag: etag });
+          }
+          return jsonResponse(
+            {
+              totalPlays,
+              earliestPlayAtMs: 100,
+              latestPlayAtMs: 200,
+              daypartPlays: [1, 0, 0, 0, 0, 0, 0, 0],
+              dayOfWeekPlays: [1, 0, 0, 0, 0, 0, 0],
+              quarterPlays: [1, 0, 0, 0],
+              tracks: [
+                {
+                  trackId: "trk_etag_ml",
+                  plays: totalPlays,
+                  firstPlayedAtMs: 100,
+                  lastPlayedAtMs: 200,
+                  daypartPlays: [1, 0, 0, 0, 0, 0, 0, 0],
+                },
+              ],
+              artists: [{ artist: "Artist", plays: totalPlays, lastPlayedAtMs: 200 }],
+            },
+            200,
+            { ETag: etag },
+          );
+        }
+        return jsonResponse({}, 404);
+      },
+    });
+    store.setConnection({ serverUrl: "https://grace.c-137.me", token: "tok_etag_ml" });
+
+    expect(await store.hydrateMlPriors()).toBe(true);
+    expect(requests[0]?.["If-None-Match"]).toBeUndefined();
+    expect(requests[0]?.Authorization).toBe("Bearer tok_etag_ml");
+
+    expect(await store.hydrateMlPriors()).toBe(false);
+    expect(requests[1]?.["If-None-Match"]).toBe('"priors-a"');
+
+    etag = '"priors-b"';
+    totalPlays = 9;
+    expect(await store.hydrateMlPriors()).toBe(true);
+    expect(requests[2]?.["If-None-Match"]).toBe('"priors-a"');
+
+    expect(await store.hydrateMlPriors()).toBe(false);
+    expect(requests[3]?.["If-None-Match"]).toBe('"priors-b"');
+    store.dispose();
+  });
+
+  it("caches shared-store suggestions independently of the active track and promotes the next pick", () => {
+    const storage = makeStorage();
+    const audio = makeFakeAudio();
+    const tracks: Track[] = Array.from({ length: 12 }, (_, index) => ({
+      ...sampleTrack,
+      id: `trk_suggest_cache_${index}` as TrackId,
+      title: `Suggestion ${index}`,
+      artist: `Artist ${index % 4}`,
+      album: `Album ${index % 3}`,
+    }));
+    const store = new GraceClientStore({
+      storage,
+      audio: audio.host,
+      fetch: async () => jsonResponse({}, 404),
+    });
+    store.setLocalTracks(tracks);
+    store.setMlSettings({ smartSuggestions: true });
+    const telemetry = (
+      store as unknown as {
+        readonly telemetry: {
+          suggestTracks: (...args: Array<unknown>) => unknown;
+        };
+      }
+    ).telemetry;
+    const suggestSpy = vi.spyOn(telemetry, "suggestTracks");
+
+    const initial = store.getSuggestions(6);
+    expect(initial).toHaveLength(6);
+    expect(suggestSpy).toHaveBeenCalledTimes(1);
+    const top = initial[0]!.track;
+    const promoted = initial[1]!.track;
+
+    store.playQueue([top], 0, "Songs", false);
+    expect(store.getSnapshot().currentTrack?.id).toBe(top.id);
+    const afterTrackChange = store.getSuggestions(6);
+    expect(suggestSpy).toHaveBeenCalledTimes(1);
+    expect(afterTrackChange.every((pick) => pick.track.id !== top.id)).toBe(true);
+    expect(afterTrackChange[0]?.track.id).toBe(promoted.id);
+
+    expect(store.getSuggestions(5)).toHaveLength(5);
+    expect(suggestSpy).toHaveBeenCalledTimes(2);
+
+    store.setMlSettings({ smartSuggestions: true });
+    store.getSuggestions(5);
+    expect(suggestSpy).toHaveBeenCalledTimes(3);
+    store.dispose();
+  });
 });

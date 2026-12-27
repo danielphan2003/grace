@@ -5,6 +5,7 @@ import {
   ApplyTrackMetadataResponse as ApplyTrackMetadataResponseSchema,
   ArtistDetailResponse as ArtistDetailResponseSchema,
   EnvironmentCapabilities as EnvironmentCapabilitiesSchema,
+  HistoryMlPriorsResponse as HistoryMlPriorsResponseSchema,
   LibraryStats as LibraryStatsSchema,
   LyricsCandidate as LyricsCandidateSchema,
   LyricsDocument as LyricsDocumentSchema,
@@ -23,6 +24,9 @@ import type {
   ApplyTrackMetadataResponse,
   ArtistDetailResponse,
   EnvironmentCapabilities,
+  HistoryMlArtistPrior,
+  HistoryMlPriorsResponse,
+  HistoryMlTrackPrior,
   LibraryPlaylist,
   LibraryStats,
   ListeningHistoryEntry,
@@ -236,6 +240,31 @@ const isNonNegativeInt = (value: unknown): value is number =>
 
 const isFiniteNumber = (value: unknown): value is number =>
   typeof value === "number" && Number.isFinite(value);
+
+const isNonNegativeFinite = (value: unknown): value is number =>
+  typeof value === "number" && Number.isFinite(value) && value >= 0;
+
+const decodeNonNegativeIntArray = (raw: unknown): Array<number> | null => {
+  if (!Array.isArray(raw)) return null;
+  const out = new Array<number>(raw.length);
+  for (let i = 0; i < raw.length; i += 1) {
+    const value = raw[i];
+    if (!isNonNegativeInt(value)) return null;
+    out[i] = value;
+  }
+  return out;
+};
+
+const decodeNonNegativeFiniteArray = (raw: unknown): Array<number> | null => {
+  if (!Array.isArray(raw)) return null;
+  const out = new Array<number>(raw.length);
+  for (let i = 0; i < raw.length; i += 1) {
+    const value = raw[i];
+    if (!isNonNegativeFinite(value)) return null;
+    out[i] = value;
+  }
+  return out;
+};
 
 const isAudioCodec = (value: unknown): value is Track["codec"] => {
   switch (value) {
@@ -882,6 +911,132 @@ const decodeSyncEventsResponseFast = (raw: unknown): SyncEventsResponse | null =
   }
   return { fromCursor, cursor, serverMaxCursor, hasMore, events };
 };
+
+const decodeHistoryMlTrackPriorFast = (raw: unknown): HistoryMlTrackPrior | null => {
+  if (!isRecord(raw)) return null;
+  const trackId = raw.trackId;
+  const plays = raw.plays;
+  const firstPlayedAtMs = raw.firstPlayedAtMs;
+  const lastPlayedAtMs = raw.lastPlayedAtMs;
+  const daypartPlays = decodeNonNegativeIntArray(raw.daypartPlays);
+  if (
+    !isNonEmptyString(trackId) ||
+    !isSafeInt(plays) ||
+    plays < 1 ||
+    !isNonNegativeInt(firstPlayedAtMs) ||
+    !isNonNegativeInt(lastPlayedAtMs) ||
+    daypartPlays === null
+  ) {
+    return null;
+  }
+  const out: Record<string, unknown> = {
+    trackId,
+    plays,
+    firstPlayedAtMs,
+    lastPlayedAtMs,
+    daypartPlays,
+  };
+  for (const key of ["recentExposure", "recentMomentum", "preSilencePlays"] as const) {
+    const value = raw[key];
+    const present = value !== undefined || key in raw;
+    if (!present) continue;
+    if (value !== undefined && !isNonNegativeFinite(value)) return null;
+    out[key] = value;
+  }
+  return out as unknown as HistoryMlTrackPrior;
+};
+
+const decodeHistoryMlArtistPriorFast = (raw: unknown): HistoryMlArtistPrior | null => {
+  if (!isRecord(raw)) return null;
+  const artist = raw.artist;
+  const plays = raw.plays;
+  const lastPlayedAtMs = raw.lastPlayedAtMs;
+  if (
+    typeof artist !== "string" ||
+    !isSafeInt(plays) ||
+    plays < 1 ||
+    !isNonNegativeInt(lastPlayedAtMs)
+  ) {
+    return null;
+  }
+  const out: Record<string, unknown> = { artist, plays, lastPlayedAtMs };
+  const preSilencePlays = raw.preSilencePlays;
+  const hasPreSilencePlays = preSilencePlays !== undefined || "preSilencePlays" in raw;
+  if (hasPreSilencePlays) {
+    if (preSilencePlays !== undefined && !isNonNegativeFinite(preSilencePlays)) return null;
+    out.preSilencePlays = preSilencePlays;
+  }
+  return out as unknown as HistoryMlArtistPrior;
+};
+
+const decodeHistoryMlPriorsResponseFast = (raw: unknown): HistoryMlPriorsResponse | null => {
+  if (!isRecord(raw)) return null;
+  const totalPlays = raw.totalPlays;
+  const earliestPlayAtMs = raw.earliestPlayAtMs;
+  const latestPlayAtMs = raw.latestPlayAtMs;
+  const daypartPlays = decodeNonNegativeIntArray(raw.daypartPlays);
+  const dayOfWeekPlays = decodeNonNegativeIntArray(raw.dayOfWeekPlays);
+  const quarterPlays = decodeNonNegativeIntArray(raw.quarterPlays);
+  const rawTracks = raw.tracks;
+  const rawArtists = raw.artists;
+  if (
+    !isNonNegativeInt(totalPlays) ||
+    (earliestPlayAtMs !== null && !isSafeInt(earliestPlayAtMs)) ||
+    (latestPlayAtMs !== null && !isSafeInt(latestPlayAtMs)) ||
+    daypartPlays === null ||
+    dayOfWeekPlays === null ||
+    quarterPlays === null ||
+    !Array.isArray(rawTracks) ||
+    !Array.isArray(rawArtists)
+  ) {
+    return null;
+  }
+  const tracks = new Array<HistoryMlTrackPrior>(rawTracks.length);
+  for (let i = 0; i < rawTracks.length; i += 1) {
+    const track = decodeHistoryMlTrackPriorFast(rawTracks[i]);
+    if (track === null) return null;
+    tracks[i] = track;
+  }
+  const artists = new Array<HistoryMlArtistPrior>(rawArtists.length);
+  for (let i = 0; i < rawArtists.length; i += 1) {
+    const artist = decodeHistoryMlArtistPriorFast(rawArtists[i]);
+    if (artist === null) return null;
+    artists[i] = artist;
+  }
+  const out: Record<string, unknown> = {
+    totalPlays,
+    earliestPlayAtMs,
+    latestPlayAtMs,
+    daypartPlays,
+    dayOfWeekPlays,
+    quarterPlays,
+    tracks,
+    artists,
+  };
+  const silenceOnsetByHour = raw.silenceOnsetByHour;
+  const hasSilenceOnsetByHour = silenceOnsetByHour !== undefined || "silenceOnsetByHour" in raw;
+  if (hasSilenceOnsetByHour) {
+    if (silenceOnsetByHour !== undefined) {
+      const decoded = decodeNonNegativeFiniteArray(silenceOnsetByHour);
+      if (decoded === null) return null;
+      out.silenceOnsetByHour = decoded;
+    } else {
+      out.silenceOnsetByHour = undefined;
+    }
+  }
+  for (const key of ["silenceGapWeight", "totalPreSilencePlays"] as const) {
+    const value = raw[key];
+    const present = value !== undefined || key in raw;
+    if (!present) continue;
+    if (value !== undefined && !isNonNegativeFinite(value)) return null;
+    out[key] = value;
+  }
+  return out as unknown as HistoryMlPriorsResponse;
+};
+
+export const parseHistoryMlPriorsResponse = (raw: unknown): HistoryMlPriorsResponse =>
+  decodeHistoryMlPriorsResponseFast(raw) ??
+  decodeSync(HistoryMlPriorsResponseSchema, raw, "Invalid history ML priors payload");
 
 export const parsePlaybackQueueState = (raw: unknown): PlaybackQueueState =>
   decodePlaybackQueueStateFast(raw) ??

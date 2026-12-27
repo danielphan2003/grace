@@ -2,6 +2,7 @@ import { describe, expect, it } from "vite-plus/test";
 import * as Schema from "effect/Schema";
 import {
   FavoritesResponse as FavoritesResponseSchema,
+  HistoryMlPriorsResponse as HistoryMlPriorsResponseSchema,
   ListeningHistoryEntry as ListeningHistoryEntrySchema,
   ListeningHistoryResponse as ListeningHistoryResponseSchema,
   LyricsDocument as LyricsDocumentSchema,
@@ -14,6 +15,7 @@ import {
 
 import {
   parseFavoritesWithTimestamps,
+  parseHistoryMlPriorsResponse,
   parseListeningHistoryEntry,
   parseListeningHistoryResponse,
   parseLyricsDocument,
@@ -34,6 +36,7 @@ const decodeFavoritesSchema = Schema.decodeUnknownSync(FavoritesResponseSchema);
 const decodePlaybackQueueStateSchema = Schema.decodeUnknownSync(PlaybackQueueStateSchema);
 const decodeLyricsDocumentSchema = Schema.decodeUnknownSync(LyricsDocumentSchema);
 const decodeSyncEventsResponseSchema = Schema.decodeUnknownSync(SyncEventsResponseSchema);
+const decodeHistoryMlPriorsResponseSchema = Schema.decodeUnknownSync(HistoryMlPriorsResponseSchema);
 
 const runResult = <T>(
   fn: () => T,
@@ -788,6 +791,121 @@ describe("parsers direct validator parity", () => {
         () => parseSyncEventsResponse(input),
         () => decodeSyncEventsResponseSchema(input),
         "Invalid sync events response",
+      );
+    }
+  });
+
+  it("matches HistoryMlPriorsResponse schema for fast validation and schema fallback", () => {
+    const basePriors = {
+      totalPlays: 3,
+      earliestPlayAtMs: 100,
+      latestPlayAtMs: 300,
+      daypartPlays: [1, 0, 0, 0, 0, 0, 0, 2],
+      dayOfWeekPlays: [1, 1, 1, 0, 0, 0, 0],
+      quarterPlays: [2, 0, 1, 0],
+      tracks: [
+        {
+          trackId: "trk_1",
+          plays: 2,
+          firstPlayedAtMs: 100,
+          lastPlayedAtMs: 300,
+          daypartPlays: [1, 0, 0, 0, 0, 0, 0, 1],
+          recentExposure: 0.5,
+          recentMomentum: 0.25,
+          preSilencePlays: 0.125,
+        },
+        {
+          trackId: "trk_2",
+          plays: 1,
+          firstPlayedAtMs: 200,
+          lastPlayedAtMs: 200,
+          daypartPlays: [0, 0, 0, 0, 0, 0, 0, 1],
+        },
+      ],
+      artists: [
+        { artist: "Artist One", plays: 2, lastPlayedAtMs: 300, preSilencePlays: 0.125 },
+        { artist: "", plays: 1, lastPlayedAtMs: 200 },
+      ],
+    };
+    const validCases: Array<unknown> = [
+      basePriors,
+      { ...basePriors, earliestPlayAtMs: null, latestPlayAtMs: null },
+      {
+        ...basePriors,
+        silenceOnsetByHour: Array.from({ length: 24 }, (_, index) => index * 0.25),
+        silenceGapWeight: 1.5,
+        totalPreSilencePlays: 0,
+      },
+      { ...basePriors, extraField: "stripped" },
+      {
+        ...basePriors,
+        tracks: [{ ...basePriors.tracks[0], recentExposure: undefined }],
+      },
+      {
+        ...basePriors,
+        tracks: [
+          { ...basePriors.tracks[0], recentMomentum: undefined, preSilencePlays: undefined },
+        ],
+      },
+      { ...basePriors, silenceOnsetByHour: undefined },
+      Object.assign(Object.create(null), basePriors),
+    ];
+    for (const input of validCases) {
+      assertParity(
+        () => parseHistoryMlPriorsResponse(input),
+        () => decodeHistoryMlPriorsResponseSchema(input),
+        "Invalid history ML priors payload",
+      );
+      const fast = parseHistoryMlPriorsResponse(input);
+      const schema = decodeHistoryMlPriorsResponseSchema(input);
+      expect(fast.tracks.map((track) => Object.keys(track))).toEqual(
+        schema.tracks.map((track) => Object.keys(track)),
+      );
+      expect(fast.artists.map((artist) => Object.keys(artist))).toEqual(
+        schema.artists.map((artist) => Object.keys(artist)),
+      );
+    }
+
+    const invalidCases: Array<unknown> = [
+      null,
+      [],
+      "priors",
+      { ...basePriors, totalPlays: -1 },
+      { ...basePriors, totalPlays: 1.5 },
+      { ...basePriors, earliestPlayAtMs: "100" },
+      { ...basePriors, latestPlayAtMs: 1e20 },
+      { ...basePriors, daypartPlays: "bad" },
+      { ...basePriors, dayOfWeekPlays: [1, -1, 0, 0, 0, 0, 0] },
+      { ...basePriors, quarterPlays: [1, 0, 1.5, 0] },
+      { ...basePriors, tracks: "bad" },
+      { ...basePriors, artists: "bad" },
+      { ...basePriors, tracks: [{ ...basePriors.tracks[0], trackId: "" }] },
+      { ...basePriors, tracks: [{ ...basePriors.tracks[0], plays: 0 }] },
+      { ...basePriors, tracks: [{ ...basePriors.tracks[0], plays: 1.5 }] },
+      { ...basePriors, tracks: [{ ...basePriors.tracks[0], firstPlayedAtMs: -1 }] },
+      { ...basePriors, tracks: [{ ...basePriors.tracks[0], daypartPlays: [-1] }] },
+      { ...basePriors, tracks: [{ ...basePriors.tracks[0], recentExposure: -0.1 }] },
+      { ...basePriors, tracks: [{ ...basePriors.tracks[0], recentExposure: null }] },
+      {
+        ...basePriors,
+        tracks: [{ ...basePriors.tracks[0], recentMomentum: Number.POSITIVE_INFINITY }],
+      },
+      { ...basePriors, artists: [{ artist: "A", plays: 0, lastPlayedAtMs: 1 }] },
+      { ...basePriors, artists: [{ artist: 42, plays: 1, lastPlayedAtMs: 1 }] },
+      { ...basePriors, artists: [{ artist: "A", plays: 1, lastPlayedAtMs: -1 }] },
+      {
+        ...basePriors,
+        artists: [{ artist: "A", plays: 1, lastPlayedAtMs: 1, preSilencePlays: -1 }],
+      },
+      { ...basePriors, silenceOnsetByHour: [1, -1] },
+      { ...basePriors, silenceGapWeight: -1 },
+      { ...basePriors, totalPreSilencePlays: Number.NaN },
+    ];
+    for (const input of invalidCases) {
+      assertParity(
+        () => parseHistoryMlPriorsResponse(input),
+        () => decodeHistoryMlPriorsResponseSchema(input),
+        "Invalid history ML priors payload",
       );
     }
   });

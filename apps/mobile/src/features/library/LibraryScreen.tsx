@@ -315,12 +315,11 @@ export function LibraryScreen(props: { readonly navigation: RootNavigationProp }
     if (filter !== "Songs" || hasSearch || !state.smartSuggestions || visibleTracks.length < 3) {
       return null;
     }
-    // Depend on tracks, favorites, active track, and ML telemetry revision only;
-    // avoid re-scoring thousands of tracks on play/pause or offline download ticks.
+    // Depend on tracks, favorites, and ML telemetry revision only;
+    // avoid re-scoring thousands of tracks on play/pause, active-track changes, or offline download ticks.
     void state.tracks;
     void state.favoriteIds;
     void state.telemetryRevision;
-    void activeTrackId;
     const picks = store.getSuggestions(6);
     if (picks.length === 0) return null;
     const top = picks[0]!;
@@ -340,7 +339,6 @@ export function LibraryScreen(props: { readonly navigation: RootNavigationProp }
     state.tracks,
     state.favoriteIds,
     state.telemetryRevision,
-    activeTrackId,
     store,
   ]);
 

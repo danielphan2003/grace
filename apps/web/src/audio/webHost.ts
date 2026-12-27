@@ -78,6 +78,19 @@ export const fetchWithEnvAuth = (
   return nextInit !== undefined ? fetchFn(url, nextInit) : fetchFn(url);
 };
 
+const responseHeadersToRecord = (
+  headers: Headers | undefined,
+): Record<string, string> | undefined => {
+  if (headers === undefined || headers === null || typeof headers.forEach !== "function") {
+    return undefined;
+  }
+  const out: Record<string, string> = {};
+  headers.forEach((value, key) => {
+    out[key] = value;
+  });
+  return out;
+};
+
 const makeHttpHost = (
   getConnectionFn: GraceHttpHost["getConnection"],
   getFetchFn: () => typeof globalThis.fetch,
@@ -95,9 +108,11 @@ const makeHttpHost = (
           };
     const fetchFn = getFetchFn();
     const res = fetchInit !== undefined ? await fetchFn(input, fetchInit) : await fetchFn(input);
+    const headers = responseHeadersToRecord(res.headers);
     return {
       ok: res.ok,
       status: res.status,
+      ...(headers !== undefined ? { headers } : {}),
       json: () => res.json(),
       text: () =>
         typeof res.text === "function"

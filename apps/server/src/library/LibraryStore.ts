@@ -623,7 +623,10 @@ export class LibraryStore extends Context.Service<
       trackId: TrackId,
       nowMs: number,
     ) => Effect.Effect<Option.Option<UserIdentity>, LibraryStoreError>;
-    readonly deleteExpiredStreamTickets: (nowMs: number) => Effect.Effect<void, LibraryStoreError>;
+    readonly deleteExpiredStreamTickets: (
+      nowMs: number,
+      limit?: number,
+    ) => Effect.Effect<number, LibraryStoreError>;
     readonly matchSong: (
       artist: string,
       title: string,
@@ -1876,6 +1879,7 @@ const makeUserIdentity = (
 
 const TOKEN_TOUCH_INTERVAL_MS = 5 * 60 * 1_000;
 const MAX_TOKEN_TOUCH_CACHE = 4096;
+export const STREAM_TICKET_CLEANUP_BATCH_SIZE = 500;
 const COVER_META_CACHE_MAX_ENTRIES = 4096;
 const COVER_BYTES_CACHE_MAX_BYTES = 32 * 1024 * 1024;
 const MAX_STATS_CACHE_ENTRIES = 64;
@@ -5480,12 +5484,30 @@ const make = Effect.gen(function* () {
     );
   }, storeError("LibraryStore.pollDevicePairCode"));
 
+  // Untraced helper: called inside stream/WS ticket writer transactions and periodic cleanup.
+  // Bounded so a cleanup never holds the writer for more than one index batch.
+  const deleteExpiredStreamTicketsTx = Effect.fnUntraced(function* (nowMs: number, limit: number) {
+    const deleted = yield* writer<{ readonly ticket_hash: string }>`
+      DELETE FROM stream_tickets
+      WHERE rowid IN (
+        SELECT rowid
+        FROM stream_tickets
+        WHERE expires_at_ms <= ${nowMs}
+        ORDER BY expires_at_ms
+        LIMIT ${limit}
+      )
+      RETURNING ticket_hash
+    `;
+    return deleted.length;
+  });
+
   const createWsTicket = Effect.fn("LibraryStore.createWsTicket")(function* (
     input: CreateWsTicketInput,
   ) {
     yield* writer.withTransaction(
       Effect.gen(function* () {
         yield* writer`DELETE FROM ws_tickets WHERE expires_at_ms <= ${input.nowMs}`;
+        yield* deleteExpiredStreamTicketsTx(input.nowMs, STREAM_TICKET_CLEANUP_BATCH_SIZE);
         yield* writer`
           INSERT INTO ws_tickets (ticket_hash, user_id, display_name, role, expires_at_ms)
           VALUES (${input.ticketHash}, ${input.user.id}, ${input.user.displayName}, ${input.user.role}, ${input.expiresAtMs})
@@ -5510,6 +5532,7 @@ const make = Effect.gen(function* () {
         yield* writer`
           DELETE FROM ws_tickets WHERE ticket_hash = ${ticketHash} OR expires_at_ms <= ${nowMs}
         `;
+        yield* deleteExpiredStreamTicketsTx(nowMs, STREAM_TICKET_CLEANUP_BATCH_SIZE);
         const row = rows[0];
         if (row === undefined || row.expires_at_ms <= nowMs) {
           return Option.none<UserIdentity>();
@@ -5519,17 +5542,12 @@ const make = Effect.gen(function* () {
     );
   }, storeError("LibraryStore.consumeWsTicket"));
 
-  // Untraced helper: called inside createStreamTicket writer transaction and periodic cleanup.
-  const deleteExpiredStreamTicketsTx = Effect.fnUntraced(function* (nowMs: number) {
-    yield* writer`DELETE FROM stream_tickets WHERE expires_at_ms <= ${nowMs}`;
-  });
-
   const createStreamTicket = Effect.fn("LibraryStore.createStreamTicket")(function* (
     input: CreateStreamTicketInput,
   ) {
     yield* writer.withTransaction(
       Effect.gen(function* () {
-        yield* deleteExpiredStreamTicketsTx(input.nowMs);
+        yield* deleteExpiredStreamTicketsTx(input.nowMs, STREAM_TICKET_CLEANUP_BATCH_SIZE);
         yield* writer`
           INSERT INTO stream_tickets (ticket_hash, user_id, display_name, role, track_id, expires_at_ms)
           VALUES (${input.ticketHash}, ${input.user.id}, ${input.user.displayName}, ${input.user.role}, ${input.trackId}, ${input.expiresAtMs})
@@ -5539,8 +5557,8 @@ const make = Effect.gen(function* () {
   }, storeError("LibraryStore.createStreamTicket"));
 
   const deleteExpiredStreamTickets = Effect.fn("LibraryStore.deleteExpiredStreamTickets")(
-    function* (nowMs: number) {
-      yield* deleteExpiredStreamTicketsTx(nowMs);
+    function* (nowMs: number, limit: number = STREAM_TICKET_CLEANUP_BATCH_SIZE) {
+      return yield* deleteExpiredStreamTicketsTx(nowMs, Math.max(1, Math.floor(limit)));
     },
     storeError("LibraryStore.deleteExpiredStreamTickets"),
   );
@@ -5551,7 +5569,7 @@ const make = Effect.gen(function* () {
     nowMs: number,
   ) {
     // Read-only connection: range requests resolve tickets while scans/imports/plays hold the writer.
-    // Expired rows are rejected here and pruned by createStreamTicket and periodic maintenance.
+    // Expired rows are rejected here and pruned by ticket write paths and periodic maintenance.
     const rows = yield* reader`
       SELECT t.user_id, u.username, t.display_name, t.role, t.expires_at_ms
       FROM stream_tickets t

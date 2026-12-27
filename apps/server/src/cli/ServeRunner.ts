@@ -242,7 +242,15 @@ const backgroundScanLayer = Layer.effectDiscard(
 ).pipe(Layer.provide(Main.services));
 
 const streamTicketMaintenanceLayer = Layer.effectDiscard(
-  Effect.forkScoped(StreamTicketMaintenance.makeStreamTicketCleanupLoop()),
+  Effect.gen(function* () {
+    const config = yield* ServerConfig.ServerConfig;
+    const intervalSec = Math.max(0, config.streamTicketCleanupIntervalSec ?? 60);
+    yield* Effect.forkScoped(
+      StreamTicketMaintenance.makeStreamTicketCleanupLoop({
+        interval: Duration.seconds(intervalSec),
+      }),
+    );
+  }),
 ).pipe(Layer.provide(Main.services));
 
 const serveEnvConfigLayer = Layer.effect(

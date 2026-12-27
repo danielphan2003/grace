@@ -5,8 +5,10 @@ import {
   type YoutubeMusicExport,
   decodeMutationEnvelope,
 } from "@grace/contracts";
+import * as Cause from "effect/Cause";
 import * as Clock from "effect/Clock";
 import * as Effect from "effect/Effect";
+import * as Exit from "effect/Exit";
 import * as Option from "effect/Option";
 import * as SqlClient from "effect/sql/SqlClient";
 import * as TestClock from "effect/testing/TestClock";
@@ -245,6 +247,118 @@ describe("@grace/server/library/LibraryStore performance paths", () => {
           listDetails.match(/SEARCH sync_events USING INDEX idx_sync_events_user_cursor_order/g)
             ?.length,
         ).toBeGreaterThanOrEqual(2);
+      }).pipe(Effect.provide(testServicesLayer)),
+  );
+
+  it.effect(
+    "listSyncEvents rejects malformed payloads and memory rows with LibraryStoreError",
+    () =>
+      Effect.gen(function* () {
+        const store = yield* LibraryStore.LibraryStore;
+        const sql = yield* SqlClient.SqlClient;
+        const user = yield* store.upsertUser({
+          username: "bad-payload-user",
+          displayName: "Bad Payload User",
+          role: "member",
+        });
+
+        const expectLibraryStoreError = (
+          effect: Effect.Effect<unknown, LibraryStore.LibraryStoreError>,
+        ) =>
+          Effect.gen(function* () {
+            const exit = yield* Effect.exit(effect);
+            expect(Exit.isFailure(exit)).toBe(true);
+            if (Exit.isFailure(exit)) {
+              const err = Option.getOrUndefined(Cause.findErrorOption(exit.cause));
+              expect(err?._tag).toBe("LibraryStoreError");
+            }
+          });
+
+        const insertEvent = (tag: string, entityId: string, payload: string | null) =>
+          sql`
+            INSERT INTO sync_events (event_tag, entity_id, user_id, payload_json, created_at_ms)
+            VALUES (${tag}, ${entityId}, ${user.id}, ${payload}, ${1_700_000_000_000})
+          `;
+        const clearEvents = () => sql`DELETE FROM sync_events WHERE user_id = ${user.id}`;
+
+        const badPayloads: ReadonlyArray<readonly [string, string, string]> = [
+          ["QueueChanged", "q1", "{"],
+          [
+            "QueueChanged",
+            "q2",
+            JSON.stringify({
+              userId: user.id,
+              trackIds: [],
+              currentIndex: -2,
+              positionMs: 0,
+              isPlaying: false,
+              revision: 1,
+              updatedAtMs: 1,
+            }),
+          ],
+          [
+            "QueueChanged",
+            "q3",
+            JSON.stringify({
+              userId: user.id,
+              trackIds: [""],
+              currentIndex: 0,
+              positionMs: 0,
+              isPlaying: false,
+              revision: 1,
+              updatedAtMs: 1,
+            }),
+          ],
+          [
+            "QueueStateChanged",
+            "qs1",
+            JSON.stringify({
+              userId: user.id,
+              currentIndex: 0,
+              positionMs: 0,
+              isPlaying: false,
+              revision: 1,
+              membershipRevision: -1,
+              updatedAtMs: 1,
+            }),
+          ],
+          [
+            "HistoryChanged",
+            "h1",
+            JSON.stringify({
+              trackId: "trk_bad",
+              lastPlayedAtMs: 1,
+              lastPositionMs: 0,
+              playCount: 0,
+            }),
+          ],
+          ["HistoryChanged", "h2", "not-json"],
+          ["PlaylistsChanged", "p1", JSON.stringify([{ name: "", trackIds: ["trk_bad"] }])],
+          ["PlaylistsChanged", "p2", JSON.stringify([{ name: "Mix", trackIds: [""] }])],
+          ["FavoritesChanged", "f1", JSON.stringify([""])],
+          ["FavoritesChanged", "f2", JSON.stringify({ trackIds: [] })],
+        ];
+        for (const [tag, entityId, payload] of badPayloads) {
+          yield* insertEvent(tag, entityId, payload);
+          yield* expectLibraryStoreError(store.listSyncEvents(user.id, 0, 200));
+          yield* clearEvents();
+        }
+
+        // Memory rows must satisfy the MusicMemory contract before listSyncEvents returns them.
+        yield* sql`
+          INSERT INTO music_memories (
+            id, user_id, track_id, recognized_title, recognized_artist,
+            heard_at_ms, place_label, note, source
+          ) VALUES (
+            ${"mem_bad"}, ${user.id}, NULL, ${""}, ${"Artist"},
+            ${1_700_000_000_000}, NULL, NULL, ${"listen"}
+          )
+        `;
+        yield* insertEvent("MemoryRecorded", "mem_bad", null);
+        yield* expectLibraryStoreError(store.listSyncEvents(user.id, 0, 200));
+        yield* expectLibraryStoreError(store.listMemories(user.id));
+        yield* clearEvents();
+        yield* sql`DELETE FROM music_memories WHERE id = ${"mem_bad"}`;
       }).pipe(Effect.provide(testServicesLayer)),
   );
 

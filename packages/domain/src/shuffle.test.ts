@@ -557,4 +557,219 @@ describe("shuffle", () => {
       deterministicShuffle(tracks, 11).map((item) => item.id),
     );
   });
+
+  it("rejects over-long vectors and matches map weighting for mixed partial vector lengths", () => {
+    const nowMs = Date.UTC(2026, 11, 23, 12, 0, 0);
+    const tracks = Array.from({ length: 8 }, (_, i) => ({
+      id: TrackId.make(`vec_bound_${i}`),
+      updatedAtMs: nowMs - i * 86_400_000,
+    }));
+    const favoriteIds = new Set<TrackId>([tracks[0]!.id, tracks[2]!.id]);
+    const favoriteAddedAtMs = new Map<TrackId, number>([
+      [tracks[0]!.id, nowMs],
+      [tracks[2]!.id, nowMs - 3 * 86_400_000],
+    ]);
+    const skipScoreByTrackId = new Map<TrackId, number>();
+    const shuffleScoreByTrackId = new Map<TrackId, number>();
+    const tasteBoostByTrackId = new Map<TrackId, number>();
+    for (let i = 0; i < tracks.length; i += 1) {
+      const item = tracks[i]!;
+      skipScoreByTrackId.set(item.id, (i % 4) * 0.2);
+      shuffleScoreByTrackId.set(item.id, (i % 3) * 0.15);
+      tasteBoostByTrackId.set(item.id, (i % 2) * 0.3);
+    }
+    const configs: ReadonlyArray<ShuffleConfig> = [
+      { mode: "classic", tiers: DEFAULT_SHUFFLE_TIERS },
+      { mode: "tiered", tiers: DEFAULT_SHUFFLE_TIERS },
+    ];
+    const overLong = new Float64Array(tracks.length + 3).fill(0.99);
+    for (const config of configs) {
+      const base = { config, favoriteIds, favoriteAddedAtMs, seed: 13, nowMs };
+      const mapOrder = applyTieredShuffle(tracks, {
+        ...base,
+        skipScoreByTrackId,
+        shuffleScoreByTrackId,
+        tasteBoostByTrackId,
+      });
+      const overLongWithMaps = applyTieredShuffle(tracks, {
+        ...base,
+        skipScoreByTrackId,
+        shuffleScoreByTrackId,
+        tasteBoostByTrackId,
+        skipScores: overLong,
+        shuffleScores: overLong,
+        tasteBoosts: overLong,
+      });
+      expect(overLongWithMaps.map((item) => item.id)).toEqual(mapOrder.map((item) => item.id));
+      expect(overLongWithMaps.every((item, index) => item === mapOrder[index])).toBe(true);
+
+      const noWeightOrder = applyTieredShuffle(tracks, base);
+      const overLongAlone = applyTieredShuffle(tracks, {
+        ...base,
+        skipScores: overLong,
+        shuffleScores: overLong,
+        tasteBoosts: overLong,
+      });
+      expect(overLongAlone.map((item) => item.id)).toEqual(noWeightOrder.map((item) => item.id));
+    }
+
+    const skipLength = 3;
+    const shuffleLength = 6;
+    const tasteLength = 2;
+    const partialSkipMap = new Map(
+      tracks.slice(0, skipLength).map((item) => [item.id, skipScoreByTrackId.get(item.id)!]),
+    );
+    const partialShuffleMap = new Map(
+      tracks.slice(0, shuffleLength).map((item) => [item.id, shuffleScoreByTrackId.get(item.id)!]),
+    );
+    const partialTasteMap = new Map(
+      tracks.slice(0, tasteLength).map((item) => [item.id, tasteBoostByTrackId.get(item.id)!]),
+    );
+    const partialSkipScores = Float64Array.from(tracks.slice(0, skipLength), (item) =>
+      partialSkipMap.get(item.id)!,
+    );
+    const partialShuffleScores = Float64Array.from(tracks.slice(0, shuffleLength), (item) =>
+      partialShuffleMap.get(item.id)!,
+    );
+    const partialTasteBoosts = Float64Array.from(tracks.slice(0, tasteLength), (item) =>
+      partialTasteMap.get(item.id)!,
+    );
+    for (const config of configs) {
+      for (const seed of [5, 23]) {
+        const base = { config, favoriteIds, favoriteAddedAtMs, seed, nowMs };
+        const mapOrder = applyTieredShuffle(tracks, {
+          ...base,
+          skipScoreByTrackId: partialSkipMap,
+          shuffleScoreByTrackId: partialShuffleMap,
+          tasteBoostByTrackId: partialTasteMap,
+        });
+        const vectorOrder = applyTieredShuffle(tracks, {
+          ...base,
+          skipScores: partialSkipScores,
+          shuffleScores: partialShuffleScores,
+          tasteBoosts: partialTasteBoosts,
+        });
+        expect(vectorOrder.map((item) => item.id)).toEqual(mapOrder.map((item) => item.id));
+        expect(vectorOrder.every((item, index) => item === mapOrder[index])).toBe(true);
+      }
+    }
+  });
+
+  it("preserves ordering on timestamp ties and across fixed seeds for vector and map weights", () => {
+    const nowMs = Date.UTC(2026, 11, 23, 12, 0, 0);
+    const tiedTracks = [
+      { id: TrackId.make("tie_d"), updatedAtMs: 1_000 },
+      { id: TrackId.make("tie_b"), updatedAtMs: 1_000 },
+      { id: TrackId.make("tie_a"), updatedAtMs: 1_000 },
+      { id: TrackId.make("tie_c"), updatedAtMs: 1_000 },
+    ];
+    const recentConfig: ShuffleConfig = {
+      mode: "tiered",
+      tiers: [{ id: "lib_recent_ties", source: "library", order: "recent", withinWeeks: null }],
+    };
+    const tiedOrder = applyTieredShuffle(tiedTracks, {
+      config: recentConfig,
+      favoriteIds: new Set(),
+      favoriteAddedAtMs: new Map(),
+      seed: 42,
+      nowMs,
+    });
+    expect(tiedOrder.map((item) => String(item.id))).toEqual(["tie_a", "tie_b", "tie_c", "tie_d"]);
+    const tiedWeighted = applyTieredShuffle(tiedTracks, {
+      config: recentConfig,
+      favoriteIds: new Set(),
+      favoriteAddedAtMs: new Map(),
+      seed: 42,
+      nowMs,
+      skipScores: Float64Array.from([0.4, 0.1, 0.9, 0.2]),
+      shuffleScores: Float64Array.from([0.2, 0.8, 0.3, 0.7]),
+      tasteBoosts: Float64Array.from([0.5, 0.2, 0.1, 0.6]),
+    });
+    expect(tiedWeighted.map((item) => String(item.id))).toEqual([
+      "tie_a",
+      "tie_b",
+      "tie_c",
+      "tie_d",
+    ]);
+
+    const seedTracks = Array.from({ length: 12 }, (_, i) => ({
+      id: TrackId.make(`seed_${String(i).padStart(2, "0")}`),
+      updatedAtMs: nowMs - i * 86_400_000,
+    }));
+    const favoriteIds = new Set<TrackId>([seedTracks[0]!.id, seedTracks[3]!.id]);
+    const favoriteAddedAtMs = new Map<TrackId, number>([
+      [seedTracks[0]!.id, nowMs],
+      [seedTracks[3]!.id, nowMs - 10 * 86_400_000],
+    ]);
+    const skipScoreByTrackId = new Map(seedTracks.map((item, i) => [item.id, (i % 5) * 0.1]));
+    const shuffleScoreByTrackId = new Map(seedTracks.map((item) => [item.id, 0.5]));
+    const tasteBoostByTrackId = new Map(seedTracks.map((item, i) => [item.id, (i % 3) * 0.1]));
+    const vectors = {
+      skipScores: Float64Array.from(seedTracks, (item) => skipScoreByTrackId.get(item.id)!),
+      shuffleScores: Float64Array.from(seedTracks, (item) => shuffleScoreByTrackId.get(item.id)!),
+      tasteBoosts: Float64Array.from(seedTracks, (item) => tasteBoostByTrackId.get(item.id)!),
+    };
+    const expectedByMode = [
+      [
+        "classic",
+        [
+          "seed_09",
+          "seed_10",
+          "seed_01",
+          "seed_03",
+          "seed_05",
+          "seed_02",
+          "seed_11",
+          "seed_06",
+          "seed_00",
+          "seed_08",
+          "seed_07",
+          "seed_04",
+        ],
+      ],
+      [
+        "tiered",
+        [
+          "seed_00",
+          "seed_10",
+          "seed_05",
+          "seed_02",
+          "seed_01",
+          "seed_04",
+          "seed_07",
+          "seed_06",
+          "seed_11",
+          "seed_08",
+          "seed_09",
+          "seed_03",
+        ],
+      ],
+    ] as const;
+    for (const [mode, expected] of expectedByMode) {
+      for (const seed of [1, 7, 42]) {
+        const base = {
+          config: { mode, tiers: DEFAULT_SHUFFLE_TIERS },
+          favoriteIds,
+          favoriteAddedAtMs,
+          seed,
+          nowMs,
+        };
+        const mapOrder = applyTieredShuffle(seedTracks, {
+          ...base,
+          skipScoreByTrackId,
+          shuffleScoreByTrackId,
+          tasteBoostByTrackId,
+        });
+        const vectorOrder = applyTieredShuffle(seedTracks, { ...base, ...vectors });
+        const repeatedVectorOrder = applyTieredShuffle(seedTracks, { ...base, ...vectors });
+        expect(vectorOrder.map((item) => item.id)).toEqual(mapOrder.map((item) => item.id));
+        expect(repeatedVectorOrder.map((item) => item.id)).toEqual(
+          vectorOrder.map((item) => item.id),
+        );
+        if (seed === 7) {
+          expect(vectorOrder.map((item) => String(item.id))).toEqual(expected);
+        }
+      }
+    }
+  });
 });

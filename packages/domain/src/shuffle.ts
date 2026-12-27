@@ -112,7 +112,11 @@ export interface TieredShuffleOptions {
   readonly shuffleScoreByTrackId?: ReadonlyMap<TrackId, number>;
   /** Optional positive taste/AudioMuse/dormancy boost `[0, 1]` per track. */
   readonly tasteBoostByTrackId?: ReadonlyMap<TrackId, number>;
-  /** Fast score vectors aligned to `tracks`, avoiding ID-keyed Map lookups. */
+  /**
+   * Fast score vectors aligned to `tracks` by index, avoiding ID-keyed Map lookups.
+   * Partial prefix vectors are supported (missing entries use defaults); vectors
+   * longer than `tracks` are rejected in favor of map weights or no weighting.
+   */
   readonly skipScores?: Float64Array;
   readonly shuffleScores?: Float64Array;
   readonly tasteBoosts?: Float64Array;
@@ -211,10 +215,18 @@ export function applyTieredShuffle<T extends ShuffleTrackLike>(
   const rawSkipScores = useSmartWeights ? options.skipScores : undefined;
   const rawShuffleScores = useSmartWeights ? options.shuffleScores : undefined;
   const rawTasteBoosts = useSmartWeights ? options.tasteBoosts : undefined;
+  // Vectors must be aligned to `tracks` by index. Partial prefix vectors are
+  // supported (missing entries fall back to defaults), but over-long vectors
+  // indicate a mismatched batch and are rejected in favor of map weights.
+  const vectorsInBounds =
+    (rawSkipScores === undefined || rawSkipScores.length <= tracks.length) &&
+    (rawShuffleScores === undefined || rawShuffleScores.length <= tracks.length) &&
+    (rawTasteBoosts === undefined || rawTasteBoosts.length <= tracks.length);
   const useVectorWeights =
-    (rawSkipScores?.length ?? 0) > 0 ||
-    (rawShuffleScores?.length ?? 0) > 0 ||
-    (rawTasteBoosts?.length ?? 0) > 0;
+    vectorsInBounds &&
+    ((rawSkipScores?.length ?? 0) > 0 ||
+      (rawShuffleScores?.length ?? 0) > 0 ||
+      (rawTasteBoosts?.length ?? 0) > 0);
   const skipScores = useVectorWeights ? rawSkipScores : undefined;
   const shuffleScores = useVectorWeights ? rawShuffleScores : undefined;
   const tasteBoosts = useVectorWeights ? rawTasteBoosts : undefined;

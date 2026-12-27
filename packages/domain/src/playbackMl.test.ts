@@ -27,6 +27,7 @@ import {
   summarizeVolumeTrace,
 } from "./playbackMl.ts";
 import { applyTieredShuffle, DEFAULT_SHUFFLE_CONFIG } from "./shuffle.ts";
+import { referenceScoreTracksForSmartShuffle } from "./playbackMlReference.testkit.ts";
 
 let nextTestEventSeq = 1;
 
@@ -1473,6 +1474,215 @@ describe("Playback ML Suite (Skip, Shuffle, Suggest) and Federated Learning", ()
       );
     }
     expect(Math.abs(scoresA.skipScores[0]! - scoresB.skipScores[0]!)).toBeGreaterThan(1e-3);
+  });
+
+  it("refreshes cached track stats after same-size replacement, key swap, clear, and plain Map fallback", () => {
+    const nowMs = Date.UTC(2026, 6, 15, 18, 0, 0);
+    const context = {
+      nowMs,
+      tzOffsetMin: 0,
+      platform: "mobile" as const,
+      queueLength: 10,
+    };
+    const tracks = [
+      {
+        id: "trk_replace_a" as TrackId,
+        title: "Replace A",
+        artist: "Artist Replace A",
+        album: "Album Replace A",
+        durationMs: 200_000,
+      },
+      {
+        id: "trk_replace_b" as TrackId,
+        title: "Replace B",
+        artist: "Artist Replace B",
+        album: "Album Replace B",
+        durationMs: 200_000,
+      },
+    ];
+    const model = createPlaybackMlSuite();
+    for (let i = 0; i < 4; i += 1) {
+      const trackA = tracks[0]!;
+      const trackB = tracks[1]!;
+      observePlaybackTelemetry(
+        model,
+        makeEvent({
+          eventId: `replace_a_${i}`,
+          trackId: trackA.id,
+          title: trackA.title,
+          artist: trackA.artist,
+          album: trackA.album,
+          outcome: "completed",
+          endedAtMs: nowMs - (8 - i) * 60_000,
+          endedPositionMs: 195_000,
+          playedMs: 195_000,
+          completionRatio: 0.975,
+        }),
+      );
+      observePlaybackTelemetry(
+        model,
+        makeEvent({
+          eventId: `replace_b_${i}`,
+          trackId: trackB.id,
+          title: trackB.title,
+          artist: trackB.artist,
+          album: trackB.album,
+          outcome: "skipped",
+          skipSource: "in_app",
+          endedAtMs: nowMs - (8 - i) * 60_000 + 30_000,
+          endedPositionMs: 15_000,
+          playedMs: 15_000,
+          completionRatio: 0.075,
+        }),
+      );
+    }
+    expect(model.trackStats.size).toBe(2);
+    const goodStats = { ...model.trackStats.get(String(tracks[0]!.id))! };
+    const badStats = { ...model.trackStats.get(String(tracks[1]!.id))! };
+    const before = scoreTracksForShuffleVectors(model, tracks, context);
+    const beforeMaps = scoreTracksForSmartShuffle(model, tracks, context);
+    expect(before.skipScores[0]!).toBe(beforeMaps.skipScoreByTrackId.get(tracks[0]!.id)!);
+    expect(Math.abs(before.skipScores[0]! - before.skipScores[1]!)).toBeGreaterThan(0.05);
+
+    // Same Map identity and same size: replace A's TrackStats object with a clone of B's.
+    model.trackStats.set(String(tracks[0]!.id), { ...badStats });
+    expect(model.trackStats.size).toBe(2);
+    const afterReplace = scoreTracksForShuffleVectors(model, tracks, context);
+    const referenceAfterReplace = referenceScoreTracksForSmartShuffle(model, tracks, context);
+    expect(afterReplace.skipScores[0]!).toBe(
+      referenceAfterReplace.skipScoreByTrackId.get(tracks[0]!.id),
+    );
+    expect(afterReplace.shuffleScores[0]!).toBe(
+      referenceAfterReplace.shuffleScoreByTrackId.get(tracks[0]!.id),
+    );
+    expect(afterReplace.tasteBoosts[0]!).toBe(
+      referenceAfterReplace.tasteBoostByTrackId.get(tracks[0]!.id),
+    );
+    expect(afterReplace.skipScores[0]!).toBeCloseTo(
+      predictTrackSkip(model, tracks[0]!, context).skipProbability,
+      12,
+    );
+    expect(afterReplace.skipScores[0]!).not.toBe(before.skipScores[0]!);
+
+    // Same-size key swap: delete A and insert a new key carrying stats.
+    model.trackStats.delete(String(tracks[0]!.id));
+    model.trackStats.set("trk_replace_c", { ...badStats });
+    expect(model.trackStats.size).toBe(2);
+    const swappedTracks = [tracks[0]!, { ...tracks[1]!, id: "trk_replace_c" as TrackId }];
+    const afterSwap = scoreTracksForShuffleVectors(model, swappedTracks, context);
+    const referenceAfterSwap = referenceScoreTracksForSmartShuffle(model, swappedTracks, context);
+    expect(afterSwap.skipScores[0]!).toBe(
+      referenceAfterSwap.skipScoreByTrackId.get(swappedTracks[0]!.id),
+    );
+    expect(afterSwap.skipScores[1]!).toBe(
+      referenceAfterSwap.skipScoreByTrackId.get(swappedTracks[1]!.id),
+    );
+    expect(afterSwap.skipScores[0]!).toBeCloseTo(
+      predictTrackSkip(model, swappedTracks[0]!, context).skipProbability,
+      12,
+    );
+
+    // Clear and repopulate to the same size as the original cache entry.
+    model.trackStats.clear();
+    model.trackStats.set(String(tracks[0]!.id), { ...goodStats });
+    model.trackStats.set(String(tracks[1]!.id), { ...badStats });
+    expect(model.trackStats.size).toBe(2);
+    const afterClear = scoreTracksForShuffleVectors(model, tracks, context);
+    const referenceAfterClear = referenceScoreTracksForSmartShuffle(model, tracks, context);
+    for (let i = 0; i < tracks.length; i += 1) {
+      const trackId = tracks[i]!.id;
+      expect(afterClear.skipScores[i]!).toBe(referenceAfterClear.skipScoreByTrackId.get(trackId));
+      expect(afterClear.shuffleScores[i]!).toBe(
+        referenceAfterClear.shuffleScoreByTrackId.get(trackId),
+      );
+      expect(afterClear.tasteBoosts[i]!).toBe(referenceAfterClear.tasteBoostByTrackId.get(trackId));
+    }
+    expect(afterClear.skipScores[0]!).not.toBe(afterReplace.skipScores[0]!);
+
+    // A caller-supplied plain Map has no version, so it must rebuild each batch.
+    const plainModel = { ...model, trackStats: new Map(model.trackStats) };
+    const plainBefore = scoreTracksForShuffleVectors(plainModel, tracks, context);
+    plainModel.trackStats.set(String(tracks[0]!.id), { ...badStats });
+    expect(plainModel.trackStats.size).toBe(2);
+    const plainAfter = scoreTracksForShuffleVectors(plainModel, tracks, context);
+    const plainReference = referenceScoreTracksForSmartShuffle(plainModel, tracks, context);
+    expect(plainAfter.skipScores[0]!).toBe(plainReference.skipScoreByTrackId.get(tracks[0]!.id));
+    expect(plainAfter.skipScores[0]!).toBeCloseTo(
+      predictTrackSkip(plainModel, tracks[0]!, context).skipProbability,
+      12,
+    );
+    expect(plainAfter.skipScores[0]!).not.toBe(plainBefore.skipScores[0]!);
+  });
+
+  it("bounds interned entity indexes and rebuilds scoring terms after a cardinality reset", () => {
+    const nowMs = Date.UTC(2026, 6, 15, 18, 0, 0);
+    const context = {
+      nowMs,
+      tzOffsetMin: 0,
+      platform: "mobile" as const,
+      queueLength: 30,
+    };
+    const model = createPlaybackMlSuite();
+    const trackA = {
+      id: "trk_cap_a" as TrackId,
+      title: "Cap A",
+      artist: "Cap Artist A",
+      album: "Cap Album A",
+      durationMs: 200_000,
+    };
+    for (let i = 0; i < 4; i += 1) {
+      observePlaybackTelemetry(
+        model,
+        makeEvent({
+          eventId: `cap_a_${i}`,
+          trackId: trackA.id,
+          title: trackA.title,
+          artist: trackA.artist,
+          album: trackA.album,
+          outcome: "skipped",
+          skipSource: "in_app",
+          endedAtMs: nowMs - (8 - i) * 60_000,
+          endedPositionMs: 15_000,
+          playedMs: 15_000,
+          completionRatio: 0.075,
+        }),
+      );
+    }
+
+    const uniqueCount = 65_536;
+    const totalTracks = uniqueCount + 2;
+    const tracks = new Array<typeof trackA>(totalTracks);
+    tracks[0] = trackA;
+    for (let i = 0; i < uniqueCount; i += 1) {
+      tracks[i + 1] = {
+        id: `trk_cap_unique_${i}` as TrackId,
+        title: `Unique ${i}`,
+        artist: `Cap Unique Artist ${i}`,
+        album: `Cap Unique Album ${i}`,
+        durationMs: 200_000,
+      };
+    }
+    tracks[totalTracks - 1] = trackA;
+
+    const vectors = scoreTracksForShuffleVectors(model, tracks, context);
+    const checkTrack = (index: number) => {
+      const track = tracks[index]!;
+      const single = scoreTracksForShuffleVectors(model, [track], context);
+      const reference = referenceScoreTracksForSmartShuffle(model, [track], context);
+      expect(vectors.skipScores[index]).toBe(reference.skipScoreByTrackId.get(track.id));
+      expect(vectors.shuffleScores[index]).toBe(reference.shuffleScoreByTrackId.get(track.id));
+      expect(vectors.tasteBoosts[index]).toBe(reference.tasteBoostByTrackId.get(track.id));
+      expect(vectors.skipScores[index]).toBe(single.skipScores[0]);
+      expect(vectors.skipScores[index]).toBeCloseTo(
+        predictTrackSkip(model, track, context).skipProbability,
+        12,
+      );
+    };
+
+    checkTrack(0);
+    checkTrack(totalTracks - 2);
+    checkTrack(totalTracks - 1);
+    expect(vectors.skipScores[0]).toBe(vectors.skipScores[totalTracks - 1]);
   });
 
   it("keeps deterministic shuffle order identical between vector and map scores for fixed seeds", () => {

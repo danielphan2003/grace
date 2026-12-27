@@ -805,31 +805,49 @@ interface CachedTrackKeys {
   readonly albumKey: string;
   readonly artistIndex: number;
   readonly albumIndex: number;
+  readonly artistGeneration: number;
+  readonly albumGeneration: number;
 }
 
+const MAX_INTERNED_ENTITY_KEYS = 65_536;
+
+interface EntityIndexInterner {
+  readonly byKey: Map<string, number>;
+  nextIndex: number;
+  generation: number;
+}
+
+function createEntityIndexInterner(): EntityIndexInterner {
+  return { byKey: new Map(), nextIndex: 0, generation: 0 };
+}
+
+const artistIndexInterner = createEntityIndexInterner();
+const albumIndexInterner = createEntityIndexInterner();
 const normalizedTrackKeysCache = new WeakMap<object, CachedTrackKeys>();
-const artistIndexByKey = new Map<string, number>();
-const albumIndexByKey = new Map<string, number>();
-let nextArtistIndex = 0;
-let nextAlbumIndex = 0;
 
-function internArtistIndex(artistKey: string): number {
-  let index = artistIndexByKey.get(artistKey);
-  if (index === undefined) {
-    index = nextArtistIndex;
-    nextArtistIndex += 1;
-    artistIndexByKey.set(artistKey, index);
-  }
-  return index;
+function resetEntityIndexInterner(interner: EntityIndexInterner): void {
+  interner.byKey.clear();
+  interner.nextIndex = 0;
+  interner.generation += 1;
 }
 
-function internAlbumIndex(albumKey: string): number {
-  let index = albumIndexByKey.get(albumKey);
-  if (index === undefined) {
-    index = nextAlbumIndex;
-    nextAlbumIndex += 1;
-    albumIndexByKey.set(albumKey, index);
+function resetEntityIndexInterners(): void {
+  resetEntityIndexInterner(artistIndexInterner);
+  resetEntityIndexInterner(albumIndexInterner);
+}
+
+function internEntityIndex(interner: EntityIndexInterner, key: string): number {
+  const existing = interner.byKey.get(key);
+  if (existing !== undefined) return existing;
+  // Interning avoids string-keyed Map lookups in scoring loops. The cap bounds
+  // process memory for unusually diverse catalogs; generation bumps invalidate
+  // cached per-track indices and batch term entries after any reset.
+  if (interner.byKey.size >= MAX_INTERNED_ENTITY_KEYS) {
+    resetEntityIndexInterner(interner);
   }
+  const index = interner.nextIndex;
+  interner.nextIndex += 1;
+  interner.byKey.set(key, index);
   return index;
 }
 
@@ -841,38 +859,105 @@ function normalizedTrackKeys(track: {
   const albumRaw = track.album || "unknown";
   const cached = normalizedTrackKeysCache.get(track);
   if (cached !== undefined && cached.artistRaw === artistRaw && cached.albumRaw === albumRaw) {
-    return cached;
+    if (
+      cached.artistGeneration === artistIndexInterner.generation &&
+      cached.albumGeneration === albumIndexInterner.generation
+    ) {
+      return cached;
+    }
+    const artistIndex = internEntityIndex(artistIndexInterner, cached.artistKey);
+    const albumIndex = internEntityIndex(albumIndexInterner, cached.albumKey);
+    const refreshed: CachedTrackKeys = {
+      artistRaw,
+      albumRaw,
+      artistKey: cached.artistKey,
+      albumKey: cached.albumKey,
+      artistIndex,
+      albumIndex,
+      artistGeneration: artistIndexInterner.generation,
+      albumGeneration: albumIndexInterner.generation,
+    };
+    normalizedTrackKeysCache.set(track, refreshed);
+    return refreshed;
   }
   const artistKey = normalizeKey(artistRaw);
   const albumKey = normalizeKey(`${artistRaw}\0${albumRaw}`);
+  const artistIndex = internEntityIndex(artistIndexInterner, artistKey);
+  const albumIndex = internEntityIndex(albumIndexInterner, albumKey);
   const entry: CachedTrackKeys = {
     artistRaw,
     albumRaw,
     artistKey,
     albumKey,
-    artistIndex: internArtistIndex(artistKey),
-    albumIndex: internAlbumIndex(albumKey),
+    artistIndex,
+    albumIndex,
+    artistGeneration: artistIndexInterner.generation,
+    albumGeneration: albumIndexInterner.generation,
   };
   normalizedTrackKeysCache.set(track, entry);
   return entry;
 }
 
+const trackStatsMapVersions = new WeakMap<Map<string, TrackStats>, number>();
+
+function bumpTrackStatsMapVersion(map: Map<string, TrackStats>): void {
+  trackStatsMapVersions.set(map, (trackStatsMapVersions.get(map) ?? 0) + 1);
+}
+
+class VersionedTrackStatsMap extends Map<string, TrackStats> {
+  constructor() {
+    super();
+    trackStatsMapVersions.set(this, 0);
+  }
+
+  override set(key: string, value: TrackStats): this {
+    super.set(key, value);
+    bumpTrackStatsMapVersion(this);
+    return this;
+  }
+
+  override delete(key: string): boolean {
+    const deleted = super.delete(key);
+    if (deleted) bumpTrackStatsMapVersion(this);
+    return deleted;
+  }
+
+  override clear(): void {
+    if (this.size > 0) {
+      bumpTrackStatsMapVersion(this);
+    }
+    super.clear();
+  }
+}
+
 interface TrackStatsLookupCache {
+  readonly version: number;
   readonly size: number;
   readonly lookup: Record<string, TrackStats>;
 }
 
 const trackStatsLookupCache = new WeakMap<Map<string, TrackStats>, TrackStatsLookupCache>();
 
-function getTrackStatsLookup(trackStats: Map<string, TrackStats>): Record<string, TrackStats> {
-  const size = trackStats.size;
-  const cached = trackStatsLookupCache.get(trackStats);
-  if (cached !== undefined && cached.size === size) return cached.lookup;
+function buildTrackStatsLookup(trackStats: Map<string, TrackStats>): Record<string, TrackStats> {
   const lookup = Object.create(null) as Record<string, TrackStats>;
   for (const [key, value] of trackStats) {
     lookup[key] = value;
   }
-  trackStatsLookupCache.set(trackStats, { size, lookup });
+  return lookup;
+}
+
+function getTrackStatsLookup(trackStats: Map<string, TrackStats>): Record<string, TrackStats> {
+  const version = trackStatsMapVersions.get(trackStats);
+  // Plain Map instances (for example a caller-supplied trackStats replacement)
+  // have no mutation version, so rebuild every batch instead of risking staleness.
+  if (version === undefined) return buildTrackStatsLookup(trackStats);
+  const size = trackStats.size;
+  const cached = trackStatsLookupCache.get(trackStats);
+  if (cached !== undefined && cached.version === version && cached.size === size) {
+    return cached.lookup;
+  }
+  const lookup = buildTrackStatsLookup(trackStats);
+  trackStatsLookupCache.set(trackStats, { version, size, lookup });
   return lookup;
 }
 
@@ -1018,7 +1103,7 @@ export function createPlaybackMlSuite(
     daypartStats: emptyDaypartStats(),
     dayOfWeekStats: Array.from({ length: 7 }, () => ({ plays: 0, skips: 0, priorPlays: 0 })),
     quarterStats: Array.from({ length: 4 }, () => ({ plays: 0, skips: 0, priorPlays: 0 })),
-    trackStats: new Map(),
+    trackStats: new VersionedTrackStatsMap(),
     artistStats: new Map(),
     albumStats: new Map(),
     silenceOnsetByHour: new Float64Array(24),
@@ -1939,6 +2024,7 @@ export function fitPlaybackMlSuite(
     readonly historyPriors?: HistoryMlPriorsResponse | null;
   },
 ): PlaybackMlSuite {
+  resetEntityIndexInterners();
   const model = createPlaybackMlSuite(options?.globalModel);
   if (options?.historyPriors) {
     hydratePlaybackMlPriors(model, options.historyPriors);
@@ -2455,9 +2541,19 @@ function computeAlbumScoringTerms(
   };
 }
 
+interface CachedArtistScoringTerms {
+  readonly generation: number;
+  readonly terms: ArtistScoringTerms;
+}
+
+interface CachedAlbumScoringTerms {
+  readonly generation: number;
+  readonly terms: AlbumScoringTerms;
+}
+
 interface ScoringTermCaches {
-  readonly artistTermsByIndex: Array<ArtistScoringTerms | undefined>;
-  readonly albumTermsByIndex: Array<AlbumScoringTerms | undefined>;
+  readonly artistTermsByIndex: Array<CachedArtistScoringTerms | undefined>;
+  readonly albumTermsByIndex: Array<CachedAlbumScoringTerms | undefined>;
   readonly defaultArtistTerms: ArtistScoringTerms;
   readonly defaultArtistTermsSame: ArtistScoringTerms;
   readonly defaultAlbumTerms: AlbumScoringTerms;
@@ -2555,6 +2651,8 @@ function evaluateTrackSuggestionScore(
 
   const trackKey = String(track.id);
   const { artistKey, albumKey, artistIndex, albumIndex } = normalizedTrackKeys(track);
+  const artistGeneration = artistIndexInterner.generation;
+  const albumGeneration = albumIndexInterner.generation;
   const isFavorite = track.isFavorite ?? favoriteIds?.has(track.id) ?? false;
   let favoriteComfort = 0;
   if (isFavorite) {
@@ -2565,45 +2663,53 @@ function evaluateTrackSuggestionScore(
     audioMuseAffinityOverride ?? track.audioMuseAffinity ?? tasteAffinities?.get(trackKey) ?? 0;
 
   const ts = caches.trackStatsLookup[trackKey] as TrackStats | undefined;
-  let artistTerms = caches.artistTermsByIndex[artistIndex];
-  if (artistTerms === undefined) {
+  let artistTermsEntry = caches.artistTermsByIndex[artistIndex];
+  if (artistTermsEntry === undefined || artistTermsEntry.generation !== artistGeneration) {
     const as = model.artistStats.get(artistKey);
-    artistTerms =
-      as === undefined
-        ? prep.prevArtist !== null && prep.prevArtist === artistKey
-          ? caches.defaultArtistTermsSame
-          : caches.defaultArtistTerms
-        : computeArtistScoringTerms(
-            as,
-            artistKey,
-            prep.globalPrior,
-            prep.platformPrior,
-            prep.globalCompletion,
-            platform,
-            prep.prevArtist,
-            prep.preSilenceProximity,
-            prep.denomPreSilencePlays,
-            basePreRate,
-          );
-    caches.artistTermsByIndex[artistIndex] = artistTerms;
+    artistTermsEntry = {
+      generation: artistGeneration,
+      terms:
+        as === undefined
+          ? prep.prevArtist !== null && prep.prevArtist === artistKey
+            ? caches.defaultArtistTermsSame
+            : caches.defaultArtistTerms
+          : computeArtistScoringTerms(
+              as,
+              artistKey,
+              prep.globalPrior,
+              prep.platformPrior,
+              prep.globalCompletion,
+              platform,
+              prep.prevArtist,
+              prep.preSilenceProximity,
+              prep.denomPreSilencePlays,
+              basePreRate,
+            ),
+    };
+    caches.artistTermsByIndex[artistIndex] = artistTermsEntry;
   }
-  let albumTerms = caches.albumTermsByIndex[albumIndex];
-  if (albumTerms === undefined) {
+  const artistTerms = artistTermsEntry.terms;
+  let albumTermsEntry = caches.albumTermsByIndex[albumIndex];
+  if (albumTermsEntry === undefined || albumTermsEntry.generation !== albumGeneration) {
     const als = model.albumStats.get(albumKey);
-    albumTerms =
-      als === undefined
-        ? prep.prevAlbum !== null && prep.prevAlbum === albumKey
-          ? caches.defaultAlbumTermsSame
-          : caches.defaultAlbumTerms
-        : computeAlbumScoringTerms(
-            als,
-            albumKey,
-            prep.globalPrior,
-            prep.globalCompletion,
-            prep.prevAlbum,
-          );
-    caches.albumTermsByIndex[albumIndex] = albumTerms;
+    albumTermsEntry = {
+      generation: albumGeneration,
+      terms:
+        als === undefined
+          ? prep.prevAlbum !== null && prep.prevAlbum === albumKey
+            ? caches.defaultAlbumTermsSame
+            : caches.defaultAlbumTerms
+          : computeAlbumScoringTerms(
+              als,
+              albumKey,
+              prep.globalPrior,
+              prep.globalCompletion,
+              prep.prevAlbum,
+            ),
+    };
+    caches.albumTermsByIndex[albumIndex] = albumTermsEntry;
   }
+  const albumTerms = albumTermsEntry.terms;
   const artistCompletion = artistTerms.artistCompletion;
   const albumCompletion = albumTerms.albumCompletion;
   const sameArtistNum = artistTerms.sameArtistNum;
@@ -3177,6 +3283,8 @@ export function scoreTracksForShuffleVectors<T extends SkipTrackFeatureInput>(
     const track = tracks[i]!;
     const trackKey = String(track.id);
     const { artistKey, albumKey, artistIndex, albumIndex } = normalizedTrackKeys(track);
+    const artistGeneration = artistIndexInterner.generation;
+    const albumGeneration = albumIndexInterner.generation;
     const isFavorite = track.isFavorite ?? favoriteIds?.has(track.id) ?? false;
     let favoriteComfort = 0;
     if (isFavorite) {
@@ -3185,45 +3293,53 @@ export function scoreTracksForShuffleVectors<T extends SkipTrackFeatureInput>(
     }
     const affinity = track.audioMuseAffinity ?? tasteAffinities?.get(trackKey) ?? 0;
     const ts = caches.trackStatsLookup[trackKey] as TrackStats | undefined;
-    let artistTerms = caches.artistTermsByIndex[artistIndex];
-    if (artistTerms === undefined) {
+    let artistTermsEntry = caches.artistTermsByIndex[artistIndex];
+    if (artistTermsEntry === undefined || artistTermsEntry.generation !== artistGeneration) {
       const as = model.artistStats.get(artistKey);
-      artistTerms =
-        as === undefined
-          ? prep.prevArtist !== null && prep.prevArtist === artistKey
-            ? caches.defaultArtistTermsSame
-            : caches.defaultArtistTerms
-          : computeArtistScoringTerms(
-              as,
-              artistKey,
-              prep.globalPrior,
-              prep.platformPrior,
-              prep.globalCompletion,
-              platform,
-              prep.prevArtist,
-              prep.preSilenceProximity,
-              prep.denomPreSilencePlays,
-              basePreRate,
-            );
-      caches.artistTermsByIndex[artistIndex] = artistTerms;
+      artistTermsEntry = {
+        generation: artistGeneration,
+        terms:
+          as === undefined
+            ? prep.prevArtist !== null && prep.prevArtist === artistKey
+              ? caches.defaultArtistTermsSame
+              : caches.defaultArtistTerms
+            : computeArtistScoringTerms(
+                as,
+                artistKey,
+                prep.globalPrior,
+                prep.platformPrior,
+                prep.globalCompletion,
+                platform,
+                prep.prevArtist,
+                prep.preSilenceProximity,
+                prep.denomPreSilencePlays,
+                basePreRate,
+              ),
+      };
+      caches.artistTermsByIndex[artistIndex] = artistTermsEntry;
     }
-    let albumTerms = caches.albumTermsByIndex[albumIndex];
-    if (albumTerms === undefined) {
+    const artistTerms = artistTermsEntry.terms;
+    let albumTermsEntry = caches.albumTermsByIndex[albumIndex];
+    if (albumTermsEntry === undefined || albumTermsEntry.generation !== albumGeneration) {
       const als = model.albumStats.get(albumKey);
-      albumTerms =
-        als === undefined
-          ? prep.prevAlbum !== null && prep.prevAlbum === albumKey
-            ? caches.defaultAlbumTermsSame
-            : caches.defaultAlbumTerms
-          : computeAlbumScoringTerms(
-              als,
-              albumKey,
-              prep.globalPrior,
-              prep.globalCompletion,
-              prep.prevAlbum,
-            );
-      caches.albumTermsByIndex[albumIndex] = albumTerms;
+      albumTermsEntry = {
+        generation: albumGeneration,
+        terms:
+          als === undefined
+            ? prep.prevAlbum !== null && prep.prevAlbum === albumKey
+              ? caches.defaultAlbumTermsSame
+              : caches.defaultAlbumTerms
+            : computeAlbumScoringTerms(
+                als,
+                albumKey,
+                prep.globalPrior,
+                prep.globalCompletion,
+                prep.prevAlbum,
+              ),
+      };
+      caches.albumTermsByIndex[albumIndex] = albumTermsEntry;
     }
+    const albumTerms = albumTermsEntry.terms;
     const artistCompletion = artistTerms.artistCompletion;
     const albumCompletion = albumTerms.albumCompletion;
     const sameArtistNum = artistTerms.sameArtistNum;

@@ -9,8 +9,15 @@ def stage_node_modules_function_snippet():
   local workdir="$2"
   export FACTORY_NM_TREE_DIR=""
   if [ -d "$nm_input" ]; then
-    local nm_abs
+    local nm_abs nm_overlay
     nm_abs="$(readlink -f "$nm_input")"
+    # Bazel's sandbox can expand a TreeArtifact into per-file symlinks, leaving
+    # the directory under the sandbox while files resolve to the output base.
+    # Resolve a file in the artifact so staging and path rewrites share one root.
+    nm_overlay="$(readlink -f "$nm_input/overlay.json" 2>/dev/null || true)"
+    if [ -n "$nm_overlay" ]; then
+      nm_abs="$(dirname "$nm_overlay")"
+    fi
     export FACTORY_NM_TREE_DIR="$nm_abs/tree"
     python3 - "$nm_abs" "$workdir" <<'PY'
 import json

@@ -846,6 +846,24 @@ const decodeSyncEventFast = (raw: unknown): SyncEvent | null => {
         trackIds,
       };
     }
+    case "FavoriteToggled": {
+      if (
+        !isNonEmptyString(raw.userId) ||
+        !isNonEmptyString(raw.trackId) ||
+        typeof raw.favorite !== "boolean" ||
+        !isSafeInt(raw.updatedAtMs)
+      ) {
+        return null;
+      }
+      return {
+        _tag: "FavoriteToggled",
+        cursor,
+        userId: raw.userId as UserId,
+        trackId: raw.trackId as TrackId,
+        favorite: raw.favorite,
+        updatedAtMs: raw.updatedAtMs,
+      };
+    }
     case "QueueChanged": {
       const queue = decodePlaybackQueueStateFast(raw.queue);
       if (queue === null) return null;
@@ -1094,6 +1112,40 @@ export const parseFavoritesWithTimestamps = (raw: unknown): FavoritesResponse =>
     if (!isSafeInt(favoritedAtMs[key])) throw new Error("Invalid favorites response");
   }
   return { trackIds, favoritedAtMs };
+};
+
+export type FavoriteMutationResult =
+  | {
+      readonly kind: "delta";
+      readonly trackId: TrackId;
+      readonly favorite: boolean;
+      readonly updatedAtMs: number;
+    }
+  | {
+      readonly kind: "snapshot";
+      readonly trackIds: ReadonlyArray<TrackId>;
+      readonly favoritedAtMs: Readonly<Record<string, number>>;
+    };
+
+export const parseFavoriteMutationResponse = (raw: unknown): FavoriteMutationResult => {
+  if (Predicate.isObject(raw) && Array.isArray(raw.trackIds)) {
+    const snapshot = parseFavoritesWithTimestamps(raw);
+    return { kind: "snapshot", ...snapshot };
+  }
+  if (
+    Predicate.isObject(raw) &&
+    isNonEmptyString(raw.trackId) &&
+    typeof raw.favorite === "boolean" &&
+    isSafeInt(raw.updatedAtMs)
+  ) {
+    return {
+      kind: "delta",
+      trackId: raw.trackId as TrackId,
+      favorite: raw.favorite,
+      updatedAtMs: raw.updatedAtMs,
+    };
+  }
+  throw new Error("Invalid favorite mutation response");
 };
 
 const normalizeLyricsDocumentRaw = (raw: unknown): unknown => {

@@ -231,7 +231,7 @@ export const scanLibrary = Effect.fn("GraceOperations.scanLibrary")(function* (u
   return summary;
 });
 
-export const setTrackFavorite = Effect.fn("GraceOperations.setTrackFavorite")(function* (
+const applyTrackFavorite = Effect.fn("GraceOperations.applyTrackFavorite")(function* (
   userId: UserId,
   trackId: TrackId,
   favorite: boolean,
@@ -244,12 +244,34 @@ export const setTrackFavorite = Effect.fn("GraceOperations.setTrackFavorite")(fu
       return yield* new OperationNotFoundError({ error: "track not found" });
     }
   }
-  const now = yield* Clock.currentTimeMillis;
-  const trackIds = yield* store.setFavorite(userId, trackId, favorite);
+  const result = yield* store.setFavorite(userId, trackId, favorite);
+  yield* hub.publishFavoriteToggled(userId, trackId, favorite, result.updatedAtMs);
+  return result;
+});
+
+export const setTrackFavoriteDelta = Effect.fn("GraceOperations.setTrackFavoriteDelta")(function* (
+  userId: UserId,
+  trackId: TrackId,
+  favorite: boolean,
+) {
+  const result = yield* applyTrackFavorite(userId, trackId, favorite);
+  return {
+    trackId: result.trackId,
+    favorite: result.favorite,
+    updatedAtMs: result.updatedAtMs,
+  };
+});
+
+export const setTrackFavorite = Effect.fn("GraceOperations.setTrackFavorite")(function* (
+  userId: UserId,
+  trackId: TrackId,
+  favorite: boolean,
+) {
+  const store = yield* LibraryStore.LibraryStore;
+  yield* applyTrackFavorite(userId, trackId, favorite);
   const entries = yield* store.listFavoriteEntries(userId);
   const favoritedAtMs = buildFavoritedAtMs(entries);
-  yield* hub.publishFavoriteToggled(userId, trackId, favorite, now);
-  return { trackIds, favoritedAtMs };
+  return { trackIds: entries.map((entry) => entry.trackId), favoritedAtMs };
 });
 
 export const postMutation = Effect.fn("GraceOperations.postMutation")(function* (
@@ -267,8 +289,6 @@ export const postMutation = Effect.fn("GraceOperations.postMutation")(function* 
         result.favoriteDelta.favorite,
         result.favoriteDelta.updatedAtMs,
       );
-    } else if (result.favoriteTrackIds !== undefined) {
-      yield* hub.publishFavorites(userId, result.favoriteTrackIds);
     }
     if (result.queueStatePatch !== undefined) {
       yield* hub.publishQueueState(result.queueStatePatch);
@@ -981,8 +1001,9 @@ export const saveOnDemandTrack = Effect.fn("GraceOperations.saveOnDemandTrack")(
   yield* losslessUpgrader.enqueueSavedTrack(track);
 
   if (favorite) {
-    const trackIds = yield* store.setFavorite(userId, trackId, true);
-    yield* hub.publishFavoriteToggled(userId, trackId, true, now);
+    const result = yield* store.setFavorite(userId, trackId, true);
+    yield* hub.publishFavoriteToggled(userId, trackId, true, result.updatedAtMs);
+    const trackIds = yield* store.listFavorites(userId);
     return { track, trackIds } satisfies SaveOnDemandResponse;
   }
   return { track } satisfies SaveOnDemandResponse;

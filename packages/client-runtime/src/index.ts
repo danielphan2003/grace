@@ -217,7 +217,13 @@ export {
   type RelayWebSocketCreateFn,
   type RelayWebSocketLike,
 } from "./relayTransport.ts";
-export { buildFtsPrefixQuery, foldSearchText } from "./search.ts";
+export {
+  buildFtsPrefixQuery,
+  createTrackSearchIndex,
+  foldSearchText,
+  searchIndexRevision,
+  type TrackSearchIndex,
+} from "./search.ts";
 export {
   GraceClientStore,
   type GraceClientSnapshot,

@@ -1,6 +1,7 @@
 import {
   defaultRemoteCapabilities,
   filterTracksByEnvironment,
+  foldSearchText,
   type GraceClientSnapshot,
   LOCAL_ENVIRONMENT_CAPABILITIES,
   LOCAL_ENVIRONMENT_ID,
@@ -9,6 +10,7 @@ import {
 import type { MemoryId, MusicMemory, Track, TrackId, UserId } from "@grace/contracts";
 import type { ListItem } from "nitro-ui-renderer";
 import { describe, expect, it } from "vite-plus/test";
+import type { LibraryFilter, LibrarySort } from "../../state/graceStore.ts";
 import {
   type AlbumSummary,
   buildSearchListItems,
@@ -1267,6 +1269,356 @@ describe("libraryList.logic", () => {
     expect(resolveLatestSearchTrack([], new Map(), t1)).toBe(t1);
     const lyricOnly = makeTrack({ id: "lyric1", title: "Lyric" });
     expect(resolveLatestSearchTrack([lyricOnly], null, lyricOnly)).toBe(lyricOnly);
+  });
+
+  it("matches reference search across randomized catalogs, queries, and index mutations", () => {
+    let seed = 0x51ea5eed;
+    const random = () => {
+      seed = (Math.imul(seed, 1664525) + 1013904223) >>> 0;
+      return seed / 4294967296;
+    };
+    const alphabet = [
+      "a",
+      "b",
+      "c",
+      "d",
+      "e",
+      "g",
+      "h",
+      "i",
+      "m",
+      "n",
+      "r",
+      "t",
+      " ",
+      "\t",
+      "\n",
+      "é",
+      "\u0301",
+      "Đ",
+      "Ł",
+      "ß",
+      "İ",
+      "東",
+      "'",
+      "’",
+      "“",
+      "-",
+      ".",
+      ",",
+      "_",
+      ":",
+      "1",
+      "9",
+      "😀",
+    ];
+    const randomText = (maxLength: number) => {
+      const length = Math.floor(random() * (maxLength + 1));
+      let text = "";
+      for (let i = 0; i < length; i += 1) {
+        text += alphabet[Math.floor(random() * alphabet.length)]!;
+      }
+      return text;
+    };
+    const makeRandomTrack = (id: string): Track =>
+      makeTrack({
+        id,
+        title: randomText(14),
+        artist: randomText(10),
+        album: randomText(12),
+        updatedAtMs: Math.floor(random() * 5000),
+      });
+    let catalog: ReadonlyArray<Track> = Array.from({ length: 36 }, (_, index) =>
+      makeRandomTrack(`r${index}`),
+    );
+    const buildIndex = (tracks: ReadonlyArray<Track>) => {
+      const index = new Map<TrackId, string>();
+      for (let i = 0; i < tracks.length; i += 1) {
+        const track = tracks[i]!;
+        if (i % 9 === 0) continue;
+        if (i % 13 === 0) {
+          index.set(track.id, "");
+          continue;
+        }
+        index.set(track.id, foldSearchText(`${track.title} ${track.artist} ${track.album}`));
+      }
+      return index;
+    };
+    let searchIndex = buildIndex(catalog);
+    const favoriteIds = new Set<string>(["r1", "r4", "r7", "r20"]);
+    const pinnedTrackIds = new Set<string>(["r2", "r5", "r9"]);
+    const queries = [
+      "",
+      "   ",
+      "\t\n",
+      "a",
+      "A",
+      "ab",
+      "a b",
+      "a  b",
+      "a\tb",
+      "a\n\nb",
+      "é",
+      "é\u0301",
+      "Đ",
+      "Ł",
+      "ß",
+      "İstanbul",
+      "東",
+      "😀",
+      "é 東",
+      "Don’t café",
+      "don't",
+      "--",
+      "a a a a",
+      "aa bb",
+      "zzz",
+      "missing query",
+      "a".repeat(40),
+      "a".repeat(120),
+      "東京 café",
+      ...Array.from({ length: 32 }, () => randomText(12)),
+    ];
+    const collator = new Intl.Collator(undefined, { sensitivity: "variant" });
+    const referenceSearch = (
+      tracks: ReadonlyArray<Track>,
+      index: ReadonlyMap<TrackId, string>,
+      query: string,
+      filter: LibraryFilter,
+      sort: LibrarySort,
+      alreadySortedByTitle: boolean,
+    ) => {
+      const q = foldSearchText(query);
+      const needsFilter = filter === "Favorites" || filter === "Offline" || q.length > 0;
+      const filtered = needsFilter
+        ? tracks.filter((track) => {
+            if (filter === "Favorites" && !favoriteIds.has(track.id)) return false;
+            if (filter === "Offline" && !pinnedTrackIds.has(track.id)) return false;
+            if (!q) return true;
+            const indexed = index.get(track.id);
+            if (indexed !== undefined) return indexed.includes(q);
+            return (
+              foldSearchText(track.title).includes(q) ||
+              foldSearchText(track.artist).includes(q) ||
+              foldSearchText(track.album).includes(q)
+            );
+          })
+        : tracks;
+      if (sort === "Title" && alreadySortedByTitle && filter !== "Favorites") return filtered;
+      const favoriteOrder =
+        filter === "Favorites"
+          ? new Map([...favoriteIds].map((id, position) => [id, position]))
+          : undefined;
+      const copy = [...filtered];
+      copy.sort((a, b) => {
+        if (sort === "Title") return collator.compare(a.title, b.title);
+        if (sort === "Artist") {
+          const byArtist = collator.compare(a.artist, b.artist);
+          return byArtist !== 0 ? byArtist : collator.compare(a.title, b.title);
+        }
+        if (favoriteOrder) {
+          const orderA = favoriteOrder.get(a.id) ?? Number.MAX_SAFE_INTEGER;
+          const orderB = favoriteOrder.get(b.id) ?? Number.MAX_SAFE_INTEGER;
+          if (orderA !== orderB) return sort === "Oldest" ? orderB - orderA : orderA - orderB;
+        }
+        if (sort === "Oldest") return a.updatedAtMs - b.updatedAtMs;
+        return b.updatedAtMs - a.updatedAtMs;
+      });
+      return copy;
+    };
+    const assertParity = () => {
+      const cases: ReadonlyArray<readonly [LibraryFilter, LibrarySort, boolean]> = [
+        ["Songs", "Title", true],
+        ["Songs", "Newest", false],
+        ["Favorites", "Newest", false],
+        ["Offline", "Title", true],
+      ];
+      for (const [filter, sort, alreadySortedByTitle] of cases) {
+        for (const query of queries) {
+          const actual = filterAndSortTracks({
+            tracks: catalog,
+            favoriteIds,
+            pinnedTrackIds,
+            filter,
+            sort,
+            query,
+            searchIndex,
+            alreadySortedByTitle,
+          });
+          const expected = referenceSearch(
+            catalog,
+            searchIndex,
+            query,
+            filter,
+            sort,
+            alreadySortedByTitle,
+          );
+          expect(actual.map((track) => track.id)).toEqual(expected.map((track) => track.id));
+        }
+      }
+    };
+
+    assertParity();
+    searchIndex.set("r1" as TrackId, foldSearchText("cafe 東 night"));
+    assertParity();
+    searchIndex.set("r1" as TrackId, foldSearchText("zzz no match"));
+    assertParity();
+    const swappedValue = searchIndex.get("r2" as TrackId);
+    searchIndex.delete("r2" as TrackId);
+    searchIndex.set("r0" as TrackId, swappedValue ?? "");
+    assertParity();
+
+    catalog = catalog.map((track, index) =>
+      index % 4 === 0
+        ? makeTrack({
+            id: track.id,
+            title: `${track.title} night`,
+            artist: track.artist,
+            album: track.album,
+            updatedAtMs: track.updatedAtMs,
+          })
+        : track,
+    );
+    searchIndex = buildIndex(catalog);
+    assertParity();
+
+    const mutableIndex = new Map(searchIndex);
+    mutableIndex.set("r1" as TrackId, foldSearchText("cafe 東"));
+    catalog = [...catalog];
+    searchIndex = mutableIndex;
+    assertParity();
+
+    searchIndex.set("r1" as TrackId, foldSearchText("café 東京"));
+    assertParity();
+
+    catalog = [
+      ...catalog,
+      makeTrack({ id: "r36", title: "Night Dream", artist: "Artist 1999", album: "Late" }),
+    ];
+    searchIndex = buildIndex(catalog);
+    assertParity();
+
+    catalog = catalog.slice(0, 20);
+    searchIndex = buildIndex(catalog);
+    assertParity();
+  });
+
+  it("invalidates mobile fallback search entries when track fields mutate in place", () => {
+    const track = makeTrack({
+      id: "f1",
+      title: "Old Thing",
+      artist: "Artist",
+      album: "Album",
+    });
+    const tracks = [track];
+    const missingIndex = new Map<TrackId, string>();
+    const query = (value: string) =>
+      filterAndSortTracks({
+        tracks,
+        favoriteIds: new Set(),
+        pinnedTrackIds: new Set(),
+        filter: "Songs",
+        sort: "Title",
+        query: value,
+        searchIndex: missingIndex,
+      }).map((row) => row.id);
+    expect(query("new thing")).toEqual([]);
+    (track as unknown as { title: string }).title = "New Thing";
+    expect(query("new thing")).toEqual(["f1"]);
+    expect(query("old thing")).toEqual([]);
+
+    const emptyEntry = new Map<TrackId, string>([["f1" as TrackId, ""]]);
+    const withEmpty = (value: string) =>
+      filterAndSortTracks({
+        tracks,
+        favoriteIds: new Set(),
+        pinnedTrackIds: new Set(),
+        filter: "Songs",
+        sort: "Title",
+        query: value,
+        searchIndex: emptyEntry,
+      }).map((row) => row.id);
+    expect(withEmpty("new thing")).toEqual([]);
+  });
+
+  it("invalidates cached album grouping when searchIndex mutates in place", () => {
+    const albumTracks = [
+      makeTrack({
+        id: "g1",
+        title: "Alpha",
+        artist: "Artist A",
+        album: "Same Album",
+        updatedAtMs: 100,
+      }),
+      makeTrack({
+        id: "g2",
+        title: "Beta",
+        artist: "Artist A",
+        album: "Same Album",
+        updatedAtMs: 300,
+      }),
+      makeTrack({
+        id: "g3",
+        title: "Gamma",
+        artist: "Artist B",
+        album: "Other Album",
+        updatedAtMs: 200,
+      }),
+      makeTrack({
+        id: "g4",
+        title: "Lonely",
+        artist: "",
+        album: "",
+        updatedAtMs: 400,
+      }),
+    ];
+    const searchIndex = new Map<TrackId, string>([
+      ["g1" as TrackId, foldSearchText("alpha artist a same album")],
+      ["g2" as TrackId, foldSearchText("beta artist a same album")],
+      ["g3" as TrackId, foldSearchText("gamma artist b other album")],
+      ["g4" as TrackId, foldSearchText("lonely")],
+    ]);
+    const queries = ["alpha", "beta", "gamma", "singles", "unknown artist", "東京"];
+    for (const sort of ["Newest", "Oldest", "Title", "Artist"] as const) {
+      for (const query of queries) {
+        expect(
+          groupAlbums(albumTracks, query, sort, searchIndex).map((album) => [
+            album.album,
+            album.artist,
+            album.trackCount,
+            album.seed.id,
+          ]),
+        ).toEqual(
+          groupAlbums(albumTracks, query, sort, new Map(searchIndex)).map((album) => [
+            album.album,
+            album.artist,
+            album.trackCount,
+            album.seed.id,
+          ]),
+        );
+      }
+    }
+    searchIndex.set("g2" as TrackId, foldSearchText("東京 night"));
+    searchIndex.set("g4" as TrackId, "");
+    for (const sort of ["Newest", "Title"] as const) {
+      for (const query of queries) {
+        expect(
+          groupAlbums(albumTracks, query, sort, searchIndex).map((album) => [
+            album.album,
+            album.artist,
+            album.trackCount,
+            album.seed.id,
+          ]),
+        ).toEqual(
+          groupAlbums(albumTracks, query, sort, new Map(searchIndex)).map((album) => [
+            album.album,
+            album.artist,
+            album.trackCount,
+            album.seed.id,
+          ]),
+        );
+      }
+    }
   });
 
   it("keeps Songs filter output invariant to favoriteIds and pinnedTrackIds", () => {

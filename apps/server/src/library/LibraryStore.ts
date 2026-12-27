@@ -59,6 +59,7 @@ import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
+import * as Predicate from "effect/Predicate";
 import * as Schema from "effect/Schema";
 import * as SecureRandom from "effect/crypto/SecureRandom";
 import * as SqlClient from "effect/sql/SqlClient";
@@ -720,8 +721,6 @@ const TrackRow = Schema.Struct({
   audio_updated_at_ms: Schema.NullOr(Schema.Int),
 });
 type TrackRow = typeof TrackRow.Type;
-const isRecord = (value: unknown): value is Record<string, unknown> =>
-  typeof value === "object" && value !== null && !Array.isArray(value);
 const isNonEmptyString = (value: unknown): value is string =>
   typeof value === "string" && value.length > 0;
 const isNonEmptyStringArray = (value: unknown): value is Array<string> =>
@@ -788,7 +787,8 @@ const isTrackRowFields = (row: Record<string, unknown>): boolean =>
   Number.isSafeInteger(row.updated_at_ms) &&
   isNullOrSafeInt(row.audio_updated_at_ms);
 
-const isTrackRow = (row: unknown): row is TrackRow => isRecord(row) && isTrackRowFields(row);
+const isTrackRow = (row: unknown): row is TrackRow =>
+  Predicate.isObject(row) && isTrackRowFields(row);
 export const decodeTrackRows = makeBulkRowDecoder("TrackRow", isTrackRow);
 
 const TrackFileRow = TrackRow.pipe(
@@ -798,7 +798,7 @@ const TrackFileRow = TrackRow.pipe(
   }),
 );
 const isTrackFileRow = (row: unknown): row is typeof TrackFileRow.Type =>
-  isRecord(row) &&
+  Predicate.isObject(row) &&
   isTrackRowFields(row) &&
   typeof row.file_path === "string" &&
   Number.isSafeInteger(row.mtime_ms);
@@ -813,7 +813,7 @@ const TrackIndexRow = Schema.Struct({
   audio_updated_at_ms: Schema.NullOr(Schema.Int),
 });
 const isTrackIndexRow = (row: unknown): row is typeof TrackIndexRow.Type =>
-  isRecord(row) &&
+  Predicate.isObject(row) &&
   typeof row.id === "string" &&
   row.id.length > 0 &&
   typeof row.file_path === "string" &&
@@ -1011,7 +1011,7 @@ const SyncEventRow = Schema.Struct({
   entity_id: Schema.String,
 });
 const isSyncEventRow = (row: unknown): row is typeof SyncEventRow.Type =>
-  isRecord(row) &&
+  Predicate.isObject(row) &&
   Number.isSafeInteger(row.cursor) &&
   typeof row.event_tag === "string" &&
   typeof row.entity_id === "string";
@@ -1167,7 +1167,7 @@ const MemoryRow = Schema.Struct({
 });
 type MemoryRow = typeof MemoryRow.Type;
 const isMemoryRow = (row: unknown): row is MemoryRow =>
-  isRecord(row) &&
+  Predicate.isObject(row) &&
   isNonEmptyString(row.id) &&
   isNonEmptyString(row.user_id) &&
   (row.track_id === null || isNonEmptyString(row.track_id)) &&
@@ -1271,7 +1271,7 @@ const PlayStatsScanRow = Schema.Struct({
   duration_ms: Schema.Int,
 });
 const isPlayStatsScanRow = (row: unknown): row is typeof PlayStatsScanRow.Type =>
-  isRecord(row) &&
+  Predicate.isObject(row) &&
   isNullOrString(row.track_id) &&
   typeof row.title === "string" &&
   typeof row.artist === "string" &&
@@ -1290,7 +1290,7 @@ const PlayStatsEventRow = Schema.Struct({
   source: PlayEventSource,
 });
 const isPlayStatsEventRow = (row: unknown): row is typeof PlayStatsEventRow.Type =>
-  isRecord(row) &&
+  Predicate.isObject(row) &&
   Number.isSafeInteger(row.id) &&
   isNullOrString(row.track_id) &&
   typeof row.title === "string" &&
@@ -1310,7 +1310,7 @@ const TrackStatsMetaRow = Schema.Struct({
   cover_hash: Schema.NullOr(Schema.String),
 });
 const isTrackStatsMetaRow = (row: unknown): row is typeof TrackStatsMetaRow.Type =>
-  isRecord(row) &&
+  Predicate.isObject(row) &&
   typeof row.id === "string" &&
   typeof row.title === "string" &&
   typeof row.artist === "string" &&
@@ -1326,7 +1326,7 @@ const ArtistCoverRow = Schema.Struct({
   cover_hash: Schema.NullOr(Schema.String),
 });
 const isArtistCoverRow = (row: unknown): row is typeof ArtistCoverRow.Type =>
-  isRecord(row) && typeof row.artist === "string" && isNullOrString(row.cover_hash);
+  Predicate.isObject(row) && typeof row.artist === "string" && isNullOrString(row.cover_hash);
 export const decodeArtistCoverRows = makeBulkRowDecoder("ArtistCoverRow", isArtistCoverRow);
 
 const AlbumCoverRow = Schema.Struct({
@@ -1335,7 +1335,7 @@ const AlbumCoverRow = Schema.Struct({
   cover_hash: Schema.NullOr(Schema.String),
 });
 const isAlbumCoverRow = (row: unknown): row is typeof AlbumCoverRow.Type =>
-  isRecord(row) &&
+  Predicate.isObject(row) &&
   typeof row.artist === "string" &&
   typeof row.album === "string" &&
   isNullOrString(row.cover_hash);
@@ -1412,7 +1412,7 @@ const PlayEventRow = Schema.Struct({
   source: PlayEventSource,
 });
 const isPlayEventRow = (row: unknown): row is typeof PlayEventRow.Type =>
-  isRecord(row) &&
+  Predicate.isObject(row) &&
   Number.isSafeInteger(row.id) &&
   (row.track_id === null || (typeof row.track_id === "string" && row.track_id.length > 0)) &&
   typeof row.title === "string" &&
@@ -1455,7 +1455,7 @@ const FullSyncEventRow = Schema.Struct({
   payload_json: Schema.NullOr(Schema.String),
 });
 const isFullSyncEventRow = (row: unknown): row is typeof FullSyncEventRow.Type =>
-  isRecord(row) &&
+  Predicate.isObject(row) &&
   Number.isSafeInteger(row.cursor) &&
   typeof row.event_tag === "string" &&
   typeof row.entity_id === "string" &&
@@ -1483,7 +1483,7 @@ const tryDecodePayload = <T>(
 
 const parsePlaybackQueueStatePayload = (payload: string): PlaybackQueueState => {
   const parsed = parseJsonPayload(payload, "QueueChanged");
-  if (!isRecord(parsed)) {
+  if (!Predicate.isObject(parsed)) {
     throw new TypeError("Invalid QueueChanged payload: expected an object.");
   }
   const {
@@ -1534,7 +1534,7 @@ const parsePlaybackQueueStatePayload = (payload: string): PlaybackQueueState => 
 
 const parsePlaybackQueueStatePatchPayload = (payload: string): PlaybackQueueStatePatch => {
   const parsed = parseJsonPayload(payload, "QueueStateChanged");
-  if (!isRecord(parsed)) {
+  if (!Predicate.isObject(parsed)) {
     throw new TypeError("Invalid QueueStateChanged payload: expected an object.");
   }
   const { userId, currentIndex, positionMs, isPlaying, revision, membershipRevision, updatedAtMs } =
@@ -1572,7 +1572,7 @@ const parsePlaybackQueueStatePatchPayload = (payload: string): PlaybackQueueStat
 
 const parseListeningHistoryEntryPayload = (payload: string): ListeningHistoryEntry => {
   const parsed = parseJsonPayload(payload, "HistoryChanged");
-  if (!isRecord(parsed)) {
+  if (!Predicate.isObject(parsed)) {
     throw new TypeError("Invalid HistoryChanged payload: expected an object.");
   }
   const { trackId, lastPlayedAtMs, lastPositionMs, playCount } = parsed;
@@ -1605,7 +1605,7 @@ const parseLibraryPlaylistsPayload = (payload: string): ReadonlyArray<LibraryPla
   const playlists: Array<LibraryPlaylist> = [];
   for (let i = 0; i < parsed.length; i += 1) {
     const item = parsed[i];
-    if (!isRecord(item)) {
+    if (!Predicate.isObject(item)) {
       throw new TypeError(`Invalid PlaylistsChanged payload at index ${i}.`);
     }
     const { name, trackIds, description, createdAtMs, copyOf } = item;

@@ -11,6 +11,7 @@
   },
   "dependencies": {
     "@grace/contracts": "workspace:*",
-    "@grace/domain": "workspace:*"
+    "@grace/domain": "workspace:*",
+    "effect": "catalog:"
   }
 }

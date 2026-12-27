@@ -1,7 +1,7 @@
 // @effect-diagnostics globalFetch:off globalTimers:off globalRandom:off -- visibility controls browser sockets, catch-up requests, jittered retry timers.
+import * as Predicate from "effect/Predicate";
 import {
   createRelayWebSocket,
-  isRecord,
   parseFavoritesWithTimestamps,
   parseListeningHistoryResponse,
   parseMusicMemory,
@@ -296,7 +296,8 @@ export class LiveSync {
         return;
       }
       const body = (await res.json().catch(() => null)) as unknown;
-      const ticket = isRecord(body) && typeof body.ticket === "string" ? body.ticket : null;
+      const ticket =
+        Predicate.isObject(body) && typeof body.ticket === "string" ? body.ticket : null;
       if (!ticket) {
         if (this.enabled() && isNavigatorOnline() && !this.socket && !this.retry) {
           this.retry = setTimeout(this.reconcile, jitteredReconnectDelayMs(this.attempts++));
@@ -726,7 +727,7 @@ export class LiveSync {
       }
     }
     let memoriesSnapshot: ReadonlyArray<MusicMemory> | null = null;
-    if (isRecord(memoriesRaw) && Array.isArray(memoriesRaw.memories)) {
+    if (Predicate.isObject(memoriesRaw) && Array.isArray(memoriesRaw.memories)) {
       const parsedMemories: Array<MusicMemory> = [];
       for (const item of memoriesRaw.memories) {
         try {
@@ -1005,7 +1006,7 @@ export class LiveSync {
       if (response.status === 409) {
         if (this.pendingPublish === message) this.pendingPublish = null;
         const body = (await response.json().catch(() => null)) as unknown;
-        if (isRecord(body) && body.queue !== undefined) {
+        if (Predicate.isObject(body) && body.queue !== undefined) {
           try {
             const serverQueue = parsePlaybackQueueState(body.queue);
             this.receive.queue(serverQueue, true);
@@ -1019,12 +1020,12 @@ export class LiveSync {
       if (this.pendingPublish === message) this.pendingPublish = null;
       const body = (await response.json().catch(() => null)) as unknown;
       if (body !== null) {
-        const rawQueue = isRecord(body) && body.queue !== undefined ? body.queue : body;
+        const rawQueue = Predicate.isObject(body) && body.queue !== undefined ? body.queue : body;
         try {
           const savedQueue = parsePlaybackQueueState(rawQueue);
           this.receive.queue(savedQueue);
         } catch {
-          const rawPatch = isRecord(body) && body.state !== undefined ? body.state : body;
+          const rawPatch = Predicate.isObject(body) && body.state !== undefined ? body.state : body;
           const patch = parsePlaybackQueueStatePatch(rawPatch);
           this.receive.queueState?.(patch);
         }

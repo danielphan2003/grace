@@ -414,6 +414,9 @@ importers:
       '@grace/domain':
         specifier: workspace:*
         version: link:../../packages/domain
+      effect:
+        specifier: 'catalog:'
+        version: 4.2.1
       lucide-react:
         specifier: 'catalog:'
         version: 1.89.0(@types/react@19.3.3)(react@19.3.0)
@@ -463,6 +466,9 @@ importers:
       '@grace/domain':
         specifier: workspace:*
         version: link:../domain
+      effect:
+        specifier: 'catalog:'
+        version: 4.2.1
 
   packages/contracts:
     dependencies:

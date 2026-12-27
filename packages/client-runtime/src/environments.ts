@@ -1,6 +1,7 @@
 import type { EnvironmentCapabilities, EnvironmentFeatures } from "@grace/contracts";
+import * as Predicate from "effect/Predicate";
 import type { GraceStorageHost } from "./host.ts";
-import { isNonEmptyString, isRecord, parseEnvironmentCapabilities } from "./parsers.ts";
+import { isNonEmptyString, parseEnvironmentCapabilities } from "./parsers.ts";
 import { normalizeRelayConfig, type RelayConfig } from "./relayTransport.ts";
 
 export type { EnvironmentCapabilities, EnvironmentFeatures };
@@ -146,7 +147,7 @@ export function readLinkedEnvironments(
   const configs: Array<LinkedEnvironmentConfig> = [];
   for (const entry of parsed) {
     if (
-      !isRecord(entry) ||
+      !Predicate.isObject(entry) ||
       !isNonEmptyString(entry.id) ||
       !isNonEmptyString(entry.name) ||
       !isNonEmptyString(entry.serverUrl) ||

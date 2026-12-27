@@ -1,4 +1,5 @@
 // @effect-diagnostics globalFetch:off globalDate:off globalTimers:off -- Acquisition metadata aggregation uses web fetch with bounded AbortSignal timeouts outside the Effect server runtime.
+import * as Predicate from "effect/Predicate";
 import type { YoutubeMusicArtistProfile } from "@grace/providers/youtube";
 import { inferItunesCountries } from "./MetadataResolver.ts";
 
@@ -85,9 +86,7 @@ export const sanitizeExternalImageUrl = (raw: unknown): string | undefined => {
 };
 
 const asRecord = (value: unknown): Record<string, unknown> | undefined =>
-  typeof value === "object" && value !== null && !Array.isArray(value)
-    ? (value as Record<string, unknown>)
-    : undefined;
+  Predicate.isObject(value) ? value : undefined;
 
 const trimString = (value: unknown, maxLength = 2000): string | undefined => {
   if (typeof value !== "string") return undefined;

@@ -15,6 +15,7 @@ import * as Clock from "effect/Clock";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
+import * as Predicate from "effect/Predicate";
 import type * as Scope from "effect/Scope";
 import * as Schema from "effect/Schema";
 import * as Stream from "effect/Stream";
@@ -110,9 +111,6 @@ const decodeWsClientMessageJson = Schema.decodeUnknownEffect(
   Schema.fromJsonString(WsClientMessage),
 );
 
-const isRecord = (value: unknown): value is Record<string, unknown> =>
-  typeof value === "object" && value !== null && !Array.isArray(value);
-
 const slugifyNodeId = (raw: string): string => {
   const cleaned = raw
     .trim()
@@ -141,7 +139,7 @@ export function loadOrCreateRelayIdentity(
     const rawText = NodeFS.readFileSync(keyPath, "utf8");
     const parsed = JSON.parse(rawText) as unknown;
     if (
-      isRecord(parsed) &&
+      Predicate.isObject(parsed) &&
       typeof parsed.nodeId === "string" &&
       parsed.nodeId.trim().length > 0 &&
       typeof parsed.e2eeKey === "string"
@@ -264,7 +262,7 @@ const SKIPPED_RESPONSE_HEADERS = new Set(["connection", "transfer-encoding"]);
 function parseRequestEnvelope(plainBytes: Uint8Array): RelayHttpRequestEnvelope {
   const parsed = JSON.parse(utf8Decode(plainBytes)) as unknown;
   if (
-    !isRecord(parsed) ||
+    !Predicate.isObject(parsed) ||
     typeof parsed.method !== "string" ||
     typeof parsed.path !== "string" ||
     !parsed.path.startsWith("/")
@@ -272,7 +270,7 @@ function parseRequestEnvelope(plainBytes: Uint8Array): RelayHttpRequestEnvelope 
     throw new Error("Invalid relay HTTP request envelope");
   }
   const headers: Record<string, string> = {};
-  if (isRecord(parsed.headers)) {
+  if (Predicate.isObject(parsed.headers)) {
     for (const [key, val] of Object.entries(parsed.headers)) {
       if (typeof val === "string" && !SKIPPED_REQUEST_HEADERS.has(key.toLowerCase())) {
         headers[key] = val;
@@ -657,7 +655,7 @@ function startRelayNodeClient(options: RelayNodeClientOptions): RelayNodeHandle 
             return;
           }
           if (
-            !isRecord(authPayload) ||
+            !Predicate.isObject(authPayload) ||
             authPayload.type !== "auth" ||
             typeof authPayload.ticket !== "string"
           ) {
@@ -790,7 +788,7 @@ function startRelayNodeClient(options: RelayNodeClientOptions): RelayNodeHandle 
       } catch {
         return;
       }
-      if (!isRecord(msg) || typeof msg.type !== "string") return;
+      if (!Predicate.isObject(msg) || typeof msg.type !== "string") return;
 
       switch (msg.type) {
         case "pong":

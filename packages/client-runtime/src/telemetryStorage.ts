@@ -3,8 +3,8 @@ import type {
   HistoryMlPriorsResponse,
   PlaybackTelemetryEvent,
 } from "@grace/contracts";
+import * as Predicate from "effect/Predicate";
 import type { GraceStorageHost } from "./host.ts";
-import { isRecord } from "./parsers.ts";
 import { readJsonFromStorage } from "./prefs.ts";
 
 /** Strictly local on-device listening history ring buffer. Never uploaded. */
@@ -75,7 +75,7 @@ const PLAYBACK_TRIGGERS: ReadonlyArray<string> = [
 const PLAYBACK_PLATFORMS: ReadonlyArray<string> = ["web", "desktop", "mobile"];
 
 function sanitizeLocalEvent(raw: unknown): PlaybackTelemetryEvent | null {
-  if (!isRecord(raw)) return null;
+  if (!Predicate.isObject(raw)) return null;
   const r = raw;
   if (
     typeof r.eventId !== "string" ||
@@ -118,7 +118,7 @@ function sanitizeLocalEvent(raw: unknown): PlaybackTelemetryEvent | null {
 
 export function loadStoredFederatedState(storage: GraceStorageHost): StoredFederatedState | null {
   const storedFed = readJsonFromStorage(storage, STORAGE_FEDERATED_MODEL);
-  if (!isRecord(storedFed) || !isRecord(storedFed.globalModel)) return null;
+  if (!Predicate.isObject(storedFed) || !Predicate.isObject(storedFed.globalModel)) return null;
   const globalModel = storedFed.globalModel as unknown as FederatedGlobalModelResponse;
   return {
     globalModel,
@@ -129,7 +129,7 @@ export function loadStoredFederatedState(storage: GraceStorageHost): StoredFeder
 export function loadStoredTasteAffinities(storage: GraceStorageHost): Map<string, number> {
   const storedTaste = readJsonFromStorage(storage, STORAGE_TASTE_AFFINITIES);
   const affinities = new Map<string, number>();
-  if (isRecord(storedTaste)) {
+  if (Predicate.isObject(storedTaste)) {
     for (const [key, value] of Object.entries(storedTaste)) {
       if (isFiniteNumber(value)) {
         affinities.set(key, value);
@@ -154,7 +154,7 @@ export function loadStoredEvents(storage: GraceStorageHost): Array<PlaybackTelem
 export function loadStoredHistoryPriors(storage: GraceStorageHost): HistoryMlPriorsResponse | null {
   const storedPriors = readJsonFromStorage(storage, STORAGE_HISTORY_PRIORS);
   if (
-    isRecord(storedPriors) &&
+    Predicate.isObject(storedPriors) &&
     typeof storedPriors.totalPlays === "number" &&
     Array.isArray(storedPriors.tracks) &&
     Array.isArray(storedPriors.artists) &&

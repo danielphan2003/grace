@@ -1,4 +1,5 @@
 // @effect-diagnostics globalTimers:off globalDate:off -- shared Grace reactive client store managing multi-environment sync, playback, On Demand, lyrics, and offline pins.
+import * as Predicate from "effect/Predicate";
 import type {
   AlbumMetadataResponse,
   ApplyTrackLyricsRequest,
@@ -91,7 +92,6 @@ import {
   audioRevisionOf,
   InvalidCapabilitiesError,
   isOnDemandTrackId,
-  isRecord,
   type LyricsDisplayPrefs,
   type OnDemandCatalogSong,
   type OnDemandEntry,
@@ -463,13 +463,13 @@ export class GraceClientStore {
     const cellularLossless = this.storage.getItem(STORAGE_CELLULAR_LOSSLESS) === "1";
 
     const savedPinRevs = readJson<unknown>(this.storage, STORAGE_PIN_REVISIONS);
-    if (isRecord(savedPinRevs)) {
+    if (Predicate.isObject(savedPinRevs)) {
       for (const [key, value] of Object.entries(savedPinRevs)) {
         if (typeof value === "string") this.pinRevisions[key] = value;
       }
     }
     const savedPendingFavs = readJson<unknown>(this.storage, STORAGE_PENDING_FAVORITES);
-    if (isRecord(savedPendingFavs)) {
+    if (Predicate.isObject(savedPendingFavs)) {
       for (const [key, value] of Object.entries(savedPendingFavs)) {
         if (typeof value === "boolean") this.pendingFavorites[key] = value;
       }
@@ -478,7 +478,7 @@ export class GraceClientStore {
     if (Array.isArray(savedPendingPlays)) {
       for (const item of savedPendingPlays) {
         if (
-          isRecord(item) &&
+          Predicate.isObject(item) &&
           typeof item.trackId === "string" &&
           item.trackId.length > 0 &&
           typeof item.positionMs === "number" &&

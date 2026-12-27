@@ -1,13 +1,13 @@
 // @effect-diagnostics globalFetch:off globalTimers:off cryptoRandomUUID:off globalDate:off globalRandom:off -- Cache Storage holds the shared catalog and cursor together, never user data.
 import {
   isNonEmptyString,
-  isRecord,
   isSyncCursor,
   parseLibraryStats,
   parseSyncDeltaResponse,
   scopedStorageKey,
   type EnvironmentId,
 } from "@grace/client-runtime";
+import * as Predicate from "effect/Predicate";
 import type { LibraryStats, SyncDeltaResponse, Track, TrackId } from "@grace/contracts";
 import {
   getAuthHeaders,
@@ -122,7 +122,7 @@ const parsePersistedDeltaLog = (
   baseCursor: number,
 ): ParsedDeltaLog | null => {
   if (
-    !isRecord(raw) ||
+    !Predicate.isObject(raw) ||
     raw.version !== DELTA_LOG_VERSION ||
     raw.generation !== baseGeneration ||
     !Array.isArray(raw.deltas) ||
@@ -135,7 +135,7 @@ const parsePersistedDeltaLog = (
   let itemCount = 0;
   let byteCount = 0;
   for (const entry of raw.deltas) {
-    if (!isRecord(entry)) return null;
+    if (!Predicate.isObject(entry)) return null;
     let parsed: SyncDeltaResponse;
     try {
       parsed = parseSyncDeltaResponse({
@@ -169,7 +169,7 @@ const parsePersistedCursorRecord = (raw: unknown): PersistedCursorRecord | null 
     return { cursor: raw };
   }
   if (
-    isRecord(raw) &&
+    Predicate.isObject(raw) &&
     isSyncCursor(raw.cursor) &&
     (raw.snapshotGeneration === undefined || isNonEmptyString(raw.snapshotGeneration))
   ) {

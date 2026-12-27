@@ -3,10 +3,10 @@ import {
   audioRevisionOf,
   isInt,
   isNonEmptyString,
-  isRecord,
   parsePlaybackQueueState,
   PlaybackClock,
 } from "@grace/client-runtime";
+import * as Predicate from "effect/Predicate";
 import { Catalog } from "./Catalog.ts";
 
 import { LiveSync } from "./LiveSync.ts";
@@ -221,11 +221,11 @@ const readPersistedPendingFavorites = (
     const raw = localStorage.getItem(storageKey);
     if (!raw) return map;
     const parsed = JSON.parse(raw) as unknown;
-    if (!isRecord(parsed)) return map;
+    if (!Predicate.isObject(parsed)) return map;
     for (const [trackId, value] of Object.entries(parsed)) {
       if (
         isNonEmptyString(trackId) &&
-        isRecord(value) &&
+        Predicate.isObject(value) &&
         typeof value.favorited === "boolean" &&
         typeof value.updatedAtMs === "number" &&
         Number.isFinite(value.updatedAtMs)
@@ -433,7 +433,7 @@ const readPersistedSyncState = (storageKey = SYNC_STATE_STORAGE_KEY): PersistedS
     if (!raw) return null;
     const parsed = JSON.parse(raw) as unknown;
     if (
-      !isRecord(parsed) ||
+      !Predicate.isObject(parsed) ||
       typeof parsed.cursor !== "number" ||
       !Number.isInteger(parsed.cursor) ||
       parsed.cursor < 0 ||
@@ -446,7 +446,7 @@ const readPersistedSyncState = (storageKey = SYNC_STATE_STORAGE_KEY): PersistedS
     const recentHistory: Array<{ trackId: TrackId; lastPositionMs: number }> = [];
     for (const item of parsed.recentHistory) {
       if (
-        isRecord(item) &&
+        Predicate.isObject(item) &&
         isNonEmptyString(item.trackId) &&
         typeof item.lastPositionMs === "number" &&
         Number.isFinite(item.lastPositionMs)
@@ -880,7 +880,7 @@ export class GracePlayerStore {
             });
             if (!res.ok) return null;
             const raw: unknown = await res.json();
-            return isRecord(raw) && isNonEmptyString(raw.ticket) && isInt(raw.expiresAtMs)
+            return Predicate.isObject(raw) && isNonEmptyString(raw.ticket) && isInt(raw.expiresAtMs)
               ? { ticket: raw.ticket, expiresAtMs: raw.expiresAtMs }
               : null;
           } catch {
@@ -5238,7 +5238,7 @@ export class GracePlayerStore {
 
   private parseMusicMemory(raw: unknown): MusicMemory | null {
     if (
-      !isRecord(raw) ||
+      !Predicate.isObject(raw) ||
       !isNonEmptyString(raw.id) ||
       !isNonEmptyString(raw.userId) ||
       !isNonEmptyString(raw.recognizedTitle) ||

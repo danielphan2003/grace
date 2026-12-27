@@ -10,6 +10,7 @@ import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
 import * as Fiber from "effect/Fiber";
 import * as Layer from "effect/Layer";
+import * as Predicate from "effect/Predicate";
 import * as Queue from "effect/Queue";
 import * as Schema from "effect/Schema";
 import * as Socket from "effect/socket/Socket";
@@ -70,9 +71,6 @@ class PayloadTooLargeError extends Schema.TaggedError<PayloadTooLargeError>()(
     return "Relay tunnel request exceeds 16 MB limit.";
   }
 }
-
-const isRecord = (value: unknown): value is Record<string, unknown> =>
-  typeof value === "object" && value !== null && !Array.isArray(value);
 
 const isValidAuthProof = (value: string | undefined): value is string =>
   typeof value === "string" && /^[0-9a-f]{64}$/iu.test(value);
@@ -324,7 +322,7 @@ const makeHub = Effect.sync(() => {
     } catch {
       return;
     }
-    if (!isRecord(msg) || typeof msg.type !== "string") return;
+    if (!Predicate.isObject(msg) || typeof msg.type !== "string") return;
 
     switch (msg.type) {
       case "ping": {

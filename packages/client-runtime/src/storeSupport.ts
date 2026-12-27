@@ -1,4 +1,5 @@
 // @effect-diagnostics globalDate:off -- shared Grace store helpers stamp timestamps for On Demand virtual tracks.
+import * as Predicate from "effect/Predicate";
 import type { GraceApiClient } from "./api.ts";
 import { GraceHttpError } from "./httpClient.ts";
 import type { GraceRpcClient, GraceWebSocketLike } from "./rpcClient.ts";
@@ -33,7 +34,6 @@ import type {
 } from "./host.ts";
 import {
   isOnDemandTrackId,
-  isRecord,
   parseTrack,
   type LyricsDisplayPrefs,
   type OnDemandCatalogSong,
@@ -342,7 +342,7 @@ export const readFavoriteTimestampsByKey = (
 ): Map<TrackId, number> => {
   const raw = readJson<unknown>(storage, key);
   const map = new Map<TrackId, number>();
-  if (isRecord(raw)) {
+  if (Predicate.isObject(raw)) {
     for (const [trackId, val] of Object.entries(raw)) {
       if (typeof val === "number" && Number.isFinite(val) && val > 0) {
         map.set(trackId as TrackId, Math.round(val));

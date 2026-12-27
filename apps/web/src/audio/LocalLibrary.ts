@@ -14,7 +14,8 @@ import type {
   TrackId,
   UserId,
 } from "@grace/contracts";
-import { isInt, isNonEmptyString, isRecord } from "@grace/client-runtime";
+import { isInt, isNonEmptyString } from "@grace/client-runtime";
+import * as Predicate from "effect/Predicate";
 import { LruCache } from "../lib/lruCache.ts";
 
 const IDB_NAME = "grace-local-library-v1";
@@ -2668,13 +2669,13 @@ export class LocalLibrary {
     const raw = await this.readMeta<unknown>(META_KEY_FAVORITES, LS_FAVORITES_KEY);
     const trackIds: Array<TrackId> = [];
     const addedAtMs = new Map<TrackId, number>();
-    if (isRecord(raw) && Array.isArray(raw.trackIds)) {
+    if (Predicate.isObject(raw) && Array.isArray(raw.trackIds)) {
       for (const id of raw.trackIds) {
         if (isNonEmptyString(id) && isLocalTrackId(id)) {
           trackIds.push(id as TrackId);
         }
       }
-      if (isRecord(raw.addedAtMs)) {
+      if (Predicate.isObject(raw.addedAtMs)) {
         for (const [id, ts] of Object.entries(raw.addedAtMs)) {
           if (isLocalTrackId(id) && typeof ts === "number" && Number.isFinite(ts) && ts > 0) {
             addedAtMs.set(id as TrackId, Math.round(ts));
@@ -2707,7 +2708,7 @@ export class LocalLibrary {
     const out: Array<MusicMemory> = [];
     for (const item of raw) {
       if (
-        isRecord(item) &&
+        Predicate.isObject(item) &&
         isNonEmptyString(item.id) &&
         isNonEmptyString(item.recognizedTitle) &&
         isNonEmptyString(item.recognizedArtist) &&
@@ -2765,7 +2766,7 @@ export class LocalLibrary {
     const out: Array<ListeningHistoryEntry> = [];
     for (const item of raw) {
       if (
-        isRecord(item) &&
+        Predicate.isObject(item) &&
         isNonEmptyString(item.trackId) &&
         isInt(item.lastPlayedAtMs) &&
         isInt(item.lastPositionMs) &&

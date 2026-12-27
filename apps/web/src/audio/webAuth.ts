@@ -2,6 +2,7 @@
 import {
   buildRelayVirtualServerUrl,
   createRelayWebFetch,
+  isNonEmptyString,
   LOCAL_ENVIRONMENT_ID,
   normalizeRelayConfig,
   normalizeServerUrl as normalizeBaseUrl,
@@ -18,7 +19,7 @@ import {
   type LinkedEnvironmentConfig,
   type RelayConfig,
 } from "@grace/client-runtime";
-import { isNonEmptyString, isRecord } from "@grace/client-runtime";
+import * as Predicate from "effect/Predicate";
 
 const REMOTE_ENV_STORAGE_KEY = "grace.web.remoteEnv.v1";
 const PROVISIONAL_PRIMARY_ENV_ID = "remote_primary";
@@ -243,7 +244,7 @@ const parseServerCapabilities = (
   readonly capabilities: RemoteEnvCapabilities;
   readonly envCapabilities?: EnvironmentCapabilities;
 } => {
-  if (!isRecord(raw)) {
+  if (!Predicate.isObject(raw)) {
     return { capabilities: { ...DEFAULT_REMOTE_CAPABILITIES } };
   }
   try {
@@ -255,8 +256,8 @@ const parseServerCapabilities = (
   } catch {
     // Fall back to legacy capability fields.
   }
-  const features = isRecord(raw.features) ? raw.features : raw;
-  const auth = isRecord(raw.auth) ? raw.auth : raw;
+  const features = Predicate.isObject(raw.features) ? raw.features : raw;
+  const auth = Predicate.isObject(raw.auth) ? raw.auth : raw;
   const capabilities: RemoteEnvCapabilities = {
     library:
       readBool(features.streaming) ?? readBool(features.library) ?? readBool(raw.library) ?? true,
@@ -292,7 +293,7 @@ const parseServerCapabilities = (
   const resolvedKind: EnvironmentCapabilities["kind"] =
     raw.kind === "desktop" ? "desktop" : raw.kind === "local" ? "local" : "remote";
   const resolvedRelay =
-    isRecord(raw.relay) &&
+    Predicate.isObject(raw.relay) &&
     isNonEmptyString(raw.relay.relayUrl) &&
     isNonEmptyString(raw.relay.nodeId)
       ? { relayUrl: raw.relay.relayUrl, nodeId: raw.relay.nodeId }
@@ -319,7 +320,7 @@ const parseServerCapabilities = (
 };
 
 const parseCapabilitiesRecord = (raw: unknown): RemoteEnvCapabilities | undefined => {
-  if (!isRecord(raw)) return undefined;
+  if (!Predicate.isObject(raw)) return undefined;
   return parseServerCapabilities(raw).capabilities;
 };
 
@@ -327,7 +328,7 @@ const parseStoredLegacyConnection = (raw: string | null): RemoteEnvConnection | 
   if (!raw) return null;
   try {
     const parsed = JSON.parse(raw) as unknown;
-    if (!isRecord(parsed)) return null;
+    if (!Predicate.isObject(parsed)) return null;
     if (
       typeof parsed.serverUrl !== "string" ||
       !isNonEmptyString(parsed.name) ||
@@ -442,9 +443,9 @@ const restoreDesktopCapabilitiesFromRaw = (
   const desktopCapsById = new Map<EnvironmentId, EnvironmentCapabilities>();
   for (const entry of parsed) {
     if (
-      isRecord(entry) &&
+      Predicate.isObject(entry) &&
       isNonEmptyString(entry.id) &&
-      isRecord(entry.lastCapabilities) &&
+      Predicate.isObject(entry.lastCapabilities) &&
       entry.lastCapabilities.kind === "desktop"
     ) {
       const recovered = parseServerCapabilities(
@@ -971,13 +972,13 @@ export const probeServer = async (
 
   const fallbackName = displayNameForServerUrl(serverUrl);
   const name =
-    isRecord(capRaw) && isNonEmptyString(capRaw.name)
+    Predicate.isObject(capRaw) && isNonEmptyString(capRaw.name)
       ? capRaw.name.trim()
-      : isRecord(capRaw) && isNonEmptyString(capRaw.serverName)
+      : Predicate.isObject(capRaw) && isNonEmptyString(capRaw.serverName)
         ? capRaw.serverName.trim()
         : fallbackName;
   const environmentId =
-    isRecord(capRaw) && isNonEmptyString(capRaw.environmentId)
+    Predicate.isObject(capRaw) && isNonEmptyString(capRaw.environmentId)
       ? capRaw.environmentId.trim()
       : undefined;
   const parsed = parseServerCapabilities(capRaw, environmentId ?? PROVISIONAL_PRIMARY_ENV_ID, name);
@@ -1033,7 +1034,7 @@ export const connectWithPairCode = async (
     throw new Error(`Pairing failed (HTTP ${res.status}).`);
   }
   const raw = (await res.json()) as unknown;
-  if (!isRecord(raw) || !isNonEmptyString(raw.token)) {
+  if (!Predicate.isObject(raw) || !isNonEmptyString(raw.token)) {
     throw new Error("Server returned an invalid pairing response.");
   }
   const probe = await probeServer(serverUrl, normalizedRelay).catch(() => null);
@@ -1102,7 +1103,7 @@ export const requestPairingCode = async (
   }
   const raw = (await res.json()) as unknown;
   if (
-    !isRecord(raw) ||
+    !Predicate.isObject(raw) ||
     !isNonEmptyString(raw.code) ||
     !isNonEmptyString(raw.secret) ||
     typeof raw.expiresAtMs !== "number"
@@ -1143,7 +1144,7 @@ export const pollPairingCode = async (
     throw new Error(`Pairing poll failed (${res.status}).`);
   }
   const raw = (await res.json()) as unknown;
-  if (!isRecord(raw)) return { status: "expired" };
+  if (!Predicate.isObject(raw)) return { status: "expired" };
   if (raw.status === "expired") return { status: "expired" };
   if (raw.status === "approved" && isNonEmptyString(raw.token)) {
     const probe = await probeServer(cleanUrl, normalizedRelay).catch(() => null);

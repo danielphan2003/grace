@@ -4,6 +4,7 @@ import * as NodeOS from "node:os";
 import * as NodePath from "node:path";
 
 import type { UserRole } from "@grace/contracts";
+import * as Predicate from "effect/Predicate";
 
 import { chmodBestEffort, ensurePrivateDir } from "../util/FsPermissions.ts";
 
@@ -85,9 +86,6 @@ export const defaultNodeConfig = (
   };
 };
 
-const isRecord = (value: unknown): value is Record<string, unknown> =>
-  typeof value === "object" && value !== null && !Array.isArray(value);
-
 export const trimTrailingSlashes = (url: string): string => {
   let end = url.length;
   while (end > 0 && url.charCodeAt(end - 1) === 47) {
@@ -111,7 +109,7 @@ export const loadNodeConfig = (dataDir: string): GraceNodeConfig | undefined => 
   } catch (error) {
     throw new Error(`Invalid Grace node config at ${filePath}`, { cause: error });
   }
-  if (!isRecord(parsed)) {
+  if (!Predicate.isObject(parsed)) {
     throw new Error(`Invalid Grace node config at ${filePath}: expected an object`);
   }
   const fallback = defaultNodeConfig();

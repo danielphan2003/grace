@@ -41,6 +41,7 @@ import {
 import * as Clock from "effect/Clock";
 import * as Effect from "effect/Effect";
 import * as Option from "effect/Option";
+import * as Predicate from "effect/Predicate";
 import * as Schema from "effect/Schema";
 
 import * as CoverUpgrader from "../acquisition/CoverUpgrader.ts";
@@ -138,9 +139,6 @@ export interface AcquisitionFetchOptions {
   readonly body?: string | undefined;
   readonly timeoutMs?: number | undefined;
 }
-
-const isRecord = (value: unknown): value is Record<string, unknown> =>
-  typeof value === "object" && value !== null && !Array.isArray(value);
 
 const readRecordString = (record: Record<string, unknown>, key: string): string | undefined => {
   const value = record[key];
@@ -458,7 +456,7 @@ export const trackLyricsCandidates = Effect.fn("GraceOperations.trackLyricsCandi
       payload: payload.value,
     });
   }
-  const record = isRecord(payload.value) ? payload.value : {};
+  const record = Predicate.isObject(payload.value) ? payload.value : {};
   const effectiveQuery =
     typeof record.query === "string"
       ? record.query
@@ -519,7 +517,7 @@ export const applyTrackLyrics = Effect.fn("GraceOperations.applyTrackLyrics")(fu
       try: async (): Promise<unknown> => upstream.value.json(),
       catch: () => "acquisition_invalid_response" as const,
     }).pipe(Effect.option);
-    if (Option.isNone(payload) || !isRecord(payload.value)) {
+    if (Option.isNone(payload) || !Predicate.isObject(payload.value)) {
       return yield* new OperationBadGatewayError({ error: "invalid lyrics candidate" });
     }
     const content = readRecordString(payload.value, "content");
@@ -663,7 +661,7 @@ export const trackMetadataCandidates = Effect.fn("GraceOperations.trackMetadataC
         payload: payload.value,
       });
     }
-    const record = isRecord(payload.value) ? payload.value : {};
+    const record = Predicate.isObject(payload.value) ? payload.value : {};
     const effectiveQuery =
       typeof record.query === "string"
         ? record.query
@@ -871,7 +869,7 @@ export const discoveryLyrics = Effect.fn("GraceOperations.discoveryLyrics")(func
     try: async (): Promise<unknown> => upstream.value.json(),
     catch: () => "acquisition_invalid_response" as const,
   }).pipe(Effect.option);
-  if (Option.isNone(payload) || !isRecord(payload.value)) {
+  if (Option.isNone(payload) || !Predicate.isObject(payload.value)) {
     return yield* new OperationBadGatewayError({ error: "lyrics unavailable" });
   }
   const content = readRecordString(payload.value, "content");

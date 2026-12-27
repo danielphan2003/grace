@@ -59,8 +59,38 @@ export interface MetadataFetchDeps {
 
 const METADATA_USER_AGENT = "GraceMusic/0.3 (https://c-137.me)";
 const DEFAULT_TIMEOUT_MS = 4_500;
+const MAX_TIMER_DELAY_MS = 2_147_483_647;
 export const METADATA_ENRICHMENT_DEADLINE_MS = 1_200;
 export const METADATA_BACKGROUND_ENRICHMENT_DEADLINE_MS = 10_000;
+
+export const parseMetadataEnrichmentDeadlineMs = (raw: string | undefined): number => {
+  const trimmed = raw?.trim();
+  if (trimmed === undefined || trimmed.length === 0) return METADATA_ENRICHMENT_DEADLINE_MS;
+  if (!/^(?:\d+\.?\d*|\.\d+)(?:[eE][+-]?\d+)?$/u.test(trimmed)) {
+    return METADATA_ENRICHMENT_DEADLINE_MS;
+  }
+  const parsed = Number(trimmed);
+  if (!Number.isFinite(parsed)) return METADATA_ENRICHMENT_DEADLINE_MS;
+  if (parsed === 0) return Number.POSITIVE_INFINITY;
+  if (parsed > MAX_TIMER_DELAY_MS) return METADATA_ENRICHMENT_DEADLINE_MS;
+  return parsed;
+};
+
+const resolveEnrichmentDeadlineMs = (value: number | undefined): number => {
+  if (value === undefined || Number.isNaN(value) || value < 0) {
+    return METADATA_ENRICHMENT_DEADLINE_MS;
+  }
+  if (value === 0 || value === Number.POSITIVE_INFINITY) {
+    return Number.POSITIVE_INFINITY;
+  }
+  if (!Number.isFinite(value)) return METADATA_ENRICHMENT_DEADLINE_MS;
+  return Math.min(value, MAX_TIMER_DELAY_MS);
+};
+
+const resolveProviderTimeoutMs = (value: number | undefined): number => {
+  if (value === undefined || !Number.isFinite(value) || value <= 0) return DEFAULT_TIMEOUT_MS;
+  return Math.min(value, MAX_TIMER_DELAY_MS);
+};
 
 interface EnrichmentFetchOptions {
   readonly signal?: AbortSignal;
@@ -133,17 +163,32 @@ const fetchJson = async (
   extraHeaders?: Record<string, string>,
   signal?: AbortSignal,
 ): Promise<unknown> => {
-  const timeoutSignal = AbortSignal.timeout(timeoutMs);
-  const response = await fetchImpl(url, {
-    headers: {
-      accept: "application/json",
-      "user-agent": METADATA_USER_AGENT,
-      ...extraHeaders,
-    },
-    signal: signal === undefined ? timeoutSignal : AbortSignal.any([timeoutSignal, signal]),
-  });
-  if (!response.ok) return null;
-  return await response.json();
+  if (signal?.aborted) {
+    throw signal.reason instanceof Error
+      ? signal.reason
+      : new DOMException("The operation was aborted.", "AbortError");
+  }
+  const controller = new AbortController();
+  const timeout = setTimeout(() => {
+    controller.abort(new DOMException("The operation timed out.", "TimeoutError"));
+  }, resolveProviderTimeoutMs(timeoutMs));
+  const forwardAbort = () => controller.abort(signal?.reason);
+  signal?.addEventListener("abort", forwardAbort, { once: true });
+  try {
+    const response = await fetchImpl(url, {
+      headers: {
+        accept: "application/json",
+        "user-agent": METADATA_USER_AGENT,
+        ...extraHeaders,
+      },
+      signal: controller.signal,
+    });
+    if (!response.ok) return null;
+    return await response.json();
+  } finally {
+    clearTimeout(timeout);
+    signal?.removeEventListener("abort", forwardAbort);
+  }
 };
 
 type DeadlineOutcome<T> =
@@ -163,12 +208,13 @@ const settleWithDeadline = async <T>(
     );
   });
   if (!Number.isFinite(deadlineMs) || deadlineMs <= 0) return await settled;
+  const effectiveDeadlineMs = Math.min(deadlineMs, MAX_TIMER_DELAY_MS);
   let timer: ReturnType<typeof setTimeout> | undefined;
   const timeout = new Promise<DeadlineOutcome<T>>((resolve) => {
     timer = setTimeout(() => {
       onTimeout();
       resolve({ status: "timedOut" });
-    }, deadlineMs);
+    }, effectiveDeadlineMs);
   });
   try {
     return await Promise.race([settled, timeout]);
@@ -557,8 +603,8 @@ export const fetchArtistMetadata = async (
   const fetchImpl = deps.fetchImpl ?? fetch;
   const nowMs = (deps.nowMs ?? Date.now)();
   const cleanName = artistName.trim();
-  const enrichmentDeadlineMs = deps.enrichmentDeadlineMs ?? METADATA_ENRICHMENT_DEADLINE_MS;
-  const enrichmentProviderTimeoutMs = deps.enrichmentProviderTimeoutMs ?? DEFAULT_TIMEOUT_MS;
+  const enrichmentDeadlineMs = resolveEnrichmentDeadlineMs(deps.enrichmentDeadlineMs);
+  const enrichmentProviderTimeoutMs = resolveProviderTimeoutMs(deps.enrichmentProviderTimeoutMs);
   const enrichmentAbort = new AbortController();
   const enrichmentPromise = fetchMusicBrainzAndWikiArtist(fetchImpl, cleanName, {
     signal: enrichmentAbort.signal,
@@ -566,18 +612,20 @@ export const fetchArtistMetadata = async (
   });
   const [primaryResults, enrichmentOutcome] = await Promise.all([
     Promise.allSettled([
-      deps.youtubeArtist ? deps.youtubeArtist(cleanName) : Promise.resolve(null),
+      deps.youtubeArtist
+        ? Promise.resolve().then(() => deps.youtubeArtist!(cleanName))
+        : Promise.resolve(null),
       fetchDeezerArtist(fetchImpl, cleanName),
       fetchItunesArtistDiscography(fetchImpl, cleanName),
     ]),
     settleWithDeadline(enrichmentPromise, enrichmentDeadlineMs, () => enrichmentAbort.abort()),
-  ]);
+  ]).finally(() => enrichmentAbort.abort());
 
   const [ytRes, deezerRes, itunesRes] = primaryResults;
   const yt = ytRes.status === "fulfilled" ? ytRes.value : null;
   const deezer = deezerRes.status === "fulfilled" ? deezerRes.value : null;
   const itunes = itunesRes.status === "fulfilled" ? itunesRes.value : null;
-  const enrichmentPending = enrichmentOutcome.status === "timedOut";
+  const enrichmentPending = enrichmentOutcome.status !== "fulfilled";
   const mbWiki = enrichmentOutcome.status === "fulfilled" ? enrichmentOutcome.value : null;
 
   const portraitUrl =
@@ -866,8 +914,8 @@ export const fetchAlbumMetadata = async (
   const nowMs = (deps.nowMs ?? Date.now)();
   const cleanArtist = artist.trim();
   const cleanAlbum = album.trim();
-  const enrichmentDeadlineMs = deps.enrichmentDeadlineMs ?? METADATA_ENRICHMENT_DEADLINE_MS;
-  const enrichmentProviderTimeoutMs = deps.enrichmentProviderTimeoutMs ?? DEFAULT_TIMEOUT_MS;
+  const enrichmentDeadlineMs = resolveEnrichmentDeadlineMs(deps.enrichmentDeadlineMs);
+  const enrichmentProviderTimeoutMs = resolveProviderTimeoutMs(deps.enrichmentProviderTimeoutMs);
   const enrichmentAbort = new AbortController();
   const enrichmentOptions: EnrichmentFetchOptions = {
     signal: enrichmentAbort.signal,
@@ -883,18 +931,19 @@ export const fetchAlbumMetadata = async (
       fetchDeezerAlbum(fetchImpl, cleanArtist, cleanAlbum),
     ]),
     settleWithDeadline(enrichmentPromise, enrichmentDeadlineMs, () => enrichmentAbort.abort()),
-  ]);
+  ]).finally(() => enrichmentAbort.abort());
 
   const [itunesRes, deezerRes] = primaryResults;
   const itunes = itunesRes.status === "fulfilled" ? itunesRes.value : null;
   const deezer = deezerRes.status === "fulfilled" ? deezerRes.value : null;
-  const enrichmentPending = enrichmentOutcome.status === "timedOut";
+  let enrichmentPending = enrichmentOutcome.status !== "fulfilled";
   let mb: AlbumSourceData | null = null;
   let wikiNote: string | null = null;
   if (enrichmentOutcome.status === "fulfilled") {
     const [mbRes, wikiRes] = enrichmentOutcome.value;
     mb = mbRes.status === "fulfilled" ? mbRes.value : null;
     wikiNote = wikiRes.status === "fulfilled" ? wikiRes.value : null;
+    if (mbRes.status === "rejected" || wikiRes.status === "rejected") enrichmentPending = true;
   }
 
   const releaseDate = mb?.releaseDate ?? deezer?.releaseDate ?? itunes?.releaseDate;

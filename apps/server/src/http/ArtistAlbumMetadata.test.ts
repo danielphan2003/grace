@@ -1,18 +1,26 @@
 // @effect-diagnostics effectFnOpportunity:off -- Route tests issue concrete HTTP requests against the wired GraceHttpApi routes.
 import { decodeAlbumMetadataResponse, decodeArtistDetailResponse } from "@grace/contracts";
 import * as Effect from "effect/Effect";
+import * as Fiber from "effect/Fiber";
 import * as Option from "effect/Option";
+import * as TestClock from "effect/testing/TestClock";
 import * as HttpRouter from "effect/http/HttpRouter";
 
 import {
   fetchAlbumMetadata,
   fetchArtistMetadata,
+  parseMetadataEnrichmentDeadlineMs,
   sanitizeExternalImageUrl,
 } from "../acquisition/ArtistAlbumMetadata.ts";
-import { waitForMetadataRefreshesForTest } from "./GraceOperations.ts";
+import {
+  getAlbumMetadata,
+  getArtistDetail,
+  waitForMetadataRefreshesForTest,
+} from "./GraceOperations.ts";
 import {
   closeLoopbackServer,
   makeTestHttpLayer,
+  makeTestServicesLayer,
   serverUrl,
   startLoopbackServer,
 } from "../testing/app.testkit.ts";
@@ -833,6 +841,293 @@ describe("Artist and Album metadata aggregation and routes", () => {
         ),
       (fixture) => Effect.promise(() => closeLoopbackServer(fixture.server)),
     ),
+  );
+
+  it("validates metadata enrichment deadline configuration", () => {
+    expect(parseMetadataEnrichmentDeadlineMs(undefined)).toBe(1_200);
+    expect(parseMetadataEnrichmentDeadlineMs("  ")).toBe(1_200);
+    expect(parseMetadataEnrichmentDeadlineMs("0")).toBe(Number.POSITIVE_INFINITY);
+    expect(parseMetadataEnrichmentDeadlineMs(" 0.0 ")).toBe(Number.POSITIVE_INFINITY);
+    expect(parseMetadataEnrichmentDeadlineMs("250")).toBe(250);
+    expect(parseMetadataEnrichmentDeadlineMs("1.5e3")).toBe(1_500);
+    expect(parseMetadataEnrichmentDeadlineMs("-5")).toBe(1_200);
+    expect(parseMetadataEnrichmentDeadlineMs("NaN")).toBe(1_200);
+    expect(parseMetadataEnrichmentDeadlineMs("Infinity")).toBe(1_200);
+    expect(parseMetadataEnrichmentDeadlineMs("0x10")).toBe(1_200);
+    expect(parseMetadataEnrichmentDeadlineMs("99999999999")).toBe(1_200);
+  });
+
+  it("degrades safely when primary or enrichment fetches fail or throw", async () => {
+    const okEmpty = (async () =>
+      new Response(JSON.stringify({}), { status: 200 })) as unknown as typeof fetch;
+    const syncThrowingYoutube = await fetchArtistMetadata("Sync Artist", {
+      fetchImpl: okEmpty,
+      youtubeArtist: () => {
+        throw new Error("sync youtube failure");
+      },
+    });
+    expect(syncThrowingYoutube.name).toBe("Sync Artist");
+
+    const rejectingMusicBrainz = (async (input: string | URL) => {
+      const url = String(input);
+      if (url.startsWith("https://musicbrainz.org/")) throw new Error("network down");
+      return new Response(JSON.stringify({}), { status: 200 });
+    }) as typeof fetch;
+    const failedArtist = await fetchArtistMetadata("Reject Artist", {
+      fetchImpl: rejectingMusicBrainz,
+      enrichmentDeadlineMs: Number.NaN,
+      enrichmentProviderTimeoutMs: Number.NaN,
+    });
+    expect(failedArtist.enrichmentPending).toBe(true);
+    const failedAlbum = await fetchAlbumMetadata("Reject Artist", "Reject Album", {
+      fetchImpl: rejectingMusicBrainz,
+    });
+    expect(failedAlbum.enrichmentPending).toBe(true);
+  });
+
+  it("aborts enrichment at the deadline and stops sequential provider calls", async () => {
+    let musicBrainzCalls = 0;
+    const fakeFetch = (async (input: string | URL, init?: RequestInit) => {
+      const url = String(input);
+      if (!url.startsWith("https://musicbrainz.org/")) {
+        return new Response("not found", { status: 404 });
+      }
+      musicBrainzCalls += 1;
+      return await new Promise<Response>((_resolve, reject) => {
+        const signal = init?.signal ?? undefined;
+        const onAbort = () => reject(new DOMException("Aborted", "AbortError"));
+        if (signal === undefined) reject(new Error("missing abort signal"));
+        else if (signal.aborted) onAbort();
+        else signal.addEventListener("abort", onAbort, { once: true });
+      });
+    }) as typeof fetch;
+    const metadata = await fetchArtistMetadata("Deadline Artist", {
+      fetchImpl: fakeFetch,
+      enrichmentDeadlineMs: 25,
+      enrichmentProviderTimeoutMs: 1_000,
+    });
+    expect(metadata.enrichmentPending).toBe(true);
+    expect(musicBrainzCalls).toBe(1);
+  });
+
+  it.effect(
+    "preserves cached metadata and backs off when background refresh stays pending or fails",
+    () =>
+      Effect.gen(function* () {
+        const t0 = 1_800_000_000_000;
+        let fullHits = 0;
+        const server = yield* Effect.acquireRelease(
+          Effect.promise(() =>
+            startLoopbackServer((req, res) => {
+              const url = new URL(req.url ?? "/", "http://127.0.0.1");
+              if (url.pathname !== "/artist/metadata") {
+                res.writeHead(404);
+                res.end();
+                return;
+              }
+              const name = url.searchParams.get("name") ?? "Backoff Artist";
+              if (url.searchParams.get("enrichment") === "full") {
+                fullHits += 1;
+                if (fullHits === 3) {
+                  res.writeHead(500, { "content-type": "application/json" });
+                  res.end(JSON.stringify({ error: "upstream down" }));
+                  return;
+                }
+                res.writeHead(200, { "content-type": "application/json" });
+                res.end(
+                  JSON.stringify({
+                    name,
+                    ...(fullHits >= 4 ? { bio: "Recovered bio" } : { enrichmentPending: true }),
+                    topSongs: [],
+                    discography: [],
+                    similarArtists: [],
+                    fetchedAtMs: t0,
+                  }),
+                );
+                return;
+              }
+              res.writeHead(200, { "content-type": "application/json" });
+              res.end(
+                JSON.stringify({
+                  name,
+                  portraitUrl: "https://lh3.googleusercontent.com/backoff=w800",
+                  topSongs: [],
+                  discography: [],
+                  similarArtists: [],
+                  fetchedAtMs: t0,
+                  enrichmentPending: true,
+                }),
+              );
+            }),
+          ),
+          (instance) => Effect.promise(() => closeLoopbackServer(instance)),
+        );
+        const layer = makeTestServicesLayer({
+          acquisitionUrl: Option.some(serverUrl(server)),
+        });
+        yield* Effect.gen(function* () {
+          yield* TestClock.setTime(t0);
+          expect((yield* getArtistDetail("Backoff Artist")).bio).toBeUndefined();
+          yield* Effect.promise(() => waitForMetadataRefreshesForTest());
+          expect(fullHits).toBe(1);
+
+          yield* TestClock.setTime(t0 + 30_000);
+          expect((yield* getArtistDetail("Backoff Artist")).bio).toBeUndefined();
+          expect(fullHits).toBe(1);
+
+          yield* TestClock.setTime(t0 + 61_000);
+          expect((yield* getArtistDetail("Backoff Artist")).bio).toBeUndefined();
+          yield* Effect.promise(() => waitForMetadataRefreshesForTest());
+          expect(fullHits).toBe(2);
+
+          yield* TestClock.setTime(t0 + 100_000);
+          expect((yield* getArtistDetail("Backoff Artist")).bio).toBeUndefined();
+          expect(fullHits).toBe(2);
+
+          yield* TestClock.setTime(t0 + 122_000);
+          expect((yield* getArtistDetail("Backoff Artist")).bio).toBeUndefined();
+          yield* Effect.promise(() => waitForMetadataRefreshesForTest());
+          expect(fullHits).toBe(3);
+
+          yield* TestClock.setTime(t0 + 160_000);
+          expect((yield* getArtistDetail("Backoff Artist")).bio).toBeUndefined();
+          expect(fullHits).toBe(3);
+
+          yield* TestClock.setTime(t0 + 183_000);
+          expect((yield* getArtistDetail("Backoff Artist")).bio).toBeUndefined();
+          yield* Effect.promise(() => waitForMetadataRefreshesForTest());
+          expect(fullHits).toBe(4);
+          expect((yield* getArtistDetail("Backoff Artist")).bio).toBe("Recovered bio");
+        }).pipe(Effect.provide(layer));
+      }),
+  );
+
+  it.effect("does not let stale concurrent artist responses overwrite newer cache", () =>
+    Effect.gen(function* () {
+      const t0 = 1_800_000_000_000;
+      let calls = 0;
+      let releaseFirst = () => {};
+      const firstGate = new Promise<void>((resolve) => {
+        releaseFirst = resolve;
+      });
+      let markFirstStarted = () => {};
+      const firstStarted = new Promise<void>((resolve) => {
+        markFirstStarted = resolve;
+      });
+      const server = yield* Effect.acquireRelease(
+        Effect.promise(() =>
+          startLoopbackServer(async (req, res) => {
+            const url = new URL(req.url ?? "/", "http://127.0.0.1");
+            if (url.pathname !== "/artist/metadata") {
+              res.writeHead(404);
+              res.end();
+              return;
+            }
+            calls += 1;
+            const call = calls;
+            if (call === 1) {
+              markFirstStarted();
+              await firstGate;
+            }
+            res.writeHead(200, { "content-type": "application/json" });
+            res.end(
+              JSON.stringify({
+                name: url.searchParams.get("name") ?? "Stale Race",
+                bio: call === 1 ? "Stale bio" : "Fresh bio",
+                topSongs: [],
+                discography: [],
+                similarArtists: [],
+                fetchedAtMs: t0,
+              }),
+            );
+          }),
+        ),
+        (instance) =>
+          Effect.promise(() => {
+            releaseFirst();
+            return closeLoopbackServer(instance);
+          }),
+      );
+      const layer = makeTestServicesLayer({
+        acquisitionUrl: Option.some(serverUrl(server)),
+      });
+      yield* Effect.gen(function* () {
+        yield* TestClock.setTime(t0);
+        const firstFiber = yield* Effect.forkChild(getArtistDetail("Stale Race"));
+        yield* Effect.promise(() => firstStarted);
+        const second = yield* getArtistDetail("Stale Race");
+        releaseFirst();
+        expect(second.bio).toBe("Fresh bio");
+        const first = yield* Fiber.join(firstFiber);
+        expect(first.bio).toBe("Stale bio");
+        const third = yield* getArtistDetail("Stale Race");
+        expect(third.bio).toBe("Fresh bio");
+        expect(calls).toBe(2);
+      }).pipe(Effect.provide(layer));
+    }),
+  );
+
+  it.effect("does not let stale concurrent album responses overwrite newer cache", () =>
+    Effect.gen(function* () {
+      const t0 = 1_800_000_000_000;
+      let calls = 0;
+      let releaseFirst = () => {};
+      const firstGate = new Promise<void>((resolve) => {
+        releaseFirst = resolve;
+      });
+      let markFirstStarted = () => {};
+      const firstStarted = new Promise<void>((resolve) => {
+        markFirstStarted = resolve;
+      });
+      const server = yield* Effect.acquireRelease(
+        Effect.promise(() =>
+          startLoopbackServer(async (req, res) => {
+            const url = new URL(req.url ?? "/", "http://127.0.0.1");
+            if (url.pathname !== "/album/metadata") {
+              res.writeHead(404);
+              res.end();
+              return;
+            }
+            calls += 1;
+            const call = calls;
+            if (call === 1) {
+              markFirstStarted();
+              await firstGate;
+            }
+            res.writeHead(200, { "content-type": "application/json" });
+            res.end(
+              JSON.stringify({
+                artist: url.searchParams.get("artist") ?? "Stale Artist",
+                album: url.searchParams.get("album") ?? "Stale Album",
+                note: call === 1 ? "Stale note" : "Fresh note",
+                fetchedAtMs: t0,
+              }),
+            );
+          }),
+        ),
+        (instance) =>
+          Effect.promise(() => {
+            releaseFirst();
+            return closeLoopbackServer(instance);
+          }),
+      );
+      const layer = makeTestServicesLayer({
+        acquisitionUrl: Option.some(serverUrl(server)),
+      });
+      yield* Effect.gen(function* () {
+        yield* TestClock.setTime(t0);
+        const firstFiber = yield* Effect.forkChild(getAlbumMetadata("Stale Artist", "Stale Album"));
+        yield* Effect.promise(() => firstStarted);
+        const second = yield* getAlbumMetadata("Stale Artist", "Stale Album");
+        releaseFirst();
+        expect(second.note).toBe("Fresh note");
+        const first = yield* Fiber.join(firstFiber);
+        expect(first.note).toBe("Stale note");
+        const third = yield* getAlbumMetadata("Stale Artist", "Stale Album");
+        expect(third.note).toBe("Fresh note");
+        expect(calls).toBe(2);
+      }).pipe(Effect.provide(layer));
+    }),
   );
 
   it.effect("degrades gracefully to local library tracks when acquisition is unavailable", () =>

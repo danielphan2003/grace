@@ -5,6 +5,7 @@ import {
   LOCAL_ENVIRONMENT_ID,
   mergeEnvironmentLibraries,
   scopedStorageKey,
+  setCollationSortKeysEnabled,
   STORAGE_KEY_LINKED_ENVIRONMENTS,
 } from "./index.ts";
 import { GraceClientStore } from "./store.ts";
@@ -165,6 +166,10 @@ describe("GraceClientStore catalog sorting", () => {
       makeTrack("trk_new_a", { title: "Aardvark" }),
       makeTrack("trk_new_b", { title: "Café" }),
       makeTrack("trk_new_c", { title: "東京 Night" }),
+      makeTrack("trk_new_d", { title: " a-b " }),
+      makeTrack("trk_new_e", { title: "A0" }),
+      makeTrack("trk_new_f", { title: "a  b" }),
+      makeTrack("trk_new_g", { title: "A".repeat(513) }),
     ];
     const removedId = "trk_05" as Track["id"];
     const store = new GraceClientStore({
@@ -277,5 +282,108 @@ describe("GraceClientStore catalog sorting", () => {
       foldSearchText(`${updatedTrack.title} ${updatedTrack.artist} ${updatedTrack.album}`),
     );
     store.dispose();
+  });
+
+  it("matches exact collator across randomized tricky ASCII catalogs and kill-switch fallback", () => {
+    const tokens = [
+      " ",
+      "  ",
+      "-",
+      "--",
+      "_",
+      ".",
+      ",",
+      "'",
+      '"',
+      "(",
+      ")",
+      "!",
+      "?",
+      "~",
+      "#",
+      "+",
+      "=",
+      "/",
+      "\\",
+      "0",
+      "1",
+      "9",
+      "00",
+      "a",
+      "A",
+      "b",
+      "B",
+      "z",
+      "Z",
+      "aa",
+      "aA",
+      "Aa",
+      "ab",
+      "a-b",
+      "a b",
+    ] as const;
+    let state = 0x172c0de;
+    const random = (): number => {
+      state = (state + 0x6d2b79f5) >>> 0;
+      let t = state;
+      t = Math.imul(t ^ (t >>> 15), t | 1);
+      t ^= t + Math.imul(t ^ (t >>> 7), t | 61);
+      return ((t ^ (t >>> 14)) >>> 0) / 4_294_967_296;
+    };
+    const randomText = (maxTokens: number): string => {
+      const count = 1 + Math.floor(random() * maxTokens);
+      let text = "";
+      for (let i = 0; i < count; i += 1) {
+        text += tokens[Math.floor(random() * tokens.length)]!;
+      }
+      return text;
+    };
+    const titles: Array<string> = [
+      " ",
+      "-",
+      "a",
+      "A",
+      "a b",
+      "a-b",
+      "A_b",
+      "-Z=",
+      "Z+z",
+      "Café",
+      "東京",
+      "A".repeat(512),
+      "A".repeat(513),
+    ];
+    for (let i = 0; i < 320; i += 1) titles.push(randomText(8));
+    titles.push(titles[0]!, titles[1]!, titles[2]!);
+    const catalog = titles.map((title, index) =>
+      makeTrack(`trk_tricky_${index}`, { title, artist: "Artist", album: "Album" }),
+    );
+    const expectedIds = sortReferenceTracks(catalog).map((track) => track.id);
+
+    const sortedStore = makeStoreWithCatalog(sortReferenceTracks(catalog));
+    expect(sortedStore.store.getSnapshot().tracks.map((track) => track.id)).toEqual(expectedIds);
+    sortedStore.store.dispose();
+
+    const shuffled: Array<Track> = [...catalog];
+    for (let i = shuffled.length - 1; i > 0; i -= 1) {
+      const j = Math.floor(random() * (i + 1));
+      const swap = shuffled[i]!;
+      shuffled[i] = shuffled[j]!;
+      shuffled[j] = swap;
+    }
+    const unorderedStore = makeStoreWithCatalog(shuffled);
+    expect(unorderedStore.store.getSnapshot().tracks.map((track) => track.id)).toEqual(expectedIds);
+    unorderedStore.store.dispose();
+
+    try {
+      setCollationSortKeysEnabled(false);
+      const fallbackStore = makeStoreWithCatalog([...catalog].reverse());
+      expect(fallbackStore.store.getSnapshot().tracks.map((track) => track.id)).toEqual(
+        expectedIds,
+      );
+      fallbackStore.store.dispose();
+    } finally {
+      setCollationSortKeysEnabled(true);
+    }
   });
 });

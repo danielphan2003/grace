@@ -30,7 +30,14 @@ export interface CollationSortKeys {
 
 export interface CreateCollationSortKeysOptions {
   readonly createCollator?: (options: Intl.CollatorOptions) => CollatorLike | null;
+  readonly enableSortKeys?: boolean;
 }
+
+let collationSortKeysEnabled = true;
+
+export const setCollationSortKeysEnabled = (enabled: boolean): void => {
+  collationSortKeysEnabled = enabled;
+};
 
 interface CachedTrackSortKey {
   readonly title: string;
@@ -204,47 +211,159 @@ const keyFromTable = (text: string, table: AsciiSortTable): string | null => {
   return String.fromCharCode.apply(null, codes);
 };
 
-const VERIFY_STRINGS = [
-  "",
-  " ",
-  "-",
-  "0",
-  "A0",
-  "a0",
-  "a",
-  "A",
-  "aa",
-  "aA",
-  "Aa",
-  "ab",
-  "a-b",
+const VERIFY_TRICKY_STRINGS = [
+  "a  b",
+  "a   b",
+  "a--b",
+  "a - b",
+  " - a",
+  "--",
+  "  ",
+  "a_b",
   "A_b",
-  "a b",
-  "-a",
-  "a-",
   "-Z=",
   "Z+z",
-  "a!",
   "~a",
   "z9",
   "Z0",
+  "A0",
+  "a0",
+  "aa",
+  "aA",
+  "Aa",
+  "aab",
+  "aaB",
+  "aAb",
+  "A0a",
+  "aA0",
+  "a-b-c",
+  "a b-c",
+  "a- b",
+  "!a",
+  "a!",
+  "(a)",
+  "[a]",
+  "{a}",
+  "'a'",
+  '"a"',
+  ".a",
+  "a.",
+  "/a",
+  "a/",
+  "+a",
+  "a+",
+  "=a",
+  "a=",
+  "a\\b",
+  "ch",
+  "Ch",
+  "cH",
+  "CH",
+  "c'h",
+  "C'H",
+  "dz",
+  "dzs",
+  "DZS",
+  "DZs",
+  "dZs",
+  "ll",
+  "LL",
+  "cs",
+  "CS",
+  "zs",
+  "ZS",
+  "gy",
+  "GY",
+  "ny",
+  "NY",
+  "sz",
+  "SZ",
+  "ty",
+  "TY",
+  "ij",
+  "IJ",
+  "ae",
+  "AE",
+  "oe",
+  "OE",
+  "ss",
+  "SS",
+  "th",
+  "TH",
+  "dd",
+  "DD",
+  "ff",
+  "FF",
+  "ng",
+  "NG",
+  "ph",
+  "PH",
+  "rh",
+  "RH",
+  "AA",
 ] as const;
 
-const verifyAsciiSortTable = (collator: CollatorLike, table: AsciiSortTable): boolean => {
-  for (let i = 0; i < VERIFY_STRINGS.length; i += 1) {
-    const a = VERIFY_STRINGS[i]!;
-    const aKey = keyFromTable(a, table);
-    if (aKey === null) return false;
-    for (let j = 0; j < VERIFY_STRINGS.length; j += 1) {
-      const b = VERIFY_STRINGS[j]!;
-      const bKey = keyFromTable(b, table);
-      if (bKey === null) return false;
-      const reference = collator.compare(a, b);
-      const referenceSign = reference < 0 ? -1 : reference > 0 ? 1 : 0;
-      if (compareKeyStrings(aKey, bKey) !== referenceSign) {
-        return false;
-      }
+const buildVerificationCorpus = (): Array<string> => {
+  const corpus: Array<string> = [];
+  const seen = new Set<string>();
+  const add = (text: string): void => {
+    if (seen.has(text)) return;
+    seen.add(text);
+    corpus.push(text);
+  };
+  add("");
+  const chars: Array<string> = [];
+  for (let code = PRINTABLE_ASCII_MIN; code <= PRINTABLE_ASCII_MAX; code += 1) {
+    const char = String.fromCharCode(code);
+    chars.push(char);
+    add(char);
+  }
+  const lower = "abcdefghijklmnopqrstuvwxyz";
+  const upper = "ABCDEFGHIJKLMNOPQRSTUVWXYZ";
+  for (let i = 0; i < lower.length; i += 1) {
+    for (let j = 0; j < lower.length; j += 1) {
+      add(lower[i]! + lower[j]!);
     }
+  }
+  for (let i = 0; i < upper.length; i += 1) {
+    for (let j = 0; j < upper.length; j += 1) {
+      add(upper[i]! + upper[j]!);
+    }
+  }
+  for (let i = 0; i < chars.length; i += 1) {
+    const char = chars[i]!;
+    add(` ${char}`);
+    add(`${char} `);
+    add(`-${char}`);
+    add(`${char}-`);
+    add(`a${char}A`);
+    add(`${char}0`);
+    add(`0${char}`);
+    add(`a ${char}-b`);
+  }
+  for (let i = 0; i < VERIFY_TRICKY_STRINGS.length; i += 1) {
+    add(VERIFY_TRICKY_STRINGS[i]!);
+  }
+  return corpus;
+};
+
+const verifyAsciiSortTable = (collator: CollatorLike, table: AsciiSortTable): boolean => {
+  const corpus = buildVerificationCorpus();
+  const entries = new Array<{ readonly text: string; readonly key: string }>(corpus.length);
+  for (let i = 0; i < corpus.length; i += 1) {
+    const text = corpus[i]!;
+    const key = keyFromTable(text, table);
+    if (key === null) return false;
+    entries[i] = { text, key };
+  }
+  entries.sort((a, b) => compareKeyStrings(a.key, b.key));
+  for (let i = 1; i < entries.length; i += 1) {
+    const previous = entries[i - 1]!;
+    const current = entries[i]!;
+    const keySign = compareKeyStrings(previous.key, current.key);
+    const reference = collator.compare(previous.text, current.text);
+    const referenceSign = reference < 0 ? -1 : reference > 0 ? 1 : 0;
+    if (keySign !== referenceSign) return false;
   }
   return true;
 };
@@ -253,6 +372,7 @@ export const createCollationSortKeys = (
   options?: CreateCollationSortKeysOptions,
 ): CollationSortKeys => {
   const createCollator = options?.createCollator ?? defaultCreateCollator;
+  const instanceEnabled = options?.enableSortKeys !== false;
   let variantCollator: CollatorLike | null | undefined;
   let baseCollator: CollatorLike | null | undefined;
   let accentCollator: CollatorLike | null | undefined;
@@ -267,6 +387,7 @@ export const createCollationSortKeys = (
   };
 
   const getTable = (): AsciiSortTable | null => {
+    if (!instanceEnabled || !collationSortKeysEnabled) return null;
     if (table !== undefined) return table;
     const variant = getVariantCollator();
     if (variant === null) {
@@ -300,9 +421,11 @@ export const createCollationSortKeys = (
   };
 
   const sortKeyForTrack = (track: Track): string | null => {
+    const activeTable = getTable();
+    if (activeTable === null) return null;
     const cached = trackKeys.get(track);
     if (cached !== undefined && cached.title === track.title) return cached.key;
-    const key = sortKey(track.title);
+    const key = keyFromTable(track.title, activeTable);
     trackKeys.set(track, { title: track.title, key });
     return key;
   };
@@ -324,7 +447,9 @@ export const createCollationSortKeys = (
     b: string,
     bKey: string | null,
   ): number => {
-    if (aKey !== null && bKey !== null) return compareKeyStrings(aKey, bKey);
+    if (aKey !== null && bKey !== null && getTable() !== null) {
+      return compareKeyStrings(aKey, bKey);
+    }
     if (a === b) return 0;
     return compareRaw(a, b);
   };

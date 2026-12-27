@@ -607,7 +607,7 @@ export class GraceApiClient {
 
   async syncEvents(
     cursor: number,
-    limit = 200,
+    limit = 2000,
     signal?: GraceAbortSignal,
   ): Promise<SyncEventsResponse> {
     const { sync } = this.clients();
@@ -753,8 +753,12 @@ export class GraceApiClient {
     return result.value;
   }
 
-  async recordPlay(trackId: TrackId, positionMs: number): Promise<void> {
-    const payload = { trackId, positionMs: Math.max(0, Math.round(positionMs)) };
+  async recordPlay(trackId: TrackId, positionMs: number, playedAtMs?: number): Promise<void> {
+    const payload = {
+      trackId,
+      positionMs: Math.max(0, Math.round(positionMs)),
+      ...(playedAtMs !== undefined ? { playedAtMs: Math.max(0, Math.round(playedAtMs)) } : {}),
+    };
     await this.rpcFirst(
       (client) => client["playback.recordPlay"](payload),
       async () => {

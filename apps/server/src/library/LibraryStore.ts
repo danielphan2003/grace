@@ -7433,7 +7433,7 @@ const make = Effect.gen(function* () {
     limit = 100,
   ) {
     const safeFrom = clampOffset(fromCursor);
-    const clampedLimit = clampLimit(limit, 200);
+    const clampedLimit = clampLimit(limit, 2000);
     const serverMaxCursor = SyncCursor.make(yield* readMaxSyncCursor(reader, userId));
     const rows = yield* reader`
       SELECT cursor, event_tag, entity_id, user_id, payload_json

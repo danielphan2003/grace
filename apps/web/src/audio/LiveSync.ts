@@ -44,6 +44,7 @@ import {
 
 const HIDDEN_GRACE_MS = 5_000;
 const SYNC_PAGE_LIMIT = 1_000;
+const SYNC_EVENTS_PAGE_LIMIT = 2_000;
 const STABLE_CONNECTION_WINDOW_MS = 10_000;
 
 export const jitteredReconnectDelayMs = (attempt: number, randomUnit = Math.random()): number => {
@@ -839,9 +840,10 @@ export class LiveSync {
           } = { full: null, patch: null };
 
           while (more && !signal.aborted) {
-            const response = await this.fetchApi(`/api/sync/events?cursor=${cursor}&limit=200`, {
-              signal,
-            });
+            const response = await this.fetchApi(
+              `/api/sync/events?cursor=${cursor}&limit=${SYNC_EVENTS_PAGE_LIMIT}`,
+              { signal },
+            );
             if (response.status === 401) {
               this.handleUnauthorized();
               return;

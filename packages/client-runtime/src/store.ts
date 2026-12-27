@@ -179,6 +179,25 @@ const CATALOG_PERSIST_DEBOUNCE_MS = 250;
 const FAVORITES_PERSIST_DEBOUNCE_MS = 250;
 const PIN_REVISIONS_FLUSH_DEBOUNCE_MS = 500;
 const TRACK_DELTA_FULL_REBUILD_THRESHOLD = 1024;
+const OFFLINE_REPLAY_CONCURRENCY = 16;
+
+const runWithConcurrency = async <T>(
+  items: ReadonlyArray<T>,
+  concurrency: number,
+  run: (item: T) => Promise<void>,
+): Promise<void> => {
+  let next = 0;
+  const workerCount = Math.min(Math.max(1, concurrency), items.length);
+  const worker = async (): Promise<void> => {
+    while (true) {
+      const index = next;
+      next += 1;
+      if (index >= items.length) return;
+      await run(items[index]!);
+    }
+  };
+  await Promise.all(Array.from({ length: workerCount }, () => worker()));
+};
 
 const compareTracksForSort = (a: Track, b: Track): number => {
   const byTitle = compareTrackTitles(a, b);
@@ -484,9 +503,14 @@ export class GraceClientStore {
           typeof item.positionMs === "number" &&
           Number.isFinite(item.positionMs)
         ) {
+          const playedAtMs =
+            typeof item.playedAtMs === "number" && Number.isFinite(item.playedAtMs)
+              ? Math.max(0, Math.round(item.playedAtMs))
+              : undefined;
           this.pendingPlays.push({
             trackId: item.trackId as TrackId,
             positionMs: Math.max(0, Math.round(item.positionMs)),
+            ...(playedAtMs !== undefined ? { playedAtMs } : {}),
           });
         }
       }
@@ -3135,10 +3159,11 @@ export class GraceClientStore {
     if (origin.environmentId === LOCAL_ENVIRONMENT_ID) return;
     const api = this.getApiForTrack(trackId);
     if (!api) return;
+    const playedAtMs = Date.now();
     try {
-      await api.recordPlay(origin.rawTrackId, cleanPos);
+      await api.recordPlay(origin.rawTrackId, cleanPos, playedAtMs);
     } catch {
-      this.pendingPlays.push({ trackId, positionMs: cleanPos });
+      this.pendingPlays.push({ trackId, positionMs: cleanPos, playedAtMs });
       if (this.pendingPlays.length > MAX_PENDING_PLAYS) {
         this.pendingPlays = this.pendingPlays.slice(-MAX_PENDING_PLAYS);
       }
@@ -3148,55 +3173,94 @@ export class GraceClientStore {
 
   private async flushOfflineReplayQueue(targetEnvId?: EnvironmentId): Promise<void> {
     const favEntries = Object.entries(this.pendingFavorites);
-    for (const [trackId, favorite] of favEntries) {
-      const origin = this.getTrackOrigin(trackId as TrackId);
+    let favoritesChanged = false;
+    const replayableFavorites: Array<{
+      readonly trackId: TrackId;
+      readonly favorite: boolean;
+      readonly rawTrackId: TrackId;
+      readonly api: GraceApiClient;
+    }> = [];
+    for (const [key, favorite] of favEntries) {
+      const trackId = key as TrackId;
+      const origin = this.getTrackOrigin(trackId);
       if (origin.environmentId === LOCAL_ENVIRONMENT_ID) {
-        delete this.pendingFavorites[trackId];
-        this.favoritesVersion += 1;
-        this.persistPendingFavorites();
+        if (this.pendingFavorites[key] === favorite) {
+          delete this.pendingFavorites[key];
+          this.favoritesVersion += 1;
+          favoritesChanged = true;
+        }
         continue;
       }
       if (targetEnvId !== undefined && origin.environmentId !== targetEnvId) continue;
-      const api = this.getApiForTrack(trackId as TrackId);
+      const api = this.getApiForTrack(trackId);
       if (!api) continue;
-      try {
-        await api.setFavorite(origin.rawTrackId, favorite);
-        delete this.pendingFavorites[trackId];
-        this.favoritesVersion += 1;
-        this.persistPendingFavorites();
-      } catch {
-        // Keep failed mutations queued for the next reconnect.
-      }
+      replayableFavorites.push({ trackId, favorite, rawTrackId: origin.rawTrackId, api });
+    }
+    try {
+      await runWithConcurrency(replayableFavorites, OFFLINE_REPLAY_CONCURRENCY, async (entry) => {
+        try {
+          await entry.api.setFavorite(entry.rawTrackId, entry.favorite);
+          if (this.pendingFavorites[entry.trackId] === entry.favorite) {
+            delete this.pendingFavorites[entry.trackId];
+            this.favoritesVersion += 1;
+            favoritesChanged = true;
+          }
+        } catch {
+          // Keep failed mutations queued for the next reconnect.
+        }
+      });
+    } finally {
+      if (favoritesChanged) this.persistPendingFavorites();
     }
 
-    const remainingPlays: Array<PendingPlayEvent> = [];
-    let blocked = false;
-    for (const play of this.pendingPlays) {
-      const origin = this.getTrackOrigin(play.trackId);
-      if (origin.environmentId === LOCAL_ENVIRONMENT_ID) continue;
-      if (targetEnvId !== undefined && origin.environmentId !== targetEnvId) {
-        remainingPlays.push(play);
-        continue;
+    const playsSnapshot = this.pendingPlays;
+    if (playsSnapshot.length === 0) return;
+    const remainingFlags = new Array<boolean>(playsSnapshot.length).fill(true);
+    const fallbackBaseMs = Date.now();
+    let nextPlayIndex = 0;
+    let stopScheduling = false;
+    let playsChanged = false;
+    const worker = async (): Promise<void> => {
+      while (!stopScheduling) {
+        const index = nextPlayIndex;
+        nextPlayIndex += 1;
+        if (index >= playsSnapshot.length) return;
+        const play = playsSnapshot[index]!;
+        const origin = this.getTrackOrigin(play.trackId);
+        if (origin.environmentId === LOCAL_ENVIRONMENT_ID) {
+          remainingFlags[index] = false;
+          playsChanged = true;
+          continue;
+        }
+        if (targetEnvId !== undefined && origin.environmentId !== targetEnvId) continue;
+        const api = this.getApiForTrack(play.trackId);
+        if (!api) continue;
+        const playedAtMs =
+          play.playedAtMs ?? Math.max(0, fallbackBaseMs - (playsSnapshot.length - index));
+        try {
+          await api.recordPlay(origin.rawTrackId, play.positionMs, playedAtMs);
+          remainingFlags[index] = false;
+          playsChanged = true;
+        } catch {
+          stopScheduling = true;
+        }
       }
-      if (blocked) {
-        remainingPlays.push(play);
-        continue;
+    };
+    try {
+      const workerCount = Math.min(OFFLINE_REPLAY_CONCURRENCY, playsSnapshot.length);
+      await Promise.all(Array.from({ length: workerCount }, () => worker()));
+    } finally {
+      const remainingPlays: Array<PendingPlayEvent> = [];
+      for (let i = 0; i < playsSnapshot.length; i += 1) {
+        if (remainingFlags[i]) remainingPlays.push(playsSnapshot[i]!);
       }
-      const api = this.getApiForTrack(play.trackId);
-      if (!api) {
-        remainingPlays.push(play);
-        continue;
+      if (this.pendingPlays.length > playsSnapshot.length) {
+        remainingPlays.push(...this.pendingPlays.slice(playsSnapshot.length));
       }
-      try {
-        await api.recordPlay(origin.rawTrackId, play.positionMs);
-      } catch {
-        blocked = true;
-        remainingPlays.push(play);
+      if (playsChanged || remainingPlays.length !== this.pendingPlays.length) {
+        this.pendingPlays = remainingPlays;
+        this.persistPendingPlays();
       }
-    }
-    if (remainingPlays.length !== this.pendingPlays.length) {
-      this.pendingPlays = remainingPlays;
-      this.persistPendingPlays();
     }
   }
 

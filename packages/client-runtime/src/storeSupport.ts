@@ -131,6 +131,7 @@ export const PROVISIONAL_ENV_PREFIX = "remote_provisional_";
 export interface PendingPlayEvent {
   readonly trackId: TrackId;
   readonly positionMs: number;
+  readonly playedAtMs?: number;
 }
 
 export const MAX_PENDING_PLAYS = 100;

@@ -32,40 +32,169 @@ exports_files([
     "patches/nitro-ui-navigation@0.6.1.patch",
     "patches/nitro-ui-renderer@0.6.1.patch",
     "patches/nitro-ui-runtime@0.6.1.patch",
+    "patches/slsk-client@2.0.2.patch",
     "pnpm-lock.yaml",
     "pnpm-workspace.yaml",
 ])
 
+exports_files(
+    [
+        "apps/mobile/Modules/GraceAudio/android/src/main/java/com/margelo/nitro/app/graceaudio/QueueDiffPlanner.kt",
+        "apps/mobile/Modules/GraceAudio/android/src/main/java/com/margelo/nitro/app/graceaudio/VolumeHoldSkipMachine.kt",
+        "apps/mobile/Modules/GracePlatform/android/src/main/java/com/margelo/nitro/app/graceplatform/ArtworkHueExtractor.kt",
+    ],
+    visibility = ["//apps/mobile/android:__pkg__"],
+)
+
+_COMMON_EXCLUDES = [
+    "**/dist/**",
+    "**/node_modules/**",
+    "**/*.tsbuildinfo",
+]
+
 filegroup(
-    name = "workspace_srcs",
+    name = "root_config_srcs",
     srcs = glob(
         [
-            "apps/mobile/Modules/*/package.json",
-            "apps/mobile/package.json",
-            "apps/mobile/src/**",
-            "apps/server/**",
-            "apps/web/**",
-            "fixtures/**",
-            "knip.jsonc",
-            "oxlint-plugin-grace/**",
             "package.json",
-            "packages/**",
-            "patches/**",
-            "pnpm-lock.yaml",
             "pnpm-workspace.yaml",
-            "scripts/**",
             "tsconfig*.json",
-            "vite.config.ts",
         ],
         allow_empty = True,
-        exclude = [
-            "apps/mobile/.nitro/**",
-            "apps/mobile/Modules/*/nitrogen/**",
-            "apps/mobile/android/**",
-            "**/dist/**",
-            "**/node_modules/**",
-            "**/*.tsbuildinfo",
+    ),
+)
+
+filegroup(
+    name = "contracts_srcs",
+    srcs = glob(
+        ["packages/contracts/**"],
+        allow_empty = True,
+        exclude = _COMMON_EXCLUDES,
+    ),
+)
+
+filegroup(
+    name = "domain_srcs",
+    srcs = glob(
+        ["packages/domain/**"],
+        allow_empty = True,
+        exclude = _COMMON_EXCLUDES,
+    ),
+)
+
+filegroup(
+    name = "client_runtime_srcs",
+    srcs = glob(
+        ["packages/client-runtime/**"],
+        allow_empty = True,
+        exclude = _COMMON_EXCLUDES,
+    ),
+)
+
+filegroup(
+    name = "lyrics_alignment_srcs",
+    srcs = glob(
+        ["packages/lyrics-alignment/**"],
+        allow_empty = True,
+        exclude = _COMMON_EXCLUDES,
+    ),
+)
+
+filegroup(
+    name = "providers_srcs",
+    srcs = glob(
+        ["packages/providers/**"],
+        allow_empty = True,
+        exclude = _COMMON_EXCLUDES,
+    ),
+)
+
+filegroup(
+    name = "fixtures_srcs",
+    srcs = glob(
+        ["fixtures/**"],
+        allow_empty = True,
+    ),
+)
+
+filegroup(
+    name = "lyrics_alignment_test_srcs",
+    srcs = [
+        ":lyrics_alignment_srcs",
+        ":root_config_srcs",
+    ],
+)
+
+filegroup(
+    name = "provider_test_srcs",
+    srcs = [
+        ":providers_srcs",
+        ":root_config_srcs",
+    ],
+)
+
+# apps/server/src imports shared helpers directly from packages/domain (playbackMl.ts)
+# and packages/client-runtime (relayCrypto.ts, relayTransport.ts, coverArt.ts, host.ts).
+filegroup(
+    name = "server_srcs",
+    srcs = [
+        ":client_runtime_srcs",
+        ":contracts_srcs",
+        ":domain_srcs",
+        ":lyrics_alignment_srcs",
+        ":providers_srcs",
+        ":root_config_srcs",
+    ] + glob(
+        ["apps/server/**"],
+        allow_empty = True,
+        exclude = _COMMON_EXCLUDES,
+    ),
+)
+
+filegroup(
+    name = "server_test_srcs",
+    srcs = [
+        ":fixtures_srcs",
+        ":server_srcs",
+    ],
+)
+
+filegroup(
+    name = "web_srcs",
+    srcs = [
+        "vite.config.ts",
+        ":client_runtime_srcs",
+        ":contracts_srcs",
+        ":domain_srcs",
+        ":root_config_srcs",
+    ] + glob(
+        ["apps/web/**"],
+        allow_empty = True,
+        exclude = _COMMON_EXCLUDES,
+    ),
+)
+
+# scripts/songrec-harness.test.ts imports scripts/songrec-harness.ts, which depends on
+# packages/providers/src/{index,Recognition,SongRecHarness}.ts.
+filegroup(
+    name = "unit_test_srcs",
+    srcs = [
+        "packages/providers/src/Recognition.ts",
+        "packages/providers/src/SongRecHarness.ts",
+        "packages/providers/src/index.ts",
+        "vite.config.ts",
+        ":client_runtime_srcs",
+        ":contracts_srcs",
+        ":domain_srcs",
+        ":root_config_srcs",
+    ] + glob(
+        [
+            "apps/mobile/src/**",
+            "apps/web/**",
+            "scripts/**",
         ],
+        allow_empty = True,
+        exclude = _COMMON_EXCLUDES,
     ),
 )
 
@@ -122,7 +251,7 @@ js_node_modules_tree(
 
 js_binary(
     name = "server",
-    srcs = [":workspace_srcs"],
+    srcs = [":server_srcs"],
     out = "grace",
     artifact_path = "apps/server/dist/grace",
     build_cmd = "bun build --compile --bytecode --format=esm --minify --target=bun apps/server/src/bin.ts --outfile apps/server/dist/grace",
@@ -132,7 +261,7 @@ js_binary(
 
 js_dist_dir(
     name = "web",
-    srcs = [":workspace_srcs"],
+    srcs = [":web_srcs"],
     build_cmd = "(cd apps/web && ../../node_modules/.bin/vp build)",
     dist_path = "apps/web/dist",
     node_modules = ":node_modules",
@@ -143,7 +272,7 @@ js_dist_dir(
 js_test(
     name = "unit_tests",
     size = "medium",
-    srcs = [":workspace_srcs"],
+    srcs = [":unit_test_srcs"],
     node_modules = ":node_modules",
     test_cmd = "./node_modules/.bin/vp test run",
 )
@@ -151,7 +280,7 @@ js_test(
 js_test(
     name = "lyrics_alignment_tests",
     size = "small",
-    srcs = [":workspace_srcs"],
+    srcs = [":lyrics_alignment_test_srcs"],
     node_modules = "@grace_deps//:node_modules.tar",
     test_cmd = "(cd packages/lyrics-alignment && bun test src)",
 )
@@ -159,7 +288,7 @@ js_test(
 js_test(
     name = "provider_tests",
     size = "small",
-    srcs = [":workspace_srcs"],
+    srcs = [":provider_test_srcs"],
     node_modules = ":node_modules",
     test_cmd = "(cd packages/providers && bun test src)",
 )
@@ -167,7 +296,7 @@ js_test(
 js_test(
     name = "server_tests",
     size = "medium",
-    srcs = [":workspace_srcs"],
+    srcs = [":server_test_srcs"],
     node_modules = ":node_modules",
     test_cmd = "(cd apps/server && bun test src)",
 )

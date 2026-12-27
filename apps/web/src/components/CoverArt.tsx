@@ -12,9 +12,11 @@ import {
 const FALLBACK_SVG_CACHE_LIMIT = 500;
 const fallbackSvgCache = new Map<string, string>();
 
-function fallbackCoverSrc(track: Track | undefined): string {
+export function fallbackCoverSrc(
+  track: Pick<Track, "album" | "artist" | "title"> | undefined,
+): string {
   const input: { album: string; artist?: string; title?: string } = track ?? { album: "Grace" };
-  const key = `${input.album}\0${input.artist ?? ""}\0${input.title ?? ""}`;
+  const key = `${input.album}\0${input.artist ?? ""}\0${input.album ? "" : (input.title ?? "")}`;
   const cached = fallbackSvgCache.get(key);
   if (cached !== undefined) {
     fallbackSvgCache.delete(key);

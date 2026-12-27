@@ -1104,53 +1104,142 @@ const parseWavTags = (bytes: Uint8Array): ExtractedAudioMetadata | undefined => 
   };
 };
 
-const parseOggTags = (bytes: Uint8Array): ExtractedAudioMetadata | undefined => {
-  if (bytes.length < 28 || MP4_FOURCC(bytes, 0) !== "OggS") return undefined;
+const OGG_TAIL_SCAN_BYTES = 131_072;
+const OGG_INVALID_GRANULE = 0xffffffffffffffffn;
+
+interface OggPageHeader {
+  readonly granule: bigint;
+  readonly serialNo: number;
+  readonly bodyStart: number;
+  readonly bodyLen: number;
+  readonly nextPos: number;
+}
+
+const isOggMagic = (bytes: Uint8Array, pos: number): boolean =>
+  bytes[pos] === 0x4f &&
+  bytes[pos + 1] === 0x67 &&
+  bytes[pos + 2] === 0x67 &&
+  bytes[pos + 3] === 0x53;
+
+const readOggPageHeader = (
+  bytes: Uint8Array,
+  pos: number,
+  strictTail: boolean,
+): OggPageHeader | undefined => {
+  if (pos + 27 > bytes.length || !isOggMagic(bytes, pos)) return undefined;
+  if (strictTail && (bytes[pos + 4] !== 0 || ((bytes[pos + 5] ?? 0) & 0xf8) !== 0)) {
+    return undefined;
+  }
+  const segCount = bytes[pos + 26] ?? 0;
+  const segTableStart = pos + 27;
+  if (segTableStart + segCount > bytes.length) return undefined;
+  let bodyLen = 0;
+  for (let i = 0; i < segCount; i += 1) {
+    bodyLen += bytes[segTableStart + i] ?? 0;
+  }
+  const bodyStart = segTableStart + segCount;
+  const nextPos = bodyStart + bodyLen;
+  if (nextPos > bytes.length) return undefined;
+  const granuleLo = BigInt(readUint32LE(bytes, pos + 6));
+  const granuleHi = BigInt(readUint32LE(bytes, pos + 10));
+  return {
+    granule: (granuleHi << 32n) | granuleLo,
+    serialNo: readUint32LE(bytes, pos + 14),
+    bodyStart,
+    bodyLen,
+    nextPos,
+  };
+};
+
+const findOggTailGranule = (
+  bytes: Uint8Array,
+  minPos: number,
+  headSerialNo: number,
+): bigint | undefined => {
+  let tailEnd = bytes.length;
+  const searchFloor = Math.max(minPos, bytes.length - OGG_TAIL_SCAN_BYTES);
+  let candidate = tailEnd - 27;
+  while (candidate >= searchFloor) {
+    if (
+      bytes[candidate] === 0x4f &&
+      bytes[candidate + 1] === 0x67 &&
+      bytes[candidate + 2] === 0x67 &&
+      bytes[candidate + 3] === 0x53 &&
+      bytes[candidate + 4] === 0 &&
+      ((bytes[candidate + 5] ?? 0) & 0xf8) === 0
+    ) {
+      const page = readOggPageHeader(bytes, candidate, true);
+      if (page !== undefined && page.nextPos === tailEnd && page.serialNo === headSerialNo) {
+        if (page.granule !== OGG_INVALID_GRANULE) {
+          return page.granule;
+        }
+        // Continuation page with no completed packet: walk back along the validated chain.
+        tailEnd = candidate;
+        candidate = tailEnd - 27;
+        continue;
+      }
+    }
+    candidate -= 1;
+  }
+  return undefined;
+};
+
+export const parseOggTags = (bytes: Uint8Array): ExtractedAudioMetadata | undefined => {
+  if (bytes.length < 28 || !isOggMagic(bytes, 0)) return undefined;
   let sampleRateHz: number | undefined;
   let firstTags = new Map<string, string>();
   let multiTags = new Map<string, Array<string>>();
   let maxGranule = 0n;
   let isOpus = false;
+  let headSerialNo: number | undefined;
 
   let pos = 0;
   let packetCount = 0;
-  while (pos + 27 <= bytes.length) {
-    if (MP4_FOURCC(bytes, pos) !== "OggS") break;
-    const granuleLo = BigInt(readUint32LE(bytes, pos + 6));
-    const granuleHi = BigInt(readUint32LE(bytes, pos + 10));
-    const granule = (granuleHi << 32n) | granuleLo;
-    if (granule > maxGranule && granule !== 0xffffffffffffffffn) {
-      maxGranule = granule;
+  while (pos + 27 <= bytes.length && packetCount < 4) {
+    const page = readOggPageHeader(bytes, pos, false);
+    if (page === undefined) break;
+    if (headSerialNo === undefined) headSerialNo = page.serialNo;
+    if (page.granule > maxGranule && page.granule !== OGG_INVALID_GRANULE) {
+      maxGranule = page.granule;
     }
-    const segCount = bytes[pos + 26] ?? 0;
-    const segTableStart = pos + 27;
-    if (segTableStart + segCount > bytes.length) break;
-    let bodyLen = 0;
-    for (let i = 0; i < segCount; i += 1) {
-      bodyLen += bytes[segTableStart + i] ?? 0;
+    const body = bytes.subarray(page.bodyStart, page.bodyStart + page.bodyLen);
+    const headerStr = textDecoderLatin1.decode(body.subarray(0, Math.min(8, body.length)));
+    if (headerStr.startsWith("OpusHead") && body.length >= 16) {
+      isOpus = true;
+      sampleRateHz = readUint32LE(body, 12) || 48_000;
+    } else if (headerStr.startsWith("\u0001vorbis") && body.length >= 16) {
+      sampleRateHz = readUint32LE(body, 12);
+    } else if (headerStr.startsWith("OpusTags")) {
+      const parsed = parseVorbisCommentPayload(body.subarray(8));
+      firstTags = parsed.first;
+      multiTags = parsed.multi;
+    } else if (headerStr.startsWith("\u0003vorbis")) {
+      const parsed = parseVorbisCommentPayload(body.subarray(7));
+      firstTags = parsed.first;
+      multiTags = parsed.multi;
     }
-    const bodyStart = segTableStart + segCount;
-    if (bodyStart + bodyLen > bytes.length) break;
-    if (packetCount < 4) {
-      const body = bytes.subarray(bodyStart, bodyStart + bodyLen);
-      const headerStr = textDecoderLatin1.decode(body.subarray(0, Math.min(8, body.length)));
-      if (headerStr.startsWith("OpusHead") && body.length >= 16) {
-        isOpus = true;
-        sampleRateHz = readUint32LE(body, 12) || 48_000;
-      } else if (headerStr.startsWith("\u0001vorbis") && body.length >= 16) {
-        sampleRateHz = readUint32LE(body, 12);
-      } else if (headerStr.startsWith("OpusTags")) {
-        const parsed = parseVorbisCommentPayload(body.subarray(8));
-        firstTags = parsed.first;
-        multiTags = parsed.multi;
-      } else if (headerStr.startsWith("\u0003vorbis")) {
-        const parsed = parseVorbisCommentPayload(body.subarray(7));
-        firstTags = parsed.first;
-        multiTags = parsed.multi;
+    packetCount += 1;
+    pos = page.nextPos;
+  }
+
+  if (pos < bytes.length) {
+    const tailGranule =
+      packetCount === 4 && headSerialNo !== undefined
+        ? findOggTailGranule(bytes, pos, headSerialNo)
+        : undefined;
+    if (tailGranule !== undefined) {
+      if (tailGranule > maxGranule) maxGranule = tailGranule;
+    } else if (packetCount === 4) {
+      // Fallback forward scan for trailing junk, truncation, or chained streams.
+      while (pos + 27 <= bytes.length) {
+        const page = readOggPageHeader(bytes, pos, false);
+        if (page === undefined) break;
+        if (page.granule > maxGranule && page.granule !== OGG_INVALID_GRANULE) {
+          maxGranule = page.granule;
+        }
+        pos = page.nextPos;
       }
-      packetCount += 1;
     }
-    pos = bodyStart + bodyLen;
   }
 
   const rateForGranule = isOpus ? 48_000 : (sampleRateHz ?? 0);
@@ -2228,16 +2317,18 @@ export class LocalLibrary {
     const pendingAudioRecords = new Map<TrackId, StoredAudioBlobRecord>();
     const queuedCoverHashes = new Set<string>();
     const existingByKey = new Map<string, LocalTrackRecord>();
-    for (const record of this.memoryTracks.values()) {
-      existingByKey.set(
-        fileSkipKey(
-          record.dirBaseKey,
-          record.fileName,
-          record.track.sizeBytes,
-          record.track.updatedAtMs,
-        ),
-        record,
-      );
+    if (audioItems.length > 0) {
+      for (const record of this.memoryTracks.values()) {
+        existingByKey.set(
+          fileSkipKey(
+            record.dirBaseKey,
+            record.fileName,
+            record.track.sizeBytes,
+            record.track.updatedAtMs,
+          ),
+          record,
+        );
+      }
     }
     let updatedLyricsCount = 0;
 
@@ -2466,9 +2557,13 @@ export class LocalLibrary {
     ]);
 
     if (removedCoverHash) {
-      const stillUsed = [...this.memoryTracks.values()].some(
-        (rec) => rec.track.coverHash === removedCoverHash,
-      );
+      let stillUsed = false;
+      for (const rec of this.memoryTracks.values()) {
+        if (rec.track.coverHash === removedCoverHash) {
+          stillUsed = true;
+          break;
+        }
+      }
       if (!stillUsed) {
         const removedCover = this.memoryCovers.get(removedCoverHash);
         if (removedCover !== undefined) {

@@ -557,7 +557,6 @@ class HybridGracePlatform : HybridGracePlatformSpec() {
       val fileName = updatePinIndex { index ->
         index.remove(trackId) ?: hashedFileName(trackId)
       }
-      flushPinIndexNow()
       val file = File(offlineDir(), fileName)
       if (file.exists()) file.delete()
       localAudioUriCache.remove(trackId)

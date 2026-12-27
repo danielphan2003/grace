@@ -1430,4 +1430,256 @@ describe("@grace/server/library/LibraryStore performance paths", () => {
         expect(planText).not.toContain("SCAN artist_summary");
       }).pipe(Effect.provide(testServicesLayer)),
   );
+
+  it.effect(
+    "writeTrackSyncEventsTx forces idx_sync_events_entity and preserves sync_events parity across upserts and removals",
+    () =>
+      Effect.gen(function* () {
+        const store = yield* LibraryStore.LibraryStore;
+        const sql = yield* SqlClient.SqlClient;
+        const user = yield* store.upsertUser({
+          username: "sync-idx-user",
+          displayName: "Sync Idx User",
+          role: "member",
+        });
+
+        // Seed unrelated TrackUpserted events without ANALYZE.
+        for (let i = 0; i < 1_000; i += 200) {
+          const placeholders = Array.from({ length: 200 }, () => "(?, ?, ?)").join(", ");
+          const params: Array<string | number> = [];
+          for (let j = 0; j < 200; j += 1) {
+            const idx = i + j;
+            params.push("TrackUpserted", `trk_seed_${idx}`, 1_700_000_000_000 + idx);
+          }
+          yield* sql.unsafe(
+            `INSERT INTO sync_events (event_tag, entity_id, created_at_ms) VALUES ${placeholders}`,
+            params,
+          );
+        }
+
+        const trackA = makeTrack("trk_ev_a", { title: "Event A" });
+        const trackB = makeTrack("trk_ev_b", { title: "Event B" });
+        yield* store.upsertTrackBatch([
+          { input: { track: trackA, filePath: "ev/a.flac" } },
+          { input: { track: trackB, filePath: "ev/b.flac" } },
+        ]);
+        yield* store.recordPlay(user.id, {
+          trackId: trackA.id,
+          positionMs: 0,
+          playedAtMs: 1_796_880_050_000,
+        });
+
+        // Duplicate upsert in one batch + repeated upsert keeps exactly one TrackUpserted per entity.
+        yield* store.upsertTrackBatch([
+          { input: { track: { ...trackA, title: "Event A v2" }, filePath: "ev/a.flac" } },
+          { input: { track: { ...trackA, title: "Event A v3" }, filePath: "ev/a.flac" } },
+        ]);
+        const evAfterUpsert = yield* sql<{
+          readonly event_tag: string;
+          readonly entity_id: string;
+        }>`
+          SELECT event_tag, entity_id
+          FROM sync_events
+          WHERE entity_id IN ('trk_ev_a', 'trk_ev_b')
+          ORDER BY cursor ASC
+        `;
+        expect(evAfterUpsert).toEqual([
+          { event_tag: "TrackUpserted", entity_id: "trk_ev_b" },
+          { event_tag: "HistoryChanged", entity_id: "trk_ev_a" },
+          { event_tag: "TrackUpserted", entity_id: "trk_ev_a" },
+        ]);
+
+        // Removal replaces prior TrackUpserted with a single TrackRemoved and keeps HistoryChanged intact.
+        yield* store.removeTrackBatch([trackA.id, trackA.id]);
+        const evAfterRemove = yield* sql<{
+          readonly event_tag: string;
+          readonly entity_id: string;
+        }>`
+          SELECT event_tag, entity_id
+          FROM sync_events
+          WHERE entity_id IN ('trk_ev_a', 'trk_ev_b')
+          ORDER BY cursor ASC
+        `;
+        expect(evAfterRemove).toEqual([
+          { event_tag: "TrackUpserted", entity_id: "trk_ev_b" },
+          { event_tag: "HistoryChanged", entity_id: "trk_ev_a" },
+          { event_tag: "TrackRemoved", entity_id: "trk_ev_a" },
+        ]);
+
+        // Run EXPLAIN QUERY PLAN DELETE last so bun:sqlite's cached statement does not precede a COMMIT.
+        const eqp = yield* sql<{ readonly detail: string }>`
+          EXPLAIN QUERY PLAN
+          DELETE FROM sync_events INDEXED BY idx_sync_events_entity
+          WHERE entity_id IN ('trk_ev_a', 'trk_ev_b')
+            AND event_tag IN ('TrackUpserted', 'TrackRemoved')
+        `;
+        const eqpText = eqp.map((row) => row.detail).join("\n");
+        expect(eqpText).toContain("idx_sync_events_entity");
+        expect(eqpText).not.toContain("idx_sync_events_tag_cursor");
+      }).pipe(Effect.provide(testServicesLayer)),
+  );
+
+  it.effect(
+    "refreshAlbumSummaries uses row-value IN (VALUES ...) with exact parity for single, 100, duplicate, and absent pairs",
+    () =>
+      Effect.gen(function* () {
+        const store = yield* LibraryStore.LibraryStore;
+        const sql = yield* SqlClient.SqlClient;
+
+        // Single pair with inherited cover excluded from cover_hash aggregate.
+        const singleTrack1 = makeTrack("trk_as_single_1", {
+          artist: "Solo Artist",
+          album: "Solo Album",
+          durationMs: 120_000,
+          coverHash: "own_cov",
+        });
+        const singleTrack2 = makeTrack("trk_as_single_2", {
+          artist: "Solo Artist",
+          album: "Solo Album",
+          durationMs: 180_000,
+          coverHash: "aaa_inherited",
+        });
+        yield* store.upsertTrackBatch([
+          {
+            input: {
+              track: singleTrack1,
+              filePath: "as/single_1.flac",
+            },
+          },
+          {
+            input: {
+              track: singleTrack2,
+              filePath: "as/single_2.flac",
+            },
+          },
+        ]);
+        yield* sql`UPDATE tracks SET cover_inherited = 1 WHERE id = ${singleTrack2.id}`;
+        yield* store.upsertTrackBatch([
+          {
+            input: {
+              track: { ...singleTrack1, title: "Grace Note Updated" },
+              filePath: "as/single_1.flac",
+            },
+          },
+        ]);
+
+        const singleRow = yield* sql<{
+          readonly artist: string;
+          readonly album: string;
+          readonly track_count: number;
+          readonly duration_ms: number;
+          readonly cover_hash: string | null;
+        }>`
+          SELECT artist, album, track_count, duration_ms, cover_hash
+          FROM album_summary
+          WHERE artist = 'Solo Artist' AND album = 'Solo Album'
+        `;
+        expect(singleRow).toEqual([
+          {
+            artist: "Solo Artist",
+            album: "Solo Album",
+            track_count: 2,
+            duration_ms: 300_000,
+            cover_hash: "own_cov",
+          },
+        ]);
+
+        // 100 album pairs (exact ALBUM_SUMMARY_CHUNK boundary) plus duplicates inside the batch.
+        const hundredItems = Array.from({ length: 100 }, (_, i) => ({
+          input: {
+            track: makeTrack(`trk_as_100_${i}`, {
+              artist: `Artist ${i}`,
+              album: `Album ${i}`,
+              durationMs: 100_000 + i * 1_000,
+              coverHash: `cov_${i}`,
+            }),
+            filePath: `as/h_${i}.flac`,
+          },
+        }));
+        hundredItems.push({
+          input: {
+            track: makeTrack("trk_as_100_dup", {
+              artist: "Artist 0",
+              album: "Album 0",
+              durationMs: 50_000,
+              coverHash: "cov_0_b",
+            }),
+            filePath: "as/h_0_dup.flac",
+          },
+        });
+        yield* store.upsertTrackBatch(hundredItems);
+
+        const summaryCount = yield* sql<{ readonly cnt: number }>`
+          SELECT COUNT(*) AS cnt FROM album_summary
+        `;
+        expect(summaryCount[0]?.cnt).toBe(101);
+
+        const album0 = yield* sql<{
+          readonly track_count: number;
+          readonly duration_ms: number;
+          readonly cover_hash: string | null;
+        }>`
+          SELECT track_count, duration_ms, cover_hash
+          FROM album_summary
+          WHERE artist = 'Artist 0' AND album = 'Album 0'
+        `;
+        expect(album0).toEqual([{ track_count: 2, duration_ms: 150_000, cover_hash: "cov_0" }]);
+
+        // Removing the single album deletes its album_summary entry cleanly.
+        yield* store.removeTrackBatch(["trk_as_single_1", "trk_as_single_2"] as Array<TrackId>);
+        const removedRow = yield* sql<{ readonly cnt: number }>`
+          SELECT COUNT(*) AS cnt
+          FROM album_summary
+          WHERE artist = 'Solo Artist' AND album = 'Solo Album'
+        `;
+        expect(removedRow[0]?.cnt).toBe(0);
+
+        // Verify EXPLAIN QUERY PLAN for single pair and 100 pairs uses idx_tracks_artist_album without MULTI-INDEX OR.
+        const singleEqp = yield* sql<{ readonly detail: string }>`
+          EXPLAIN QUERY PLAN
+          SELECT artist, album, COUNT(*) AS track_count, COALESCE(SUM(duration_ms), 0) AS duration_ms,
+                 MIN(CASE WHEN cover_inherited = 0 THEN cover_hash END) AS cover_hash
+          FROM tracks
+          WHERE (artist, album) IN (VALUES ('Artist 0', 'Album 0'))
+          GROUP BY artist, album
+        `;
+        const singleEqpText = singleEqp.map((r) => r.detail).join("\n");
+        expect(singleEqpText).toContain("idx_tracks_artist_album");
+        expect(singleEqpText).not.toContain("MULTI-INDEX OR");
+
+        const pairParams: Array<string> = [];
+        for (let i = 0; i < 100; i += 1) {
+          pairParams.push(`Artist ${i}`, `Album ${i}`);
+        }
+        const placeholders = Array.from({ length: 100 }, () => "(?, ?)").join(", ");
+        const multiEqp = yield* sql.unsafe<{ readonly detail: string }>(
+          `EXPLAIN QUERY PLAN
+           SELECT artist, album, COUNT(*) AS track_count, COALESCE(SUM(duration_ms), 0) AS duration_ms,
+                  MIN(CASE WHEN cover_inherited = 0 THEN cover_hash END) AS cover_hash
+           FROM tracks
+           WHERE (artist, album) IN (VALUES ${placeholders})
+           GROUP BY artist, album`,
+          pairParams,
+        );
+        const multiEqpText = multiEqp.map((r) => r.detail).join("\n");
+        expect(multiEqpText).toContain("idx_tracks_artist_album");
+        expect(multiEqpText).not.toContain("MULTI-INDEX OR");
+
+        // Duplicate and absent pairs return exact matching rows without errors.
+        const dupAbsentRows = yield* sql<{
+          readonly artist: string;
+          readonly album: string;
+          readonly track_count: number;
+          readonly duration_ms: number;
+        }>`
+          SELECT artist, album, COUNT(*) AS track_count, COALESCE(SUM(duration_ms), 0) AS duration_ms
+          FROM tracks
+          WHERE (artist, album) IN (VALUES ('Artist 0', 'Album 0'), ('Artist 0', 'Album 0'), ('Missing Artist', 'Missing Album'))
+          GROUP BY artist, album
+        `;
+        expect(dupAbsentRows).toEqual([
+          { artist: "Artist 0", album: "Album 0", track_count: 2, duration_ms: 150_000 },
+        ]);
+      }).pipe(Effect.provide(testServicesLayer)),
+  );
 });

@@ -2934,8 +2934,12 @@ export class GraceClientStore {
     if (entry?.youtubeVideoId) {
       return api.onDemandStreamUrl(entry.youtubeVideoId);
     }
-    const isSavedInLibrary =
-      this.state.tracks.some((t) => t.id === track.id) || this.state.favoriteIds.has(track.id);
+    const cache = this.cachedTrackIndexKey;
+    const isInTracks =
+      cache !== null && cache.sortedTracks === this.state.tracks
+        ? cache.tracksById.has(track.id)
+        : this.state.tracks.some((t) => t.id === track.id);
+    const isSavedInLibrary = isInTracks || this.state.favoriteIds.has(track.id);
     if (isSavedInLibrary) {
       return api.streamUrl(origin.rawTrackId);
     }
@@ -3280,16 +3284,22 @@ export class GraceClientStore {
 
       const trackIds: Array<TrackId> = [];
       let mappedIndex = -1;
-      let primaryTrackIds: Set<TrackId> | null = null;
+      let primaryTrackIds: ReadonlySet<TrackId> | ReadonlyMap<TrackId, Track> | null = null;
       for (let i = 0; i < this.state.queue.length; i += 1) {
         const track = this.state.queue[i]!;
         const origin = this.getTrackOrigin(track.id);
         if (origin.environmentId !== this.primaryRemoteEnvId) continue;
         if (isOnDemandTrackId(origin.rawTrackId)) {
           if (primaryTrackIds === null) {
-            primaryTrackIds = new Set<TrackId>();
-            for (let j = 0; j < primary.tracks.length; j += 1) {
-              primaryTrackIds.add(primary.tracks[j]!.id);
+            const cachedPrimary = this.sessionTrackStates.get(primary);
+            if (cachedPrimary !== undefined && cachedPrimary.tracks === primary.tracks) {
+              primaryTrackIds = cachedPrimary.byId;
+            } else {
+              const idSet = new Set<TrackId>();
+              for (let j = 0; j < primary.tracks.length; j += 1) {
+                idSet.add(primary.tracks[j]!.id);
+              }
+              primaryTrackIds = idSet;
             }
           }
           if (!primaryTrackIds.has(origin.rawTrackId)) continue;
@@ -6186,6 +6196,75 @@ export class GraceClientStore {
         ? { unavailableTrackIds: nextUnavailable }
         : {}),
     });
+  }
+
+  async unpinTracks(
+    trackIds: ReadonlyArray<TrackId>,
+    shouldContinue?: () => boolean,
+  ): Promise<{
+    readonly unpinnedIds: ReadonlyArray<TrackId>;
+    readonly failedIds: ReadonlyArray<TrackId>;
+    readonly skippedIds: ReadonlyArray<TrackId>;
+    readonly cancelled: boolean;
+  }> {
+    if (!this.offline || trackIds.length === 0) {
+      return { unpinnedIds: [], failedIds: [], skippedIds: [], cancelled: false };
+    }
+    const attempted = new Set<TrackId>();
+    const unpinnedIds: Array<TrackId> = [];
+    const failedIds: Array<TrackId> = [];
+    const skippedIds: Array<TrackId> = [];
+    let cancelled = false;
+
+    for (const trackId of trackIds) {
+      if (shouldContinue && !shouldContinue()) {
+        cancelled = true;
+        break;
+      }
+      if (attempted.has(trackId)) continue;
+      attempted.add(trackId);
+      if (!this.state.pinnedTrackIds.has(trackId)) {
+        skippedIds.push(trackId);
+        continue;
+      }
+      try {
+        await this.offline.unpinTrack(trackId);
+        unpinnedIds.push(trackId);
+      } catch {
+        failedIds.push(trackId);
+      }
+    }
+
+    if (unpinnedIds.length > 0) {
+      const nextPinned = new Set(this.state.pinnedTrackIds);
+      let nextUnavailableCopy: Set<TrackId> | null = null;
+      for (const trackId of unpinnedIds) {
+        nextPinned.delete(trackId);
+        delete this.pinRevisions[trackId];
+        const origin = this.getTrackOrigin(trackId);
+        if (origin.environmentId !== LOCAL_ENVIRONMENT_ID) {
+          const session = this.remoteSessions.get(origin.environmentId);
+          if (
+            session &&
+            isRemoteEnvUnavailable(session.status) &&
+            !this.localDuplicateMap.has(trackId) &&
+            !(nextUnavailableCopy ?? this.state.unavailableTrackIds).has(trackId)
+          ) {
+            if (nextUnavailableCopy === null) {
+              nextUnavailableCopy = new Set(this.state.unavailableTrackIds);
+            }
+            nextUnavailableCopy.add(trackId);
+          }
+        }
+      }
+      this.persistPinRevisionsNow();
+      this.emit({
+        pinnedTrackIds: nextPinned,
+        ...(nextUnavailableCopy !== null ? { unavailableTrackIds: nextUnavailableCopy } : {}),
+      });
+    }
+
+    return { unpinnedIds, failedIds, skippedIds, cancelled };
   }
 
   async togglePinTrack(track: Track): Promise<void> {

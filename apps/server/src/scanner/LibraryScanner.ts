@@ -784,10 +784,16 @@ const make = Effect.gen(function* () {
   const scanSemaphore = yield* Semaphore.make(1);
 
   // Untraced helper: called inside LibraryScanner.scanNow and LibraryScanner.scanPaths spans.
-  const readDirectoryMap = Effect.fnUntraced(function* (dirPath: string) {
+  const readDirectoryMap = Effect.fnUntraced(function* (
+    dirPath: string,
+    relevantNames?: ReadonlySet<string>,
+  ) {
     const dirMap = new Map<string, WalkedFileStat>();
     const entries = yield* fs.readDirectory(dirPath);
-    const visibleEntries = entries.filter((entry) => !entry.startsWith("."));
+    const visibleEntries = entries.filter(
+      (entry) =>
+        !entry.startsWith(".") && (relevantNames === undefined || relevantNames.has(entry)),
+    );
     const entryStats = yield* Effect.forEach(
       visibleEntries,
       (entry) => {
@@ -1327,11 +1333,13 @@ const make = Effect.gen(function* () {
     const now = yield* Clock.currentTimeMillis;
     const audioFiles = new Map<string, CollectedAudioFile>();
     const filesByDir = new Map<string, Map<string, WalkedFileStat>>();
+    const pendingAudioDirs = new Map<string, Set<string>>();
     const existingByPath = new Map<string, LibraryStore.TrackIndexEntry>();
     const removedIds = new Set<TrackId>();
     const loadedPrefixes = new Set<string>();
     const checkedExactPaths = new Set<string>();
     let folderCoverTouched = false;
+    let hasFullDirEvent = false;
 
     // Untraced helper: called inside LibraryScanner.scanPaths span.
     const loadPrefix = Effect.fnUntraced(function* (prefix: string) {
@@ -1433,12 +1441,14 @@ const make = Effect.gen(function* () {
         const baseName = path.basename(relPath);
         const ext = path.extname(baseName).toLowerCase();
         if (SIDECAR_LYRICS_EXTENSIONS.has(ext)) {
+          hasFullDirEvent = true;
           const dirAbs = path.dirname(absPath);
           const dirRel = path.relative(rootDir, dirAbs).replaceAll("\\", "/") || ".";
           const stem = baseName.slice(0, baseName.length - ext.length);
           const added = yield* loadDirAudioFiles(dirAbs, { stem });
           yield* loadExistingForDirectory(dirRel, added);
         } else if (FOLDER_COVER_NAMES.has(baseName.toLowerCase())) {
+          hasFullDirEvent = true;
           folderCoverTouched = true;
           const dirAbs = path.dirname(absPath);
           const dirRel = path.relative(rootDir, dirAbs).replaceAll("\\", "/") || ".";
@@ -1450,6 +1460,7 @@ const make = Effect.gen(function* () {
 
       const info = infoOpt.value;
       if (info.type === "Directory") {
+        hasFullDirEvent = true;
         const walked = yield* collectLibraryFiles(rootDir, absPath);
         for (const [dirPath, dirMap] of walked.filesByDir.entries()) {
           filesByDir.set(dirPath, dirMap);
@@ -1480,6 +1491,7 @@ const make = Effect.gen(function* () {
       const dirRel = path.relative(rootDir, dirAbs).replaceAll("\\", "/") || ".";
 
       if (FOLDER_COVER_NAMES.has(baseName.toLowerCase())) {
+        hasFullDirEvent = true;
         folderCoverTouched = true;
         const added = yield* loadDirAudioFiles(dirAbs);
         yield* loadExistingForDirectory(dirRel, added);
@@ -1487,6 +1499,7 @@ const make = Effect.gen(function* () {
       }
 
       if (SIDECAR_LYRICS_EXTENSIONS.has(ext)) {
+        hasFullDirEvent = true;
         const stem = baseName.slice(0, baseName.length - ext.length);
         const added = yield* loadDirAudioFiles(dirAbs, { stem });
         yield* loadExistingForDirectory(dirRel, added);
@@ -1503,15 +1516,12 @@ const make = Effect.gen(function* () {
         );
         if (file !== undefined) {
           addAudioFile(file);
-          const dirMap = yield* readDirectoryMap(dirAbs).pipe(
-            Effect.catchTags({
-              PlatformError: (error) =>
-                error.reason._tag === "NotFound"
-                  ? Effect.succeed(new Map<string, WalkedFileStat>())
-                  : Effect.fail(error),
-            }),
-          );
-          filesByDir.set(dirAbs, dirMap);
+          let stems = pendingAudioDirs.get(dirAbs);
+          if (stems === undefined) {
+            stems = new Set<string>();
+            pendingAudioDirs.set(dirAbs, stems);
+          }
+          stems.add(baseName.slice(0, baseName.length - ext.length));
           yield* ensureExactExisting(file.relPath);
         }
       }
@@ -1530,6 +1540,35 @@ const make = Effect.gen(function* () {
         }),
         trackIdsByPath: new Map<string, TrackId>(),
       };
+    }
+
+    // Read each affected audio parent directory once immediately before indexing.
+    // On audio-only batches, stat only sidecar and folder-cover candidates that
+    // lookupSidecarLyrics and lookupFolderCover inspect.
+    for (const [dirAbs, stems] of pendingAudioDirs.entries()) {
+      if (filesByDir.has(dirAbs)) continue;
+      let relevantNames: ReadonlySet<string> | undefined;
+      if (!hasFullDirEvent) {
+        const candidates = new Set<string>();
+        for (const cover of FOLDER_COVER_CANDIDATES) {
+          candidates.add(cover.name);
+        }
+        for (const stem of stems) {
+          for (const sidecar of LYRICS_SIDECARS) {
+            candidates.add(`${stem}${sidecar.ext}`);
+          }
+        }
+        relevantNames = candidates;
+      }
+      const dirMap = yield* readDirectoryMap(dirAbs, relevantNames).pipe(
+        Effect.catchTags({
+          PlatformError: (error) =>
+            error.reason._tag === "NotFound"
+              ? Effect.succeed(new Map<string, WalkedFileStat>())
+              : Effect.fail(error),
+        }),
+      );
+      filesByDir.set(dirAbs, dirMap);
     }
 
     for (const relPath of audioFiles.keys()) {

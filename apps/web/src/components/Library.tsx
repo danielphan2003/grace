@@ -173,6 +173,7 @@ function cachedByKey<T>(
   return value;
 }
 const sortedEnvRowsCache = new WeakMap<ReadonlyArray<Track>, CacheEntry<Track[]>[]>();
+const searchRowsCache = new WeakMap<ReadonlyArray<Track>, CacheEntry<Track[]>[]>();
 const baseRowsCache = new WeakMap<ReadonlyArray<Track>, CacheEntry<Track[]>[]>();
 const envTracksCache = new WeakMap<ReadonlyArray<Track>, CacheEntry<ReadonlyArray<Track>>[]>();
 const envTrackMapCache = new WeakMap<ReadonlyArray<Track>, Map<TrackId, Track>>();
@@ -335,11 +336,13 @@ export function libraryRows(
     );
   }
   if (searching) {
-    const rows = filterTracksBySearch(
-      sortedEnvironmentTracks(state, sort),
+    const trimmedQuery = query.trim();
+    const envKey = environmentCacheKey(state);
+    const rows = cachedByKey(
+      searchRowsCache,
       tracks,
-      query,
-      searchIndex,
+      ["search", ...envKey, sort, trimmedQuery, searchIndex],
+      () => filterTracksBySearch(sortedEnvironmentTracks(state, sort), tracks, query, searchIndex),
     );
     const extras: Track[] = [];
     if (lyricMatches !== undefined && lyricMatches.length > 0) {

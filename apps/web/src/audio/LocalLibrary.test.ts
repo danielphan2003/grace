@@ -12,6 +12,7 @@ import {
   parseId3v2Tags,
   parseLocalLyricsDocument,
   parseMp4Tags,
+  parseOggTags,
   pickLocalDirectoryFiles,
   readXmlAttr,
   supportsDirectoryPicker,
@@ -1273,5 +1274,428 @@ describe("LocalLibrary storage and import", () => {
     for (const [attrs, name] of cases) {
       expect(readXmlAttr(attrs, name)).toBe(refReadXmlAttr(attrs, name));
     }
+  });
+
+  it("skips existingByKey scan when importing no audio files while preserving lyrics-only and mixed parity", async () => {
+    vi.stubGlobal("indexedDB", new MemoryIndexedDbFactory());
+    const lib = new LocalLibrary();
+    const internals = lib as unknown as {
+      memoryTracks: Map<TrackId, unknown>;
+    };
+    const valuesSpy = vi.spyOn(internals.memoryTracks, "values");
+
+    // Empty import: zero memoryTracks scans.
+    const emptyRes = await lib.importFiles([], FIXED_NOW_MS);
+    expect(emptyRes).toEqual({ importedTracks: [], skippedCount: 0, updatedLyricsCount: 0 });
+    expect(valuesSpy).toHaveBeenCalledTimes(0);
+
+    // Unsupported-only import: zero memoryTracks scans.
+    const ignored = createFakeFile("notes.txt", "ignore", "text/plain");
+    const unsupportedRes = await lib.importFiles([ignored], FIXED_NOW_MS);
+    expect(unsupportedRes).toEqual({ importedTracks: [], skippedCount: 1, updatedLyricsCount: 0 });
+    expect(valuesSpy).toHaveBeenCalledTimes(0);
+
+    // Seed one audio track without lyrics.
+    const flacBytes = buildFlacFile({ comments: ["TITLE=Echoes", "ARTIST=Test"] });
+    const seedRes = await lib.importFiles(
+      [createFakeFile("echoes.flac", flacBytes, "audio/flac")],
+      FIXED_NOW_MS,
+    );
+    expect(seedRes.importedTracks).toHaveLength(1);
+    const seededTrack = seedRes.importedTracks[0]!;
+    expect(seededTrack.hasLyrics).toBe(false);
+    valuesSpy.mockClear();
+
+    // Lyrics-only import skips existingByKey (1 scan for sidecar attach instead of 2).
+    const lyricsRes = await lib.importFiles(
+      [createFakeFile("echoes.lrc", "[00:01.00]Hello\n")],
+      FIXED_NOW_MS + 1,
+    );
+    expect(lyricsRes.importedTracks).toHaveLength(0);
+    expect(lyricsRes.skippedCount).toBe(0);
+    expect(lyricsRes.updatedLyricsCount).toBe(1);
+    expect(valuesSpy).toHaveBeenCalledTimes(1);
+    const attached = await lib.readLyrics(seededTrack.id);
+    expect(attached?.lines[0]?.text).toBe("Hello");
+
+    // Mixed import (audio + sidecar + unsupported) updates counts and imports properly.
+    valuesSpy.mockClear();
+    const flac2 = buildFlacFile({ comments: ["TITLE=Wave", "ARTIST=Test"] });
+    const mixedRes = await lib.importFiles(
+      [
+        createFakeFile("wave.flac", flac2, "audio/flac"),
+        createFakeFile("wave.lrc", "[00:02.00]World\n"),
+        createFakeFile("cover.txt", "nope", "text/plain"),
+      ],
+      FIXED_NOW_MS + 2,
+    );
+    expect(mixedRes.importedTracks).toHaveLength(1);
+    expect(mixedRes.skippedCount).toBe(1);
+    expect(mixedRes.importedTracks[0]?.hasLyrics).toBe(true);
+    expect(valuesSpy).toHaveBeenCalledTimes(2);
+  });
+
+  it("removeTrack preserves shared cover across first, middle, and last positions and exits early", async () => {
+    vi.stubGlobal("indexedDB", new MemoryIndexedDbFactory());
+    const lib = new LocalLibrary();
+    const sharedCover = new Uint8Array([0x89, 0x50, 0x4e, 0x47, 1, 2, 3, 4]);
+    const files = [0, 1, 2].map((i) =>
+      createFakeFile(
+        `shared-${i}.flac`,
+        buildFlacFile({ comments: [`TITLE=Shared ${i}`], coverBytes: sharedCover }),
+        "audio/flac",
+      ),
+    );
+    const res = await lib.importFiles(files, FIXED_NOW_MS);
+    expect(res.importedTracks).toHaveLength(3);
+    const [first, middle, last] = res.importedTracks;
+    const coverHash = first!.coverHash!;
+    expect(middle!.coverHash).toBe(coverHash);
+    expect(last!.coverHash).toBe(coverHash);
+
+    // Removing first leaves cover intact.
+    await lib.removeTrack(first!.id);
+    expect(await lib.readCoverBlob(coverHash)).not.toBeNull();
+
+    // Removing last leaves cover intact.
+    await lib.removeTrack(last!.id);
+    expect(await lib.readCoverBlob(coverHash)).not.toBeNull();
+
+    // Removing final (middle) reference deletes cover.
+    await lib.removeTrack(middle!.id);
+    expect(await lib.readCoverBlob(coverHash)).toBeNull();
+
+    // Verify early exit on shared cover match without allocating an array of all records.
+    const internals = lib as unknown as {
+      memoryTracks: Map<TrackId, { readonly track: { readonly coverHash?: string } }>;
+    };
+    const origValues = internals.memoryTracks.values.bind(internals.memoryTracks);
+    let yielded = 0;
+    internals.memoryTracks.set("local_keep" as TrackId, {
+      track: { coverHash: "local_cov_early" },
+    });
+    internals.memoryTracks.set("local_other" as TrackId, {
+      track: { coverHash: "local_cov_other" },
+    });
+    internals.memoryTracks.set("local_drop" as TrackId, {
+      track: { coverHash: "local_cov_early" },
+    });
+    vi.spyOn(internals.memoryTracks, "values").mockImplementation(function* () {
+      for (const entry of origValues()) {
+        yielded += 1;
+        yield entry;
+      }
+    } as never);
+    await lib.removeTrack("local_drop" as TrackId);
+    expect(yielded).toBe(1);
+  });
+});
+
+function buildOggPage(options: {
+  readonly granule: bigint;
+  readonly serialNo: number;
+  readonly pageSeq: number;
+  readonly headerType?: number;
+  readonly payload: Uint8Array;
+}): Uint8Array {
+  const segTable: Array<number> = [];
+  let remaining = options.payload.length;
+  while (remaining >= 255) {
+    segTable.push(255);
+    remaining -= 255;
+  }
+  segTable.push(remaining);
+  const page = new Uint8Array(27 + segTable.length + options.payload.length);
+  page.set(utf8.encode("OggS"), 0);
+  page[4] = 0; // version
+  page[5] = options.headerType ?? 0;
+  page.set(uint32LE(Number(options.granule & 0xffffffffn)), 6);
+  page.set(uint32LE(Number((options.granule >> 32n) & 0xffffffffn)), 10);
+  page.set(uint32LE(options.serialNo), 14);
+  page.set(uint32LE(options.pageSeq), 18);
+  page.set(uint32LE(0), 22); // CRC placeholder
+  page[26] = segTable.length;
+  page.set(segTable, 27);
+  page.set(options.payload, 27 + segTable.length);
+  return page;
+}
+
+function buildVorbisCommentBody(prefix: string, comments: ReadonlyArray<string>): Uint8Array {
+  const vendor = utf8.encode("grace-test");
+  const chunks: Array<Uint8Array> = [
+    utf8.encode(prefix),
+    uint32LE(vendor.length),
+    vendor,
+    uint32LE(comments.length),
+  ];
+  for (const comment of comments) {
+    const encoded = utf8.encode(comment);
+    chunks.push(uint32LE(encoded.length), encoded);
+  }
+  return concatBytes(...chunks);
+}
+
+function buildTestOggFile(options: {
+  readonly codec: "opus" | "vorbis";
+  readonly sampleRateHz: number;
+  readonly audioPages: number;
+  readonly payloadBytes?: number;
+  readonly embedFakeOggS?: boolean;
+  readonly lastPageGranuleOverride?: bigint;
+  readonly lastPageSerialOverride?: number;
+  readonly trailingJunk?: Uint8Array;
+  readonly truncateLastBytes?: number;
+  readonly comments?: ReadonlyArray<string>;
+}): { readonly bytes: Uint8Array; readonly expectedGranule: bigint } {
+  const serialNo = 0x1a2b3c4d;
+  const comments = options.comments ?? ["TITLE=Tail Seek", "ARTIST=Grace Test"];
+  const pages: Array<Uint8Array> = [];
+
+  if (options.codec === "opus") {
+    const opusHead = new Uint8Array(19);
+    opusHead.set(utf8.encode("OpusHead"), 0);
+    opusHead[8] = 1;
+    opusHead[9] = 2;
+    opusHead.set(uint32LE(options.sampleRateHz), 12);
+    pages.push(
+      buildOggPage({
+        granule: 0n,
+        serialNo,
+        pageSeq: 0,
+        headerType: 2,
+        payload: opusHead,
+      }),
+    );
+    pages.push(
+      buildOggPage({
+        granule: 0n,
+        serialNo,
+        pageSeq: 1,
+        payload: buildVorbisCommentBody("OpusTags", comments),
+      }),
+    );
+  } else {
+    const vorbisHead = new Uint8Array(30);
+    vorbisHead.set(utf8.encode("\u0001vorbis"), 0);
+    vorbisHead.set(uint32LE(0), 7);
+    vorbisHead[11] = 2;
+    vorbisHead.set(uint32LE(options.sampleRateHz), 12);
+    pages.push(
+      buildOggPage({
+        granule: 0n,
+        serialNo,
+        pageSeq: 0,
+        headerType: 2,
+        payload: vorbisHead,
+      }),
+    );
+    pages.push(
+      buildOggPage({
+        granule: 0n,
+        serialNo,
+        pageSeq: 1,
+        payload: buildVorbisCommentBody("\u0003vorbis", comments),
+      }),
+    );
+    const setup = new Uint8Array(16);
+    setup.set(utf8.encode("\u0005vorbis"), 0);
+    pages.push(
+      buildOggPage({
+        granule: 0n,
+        serialNo,
+        pageSeq: 2,
+        payload: setup,
+      }),
+    );
+  }
+
+  const payloadBytes = options.payloadBytes ?? 2048;
+  const audioPayload = new Uint8Array(payloadBytes).fill(0x55);
+  if (options.embedFakeOggS && payloadBytes >= 64) {
+    // Valid-looking fake OggS header with a bogus higher granule inside the audio payload.
+    audioPayload.set(utf8.encode("OggS"), 16);
+    audioPayload[20] = 0; // version 0
+    audioPayload[21] = 0; // headerType 0
+    audioPayload.set(uint32LE(0x7fffffff), 22);
+    audioPayload.set(uint32LE(0), 26);
+    audioPayload.set(uint32LE(serialNo), 30);
+    audioPayload[42] = 1;
+    audioPayload[43] = 4; // does not reach EOF
+  }
+
+  let granule = 0n;
+  let lastValidGranule = 0n;
+  const startSeq = pages.length;
+  for (let i = 0; i < options.audioPages; i += 1) {
+    const isLast = i === options.audioPages - 1;
+    granule += 48_000n;
+    const pageGranule =
+      isLast && options.lastPageGranuleOverride !== undefined
+        ? options.lastPageGranuleOverride
+        : granule;
+    if (pageGranule !== 0xffffffffffffffffn && pageGranule > lastValidGranule) {
+      lastValidGranule = pageGranule;
+    }
+    pages.push(
+      buildOggPage({
+        granule: pageGranule,
+        serialNo:
+          isLast && options.lastPageSerialOverride !== undefined
+            ? options.lastPageSerialOverride
+            : serialNo,
+        pageSeq: startSeq + i,
+        headerType: isLast ? 4 : 0,
+        payload: audioPayload,
+      }),
+    );
+  }
+
+  if (options.trailingJunk !== undefined) {
+    pages.push(options.trailingJunk);
+  }
+  let bytes = concatBytes(...pages);
+  if (options.truncateLastBytes !== undefined && options.truncateLastBytes > 0) {
+    bytes = bytes.subarray(0, bytes.length - options.truncateLastBytes);
+  }
+  return { bytes, expectedGranule: lastValidGranule };
+}
+
+function refParseOggDurationMs(bytes: Uint8Array): number {
+  let pos = 0;
+  let isOpus = false;
+  let sampleRateHz = 0;
+  let maxGranule = 0n;
+  let packetCount = 0;
+  while (pos + 27 <= bytes.length) {
+    if (
+      bytes[pos] !== 0x4f ||
+      bytes[pos + 1] !== 0x67 ||
+      bytes[pos + 2] !== 0x67 ||
+      bytes[pos + 3] !== 0x53
+    ) {
+      break;
+    }
+    const segCount = bytes[pos + 26] ?? 0;
+    if (pos + 27 + segCount > bytes.length) break;
+    let bodyLen = 0;
+    for (let i = 0; i < segCount; i += 1) bodyLen += bytes[pos + 27 + i] ?? 0;
+    const bodyStart = pos + 27 + segCount;
+    if (bodyStart + bodyLen > bytes.length) break;
+    const lo = BigInt(new DataView(bytes.buffer, bytes.byteOffset + pos + 6, 4).getUint32(0, true));
+    const hi = BigInt(
+      new DataView(bytes.buffer, bytes.byteOffset + pos + 10, 4).getUint32(0, true),
+    );
+    const granule = (hi << 32n) | lo;
+    if (granule > maxGranule && granule !== 0xffffffffffffffffn) maxGranule = granule;
+    if (packetCount < 4) {
+      const body = bytes.subarray(bodyStart, bodyStart + bodyLen);
+      const header = new TextDecoder("latin1").decode(body.subarray(0, Math.min(8, body.length)));
+      if (header.startsWith("OpusHead") && body.length >= 16) {
+        isOpus = true;
+        sampleRateHz =
+          new DataView(body.buffer, body.byteOffset + 12, 4).getUint32(0, true) || 48_000;
+      } else if (header.startsWith("\u0001vorbis") && body.length >= 16) {
+        sampleRateHz = new DataView(body.buffer, body.byteOffset + 12, 4).getUint32(0, true);
+      }
+      packetCount += 1;
+    }
+    pos = bodyStart + bodyLen;
+  }
+  const rate = isOpus ? 48_000 : sampleRateHz;
+  return rate > 0 && maxGranule > 0n ? Math.round((Number(maxGranule) / rate) * 1_000) : 0;
+}
+
+describe("parseOggTags tail seek parity", () => {
+  it("matches forward scan for multi-page Opus with embedded fake OggS markers", () => {
+    const { bytes, expectedGranule } = buildTestOggFile({
+      codec: "opus",
+      sampleRateHz: 44_100,
+      audioPages: 120,
+      payloadBytes: 2048,
+      embedFakeOggS: true,
+    });
+    expect(bytes.length).toBeGreaterThan(200_000);
+    const parsed = parseOggTags(bytes);
+    expect(parsed?.title).toBe("Tail Seek");
+    expect(parsed?.artist).toBe("Grace Test");
+    expect(parsed?.sampleRateHz).toBe(44_100);
+    expect(parsed?.durationMs).toBe(Math.round((Number(expectedGranule) / 48_000) * 1_000));
+    expect(parsed?.durationMs).toBe(refParseOggDurationMs(bytes));
+  });
+
+  it("handles Vorbis streams and short (<64 KB) files with exact parity", () => {
+    const vorbis = buildTestOggFile({
+      codec: "vorbis",
+      sampleRateHz: 44_100,
+      audioPages: 80,
+      payloadBytes: 2048,
+      embedFakeOggS: true,
+    });
+    const parsedVorbis = parseOggTags(vorbis.bytes);
+    expect(parsedVorbis?.sampleRateHz).toBe(44_100);
+    expect(parsedVorbis?.durationMs).toBe(refParseOggDurationMs(vorbis.bytes));
+
+    const shortOpus = buildTestOggFile({
+      codec: "opus",
+      sampleRateHz: 48_000,
+      audioPages: 10,
+      payloadBytes: 512,
+      embedFakeOggS: true,
+    });
+    expect(shortOpus.bytes.length).toBeLessThan(64_000);
+    expect(parseOggTags(shortOpus.bytes)?.durationMs).toBe(refParseOggDurationMs(shortOpus.bytes));
+
+    const tinyOpus = buildTestOggFile({
+      codec: "opus",
+      sampleRateHz: 48_000,
+      audioPages: 1,
+      payloadBytes: 128,
+    });
+    expect(parseOggTags(tinyOpus.bytes)?.durationMs).toBe(refParseOggDurationMs(tinyOpus.bytes));
+  });
+
+  it("walks back across continuation pages and falls back on trailing junk, truncation, and chained serials", () => {
+    const continuationTail = buildTestOggFile({
+      codec: "opus",
+      sampleRateHz: 48_000,
+      audioPages: 100,
+      payloadBytes: 2048,
+      lastPageGranuleOverride: 0xffffffffffffffffn,
+      embedFakeOggS: true,
+    });
+    expect(parseOggTags(continuationTail.bytes)?.durationMs).toBe(
+      refParseOggDurationMs(continuationTail.bytes),
+    );
+
+    const trailingJunk = buildTestOggFile({
+      codec: "opus",
+      sampleRateHz: 48_000,
+      audioPages: 100,
+      payloadBytes: 2048,
+      trailingJunk: new Uint8Array([0xde, 0xad, 0xbe, 0xef, 0x00, 0x11, 0x22, 0x33]),
+    });
+    expect(parseOggTags(trailingJunk.bytes)?.durationMs).toBe(
+      refParseOggDurationMs(trailingJunk.bytes),
+    );
+
+    const truncated = buildTestOggFile({
+      codec: "opus",
+      sampleRateHz: 48_000,
+      audioPages: 100,
+      payloadBytes: 2048,
+      truncateLastBytes: 50,
+    });
+    expect(parseOggTags(truncated.bytes)?.durationMs).toBe(refParseOggDurationMs(truncated.bytes));
+
+    const chainedSerial = buildTestOggFile({
+      codec: "opus",
+      sampleRateHz: 48_000,
+      audioPages: 100,
+      payloadBytes: 2048,
+      lastPageSerialOverride: 0x99887766,
+    });
+    expect(parseOggTags(chainedSerial.bytes)?.durationMs).toBe(
+      refParseOggDurationMs(chainedSerial.bytes),
+    );
   });
 });

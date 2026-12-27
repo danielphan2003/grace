@@ -14,11 +14,70 @@ def _stage_manifests(rctx):
     pairs = []
     for label in rctx.attr.manifests:
         src = rctx.path(label)
+        rctx.watch(src)
         rel = label.package + "/" + label.name if label.package else label.name
         if prefix and rel.startswith(prefix + "/"):
             rel = rel[len(prefix) + 1:]
         pairs.append((str(src), rel))
     return pairs
+
+def _shell_quote(value):
+    return "'" + value.replace("'", "'\"'\"'") + "'"
+
+def _manifest_stage_lines(pairs):
+    """Return POSIX sh lines that stage manifests by batching shared source roots."""
+    parent_dirs = ["work/.home", "work/.store"]
+    seen_dirs = {
+        "work/.home": True,
+        "work/.store": True,
+    }
+    root_groups = {}
+    root_order = []
+    unmatched = []
+
+    for src, rel in pairs:
+        if "/" in rel:
+            parent = "work/" + rel.rsplit("/", 1)[0]
+            if parent not in seen_dirs:
+                seen_dirs[parent] = True
+                parent_dirs.append(parent)
+        suffix = "/" + rel
+        if rel and not rel.startswith("/") and ".." not in rel.split("/") and src.endswith(suffix):
+            root = src[:-len(suffix)] or "/"
+            if root not in root_groups:
+                root_groups[root] = []
+                root_order.append(root)
+            root_groups[root].append(rel)
+        else:
+            unmatched.append((src, rel))
+
+    lines = [
+        "set -eu",
+        "mkdir -p -- " + " ".join([_shell_quote(d) for d in parent_dirs]),
+    ]
+
+    batched = []
+    fallbacks = []
+    for root in root_order:
+        rels = root_groups[root]
+        if len(rels) >= 2:
+            batched.append((root, rels))
+        else:
+            rel = rels[0]
+            src = ("" if root == "/" else root) + "/" + rel
+            fallbacks.append((src, rel))
+    fallbacks.extend(unmatched)
+
+    if batched:
+        lines.append('work_dir="$PWD/work"')
+        for root, rels in batched:
+            quoted_rels = " ".join([_shell_quote(r) for r in rels])
+            lines.append('(cd -- %s && cp --parents -t "$work_dir" -- %s)' % (_shell_quote(root), quoted_rels))
+
+    for src, rel in fallbacks:
+        lines.append("cp -- %s %s" % (_shell_quote(src), _shell_quote("work/" + rel)))
+
+    return lines
 
 def _js_deps_impl(rctx):
     manager = rctx.attr.manager
@@ -32,12 +91,18 @@ def _js_deps_impl(rctx):
     else:
         fail("unsupported JS package manager: " + manager)
 
-    stage_lines = [
-        "set -eu",
-        "mkdir -p work/.home work/.store",
-    ]
-    for src, rel in _stage_manifests(rctx):
-        stage_lines.append('mkdir -p "work/$(dirname %r)" && cp %r "work/%s"' % (rel, src, rel))
+    cache_subdir = "bun-cache" if manager == "bun" else "pnpm-store"
+    stage_lines = _manifest_stage_lines(_stage_manifests(rctx))
+    stage_lines.extend([
+        'cache_dir="$PWD/work/.store"',
+        'case "${HOME:-}" in',
+        "  /*)",
+        '    if mkdir -p "$HOME/.cache/bazel/%s" 2>/dev/null && [ -w "$HOME/.cache/bazel/%s" ]; then' % (cache_subdir, cache_subdir),
+        '      cache_dir="$HOME/.cache/bazel/%s"' % cache_subdir,
+        "    fi",
+        "    ;;",
+        "esac",
+    ])
 
     node_dir = node_bin.rsplit("/", 1)[0]
     env_exports = [
@@ -50,9 +115,9 @@ def _js_deps_impl(rctx):
         env_exports.append('export LD_LIBRARY_PATH="%s${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"' % libstdcpp)
 
     if manager == "bun":
-        install_cmd = '"%s" install --frozen-lockfile --cwd "$PWD/work"' % tool_bin
+        install_cmd = '"%s" install --frozen-lockfile --cache-dir "$cache_dir" --cwd "$PWD/work"' % tool_bin
     else:
-        install_cmd = '(cd work && "%s" install --frozen-lockfile --store-dir "$PWD/.store")' % tool_bin
+        install_cmd = '(cd work && "%s" install --frozen-lockfile --store-dir "$cache_dir")' % tool_bin
 
     pack_cmd = """(
   cd work
@@ -73,6 +138,7 @@ rm -rf work
 ])
 """,
     )
+    return rctx.repo_metadata(reproducible = True)
 
 _js_deps_repo = repository_rule(
     implementation = _js_deps_impl,

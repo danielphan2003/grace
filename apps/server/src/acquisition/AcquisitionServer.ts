@@ -37,7 +37,12 @@ import {
   lookupBestLyrics,
   searchLyricsCandidates,
 } from "./LyricsFetcher.ts";
-import { fetchAlbumMetadata, fetchArtistMetadata } from "./ArtistAlbumMetadata.ts";
+import {
+  type ExternalAlbumMetadata,
+  type ExternalArtistMetadata,
+  fetchAlbumMetadata,
+  fetchArtistMetadata,
+} from "./ArtistAlbumMetadata.ts";
 import {
   inferItunesCountries,
   rankItunesCatalogResults,
@@ -149,6 +154,28 @@ const YT_SEARCH_CACHE_TTL_MS = 10 * 60_000;
 const youtubeAudioCache = new Map<string, CachedAudio>();
 const youtubeAudioInflight = new Map<string, Promise<CachedAudio>>();
 let youtubeAudioCacheBytes = 0;
+
+const artistMetadataInflight = new Map<string, Promise<ExternalArtistMetadata>>();
+const albumMetadataInflight = new Map<string, Promise<ExternalAlbumMetadata>>();
+const coverInflight = new Map<string, Promise<CachedCover>>();
+
+const runSingleFlight = async <T>(
+  inflight: Map<string, Promise<T>>,
+  key: string,
+  load: () => Promise<T>,
+): Promise<T> => {
+  const existing = inflight.get(key);
+  if (existing !== undefined) return existing;
+  const job = (async () => await load())();
+  inflight.set(key, job);
+  try {
+    return await job;
+  } finally {
+    if (inflight.get(key) === job) {
+      inflight.delete(key);
+    }
+  }
+};
 
 const youtubeSearchCache = new Map<
   string,
@@ -2081,34 +2108,37 @@ const fetchCoverImage = async (rawUrl: string): Promise<CachedCover> => {
     return cached;
   }
 
-  const response = await fetch(href, {
-    headers: { accept: "image/*" },
-    signal: AbortSignal.timeout(8_000),
-    redirect: "error",
+  return runSingleFlight(coverInflight, href, async () => {
+    const response = await fetch(href, {
+      headers: { accept: "image/*" },
+      signal: AbortSignal.timeout(8_000),
+      redirect: "error",
+    });
+    if (!response.ok) throw new Error("cover fetch failed");
+    const rawContentType = response.headers.get("content-type") ?? "";
+    const mediaType = rawContentType.split(";")[0]?.trim().toLowerCase() ?? "";
+    if (!ALLOWED_COVER_MIME_TYPES.has(mediaType)) throw new Error("invalid cover content type");
+    const contentType = mediaType === "image/jpg" ? "image/jpeg" : mediaType;
+    const data = Buffer.from(await response.arrayBuffer());
+    if (data.byteLength === 0 || data.byteLength > MAX_COVER_BYTES) {
+      throw new Error("cover size out of bounds");
+    }
+    const settledAt = Date.now();
+    const entry: CachedCover = {
+      data,
+      contentType,
+      expiresAt: settledAt + COVER_CACHE_TTL_MS,
+    };
+    coverCacheBytes = setByteBoundedCacheEntry(
+      coverCache,
+      href,
+      entry,
+      coverCacheBytes,
+      MAX_COVER_CACHE_BYTES,
+      settledAt,
+    );
+    return entry;
   });
-  if (!response.ok) throw new Error("cover fetch failed");
-  const rawContentType = response.headers.get("content-type") ?? "";
-  const mediaType = rawContentType.split(";")[0]?.trim().toLowerCase() ?? "";
-  if (!ALLOWED_COVER_MIME_TYPES.has(mediaType)) throw new Error("invalid cover content type");
-  const contentType = mediaType === "image/jpg" ? "image/jpeg" : mediaType;
-  const data = Buffer.from(await response.arrayBuffer());
-  if (data.byteLength === 0 || data.byteLength > MAX_COVER_BYTES) {
-    throw new Error("cover size out of bounds");
-  }
-  const entry: CachedCover = {
-    data,
-    contentType,
-    expiresAt: now + COVER_CACHE_TTL_MS,
-  };
-  coverCacheBytes = setByteBoundedCacheEntry(
-    coverCache,
-    href,
-    entry,
-    coverCacheBytes,
-    MAX_COVER_CACHE_BYTES,
-    now,
-  );
-  return entry;
 };
 
 const lookupLyrics = async (
@@ -2276,10 +2306,12 @@ const handleAcquisitionRequest = async (
         json(response, { error: "invalid artist name" }, 400);
         return;
       }
-      const metadata = await fetchArtistMetadata(name, {
-        youtubeArtist: (artistName) =>
-          getYoutube().then((provider) => provider.getMusicArtistProfile(artistName)),
-      });
+      const metadata = await runSingleFlight(artistMetadataInflight, name, () =>
+        fetchArtistMetadata(name, {
+          youtubeArtist: (artistName) =>
+            getYoutube().then((provider) => provider.getMusicArtistProfile(artistName)),
+        }),
+      );
       json(response, metadata, 200);
       return;
     }
@@ -2296,7 +2328,10 @@ const handleAcquisitionRequest = async (
         json(response, { error: "invalid artist or album" }, 400);
         return;
       }
-      const metadata = await fetchAlbumMetadata(artist, album);
+      const key = JSON.stringify([artist, album]);
+      const metadata = await runSingleFlight(albumMetadataInflight, key, () =>
+        fetchAlbumMetadata(artist, album),
+      );
       json(response, metadata, 200);
       return;
     }

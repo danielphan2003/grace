@@ -67,10 +67,13 @@ const normalizeHeader = (value: string) => value.normalize("NFC").trim().toLower
 const hasHeader = (header: readonly string[], names: readonly string[]) =>
   header.some((h) => names.includes(h));
 
-const getField = (header: readonly string[], row: readonly string[], names: readonly string[]) => {
-  const idx = header.findIndex((h) => names.includes(h));
-  return idx >= 0 ? (row[idx] ?? "") : "";
-};
+const findFieldIndex = (header: readonly string[], names: readonly string[]) =>
+  header.findIndex((h) => names.includes(h));
+
+const readField = (row: readonly string[], index: number) => (index >= 0 ? (row[index] ?? "") : "");
+
+const getField = (header: readonly string[], row: readonly string[], names: readonly string[]) =>
+  readField(row, findFieldIndex(header, names));
 
 function chronological(rows: YoutubeMusicTrack[], direction: number) {
   if (rows.some((row) => row.addedAtMs !== undefined)) {
@@ -188,16 +191,21 @@ export function parseTakeout(
       !hasInlineTrackTable;
 
     if (isManifest) {
-      for (const row of rows.slice(1)) {
-        const externalId = getField(header, row, PLAYLIST_ID_HEADERS);
-        const name = getField(header, row, PLAYLIST_TITLE_HEADERS);
+      const idIdx = findFieldIndex(header, PLAYLIST_ID_HEADERS);
+      const titleIdx = findFieldIndex(header, PLAYLIST_TITLE_HEADERS);
+      const descIdx = findFieldIndex(header, PLAYLIST_DESC_HEADERS);
+      const createdIdx = findFieldIndex(header, PLAYLIST_CREATED_HEADERS);
+      for (let r = 1; r < rows.length; r++) {
+        const row = rows[r]!;
+        const externalId = readField(row, idIdx);
+        const name = readField(row, titleIdx);
         if (!externalId && !name) continue;
         const normalizedName = name.normalize("NFC").trim();
         manifest.push({
           externalId,
           name: normalizedName,
-          description: getField(header, row, PLAYLIST_DESC_HEADERS),
-          createdAtMs: timestamp(getField(header, row, PLAYLIST_CREATED_HEADERS)),
+          description: readField(row, descIdx),
+          createdAtMs: timestamp(readField(row, createdIdx)),
           exactKey: normalizedName.toLowerCase(),
           sanitizedKey: sanitizeTakeoutName(normalizedName).toLowerCase(),
           used: false,
@@ -229,14 +237,29 @@ export function parseTakeout(
       throw new InvalidYoutubeMusicExport();
     }
 
+    const videoIdIdx = findFieldIndex(fields, VIDEO_ID_HEADERS);
+    const titleIdx = findFieldIndex(fields, TITLE_HEADERS);
+    const albumIdx = findFieldIndex(fields, ALBUM_HEADERS);
+    const addedAtIdx = findFieldIndex(fields, ADDED_AT_HEADERS);
+    const artistIndices: number[] = [];
+    for (let i = 0; i < fields.length; i++) {
+      if (ARTIST_HEADER_RE.test(fields[i] ?? "")) artistIndices.push(i);
+    }
+
     const tracks: YoutubeMusicTrack[] = [];
-    for (const row of rows.slice(hasMeta ? 3 : 1)) {
-      const videoId = getField(fields, row, VIDEO_ID_HEADERS);
-      const title = getField(fields, row, TITLE_HEADERS) || videoId;
+    const startRow = hasMeta ? 3 : 1;
+    for (let r = startRow; r < rows.length; r++) {
+      const row = rows[r]!;
+      const videoId = readField(row, videoIdIdx);
+      const title = readField(row, titleIdx) || videoId;
       if (!title) continue;
-      const artists = row.filter((value, i) => value && ARTIST_HEADER_RE.test(fields[i] ?? ""));
-      const album = getField(fields, row, ALBUM_HEADERS);
-      const addedAtMs = timestamp(getField(fields, row, ADDED_AT_HEADERS));
+      const artists: string[] = [];
+      for (let a = 0; a < artistIndices.length; a++) {
+        const value = row[artistIndices[a]!];
+        if (value) artists.push(value);
+      }
+      const album = readField(row, albumIdx);
+      const addedAtMs = timestamp(readField(row, addedAtIdx));
       const track: YoutubeMusicTrack = {
         ...(videoId && { videoId }),
         title,
@@ -364,17 +387,17 @@ export function parseTakeout(
   };
 }
 
-function fitMonotonicLikedTimestamps(
+export function fitMonotonicLikedTimestamps(
   count: number,
   observedMs: readonly (number | undefined)[],
   ceilingMs: number,
 ): number[] {
   if (count <= 0) return [];
-  const blocks: Array<{ sum: number; count: number; indices: number[] }> = [];
+  const blocks: Array<{ sum: number; count: number; firstIdx: number; lastIdx: number }> = [];
   for (let i = 0; i < count; i++) {
     const obs = observedMs[i];
     if (obs === undefined || !Number.isFinite(obs)) continue;
-    blocks.push({ sum: obs, count: 1, indices: [i] });
+    blocks.push({ sum: obs, count: 1, firstIdx: i, lastIdx: i });
     while (blocks.length >= 2) {
       const prev = blocks[blocks.length - 2]!;
       const last = blocks[blocks.length - 1]!;
@@ -382,14 +405,18 @@ function fitMonotonicLikedTimestamps(
       blocks.pop();
       prev.sum += last.sum;
       prev.count += last.count;
-      prev.indices.push(...last.indices);
+      prev.lastIdx = last.lastIdx;
     }
   }
 
   const fitted = new Map<number, number>();
   for (const block of blocks) {
     const avg = Math.trunc(block.sum / block.count);
-    for (const idx of block.indices) fitted.set(idx, avg);
+    for (let idx = block.firstIdx; idx <= block.lastIdx; idx++) {
+      const obs = observedMs[idx];
+      if (obs === undefined || !Number.isFinite(obs)) continue;
+      fitted.set(idx, avg);
+    }
   }
 
   const known = [...fitted.keys()].sort((a, b) => a - b);

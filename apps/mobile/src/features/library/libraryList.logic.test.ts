@@ -1,5 +1,6 @@
 import {
   defaultRemoteCapabilities,
+  filterTracksByEnvironment,
   type GraceClientSnapshot,
   LOCAL_ENVIRONMENT_CAPABILITIES,
   LOCAL_ENVIRONMENT_ID,
@@ -820,7 +821,7 @@ describe("libraryList.logic", () => {
     ).toBeNull();
     expect(titleReads).toBe(3);
 
-    // Mixed: direct hits plus fallback still resolve identically.
+    // Mixed: direct hits plus fallback reuse the WeakMap-cached signature index.
     const mixedResolver = createMemoryTrackResolver(library);
     expect(mixedResolver(mem({ id: "m6", trackId: "t2" as TrackId }))).toBe(t2);
     expect(titleReads).toBe(3);
@@ -833,12 +834,67 @@ describe("libraryList.logic", () => {
         }),
       ),
     ).toBe(t1);
+    expect(titleReads).toBe(3);
+
+    // Replacement catalog array reference builds a fresh signature index.
+    const replacementLibrary = [t3, t2, t1];
+    const replacementResolver = createMemoryTrackResolver(replacementLibrary);
+    expect(
+      replacementResolver(
+        mem({
+          id: "m8",
+          recognizedTitle: "same title",
+          recognizedArtist: "same artist",
+        }),
+      ),
+    ).toBe(t3);
     expect(titleReads).toBe(6);
 
     // Confirm tracksByIdFor cache is populated and reused for the same array reference.
     const cachedMap = tracksByIdFor(library);
     expect(tracksByIdFor(library)).toBe(cachedMap);
     expect(cachedMap.get("t1" as TrackId)).toBe(t1);
+  });
+
+  it("reuses groupAlbums WeakMap cache when env-filtered tracks keep reference across query and sort changes", () => {
+    let albumReads = 0;
+    const makeCounted = (id: string, title: string, artist: string, album: string): Track => {
+      const base = makeTrack({ id, title, artist, album });
+      Object.defineProperty(base, "album", {
+        enumerable: true,
+        configurable: true,
+        get() {
+          albumReads += 1;
+          return album;
+        },
+      });
+      return base;
+    };
+    const t1 = makeCounted("t1", "Alpha", "Artist A", "Album One");
+    const t2 = makeCounted("t2", "Beta", "Artist B", "Album Two");
+    const t3 = makeCounted("t3", "Gamma", "Artist C", "Album Three");
+    const catalog = [t1, t2, t3];
+    const trackEnvironments = new Map<TrackId, string>([
+      [t1.id, "env-a"],
+      [t2.id, "env-a"],
+      [t3.id, "env-b"],
+    ]);
+
+    const stableEnvTracks = filterTracksByEnvironment(catalog, trackEnvironments, "env-a");
+    expect(groupAlbums(stableEnvTracks, "", "Title").map((a) => a.album)).toEqual([
+      "Album One",
+      "Album Two",
+    ]);
+    const readsAfterBuild = albumReads;
+    expect(readsAfterBuild).toBeGreaterThan(0);
+
+    expect(groupAlbums(stableEnvTracks, "beta", "Artist").map((a) => a.album)).toEqual([
+      "Album Two",
+    ]);
+    expect(groupAlbums(stableEnvTracks, "alpha", "Newest").map((a) => a.album)).toEqual([
+      "Album One",
+    ]);
+    expect(albumReads).toBe(readsAfterBuild);
   });
 
   it("narrows detail and search selectors to rendered fields only", () => {

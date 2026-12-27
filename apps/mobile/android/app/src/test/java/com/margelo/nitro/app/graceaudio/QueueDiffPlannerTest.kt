@@ -305,4 +305,111 @@ class QueueDiffPlannerTest {
       assertSame(activeInstance, simulated[case.activeNew])
     }
   }
+
+  @Test
+  fun genericPlanMatchesSnapshotPlanAcrossRandomizedCases() {
+    data class RawTrack(
+      val id: String,
+      val streamUrl: String,
+      val coverUrl: String,
+      val title: String,
+      val artist: String,
+      val album: String,
+      val authHeader: String,
+      val extraTag: Int,
+    )
+
+    fun toSnapshot(t: RawTrack): QueueTrackSnapshot =
+      QueueTrackSnapshot(
+        id = t.id,
+        streamUrl = t.streamUrl,
+        coverUrl = t.coverUrl,
+        title = t.title,
+        artist = t.artist,
+        album = t.album,
+        authHeader = t.authHeader,
+      )
+
+    val rng = kotlin.random.Random(129)
+    val pool = List(24) { i ->
+      RawTrack(
+        id = "t-$i",
+        streamUrl = "https://example.test/stream/$i",
+        coverUrl = "https://example.test/cover/$i",
+        title = "Title $i",
+        artist = "Artist $i",
+        album = "Album ${i / 3}",
+        authHeader = "Bearer tok-$i",
+        extraTag = i,
+      )
+    }
+
+    fun mutate(t: RawTrack): RawTrack =
+      when (rng.nextInt(8)) {
+        0 -> t.copy(id = "mut-${rng.nextInt(24)}")
+        1 -> t.copy(streamUrl = "file:///offline/${t.id}.flac")
+        2 -> t.copy(coverUrl = "https://example.test/cover/${t.id}-v2")
+        3 -> t.copy(title = "${t.title} (edit)")
+        4 -> t.copy(artist = "${t.artist} feat.")
+        5 -> t.copy(album = "${t.album} Deluxe")
+        6 -> t.copy(authHeader = "Bearer rotated-${rng.nextInt(100)}")
+        else -> t.copy(extraTag = t.extraTag + 1000)
+      }
+
+    repeat(2_000) {
+      val oldSize = rng.nextInt(0, 18)
+      val oldRaw = List(oldSize) { pool[rng.nextInt(pool.size)] }
+      val newRaw = when (rng.nextInt(5)) {
+        0 -> oldRaw.toList()
+        1 -> oldRaw.shuffled(rng)
+        2 -> oldRaw.map { if (rng.nextInt(4) == 0) mutate(it) else it }
+        3 -> (oldRaw + List(rng.nextInt(0, 5)) { pool[rng.nextInt(pool.size)] }).let { list ->
+          if (list.isEmpty()) list else list.drop(rng.nextInt(0, minOf(3, list.size)))
+        }
+        else -> List(rng.nextInt(0, 18)) { pool[rng.nextInt(pool.size)] }
+      }
+      val playerItemCount = if (rng.nextInt(10) == 0) rng.nextInt(0, 20) else oldRaw.size
+      val activeOldIndex = if (rng.nextInt(10) == 0) rng.nextInt(-1, oldRaw.size + 2) else if (oldRaw.isEmpty()) 0 else rng.nextInt(oldRaw.size)
+      val activeNewIndex = if (rng.nextInt(10) == 0) rng.nextInt(-1, newRaw.size + 2) else if (newRaw.isEmpty()) 0 else rng.nextInt(newRaw.size)
+
+      val expected = QueueDiffPlanner.plan(
+        oldTracks = oldRaw.map(::toSnapshot),
+        newTracks = newRaw.map(::toSnapshot),
+        playerItemCount = playerItemCount,
+        activeOldIndex = activeOldIndex,
+        activeNewIndex = activeNewIndex,
+      )
+      val actual = QueueDiffPlanner.plan(
+        oldTracks = oldRaw,
+        newTracks = newRaw,
+        playerItemCount = playerItemCount,
+        activeOldIndex = activeOldIndex,
+        activeNewIndex = activeNewIndex,
+        trackId = RawTrack::id,
+        sameItem = { a, b ->
+          a === b ||
+            (
+              a.id == b.id &&
+                a.streamUrl == b.streamUrl &&
+                a.coverUrl == b.coverUrl &&
+                a.title == b.title &&
+                a.artist == b.artist &&
+                a.album == b.album &&
+                a.authHeader == b.authHeader
+            )
+        },
+        sameActiveMetadata = { a, b ->
+          a === b ||
+            (
+              a.coverUrl == b.coverUrl &&
+                a.title == b.title &&
+                a.artist == b.artist &&
+                a.album == b.album &&
+                a.authHeader == b.authHeader
+            )
+        },
+      )
+      assertEquals(expected, actual)
+    }
+  }
 }

@@ -639,4 +639,190 @@ describe("GraceClientStore On Demand", () => {
     expect(audio.host.getSnapshot().isPlaying).toBe(true);
     store.dispose();
   });
+
+  it("resolves saved, unsaved, and favorited od_yt stream URLs via cache and stale-array fallback", async () => {
+    const savedOdTrack: Track = {
+      ...sampleTrack,
+      id: "od_yt_saved000001" as TrackId,
+      title: "Saved YT",
+      codec: "opus",
+      sizeBytes: 0,
+    };
+    const unsavedOdTrack: Track = {
+      ...sampleTrack,
+      id: "od_yt_unsaved0002" as TrackId,
+      title: "Unsaved YT",
+      codec: "opus",
+      sizeBytes: 0,
+    };
+    const favoritedUnsavedOdTrack: Track = {
+      ...sampleTrack,
+      id: "od_yt_favonly0003" as TrackId,
+      title: "Favorited YT",
+      codec: "opus",
+      sizeBytes: 0,
+    };
+    const audio = makeFakeAudio();
+    const store = new GraceClientStore({
+      storage: makeStorage(),
+      audio: audio.host,
+      fetch: async (url) => {
+        if (url.includes("/api/sync")) {
+          return makeSyncResponse([savedOdTrack], { cursor: 1 });
+        }
+        if (url.includes("/api/stats")) {
+          return makeStatsResponse({ trackCount: 1, syncCursor: 1 });
+        }
+        if (url.includes("/api/favorites")) {
+          return jsonResponse({ trackIds: [favoritedUnsavedOdTrack.id], favoritedAtMs: {} });
+        }
+        if (url.includes("/api/playlists")) {
+          return jsonResponse({ playlists: [] });
+        }
+        return jsonResponse({});
+      },
+    });
+    store.setConnection({ serverUrl: "https://grace.c-137.me", token: "tok_test" });
+    await store.syncAll();
+
+    // Cached tracksById path during Play All
+    store.playQueue([savedOdTrack, unsavedOdTrack, favoritedUnsavedOdTrack], 0, "YouTube", true);
+    expect(store.getStreamUrlForTrack(savedOdTrack)).toBe(
+      "https://grace.c-137.me/api/tracks/od_yt_saved000001/stream",
+    );
+    expect(store.getStreamUrlForTrack(unsavedOdTrack)).toBe(
+      "https://grace.c-137.me/api/discovery/youtube/unsaved0002/stream",
+    );
+    expect(store.getStreamUrlForTrack(favoritedUnsavedOdTrack)).toBe(
+      "https://grace.c-137.me/api/tracks/od_yt_favonly0003/stream",
+    );
+
+    // Stale/replaced state.tracks array reference must fall back to scanning state.tracks
+    const internals = store as unknown as {
+      state: { tracks: ReadonlyArray<Track> };
+    };
+    internals.state = {
+      ...internals.state,
+      tracks: [unsavedOdTrack],
+    };
+    expect(store.getStreamUrlForTrack(savedOdTrack)).toBe(
+      "https://grace.c-137.me/api/discovery/youtube/saved000001/stream",
+    );
+    expect(store.getStreamUrlForTrack(unsavedOdTrack)).toBe(
+      "https://grace.c-137.me/api/tracks/od_yt_unsaved0002/stream",
+    );
+    expect(store.getStreamUrlForTrack(favoritedUnsavedOdTrack)).toBe(
+      "https://grace.c-137.me/api/tracks/od_yt_favonly0003/stream",
+    );
+    store.dispose();
+  });
+
+  it("publishes queue with saved, missing, foreign, and duplicate entries using cached session index and fallback", async () => {
+    vi.useFakeTimers();
+    const savedRegular: Track = {
+      ...sampleTrack,
+      id: "trk_reg_1" as TrackId,
+      title: "Regular 1",
+    };
+    const savedOd: Track = {
+      ...sampleTrack,
+      id: "od_yt_savedpub001" as TrackId,
+      title: "Saved OD",
+      codec: "opus",
+      sizeBytes: 0,
+    };
+    const missingOd: Track = {
+      ...sampleTrack,
+      id: "od_yt_missing0002" as TrackId,
+      title: "Missing OD",
+      codec: "opus",
+      sizeBytes: 0,
+    };
+    const foreignTrack: Track = {
+      ...sampleTrack,
+      id: "env2::trk_foreign_1" as TrackId,
+      title: "Foreign Track",
+    };
+    const putPayloads: Array<{
+      readonly trackIds: ReadonlyArray<string>;
+      readonly currentIndex: number;
+    }> = [];
+    const audio = makeFakeAudio();
+    const store = new GraceClientStore({
+      storage: makeStorage(),
+      audio: audio.host,
+      fetch: async (url, init) => {
+        if (url.includes("/api/sync")) {
+          return makeSyncResponse([savedRegular, savedOd], { cursor: 1 });
+        }
+        if (url.includes("/api/stats")) {
+          return makeStatsResponse({ trackCount: 2, syncCursor: 1 });
+        }
+        if (url.includes("/api/favorites")) {
+          return jsonResponse({ trackIds: [], favoritedAtMs: {} });
+        }
+        if (url.includes("/api/playlists")) {
+          return jsonResponse({ playlists: [] });
+        }
+        if (url.includes("/api/queue") && init?.method === "PUT") {
+          const body = JSON.parse(String(init.body)) as {
+            trackIds: ReadonlyArray<string>;
+            currentIndex: number;
+          };
+          putPayloads.push(body);
+          return jsonResponse({
+            revision: putPayloads.length,
+            membershipRevision: putPayloads.length,
+          });
+        }
+        return jsonResponse({});
+      },
+    });
+    try {
+      store.setConnection({ serverUrl: "https://grace.c-137.me", token: "tok_test" });
+      await store.syncAll();
+
+      // Queue has saved regular, saved od_yt, missing od_yt, foreign-env track, and duplicate saved od_yt.
+      const queueTracks = [savedRegular, savedOd, missingOd, foreignTrack, savedOd];
+      const internals = store as unknown as {
+        trackOrigins: ReadonlyMap<
+          TrackId,
+          { environmentId: string; rawTrackId: TrackId; scopedTrackId: TrackId }
+        >;
+        primaryRemoteEnvId: string;
+        remoteSessions: Map<string, { tracks: ReadonlyArray<Track> }>;
+        schedulePushQueue: () => void;
+      };
+      const nextOrigins = new Map(internals.trackOrigins);
+      nextOrigins.set(foreignTrack.id, {
+        environmentId: "env_foreign",
+        rawTrackId: "trk_foreign_1" as TrackId,
+        scopedTrackId: foreignTrack.id,
+      });
+      internals.trackOrigins = nextOrigins;
+
+      // 1) Cached sessionTrackStates path (primary.tracks matches cached.tracks)
+      store.playQueue(queueTracks, 4, "Mixed", true);
+      await vi.advanceTimersByTimeAsync(350);
+      expect(putPayloads.length).toBe(1);
+      expect(putPayloads[0]).toMatchObject({
+        trackIds: [savedRegular.id, savedOd.id, savedOd.id],
+        currentIndex: 2,
+      });
+
+      // 2) Stale/replaced primary.tracks fallback (bypasses cached sessionTrackStates)
+      const primary = internals.remoteSessions.get(internals.primaryRemoteEnvId)!;
+      primary.tracks = [savedRegular, missingOd];
+      internals.schedulePushQueue();
+      await vi.advanceTimersByTimeAsync(350);
+      expect(putPayloads.length).toBe(2);
+      expect(putPayloads[1]).toMatchObject({
+        trackIds: [savedRegular.id, missingOd.id],
+        currentIndex: -1,
+      });
+    } finally {
+      store.dispose();
+      vi.useRealTimers();
+    }
+  });
 });

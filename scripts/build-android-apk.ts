@@ -4,6 +4,7 @@ import * as NodeCrypto from "node:crypto";
 import * as NodeFS from "node:fs";
 import * as NodePath from "node:path";
 import * as NodeProcess from "node:process";
+import * as NodeURL from "node:url";
 import * as NodeZlib from "node:zlib";
 
 import { runCommand } from "./run-parallel.ts";
@@ -96,7 +97,50 @@ const readApkEntries = (
   return { dexBuffers, entryNames, nativeBuffers };
 };
 
-const verifyApkContents = (
+const NITRO_DESCRIPTOR_PREFIX_STR = "Lcom/margelo/nitro";
+const NITRO_DESCRIPTOR_PREFIX = Buffer.from(NITRO_DESCRIPTOR_PREFIX_STR, "utf8");
+
+export const findMissingDexDescriptors = (
+  dexBuffers: ReadonlyArray<Buffer>,
+  expected: ReadonlyArray<string>,
+): Array<string> => {
+  if (expected.length === 0) return [];
+  let minExpectedLen = Number.POSITIVE_INFINITY;
+  let maxExpectedLen = 0;
+  for (const desc of expected) {
+    if (desc.startsWith(NITRO_DESCRIPTOR_PREFIX_STR)) {
+      const byteLen = Buffer.byteLength(desc, "utf8");
+      if (byteLen < minExpectedLen) minExpectedLen = byteLen;
+      if (byteLen > maxExpectedLen) maxExpectedLen = byteLen;
+    }
+  }
+
+  const indexed = new Set<string>();
+  if (maxExpectedLen > 0) {
+    for (const dex of dexBuffers) {
+      let searchFrom = 0;
+      while (searchFrom < dex.length) {
+        const match = dex.indexOf(NITRO_DESCRIPTOR_PREFIX, searchFrom);
+        if (match === -1) break;
+        const nul = dex.indexOf(0, match + NITRO_DESCRIPTOR_PREFIX.length);
+        if (nul === -1) break;
+        const len = nul - match;
+        if (len >= minExpectedLen && len <= maxExpectedLen) {
+          indexed.add(dex.toString("utf8", match, nul));
+        }
+        searchFrom = nul + 1;
+      }
+    }
+  }
+
+  return expected.filter((desc) => {
+    if (indexed.has(desc)) return false;
+    const needle = Buffer.from(desc, "utf8");
+    return !dexBuffers.some((dex) => dex.includes(needle));
+  });
+};
+
+export const verifyApkContents = (
   apkBytes: Buffer,
   expectedClassesPath: string,
   targetAbi: string,
@@ -124,10 +168,7 @@ const verifyApkContents = (
       `APK ${cxxLibPath} is missing __cxa_init_primary_exception (stale NDK libc++_shared.so).`,
     );
   }
-  const missing = expected.filter((desc) => {
-    const needle = Buffer.from(desc, "utf8");
-    return !dexBuffers.some((dex) => dex.includes(needle));
-  });
+  const missing = findMissingDexDescriptors(dexBuffers, expected);
   if (missing.length > 0) {
     throw new Error(
       `APK is missing ${missing.length} JNI-required Nitro classes in classes*.dex:\n${missing.join("\n")}`,
@@ -184,78 +225,84 @@ const resolveBazelTargetFile = (
   );
 };
 
-const androidPlatform = androidPlatformForAbi(abi);
-const apkPath = NodePath.join(
-  mobileDir,
-  "android/app/build/outputs/apk",
-  variant,
-  `app-${variant}.apk`,
-);
-const bazelApkPath = NodePath.join(
-  repositoryDir,
-  "bazel-bin/projects/grace/apps/mobile/android/app.apk",
-);
-const expectedClassesPath = NodePath.join(
-  repositoryDir,
-  "bazel-bin/projects/grace/apps/mobile/android/nitro_prepare_jni_classes.txt",
-);
+const main = (): void => {
+  const androidPlatform = androidPlatformForAbi(abi);
+  const apkPath = NodePath.join(
+    mobileDir,
+    "android/app/build/outputs/apk",
+    variant,
+    `app-${variant}.apk`,
+  );
+  const bazelApkPath = NodePath.join(
+    repositoryDir,
+    "bazel-bin/projects/grace/apps/mobile/android/app.apk",
+  );
+  const expectedClassesPath = NodePath.join(
+    repositoryDir,
+    "bazel-bin/projects/grace/apps/mobile/android/nitro_prepare_jni_classes.txt",
+  );
 
-runCommand(
-  "nix",
-  [
-    "develop",
-    "-f",
-    "default.nix",
-    "devShells.x86_64-linux.bazel",
-    "-c",
-    "bazel",
-    "build",
-    "-c",
-    "opt",
-    `--android_platforms=${androidPlatform}`,
+  runCommand(
+    "nix",
+    [
+      "develop",
+      "-f",
+      "default.nix",
+      "devShells.x86_64-linux.bazel",
+      "-c",
+      "bazel",
+      "build",
+      "-c",
+      "opt",
+      `--android_platforms=${androidPlatform}`,
+      "//projects/grace/apps/mobile/android:app",
+      "//projects/grace/apps/mobile/android:nitro_jni_classes",
+    ],
+    repositoryDir,
+    NodeProcess.env,
+  );
+
+  const resolvedBazelApkPath = resolveBazelTargetFile(
     "//projects/grace/apps/mobile/android:app",
+    bazelApkPath,
+    androidPlatform,
+  );
+  const resolvedExpectedClassesPath = resolveBazelTargetFile(
     "//projects/grace/apps/mobile/android:nitro_jni_classes",
-  ],
-  repositoryDir,
-  NodeProcess.env,
-);
+    expectedClassesPath,
+    androidPlatform,
+  );
 
-const resolvedBazelApkPath = resolveBazelTargetFile(
-  "//projects/grace/apps/mobile/android:app",
-  bazelApkPath,
-  androidPlatform,
-);
-const resolvedExpectedClassesPath = resolveBazelTargetFile(
-  "//projects/grace/apps/mobile/android:nitro_jni_classes",
-  expectedClassesPath,
-  androidPlatform,
-);
+  NodeFS.mkdirSync(NodePath.dirname(apkPath), { recursive: true });
+  NodeFS.rmSync(apkPath, { force: true });
+  NodeFS.copyFileSync(resolvedBazelApkPath, apkPath);
+  NodeFS.chmodSync(apkPath, 0o644);
 
-NodeFS.mkdirSync(NodePath.dirname(apkPath), { recursive: true });
-NodeFS.rmSync(apkPath, { force: true });
-NodeFS.copyFileSync(resolvedBazelApkPath, apkPath);
-NodeFS.chmodSync(apkPath, 0o644);
+  if (!NodeFS.existsSync(apkPath)) {
+    throw new Error(`Expected APK at ${apkPath} after the Android build.`);
+  }
 
-if (!NodeFS.existsSync(apkPath)) {
-  throw new Error(`Expected APK at ${apkPath} after the Android build.`);
+  const apkBytes = NodeFS.readFileSync(apkPath);
+  const verifiedJniClasses = verifyApkContents(apkBytes, resolvedExpectedClassesPath, abi);
+  const sha256 = NodeCrypto.createHash("sha256").update(apkBytes).digest("hex");
+  const sizeBytes = apkBytes.length;
+  console.log(
+    JSON.stringify(
+      {
+        apkPath,
+        variant,
+        abi,
+        builder: "bazel",
+        sizeBytes,
+        verifiedJniClasses,
+        sha256,
+      },
+      null,
+      2,
+    ),
+  );
+};
+
+if (NodeProcess.argv[1] === NodeURL.fileURLToPath(import.meta.url)) {
+  main();
 }
-
-const apkBytes = NodeFS.readFileSync(apkPath);
-const verifiedJniClasses = verifyApkContents(apkBytes, resolvedExpectedClassesPath, abi);
-const sha256 = NodeCrypto.createHash("sha256").update(apkBytes).digest("hex");
-const sizeBytes = apkBytes.length;
-console.log(
-  JSON.stringify(
-    {
-      apkPath,
-      variant,
-      abi,
-      builder: "bazel",
-      sizeBytes,
-      verifiedJniClasses,
-      sha256,
-    },
-    null,
-    2,
-  ),
-);

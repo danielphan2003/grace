@@ -952,7 +952,7 @@ export class WebAudioEngine {
     this.lookahead = controller;
     const rawPromise = this.isLocalAudioTrack(track)
       ? (this.readLocalAudio?.(track) ?? Promise.resolve(null)).then((blob) =>
-          blob ? blob.arrayBuffer() : null,
+          blob && !controller.signal.aborted ? blob.arrayBuffer() : null,
         )
       : this.cache.lookAhead(
           track,

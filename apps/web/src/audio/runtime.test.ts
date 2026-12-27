@@ -539,6 +539,94 @@ describe("WebAudioEngine hardening", () => {
     engine.pause();
     expect(created[0]?.pause).toHaveBeenCalledOnce();
   });
+
+  it("skips local lookahead blob.arrayBuffer() when aborted in flight and keeps parity on success", async () => {
+    const decodeAudioData = vi.fn(async () => ({ duration: 2, length: 4, numberOfChannels: 2 }));
+    class Context {
+      state = "running";
+      sampleRate = 48_000;
+      currentTime = 0;
+      createGain() {
+        return { connect: vi.fn(), gain: { setTargetAtTime: vi.fn() } };
+      }
+      createBufferSource() {
+        return {
+          playbackRate: { value: 1 },
+          start: vi.fn(),
+          stop: vi.fn(),
+          connect: vi.fn(),
+          disconnect: vi.fn(),
+          addEventListener: vi.fn(),
+        };
+      }
+      decodeAudioData = decodeAudioData;
+      async suspend() {}
+      async resume() {}
+    }
+    vi.stubGlobal("AudioContext", Context);
+    vi.stubGlobal("navigator", { maxTouchPoints: 0, connection: { type: "ethernet" } });
+
+    const localNext: Track = { ...track, id: tid("local_next"), durationMs: 10_000 };
+    const cancelledArrayBuffer = vi.fn(async () => new ArrayBuffer(8));
+    const okArrayBuffer = vi.fn(async () => new ArrayBuffer(8));
+    const resolvers: Array<(blob: Blob | null) => void> = [];
+    const onSnapshot = vi.fn();
+
+    const engine = new WebAudioEngine(
+      new OpfsAudioCache(),
+      onSnapshot,
+      vi.fn(),
+      undefined,
+      undefined,
+      {
+        hasLocalAudio: () => true,
+        readLocalAudio: () =>
+          new Promise<Blob | null>((resolve) => {
+            resolvers.push(resolve);
+          }),
+      },
+    );
+    const internals = engine as unknown as {
+      nextTrack: Track | undefined;
+      nextBuffer: { readonly trackId: TrackId } | null;
+      lookahead: AbortController | null;
+      prepareNext: () => void;
+    };
+
+    const flushMicrotasks = async () => {
+      for (let i = 0; i < 16; i += 1) {
+        await Promise.resolve();
+      }
+    };
+
+    // Cancelled while local blob lookup is in flight.
+    internals.nextTrack = localNext;
+    internals.prepareNext();
+    expect(internals.lookahead).not.toBeNull();
+    engine.invalidateLookahead();
+    expect(internals.lookahead).toBeNull();
+    resolvers[0]!({ arrayBuffer: cancelledArrayBuffer } as unknown as Blob);
+    await flushMicrotasks();
+
+    expect(cancelledArrayBuffer).not.toHaveBeenCalled();
+    expect(decodeAudioData).not.toHaveBeenCalled();
+    expect(internals.nextBuffer).toBeNull();
+    expect(internals.lookahead).toBeNull();
+    expect(onSnapshot).not.toHaveBeenCalled();
+
+    // Successful lookahead reads arrayBuffer, decodes, stores nextBuffer, clears lookahead, and emits.
+    internals.nextTrack = localNext;
+    internals.prepareNext();
+    expect(internals.lookahead).not.toBeNull();
+    resolvers[1]!({ arrayBuffer: okArrayBuffer } as unknown as Blob);
+    await flushMicrotasks();
+
+    expect(okArrayBuffer).toHaveBeenCalledOnce();
+    expect(decodeAudioData).toHaveBeenCalledOnce();
+    expect(internals.nextBuffer?.trackId).toBe(localNext.id);
+    expect(internals.lookahead).toBeNull();
+    expect(onSnapshot).toHaveBeenCalledOnce();
+  });
 });
 
 describe("WebAudioEngine streaming TTFA", () => {
@@ -10800,5 +10888,233 @@ describe("GracePlayerStore catalog indexing and cold-start batching", () => {
     expect(catalog.getCursor()).toBe(30);
     expect(cursors).toEqual([10, 30]);
     sync.dispose();
+  });
+});
+
+describe("GracePlayerStore batched offline reconciliation", () => {
+  const setupLocalStorage = () => {
+    const localMap = new Map<string, string>();
+    const counts = { policyWrites: 0 };
+    const orig = Object.getOwnPropertyDescriptor(globalThis, "localStorage");
+    const mockStorage = {
+      getItem: (k: string) => localMap.get(k) ?? null,
+      setItem: (k: string, v: string) => {
+        if (k === "grace.policyPins.v1") counts.policyWrites += 1;
+        localMap.set(k, v);
+      },
+      removeItem: (k: string) => {
+        if (k === "grace.policyPins.v1") counts.policyWrites += 1;
+        localMap.delete(k);
+      },
+      clear: () => {
+        localMap.clear();
+      },
+      key: () => null,
+      length: 0,
+    };
+    Object.defineProperty(globalThis, "localStorage", {
+      configurable: true,
+      writable: true,
+      value: mockStorage,
+    });
+    const restore = () => {
+      if (orig) Object.defineProperty(globalThis, "localStorage", orig);
+    };
+    return { localMap, counts, restore };
+  };
+
+  const makeBatchTracks = (count: number): Array<Track> =>
+    Array.from({ length: count }, (_, i) => ({
+      id: tid(`batch-${i}`),
+      title: `Batch Track ${i}`,
+      artist: "Batch Artist",
+      album: "Batch Album",
+      durationMs: 180_000,
+      sizeBytes: 5_000_000,
+      codec: "flac" as const,
+      hasLyrics: false,
+      updatedAtMs: 1_760_000_000_000,
+    }));
+
+  it("batches unpin/pin state notifications and policyPins localStorage writes with exact final parity", async () => {
+    const { localMap, counts, restore } = setupLocalStorage();
+    try {
+      const tracks = makeBatchTracks(200);
+      const oldFavIds = new Set(tracks.slice(0, 100).map((t) => t.id));
+      const newFavIds = new Set(tracks.slice(100).map((t) => t.id));
+
+      const store = new GracePlayerStore();
+      const internals = store as unknown as {
+        initialized: boolean;
+        state: ReturnType<GracePlayerStore["getSnapshot"]>;
+        cache: { setPinned: (t: Track, pin: boolean) => Promise<void> };
+        policyManagedPinIds: Set<TrackId>;
+        policyReconcileEpoch: number;
+        reconcileOfflinePolicyBody: (epoch: number) => Promise<void>;
+      };
+      internals.initialized = true;
+      internals.cache = { setPinned: vi.fn(async () => undefined) };
+      internals.state = {
+        ...internals.state,
+        tracks,
+        searchIndex: new Map(tracks.map((t) => [t.id, t.title])),
+        favoriteIds: newFavIds,
+        pinned: new Set(oldFavIds),
+        pinning: new Set(),
+        offlinePolicy: "favorites",
+      };
+      internals.policyManagedPinIds = new Set(oldFavIds);
+
+      let notifications = 0;
+      const unsub = store.subscribe(() => {
+        notifications += 1;
+      });
+      await internals.reconcileOfflinePolicyBody(internals.policyReconcileEpoch);
+      unsub();
+
+      // Unbatching would be 100 unpins + 1 start + 300 pin updates + 1 finish = 402 notifications and 101 writes.
+      expect(notifications).toBeLessThan(20);
+      expect(counts.policyWrites).toBeLessThanOrEqual(6);
+      expect(store.getSnapshot().pinned).toEqual(newFavIds);
+      expect(store.getSnapshot().pinning.size).toBe(0);
+      expect(store.getSnapshot().offlineProgress).toEqual({
+        active: false,
+        completed: 100,
+        total: 100,
+        currentTitle: "",
+        failed: 0,
+      });
+      const persisted = JSON.parse(localMap.get("grace.policyPins.v1") ?? "[]") as Array<string>;
+      expect(new Set(persisted)).toEqual(newFavIds);
+    } finally {
+      restore();
+    }
+  });
+
+  it("flushes partial batches on error and respects cancellation via setOfflinePolicy('custom')", async () => {
+    const { localMap, restore } = setupLocalStorage();
+    try {
+      const tracks = makeBatchTracks(50);
+      const favIds = new Set(tracks.map((t) => t.id));
+
+      const store = new GracePlayerStore();
+      const internals = store as unknown as {
+        initialized: boolean;
+        state: ReturnType<GracePlayerStore["getSnapshot"]>;
+        cache: { setPinned: (t: Track, pin: boolean) => Promise<void> };
+        policyManagedPinIds: Set<TrackId>;
+        policyReconcileEpoch: number;
+        reconcileOfflinePolicyBody: (epoch: number) => Promise<void>;
+      };
+      internals.initialized = true;
+      let callCount = 0;
+      internals.cache = {
+        setPinned: vi.fn(async () => {
+          callCount += 1;
+          if (callCount === 11) throw new Error("network down");
+        }),
+      };
+      internals.state = {
+        ...internals.state,
+        tracks,
+        searchIndex: new Map(tracks.map((t) => [t.id, t.title])),
+        favoriteIds: favIds,
+        pinned: new Set(),
+        pinning: new Set(),
+        offlinePolicy: "favorites",
+      };
+      internals.policyManagedPinIds = new Set();
+
+      await internals.reconcileOfflinePolicyBody(internals.policyReconcileEpoch);
+      expect(store.getSnapshot().pinned.size).toBe(10);
+      expect(store.getSnapshot().pinning.size).toBe(0);
+      expect(store.getSnapshot().offlineProgress.active).toBe(false);
+      expect(store.getSnapshot().offlineProgress.completed).toBe(10);
+      expect(store.getSnapshot().offlineProgress.failed).toBe(1);
+      const persistedAfterError = JSON.parse(
+        localMap.get("grace.policyPins.v1") ?? "[]",
+      ) as Array<string>;
+      expect(persistedAfterError).toHaveLength(10);
+
+      // Switching to "custom" mid-reconcile clears policyPins and does not resurrect them.
+      callCount = 0;
+      internals.state = {
+        ...internals.state,
+        pinned: new Set(),
+        offlinePolicy: "favorites",
+      };
+      internals.policyManagedPinIds = new Set();
+      internals.cache = {
+        setPinned: vi.fn(async () => {
+          callCount += 1;
+          if (callCount === 5) {
+            store.setOfflinePolicy("custom");
+          }
+        }),
+      };
+      await internals.reconcileOfflinePolicyBody(internals.policyReconcileEpoch);
+      expect(store.getSnapshot().pinned.size).toBe(5);
+      expect(localMap.has("grace.policyPins.v1")).toBe(false);
+    } finally {
+      restore();
+    }
+  });
+
+  it("batches processPendingRepinsBody and reconcileCachedRevisionsBody stale evictions with exact parity", async () => {
+    const { localMap, restore } = setupLocalStorage();
+    try {
+      const tracks = makeBatchTracks(100);
+      const ids = new Set(tracks.map((t) => t.id));
+
+      const store = new GracePlayerStore();
+      const internals = store as unknown as {
+        initialized: boolean;
+        state: ReturnType<GracePlayerStore["getSnapshot"]>;
+        cache: {
+          setPinned: (t: Track, pin: boolean) => Promise<void>;
+          evictStaleForTracks: () => Promise<Set<TrackId>>;
+          listPins: () => Promise<Set<TrackId>>;
+          inspectStalePins: () => Promise<{
+            staleMetadata: ReadonlyArray<Track>;
+            staleAudio: ReadonlyArray<Track>;
+          }>;
+        };
+        pendingRepinIds: Set<TrackId>;
+        processPendingRepinsBody: (tracks: ReadonlyArray<Track>) => Promise<void>;
+        reconcileCachedRevisionsBody: (
+          tracks: ReadonlyArray<Track>,
+          preloadedPinnedIds?: ReadonlySet<TrackId>,
+        ) => Promise<void>;
+      };
+      internals.initialized = true;
+      internals.cache = {
+        setPinned: vi.fn(async () => undefined),
+        evictStaleForTracks: async () => new Set(),
+        listPins: async () => new Set(ids),
+        inspectStalePins: async () => ({ staleMetadata: [], staleAudio: tracks }),
+      };
+      internals.state = {
+        ...internals.state,
+        tracks,
+        pinned: new Set(ids),
+        pinning: new Set(),
+      };
+      internals.pendingRepinIds = new Set();
+
+      let notifications = 0;
+      const unsub = store.subscribe(() => {
+        notifications += 1;
+      });
+      await internals.reconcileCachedRevisionsBody(tracks, ids);
+      unsub();
+
+      // 100 stale evicts + 100 repins: unbatched would be 100 + 300 = 400 notifications.
+      expect(notifications).toBeLessThan(20);
+      expect(store.getSnapshot().pinned).toEqual(ids);
+      expect(store.getSnapshot().pinning.size).toBe(0);
+      expect(localMap.has("grace.pendingRepins.v1")).toBe(false);
+    } finally {
+      restore();
+    }
   });
 });

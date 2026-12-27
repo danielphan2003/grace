@@ -18,7 +18,7 @@ import { CONTENT_GUTTER, MINI_PLAYER_HEIGHT, useSafeAreaInsets, useTheme } from 
 import { copyText, triggerHaptic } from "../../ui/uikit.ts";
 import { computeDetailHeroFadeStops } from "../player/playerMotion.logic.ts";
 import { AlbumPairRow } from "./AlbumPairRow.tsx";
-import { albumTracksFor, artistTracksFor, trackById } from "./detailIndexes.ts";
+import { albumDetailTracksFor } from "./detailIndexes.ts";
 import {
   albumDetailParams,
   buildAlbumSharedKey,
@@ -94,20 +94,25 @@ export function AlbumDetailScreen(props: {
     };
   }, [props.artist, props.album, store]);
 
+  const detailTracks = useMemo(
+    () => albumDetailTracksFor(state.tracks, props.album, props.artist, props.seedTrackId),
+    [state.tracks, props.album, props.artist, props.seedTrackId],
+  );
+
   const albumTracks = useMemo(
     () =>
-      albumTracksFor(state.tracks, props.album, props.artist).toSorted(
+      detailTracks.albumTracks.toSorted(
         (a, b) =>
           (a.discNumber ?? 1) - (b.discNumber ?? 1) ||
           (a.trackNumber ?? 999) - (b.trackNumber ?? 999) ||
           a.title.localeCompare(b.title),
       ),
-    [state.tracks, props.album, props.artist],
+    [detailTracks.albumTracks],
   );
 
   const seed = useMemo(
-    () => trackById(state.tracks, props.seedTrackId) ?? albumTracks[0] ?? null,
-    [state.tracks, props.seedTrackId, albumTracks],
+    () => detailTracks.seed ?? albumTracks[0] ?? null,
+    [detailTracks.seed, albumTracks],
   );
   const totalMs = useMemo(() => totalDurationMs(albumTracks), [albumTracks]);
   const bottomPadding = state.activeTrackId !== null ? MINI_PLAYER_HEIGHT + 36 : 28;
@@ -161,8 +166,8 @@ export function AlbumDetailScreen(props: {
 
   // More by Artist (other albums by same artist in library, capped at 2)
   const allArtistAlbums = useMemo(
-    () => groupAlbums(artistTracksFor(state.tracks, props.artist), "", "Newest"),
-    [state.tracks, props.artist],
+    () => groupAlbums(detailTracks.artistTracks, "", "Newest"),
+    [detailTracks.artistTracks],
   );
   const moreByAlbums = useMemo(() => {
     const normalizedAlbum = props.album.trim().toLowerCase();

@@ -309,6 +309,11 @@ kt_jvm_library(
 )
 
 kt_jvm_library(
+    name = "track_index_cache_lib",
+    srcs = ["//:apps/mobile/Modules/GraceAudio/android/src/main/java/com/margelo/nitro/app/graceaudio/TrackIndexCache.kt"],
+)
+
+kt_jvm_library(
     name = "volume_hold_skip_machine_lib",
     srcs = ["//:apps/mobile/Modules/GraceAudio/android/src/main/java/com/margelo/nitro/app/graceaudio/VolumeHoldSkipMachine.kt"],
 )
@@ -362,12 +367,24 @@ kt_jvm_test(
     ],
 )
 
+kt_jvm_test(
+    name = "track_index_cache_test",
+    size = "small",
+    srcs = ["app/src/test/java/com/margelo/nitro/app/graceaudio/TrackIndexCacheTest.kt"],
+    test_class = "com.margelo.nitro.app.graceaudio.TrackIndexCacheTest",
+    deps = [
+        ":track_index_cache_lib",
+        "@maven//:junit_junit",
+    ],
+)
+
 test_suite(
     name = "unit_tests",
     tests = [
         ":artwork_hue_extractor_test",
         ":queue_diff_planner_test",
         ":recognize_audio_engine_test",
+        ":track_index_cache_test",
         ":volume_hold_skip_machine_test",
     ],
 )

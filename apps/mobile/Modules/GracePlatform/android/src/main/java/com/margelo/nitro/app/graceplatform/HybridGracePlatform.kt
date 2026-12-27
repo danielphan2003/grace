@@ -1491,7 +1491,6 @@ class HybridGracePlatform : HybridGracePlatformSpec() {
     private const val KEY_LEGACY_MIGRATED = "__grace_legacy_compose_migrated_v1"
     private const val KEY_LEGACY_OFFLINE_MIGRATED = "__grace_legacy_compose_offline_migrated_v1"
     private const val KEY_LOCAL_AUDIO_FOLDERS = "__grace_local_audio_folders_v1"
-    private const val PIN_INDEX_COMPACT_FILE = "grace_pin_index_v2.idx"
     private const val LOCAL_SCAN_CACHE_FILE = "local_scan_cache_v1.json"
     private const val IMAGE_ACCEPT_HEADER = "image/webp, image/jpeg"
     private const val KV_BLOB_THRESHOLD = 4096
@@ -1506,6 +1505,7 @@ class HybridGracePlatform : HybridGracePlatformSpec() {
     private const val MAX_CACHED_COVER_BYTES = 8 shl 20
     private const val PIN_INDEX_FLUSH_DEBOUNCE_MS = 1_000L
     private const val PIN_INDEX_VALIDATION_MAX_ATTEMPTS = 3
+    private const val PIN_INDEX_COMPACT_FILE = "grace_pin_index_v2.idx"
     private const val PIN_INDEX_ACTIVE_VALIDATION_PERIOD_MS = 60_000L
     private const val PIN_INDEX_ACTIVE_VALIDATION_MIN_INTERVAL_MS = 5_000L
     private const val ACTIVE_VALIDATION_ENTRY_LIMIT = 256

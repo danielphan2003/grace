@@ -62,7 +62,7 @@ export function getArtistTracksIndex(tracks: ReadonlyArray<Track>): ArtistTracks
     for (const key of keys) {
       const bucket = index.get(key);
       if (bucket) {
-        if (!bucket.includes(track)) bucket.push(track);
+        bucket.push(track);
       } else {
         index.set(key, [track]);
       }

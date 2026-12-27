@@ -133,6 +133,71 @@ describe("detailIndexes", () => {
     expect(artistTracksFor(rows, "Tlinh").map((t) => t.id)).toContain("t7");
   });
 
+  it("preserves artist bucket ordering for multi-artist, duplicate-id, and blank-artist tracks", () => {
+    const rows: Track[] = [
+      makeTrack({
+        id: "a1",
+        title: "First",
+        artist: "Björk",
+        artists: ["BJÖRK", " Björk ", "Thom"],
+      }),
+      makeTrack({
+        id: "a2",
+        title: "Second",
+        artist: "Thom",
+        artists: ["Björk", "thom"],
+      }),
+      makeTrack({
+        id: "a1",
+        title: "Duplicate id second",
+        artist: "Thom",
+        artists: ["Björk"],
+      }),
+      makeTrack({
+        id: "blank1",
+        title: "Blank one",
+        artist: "   ",
+        artists: ["", "  ", "Guest"],
+      }),
+      makeTrack({
+        id: "blank2",
+        title: "Blank two",
+        artist: "",
+        artists: [],
+      }),
+    ];
+    const index = getArtistTracksIndex(rows);
+    expect((index.get("björk") ?? []).map((t) => `${t.id}:${t.title}`)).toEqual([
+      "a1:First",
+      "a2:Second",
+      "a1:Duplicate id second",
+    ]);
+    expect((index.get("thom") ?? []).map((t) => `${t.id}:${t.title}`)).toEqual([
+      "a1:First",
+      "a2:Second",
+      "a1:Duplicate id second",
+    ]);
+    expect((index.get("guest") ?? []).map((t) => `${t.id}:${t.title}`)).toEqual([
+      "blank1:Blank one",
+    ]);
+    expect((index.get("") ?? []).map((t) => `${t.id}:${t.title}`)).toEqual([
+      "blank1:Blank one",
+      "blank2:Blank two",
+    ]);
+    for (const artist of ["Björk", "Thom", "Guest", "", "   "]) {
+      const key = artist.trim().toLowerCase();
+      const expected = rows.filter((t) => {
+        const keys = new Set<string>([t.artist.trim().toLowerCase()]);
+        for (const credit of t.artists ?? []) {
+          const creditKey = credit.trim().toLowerCase();
+          if (creditKey.length > 0) keys.add(creditKey);
+        }
+        return keys.has(key);
+      });
+      expect(artistTracksFor(rows, artist)).toEqual(expected);
+    }
+  });
+
   it("matches artist linear scans across case, whitespace, and multi-artist names", () => {
     const queries = ["Björk", " björk ", "Björk & Thom", "", "   ", "Unknown artist", "Nobody"];
     for (const artist of queries) {

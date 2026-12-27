@@ -19,6 +19,7 @@ export type CoverWidth = (typeof ALLOWED_COVER_WIDTHS)[number];
 export type CoverFormat = "avif" | "webp" | "jpeg";
 export const COVER_VARIANT_CACHE_MAX_BYTES = 64 * 1024 * 1024;
 export const COVER_VARIANT_MEMORY_CACHE_MAX_BYTES = 64 * 1024 * 1024;
+export const COVER_VARIANT_FALLBACK_TTL_MS = 60 * 1_000;
 const COVER_VARIANT_TOUCH_THROTTLE_MS = 5 * 60 * 1_000;
 export const CANONICAL_COVER_OPTIMIZE_MIN_BYTES = 16 * 1024;
 export const CANONICAL_COVER_MAX_WIDTH = 3000 as const;
@@ -199,6 +200,8 @@ const dirCaches = new Map<string, DirectoryCacheState>();
 interface VariantMemoryCacheEntry {
   readonly bytes: Uint8Array;
   readonly contentType: string;
+  readonly isFallback: boolean;
+  readonly expiresAtMs?: number | undefined;
 }
 const variantMemoryCache = new Map<string, VariantMemoryCacheEntry>();
 let variantMemoryCacheBytes = 0;
@@ -275,9 +278,17 @@ const getVariantGeneration = (hashKey: string): number => variantGenerations.get
 const variantKeyMatchesHash = (key: string, hashKey: string): boolean =>
   NodePath.basename(key).startsWith(`${hashKey}-`);
 
-const getMemoryCachedVariant = (destPath: string): VariantMemoryCacheEntry | undefined => {
+const getMemoryCachedVariant = (
+  destPath: string,
+  nowMs: number,
+): VariantMemoryCacheEntry | undefined => {
   const hit = variantMemoryCache.get(destPath);
   if (hit === undefined) return undefined;
+  if (hit.expiresAtMs !== undefined && nowMs >= hit.expiresAtMs) {
+    variantMemoryCache.delete(destPath);
+    variantMemoryCacheBytes = Math.max(0, variantMemoryCacheBytes - hit.bytes.byteLength);
+    return undefined;
+  }
   variantMemoryCache.delete(destPath);
   variantMemoryCache.set(destPath, hit);
   return hit;
@@ -1042,7 +1053,7 @@ export const statCachedVariant = Effect.fn("CoverVariants.statCachedVariant")(fu
   const nowMs = yield* Clock.currentTimeMillis;
   ensureCacheInitialized(resolveCoverCacheDir(dbPath), nowMs);
   const destPath = variantFilePath(dbPath, hash, width, format);
-  const cached = getMemoryCachedVariant(destPath);
+  const cached = getMemoryCachedVariant(destPath, nowMs);
   if (cached !== undefined) {
     touchCachedVariant(NodePath.dirname(destPath), destPath, nowMs);
     return cached.bytes.byteLength;
@@ -1076,20 +1087,20 @@ export const getOrCreateVariant = Effect.fn("CoverVariants.getOrCreateVariant")(
   const hashKey = sanitizeSegment(options.hash);
   const generation = getVariantGeneration(hashKey);
   const isStale = () => getVariantGeneration(hashKey) !== generation;
-  const memoryCached = getMemoryCachedVariant(destPath);
+  const memoryCached = getMemoryCachedVariant(destPath, nowMs);
   if (memoryCached !== undefined) {
     touchCachedVariant(dirPath, destPath, nowMs);
     return Option.some<CoverVariantResult>({
       bytes: memoryCached.bytes,
       contentType: memoryCached.contentType,
-      isFallback: false,
+      isFallback: memoryCached.isFallback,
     });
   }
   const cached = yield* Effect.promise(() => readCachedVariantBytes(destPath, nowMs));
   if (cached !== undefined) {
     const contentType = coverVariantMimeType(options.format);
     if (!isStale()) {
-      putMemoryCachedVariant(destPath, { bytes: cached, contentType });
+      putMemoryCachedVariant(destPath, { bytes: cached, contentType, isFallback: false });
     }
     return Option.some<CoverVariantResult>({
       bytes: cached,
@@ -1139,6 +1150,7 @@ export const getOrCreateVariant = Effect.fn("CoverVariants.getOrCreateVariant")(
           putMemoryCachedVariant(destPath, {
             bytes: result.bytes,
             contentType: result.contentType,
+            isFallback: false,
           });
         }
         return Exit.succeed(Option.some(result));
@@ -1162,17 +1174,25 @@ export const getOrCreateVariant = Effect.fn("CoverVariants.getOrCreateVariant")(
           putMemoryCachedVariant(destPath, {
             bytes: result.bytes,
             contentType: result.contentType,
+            isFallback: false,
           });
         }
         return Exit.succeed(Option.some(result));
       }
-      return Exit.succeed(
-        Option.some<CoverVariantResult>({
-          bytes: original.value.data,
-          contentType: original.value.mimeType,
+      const fallback: CoverVariantResult = {
+        bytes: original.value.data,
+        contentType: original.value.mimeType,
+        isFallback: true,
+      };
+      if (!isStale()) {
+        putMemoryCachedVariant(destPath, {
+          bytes: fallback.bytes,
+          contentType: fallback.contentType,
           isFallback: true,
-        }),
-      );
+          expiresAtMs: nowMs + COVER_VARIANT_FALLBACK_TTL_MS,
+        });
+      }
+      return Exit.succeed(Option.some(fallback));
     })().finally(() => {
       if (inFlightVariants.get(destPath) === job) {
         inFlightVariants.delete(destPath);

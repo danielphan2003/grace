@@ -7,8 +7,8 @@ import * as Option from "effect/Option";
 import type * as LibraryStore from "./LibraryStore.ts";
 import * as CoverVariants from "./CoverVariants.ts";
 
-const contentHash = (bytes: Uint8Array): string =>
-  NodeCrypto.createHash("sha256").update(bytes).digest("hex").slice(0, 24);
+const contentHash = (bytes: Uint8Array, suffix = ""): string =>
+  NodeCrypto.createHash("sha256").update(bytes).update(suffix).digest("hex").slice(0, 24);
 
 /**
  * Stores a fetched cover and returns the cover hash that tracks should reference.
@@ -42,11 +42,9 @@ export const storeCanonicalCoverFromSource = Effect.fn(
     yield* store.upsertCover({ hash: sourceHash, ...cover });
     return sourceHash;
   }
-  const upgradedHash = contentHash(optimized.data);
-  if (upgradedHash === sourceHash) {
-    yield* store.replaceCover({ hash: sourceHash, ...cover });
-    return sourceHash;
-  }
+  // Derive a fresh hash even when the optimized bytes equal the raw source bytes so
+  // clients holding the previous 1024px cover URL always fetch the upgraded image.
+  const upgradedHash = contentHash(optimized.data, ":canonical-upgrade");
   const existingUpgraded = yield* store.getCoverMeta(upgradedHash);
   if (Option.isNone(existingUpgraded)) {
     yield* store.upsertCover({ hash: upgradedHash, ...cover });

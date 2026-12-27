@@ -28,6 +28,21 @@ export type LocalScanRefreshPlan =
 
 const VALID_CODECS = new Set<string>(["flac", "opus", "aac", "mp3", "alac", "wav"]);
 const MAX_UNCHANGED_LOCAL_SCAN_TOKEN_CHARS = 4_096;
+const MAX_LOCAL_SCAN_REVISION_CHARS = 128;
+
+export function parseLocalScanRevision(rawRevision: string | null | undefined): string | null {
+  if (typeof rawRevision !== "string") return null;
+  const revision = rawRevision.trim();
+  if (revision.length === 0 || revision.length > MAX_LOCAL_SCAN_REVISION_CHARS) return null;
+  return revision;
+}
+
+export function resolveLocalScanForceFull(
+  requested: boolean,
+  bypassFlag: string | null | undefined,
+): boolean {
+  return requested || bypassFlag?.trim() === "1";
+}
 
 function recordEquals(a: ScannedLocalTrackRecord, b: ScannedLocalTrackRecord): boolean {
   return (
@@ -74,9 +89,18 @@ export function parseScannedLocalTracksJson(
   } catch {
     return [];
   }
-  if (!Array.isArray(parsed)) return [];
+  let items: ReadonlyArray<unknown>;
+  if (Array.isArray(parsed)) {
+    items = parsed;
+  } else if (parsed && typeof parsed === "object") {
+    const records = (parsed as Record<string, unknown>).records;
+    if (!Array.isArray(records)) return [];
+    items = records;
+  } else {
+    return [];
+  }
   const out: ScannedLocalTrackRecord[] = [];
-  for (const item of parsed) {
+  for (const item of items) {
     if (!item || typeof item !== "object") continue;
     const obj = item as Record<string, unknown>;
     const id = typeof obj.id === "string" ? obj.id.trim() : "";
@@ -138,21 +162,42 @@ export function parseUnchangedLocalScanToken(rawJson: string): UnchangedLocalSca
   if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return null;
   const obj = parsed as Record<string, unknown>;
   if (obj.unchanged !== true) return null;
-  const revision = typeof obj.revision === "string" ? obj.revision.trim() : "";
+  const revision = parseLocalScanRevision(typeof obj.revision === "string" ? obj.revision : null);
   const count = obj.count;
-  if (revision.length === 0 || typeof count !== "number" || !Number.isInteger(count) || count < 0) {
+  if (revision === null || typeof count !== "number" || !Number.isInteger(count) || count < 0) {
     return null;
   }
   return { unchanged: true, revision, count };
 }
 
+export function parseLocalScanFullRevision(rawJson: string): string | null {
+  if (rawJson.length === 0 || rawJson.charCodeAt(0) !== 0x7b) return null;
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(rawJson);
+  } catch {
+    return null;
+  }
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return null;
+  const obj = parsed as Record<string, unknown>;
+  if (!Array.isArray(obj.records)) return null;
+  return parseLocalScanRevision(typeof obj.revision === "string" ? obj.revision : null);
+}
+
 export function planLocalScanRefresh(
   rawJson: string,
   appliedRecords: ReadonlyArray<ScannedLocalTrackRecord> | null,
+  appliedRevision: string | null,
 ): LocalScanRefreshPlan {
   const token = parseUnchangedLocalScanToken(rawJson);
   if (token === null) return { kind: "full", rawJson };
-  if (appliedRecords === null || appliedRecords.length !== token.count) {
+  const revision = parseLocalScanRevision(appliedRevision);
+  if (
+    appliedRecords === null ||
+    appliedRecords.length !== token.count ||
+    revision === null ||
+    revision !== token.revision
+  ) {
     return { kind: "retry-full" };
   }
   return { kind: "unchanged", revision: token.revision, count: token.count };

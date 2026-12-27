@@ -1045,9 +1045,16 @@ class HybridGracePlatform : HybridGracePlatformSpec() {
         revision = obj.optString("revision", ""),
         count = obj.optInt("count", -1),
         cacheBytes = obj.optLong("cacheBytes", -1L),
+        checksum = obj.optString("checksum", ""),
       )
     }.getOrNull() ?: return null
-    if (meta.schemaVersion <= 0 || meta.revision.isEmpty() || meta.count < 0 || meta.cacheBytes < 0L) {
+    if (
+      meta.schemaVersion <= 0 ||
+      meta.revision.isEmpty() ||
+      meta.count < 0 ||
+      meta.cacheBytes < 0L ||
+      meta.checksum.isEmpty()
+    ) {
       return null
     }
     return meta
@@ -1055,8 +1062,13 @@ class HybridGracePlatform : HybridGracePlatformSpec() {
 
   private fun isLocalScanCacheValid(ctx: Context, meta: LocalScanCacheMeta): Boolean {
     if (meta.schemaVersion != LocalScanRevision.SCHEMA_VERSION) return false
+    if (meta.checksum.isEmpty()) return false
     val file = File(ctx.filesDir, LOCAL_SCAN_CACHE_FILE)
-    return file.isFile && file.length() > 0L && file.length() == meta.cacheBytes
+    if (!file.isFile || file.length() <= 0L || file.length() != meta.cacheBytes) return false
+    val actualChecksum = runCatching {
+      file.inputStream().use { input -> LocalScanChecksum.crc32Hex(input) }
+    }.getOrNull() ?: return false
+    return actualChecksum == meta.checksum
   }
 
   private fun loadLocalScanCacheRecords(ctx: Context): List<ScannedLocalTrackRecord>? {
@@ -1118,11 +1130,18 @@ class HybridGracePlatform : HybridGracePlatformSpec() {
     return out
   }
 
-  private fun writeLocalScanCacheRecords(ctx: Context, records: List<ScannedLocalTrackRecord>): Long {
+  private fun writeLocalScanCacheRecords(
+    ctx: Context,
+    records: List<ScannedLocalTrackRecord>,
+  ): LocalScanCacheWrite? {
     val target = File(ctx.filesDir, LOCAL_SCAN_CACHE_FILE)
     val payload = recordsToJsonArray(records).toString().toByteArray(Charsets.UTF_8)
     val written = writeFileAtomically(target) { it.writeBytes(payload) }
-    return if (written) payload.size.toLong() else -1L
+    if (!written) return null
+    return LocalScanCacheWrite(
+      bytes = payload.size.toLong(),
+      checksum = LocalScanChecksum.crc32Hex(payload),
+    )
   }
 
   private fun writeLocalScanCacheMeta(ctx: Context, meta: LocalScanCacheMeta) {
@@ -1132,6 +1151,7 @@ class HybridGracePlatform : HybridGracePlatformSpec() {
       .put("revision", meta.revision)
       .put("count", meta.count)
       .put("cacheBytes", meta.cacheBytes)
+      .put("checksum", meta.checksum)
       .toString()
     writeFileAtomically(target) { it.writeText(payload, Charsets.UTF_8) }
   }
@@ -1283,19 +1303,21 @@ class HybridGracePlatform : HybridGracePlatformSpec() {
       val ctx = context()
       val folders = readLocalAudioFolders(ctx)
       if (folders.isEmpty()) {
-        val cacheBytes = writeLocalScanCacheRecords(ctx, emptyList())
-        if (cacheBytes >= 0L) {
+        val revision = LocalScanRevision.compute(emptyList(), emptyList()) { false }
+        val written = writeLocalScanCacheRecords(ctx, emptyList())
+        if (written != null) {
           writeLocalScanCacheMeta(
             ctx,
             LocalScanCacheMeta(
               schemaVersion = LocalScanRevision.SCHEMA_VERSION,
-              revision = LocalScanRevision.compute(emptyList(), emptyList()) { false },
+              revision = revision,
               count = 0,
-              cacheBytes = cacheBytes,
+              cacheBytes = written.bytes,
+              checksum = written.checksum,
             ),
           )
         }
-        return@parallel "[]"
+        return@parallel localScanFullEnvelopeJson(revision, "[]")
       }
 
       val documents = collectLocalScanDocuments(ctx.contentResolver, folders)
@@ -1306,7 +1328,7 @@ class HybridGracePlatform : HybridGracePlatformSpec() {
 
         override fun readRecords(): List<ScannedLocalTrackRecord>? = loadLocalScanCacheRecords(ctx)
 
-        override fun writeRecords(records: List<ScannedLocalTrackRecord>): Long =
+        override fun writeRecords(records: List<ScannedLocalTrackRecord>): LocalScanCacheWrite? =
           writeLocalScanCacheRecords(ctx, records)
 
         override fun writeMeta(meta: LocalScanCacheMeta) = writeLocalScanCacheMeta(ctx, meta)
@@ -1316,9 +1338,16 @@ class HybridGracePlatform : HybridGracePlatformSpec() {
         loadCoverState = { localCoverStateLookup() },
         extractMetadata = { doc -> extractLocalScanMetadata(ctx, doc) },
         isCoverUriValid = { coverUri -> isLocalCoverUriValid(coverUri) },
+        forceFullKillSwitch = {
+          prefs().getString(LOCAL_SCAN_BYPASS_SENTINEL_KEY, null) == "1"
+        },
       )
       val result = engine.scan(folders, documents, forceFull)
-      result.sentinelJson() ?: recordsToJsonArray(result.records ?: emptyList()).toString()
+      result.sentinelJson()
+        ?: localScanFullEnvelopeJson(
+          result.revision,
+          recordsToJsonArray(result.records ?: emptyList()).toString(),
+        )
     }
 
   companion object : HybridGracePlatformSpec.Companion {
@@ -1333,6 +1362,7 @@ class HybridGracePlatform : HybridGracePlatformSpec() {
     private const val KEY_LEGACY_MIGRATED = "__grace_legacy_compose_migrated_v1"
     private const val KEY_LEGACY_OFFLINE_MIGRATED = "__grace_legacy_compose_offline_migrated_v1"
     private const val KEY_LOCAL_AUDIO_FOLDERS = "__grace_local_audio_folders_v1"
+    private const val LOCAL_SCAN_BYPASS_SENTINEL_KEY = "grace.mobile.localTracks.bypassSentinel.v1"
     private const val LOCAL_SCAN_CACHE_FILE = "local_scan_cache_v1.json"
     private const val LOCAL_SCAN_CACHE_META_FILE = "local_scan_cache_v1.meta.json"
     private const val IMAGE_ACCEPT_HEADER = "image/webp, image/jpeg"

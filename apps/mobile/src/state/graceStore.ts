@@ -36,8 +36,11 @@ import { useBlurredCoverLoader } from "../ui/RemoteImage.tsx";
 import type { GraceAppearancePref } from "../ui/theme.ts";
 import { applyAppearanceMode } from "../ui/uikit.ts";
 import {
+  parseLocalScanFullRevision,
+  parseLocalScanRevision,
   parseScannedLocalTracksJson,
   planLocalScanRefresh,
+  resolveLocalScanForceFull,
   shouldSkipLocalTrackRefresh,
   type ScannedLocalTrackRecord,
 } from "./localLibrary.logic.ts";
@@ -95,6 +98,8 @@ const PREF_AAC_OFFLOAD_KEY = "grace.playback.aac_offload.v1";
 const PREF_IGNORE_AUDIO_FOCUS_KEY = "grace.playback.ignore_audio_focus.v1";
 const PREF_VOLUME_LONG_PRESS_SKIP_KEY = "grace.playback.volume_long_press_skip.v1";
 const STORAGE_LOCAL_TRACKS_V1 = "grace.mobile.localTracks.v1";
+const STORAGE_LOCAL_SCAN_REVISION_V1 = "grace.mobile.localTracks.revision.v1";
+const STORAGE_LOCAL_SCAN_BYPASS_SENTINEL_V1 = "grace.mobile.localTracks.bypassSentinel.v1";
 
 export const DEFAULT_SERVER_URL = "https://grace.c-137.me";
 
@@ -103,6 +108,7 @@ const localAudioUris = new Map<TrackId, string>();
 const localCoverUris = new Map<TrackId, string>();
 let localScanSeq = 0;
 let lastAppliedLocalTrackRecords: ReadonlyArray<ScannedLocalTrackRecord> | null = null;
+let lastAppliedLocalScanRevision: string | null = null;
 
 let localModeDismissedState = false;
 const localModeDismissedListeners = new Set<() => void>();
@@ -154,28 +160,52 @@ function applyLocalTrackRecords(
   lastAppliedLocalTrackRecords = records;
 }
 
-export async function refreshLocalAudioLibrary(): Promise<number> {
+export interface RefreshLocalAudioLibraryOptions {
+  readonly forceFull?: boolean;
+}
+
+export async function refreshLocalAudioLibrary(
+  options: RefreshLocalAudioLibraryOptions = {},
+): Promise<number> {
   const store = getGraceStore();
   const seq = ++localScanSeq;
   const platform = gracePlatform();
+  const bypassSentinel = resolveLocalScanForceFull(
+    options.forceFull === true,
+    platform.getItem(STORAGE_LOCAL_SCAN_BYPASS_SENTINEL_V1),
+  );
   if (platform.listLocalAudioFolders().length === 0) {
     platform.removeItem(STORAGE_LOCAL_TRACKS_V1);
+    platform.removeItem(STORAGE_LOCAL_SCAN_REVISION_V1);
+    lastAppliedLocalScanRevision = null;
     if (!shouldSkipLocalTrackRefresh(lastAppliedLocalTrackRecords, [])) {
       applyLocalTrackRecords(store, []);
     }
     return 0;
   }
-  let rawJson = await platform.scanLocalAudioFolders(lastAppliedLocalTrackRecords === null);
+  let rawJson = await platform.scanLocalAudioFolders(
+    bypassSentinel ||
+      lastAppliedLocalTrackRecords === null ||
+      lastAppliedLocalScanRevision === null,
+  );
   if (seq !== localScanSeq) {
     return store.getSnapshot().localTrackCount;
   }
-  let plan = planLocalScanRefresh(rawJson, lastAppliedLocalTrackRecords);
+  let plan = planLocalScanRefresh(
+    rawJson,
+    lastAppliedLocalTrackRecords,
+    lastAppliedLocalScanRevision,
+  );
   if (plan.kind === "retry-full") {
     rawJson = await platform.scanLocalAudioFolders(true);
     if (seq !== localScanSeq) {
       return store.getSnapshot().localTrackCount;
     }
-    plan = planLocalScanRefresh(rawJson, lastAppliedLocalTrackRecords);
+    plan = planLocalScanRefresh(
+      rawJson,
+      lastAppliedLocalTrackRecords,
+      lastAppliedLocalScanRevision,
+    );
   }
   if (plan.kind === "unchanged") {
     return plan.count;
@@ -184,6 +214,13 @@ export async function refreshLocalAudioLibrary(): Promise<number> {
     return lastAppliedLocalTrackRecords?.length ?? store.getSnapshot().localTrackCount;
   }
   const records = parseScannedLocalTracksJson(plan.rawJson);
+  const fullRevision = parseLocalScanFullRevision(plan.rawJson);
+  lastAppliedLocalScanRevision = fullRevision;
+  if (fullRevision !== null) {
+    platform.setItem(STORAGE_LOCAL_SCAN_REVISION_V1, fullRevision);
+  } else {
+    platform.removeItem(STORAGE_LOCAL_SCAN_REVISION_V1);
+  }
   if (shouldSkipLocalTrackRefresh(lastAppliedLocalTrackRecords, records)) {
     return records.length;
   }
@@ -768,11 +805,24 @@ export function getGraceStore(): GraceClientStore {
   });
 
   const cachedLocalJson = gracePlatform().getItem(STORAGE_LOCAL_TRACKS_V1);
+  const cachedRevision = parseLocalScanRevision(
+    gracePlatform().getItem(STORAGE_LOCAL_SCAN_REVISION_V1),
+  );
   if (cachedLocalJson) {
     const cachedRecords = parseScannedLocalTracksJson(cachedLocalJson);
     if (cachedRecords.length > 0) {
       applyLocalTrackRecords(store, cachedRecords);
+      lastAppliedLocalScanRevision = cachedRevision;
+      if (cachedRevision === null) {
+        gracePlatform().removeItem(STORAGE_LOCAL_SCAN_REVISION_V1);
+      }
+    } else {
+      gracePlatform().removeItem(STORAGE_LOCAL_TRACKS_V1);
+      gracePlatform().removeItem(STORAGE_LOCAL_SCAN_REVISION_V1);
+      lastAppliedLocalScanRevision = null;
     }
+  } else if (cachedRevision !== null) {
+    gracePlatform().removeItem(STORAGE_LOCAL_SCAN_REVISION_V1);
   }
 
   // Watch for end-of-song sleep timer, offline policy updates, and active artwork hue.

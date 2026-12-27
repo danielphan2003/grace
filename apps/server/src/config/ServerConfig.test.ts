@@ -89,3 +89,47 @@ describe("ServerConfig GRACE_DEFER_COVER_OPTIMIZATION", () => {
     }),
   );
 });
+
+describe("ServerConfig cover optimization kill switches", () => {
+  const loadConfig = (env: Record<string, string | undefined>) =>
+    Effect.service(ServerConfig.ServerConfig).pipe(
+      Effect.provide(
+        ServerConfig.layer.pipe(
+          Layer.provide(ConfigProvider.layer(ConfigProvider.fromEnvRecord(env))),
+        ),
+      ),
+    );
+
+  it.effect("defaults total disable to false and batch size to 8", () =>
+    Effect.gen(function* () {
+      const defaults = yield* loadConfig({});
+      expect(defaults.coverOptimizationDisabled).toBe(false);
+      expect(defaults.coverOptimizationBatchSize).toBe(8);
+      const disabled = yield* loadConfig({ GRACE_COVER_OPTIMIZATION_DISABLED: "true" });
+      expect(disabled.coverOptimizationDisabled).toBe(true);
+      const enabled = yield* loadConfig({ GRACE_COVER_OPTIMIZATION_DISABLED: "false" });
+      expect(enabled.coverOptimizationDisabled).toBe(false);
+      const customBatch = yield* loadConfig({ GRACE_COVER_OPTIMIZATION_BATCH_SIZE: "16" });
+      expect(customBatch.coverOptimizationBatchSize).toBe(16);
+    }),
+  );
+
+  it.effect("rejects invalid disable and batch-size values at startup", () =>
+    Effect.gen(function* () {
+      for (const value of ["sometimes", "TRUE", "2"]) {
+        const exit = yield* Effect.exit(loadConfig({ GRACE_COVER_OPTIMIZATION_DISABLED: value }));
+        expect(exit._tag).toBe("Failure");
+        if (exit._tag === "Failure") {
+          expect(String(exit.cause)).toContain("GRACE_COVER_OPTIMIZATION_DISABLED");
+        }
+      }
+      for (const value of ["many", "2.5"]) {
+        const exit = yield* Effect.exit(loadConfig({ GRACE_COVER_OPTIMIZATION_BATCH_SIZE: value }));
+        expect(exit._tag).toBe("Failure");
+        if (exit._tag === "Failure") {
+          expect(String(exit.cause)).toContain("GRACE_COVER_OPTIMIZATION_BATCH_SIZE");
+        }
+      }
+    }),
+  );
+});

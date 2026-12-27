@@ -57,6 +57,10 @@ const logBackgroundFailure = (message: string) =>
 const backgroundScanLayer = Layer.effectDiscard(
   Effect.gen(function* () {
     const config = yield* ServerConfig.ServerConfig;
+    const coverOptimizationDisabled = config.coverOptimizationDisabled === true;
+    const coverOptimizeBatchLimit = CoverOptimizer.normalizeCoverOptimizeBatchLimit(
+      config.coverOptimizationBatchSize,
+    );
     const watchEnabled = config.watchMusicDir !== false;
     if (!config.scanOnStart && config.scanIntervalSec <= 0 && !watchEnabled) {
       return;
@@ -68,6 +72,19 @@ const backgroundScanLayer = Layer.effectDiscard(
     const coverUpgrader = yield* CoverUpgrader.CoverUpgrader;
     const hub = yield* SyncHub.SyncHub;
     const enrichTriggers = yield* Queue.sliding<void>(1);
+    const optimizeTriggers = yield* Queue.sliding<void>(1);
+    if (!coverOptimizationDisabled) {
+      yield* Effect.forkScoped(
+        Queue.take(optimizeTriggers).pipe(
+          Effect.andThen(
+            coverOptimizer
+              .processPending(coverOptimizeBatchLimit)
+              .pipe(logBackgroundFailure("Background cover optimization failed")),
+          ),
+          Effect.forever,
+        ),
+      );
+    }
 
     if (Option.isSome(config.acquisitionUrl ?? Option.none())) {
       yield* Effect.forkScoped(
@@ -158,11 +175,9 @@ const backgroundScanLayer = Layer.effectDiscard(
               yield* losslessUpgrader.reconcileSavedOnDemandMatches();
               Queue.offerUnsafe(enrichTriggers, undefined);
             }
-            yield* Effect.forkScoped(
-              coverOptimizer
-                .processPending(CoverOptimizer.COVER_OPTIMIZE_BACKGROUND_BATCH_LIMIT)
-                .pipe(logBackgroundFailure("Background cover optimization failed")),
-            );
+            if (!coverOptimizationDisabled) {
+              Queue.offerUnsafe(optimizeTriggers, undefined);
+            }
           }),
         ),
         Effect.catchTags({
@@ -301,15 +316,31 @@ const storageCompactionLayer = Layer.effectDiscard(
 
 const backgroundCoverOptimizeLayer = Layer.effectDiscard(
   Effect.gen(function* () {
+    const config = yield* ServerConfig.ServerConfig;
+    if (config.coverOptimizationDisabled === true) return;
     const coverOptimizer = yield* CoverOptimizer.CoverOptimizer;
+    const batchLimit = CoverOptimizer.normalizeCoverOptimizeBatchLimit(
+      config.coverOptimizationBatchSize,
+    );
     yield* Effect.forkScoped(
-      coverOptimizer
-        .processPending(CoverOptimizer.COVER_OPTIMIZE_BACKGROUND_BATCH_LIMIT)
-        .pipe(
-          logBackgroundFailure("Background cover optimization failed"),
-          Effect.delay(Duration.seconds(5)),
-          Effect.repeat(Schedule.spaced(Duration.seconds(2))),
-        ),
+      Effect.gen(function* () {
+        yield* Effect.sleep(Duration.millis(CoverOptimizer.COVER_OPTIMIZE_STARTUP_DELAY_MS));
+        while (true) {
+          const batch = yield* coverOptimizer
+            .processPending(batchLimit)
+            .pipe(
+              Effect.catchCause((cause) =>
+                Effect.logWarning("Background cover optimization failed").pipe(
+                  Effect.annotateLogs({ cause: String(cause) }),
+                  Effect.as(CoverOptimizer.EMPTY_COVER_OPTIMIZE_BATCH_RESULT),
+                ),
+              ),
+            );
+          yield* Effect.sleep(
+            Duration.millis(CoverOptimizer.coverOptimizeBackgroundPollDelayMs(batch)),
+          );
+        }
+      }),
     );
   }),
 ).pipe(Layer.provide(Main.services));

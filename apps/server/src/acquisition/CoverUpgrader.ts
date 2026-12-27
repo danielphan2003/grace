@@ -413,7 +413,10 @@ export const layer = Layer.effect(
               store,
               fetched.data,
               fetched.mimeType,
-              { deferOptimization: config.deferCoverOptimization !== false },
+              {
+                deferOptimization: config.deferCoverOptimization !== false,
+                optimizationDisabled: config.coverOptimizationDisabled === true,
+              },
             ).pipe(Effect.option);
             if (Option.isSome(hashOpt)) {
               const cursorOpt = yield* store
@@ -435,7 +438,10 @@ export const layer = Layer.effect(
         store,
         fetched.data,
         fetched.mimeType,
-        { deferOptimization: config.deferCoverOptimization !== false },
+        {
+          deferOptimization: config.deferCoverOptimization !== false,
+          optimizationDisabled: config.coverOptimizationDisabled === true,
+        },
       ).pipe(
         Effect.tapError((error) =>
           Effect.logWarning("Cover upgrade failed to store canonical cover").pipe(

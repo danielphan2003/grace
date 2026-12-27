@@ -6,6 +6,7 @@ import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as Semaphore from "effect/Semaphore";
 
+import * as ServerConfig from "../config/ServerConfig.ts";
 import * as DrainableWorker from "../util/DrainableWorker.ts";
 import * as CoverVariants from "./CoverVariants.ts";
 import type * as LibraryStore from "./LibraryStore.ts";
@@ -18,6 +19,10 @@ export const CANONICAL_COVER_OPTIMIZE_BACKOFF_MS = [
   30 * 60 * 1_000,
 ] as const;
 export const COVER_OPTIMIZE_BACKGROUND_BATCH_LIMIT = 8 as const;
+export const COVER_OPTIMIZE_MAX_BATCH_LIMIT = 64 as const;
+export const COVER_OPTIMIZE_STARTUP_DELAY_MS = 5_000 as const;
+export const COVER_OPTIMIZE_ACTIVE_POLL_INTERVAL_MS = 2_000 as const;
+export const COVER_OPTIMIZE_IDLE_POLL_INTERVAL_MS = 30_000 as const;
 
 export type CoverOptimizeOutcome = "optimized" | "attempted" | "failed" | "skipped";
 
@@ -28,6 +33,29 @@ export interface CoverOptimizeBatchResult {
   readonly failed: number;
   readonly skipped: number;
 }
+
+export const EMPTY_COVER_OPTIMIZE_BATCH_RESULT: CoverOptimizeBatchResult = Object.freeze({
+  checked: 0,
+  optimized: 0,
+  attempted: 0,
+  failed: 0,
+  skipped: 0,
+});
+
+export const normalizeCoverOptimizeBatchLimit = (limit: number | undefined): number => {
+  const normalized =
+    limit === undefined || !Number.isFinite(limit)
+      ? COVER_OPTIMIZE_BACKGROUND_BATCH_LIMIT
+      : Math.floor(limit);
+  return Math.max(1, Math.min(normalized, COVER_OPTIMIZE_MAX_BATCH_LIMIT));
+};
+
+export const coverOptimizeBackgroundPollDelayMs = (
+  result: Pick<CoverOptimizeBatchResult, "checked">,
+): number =>
+  result.checked > 0
+    ? COVER_OPTIMIZE_ACTIVE_POLL_INTERVAL_MS
+    : COVER_OPTIMIZE_IDLE_POLL_INTERVAL_MS;
 
 const backoffForAttempt = (attemptsAfterFailure: number): number => {
   const index = Math.min(
@@ -55,6 +83,9 @@ export const layer = Layer.effect(
   CoverOptimizer,
   Effect.gen(function* () {
     const store = yield* LibraryStoreService.LibraryStore;
+    const configOpt = yield* Effect.serviceOption(ServerConfig.ServerConfig);
+    const optimizationDisabled =
+      Option.isSome(configOpt) && configOpt.value.coverOptimizationDisabled === true;
     const optimizeSemaphore = yield* Semaphore.make(1);
     const pendingSemaphore = yield* Semaphore.make(1);
     const activeHashes = new Set<string>();
@@ -101,6 +132,7 @@ export const layer = Layer.effect(
     });
 
     const optimizeHash = Effect.fn("CoverOptimizer.optimizeHash")(function* (hash: string) {
+      if (optimizationDisabled) return "skipped" as const;
       return yield* optimizeSemaphore.withPermits(1)(
         Effect.gen(function* () {
           const nowMs = yield* Clock.currentTimeMillis;
@@ -209,7 +241,14 @@ export const layer = Layer.effect(
     );
 
     const requestOptimize = Effect.fn("CoverOptimizer.requestOptimize")(function* (hash: string) {
-      if (hash.length === 0 || queuedHashes.has(hash) || activeHashes.has(hash)) return false;
+      if (
+        optimizationDisabled ||
+        hash.length === 0 ||
+        queuedHashes.has(hash) ||
+        activeHashes.has(hash)
+      ) {
+        return false;
+      }
       queuedHashes.add(hash);
       const offered = yield* worker.enqueue(hash);
       if (!offered) {
@@ -222,10 +261,8 @@ export const layer = Layer.effect(
     const processPending = Effect.fn("CoverOptimizer.processPending")(function* (
       limit = COVER_OPTIMIZE_BACKGROUND_BATCH_LIMIT,
     ) {
-      const normalizedLimit = Number.isFinite(limit)
-        ? Math.floor(limit)
-        : COVER_OPTIMIZE_BACKGROUND_BATCH_LIMIT;
-      const safeLimit = Math.max(1, Math.min(normalizedLimit, 64));
+      if (optimizationDisabled) return EMPTY_COVER_OPTIMIZE_BATCH_RESULT;
+      const safeLimit = normalizeCoverOptimizeBatchLimit(limit);
       return yield* pendingSemaphore.withPermits(1)(
         Effect.gen(function* () {
           const nowMs = yield* Clock.currentTimeMillis;
@@ -235,6 +272,9 @@ export const layer = Layer.effect(
             nowMs,
             CANONICAL_COVER_OPTIMIZE_MAX_ATTEMPTS,
           );
+          if (candidates.length === 0) {
+            return EMPTY_COVER_OPTIMIZE_BATCH_RESULT;
+          }
           let checked = 0;
           let optimized = 0;
           let attempted = 0;

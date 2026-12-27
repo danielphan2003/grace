@@ -24,6 +24,7 @@ export interface TrackMetadataServices {
   readonly acquisitionBaseUrl: string | undefined;
   readonly importBaseUrl: string | undefined;
   readonly deferCoverOptimization?: boolean | undefined;
+  readonly coverOptimizationDisabled?: boolean | undefined;
 }
 
 const YOUTUBE_VIDEO_ID_RE = /^[A-Za-z0-9_-]{11}$/u;
@@ -300,7 +301,10 @@ export const applyTrackMetadataToLibrary = Effect.fn(
         store,
         fetchedCover.data,
         fetchedCover.mimeType,
-        { deferOptimization: services.deferCoverOptimization ?? true },
+        {
+          deferOptimization: services.deferCoverOptimization ?? true,
+          optimizationDisabled: services.coverOptimizationDisabled === true,
+        },
       );
     }
   }

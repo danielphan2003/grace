@@ -236,7 +236,15 @@ const withFakeBunImage = <A, E, R>(
     (fake) => Effect.sync(fake.restore),
   );
 
-const makeFileServicesLayer = (dbPath: string, musicDir: string) =>
+const makeFileServicesLayer = (
+  dbPath: string,
+  musicDir: string,
+  options?: {
+    readonly deferCoverOptimization?: boolean;
+    readonly coverOptimizationDisabled?: boolean;
+    readonly coverOptimizationBatchSize?: number;
+  },
+) =>
   Main.services.pipe(
     Layer.provideMerge(
       Sqlite.makeLayer(bunSqliteDriver, {
@@ -245,7 +253,7 @@ const makeFileServicesLayer = (dbPath: string, musicDir: string) =>
       }),
     ),
     Layer.provideMerge(Reactivity.layer),
-    Layer.provideMerge(makeTestConfigLayer({ dbPath, musicDir })),
+    Layer.provideMerge(makeTestConfigLayer({ dbPath, musicDir, ...options })),
     Layer.provideMerge(BunServices.layer),
   );
 
@@ -717,6 +725,188 @@ describe("@grace/server/library/CoverOptimization", () => {
       expect(NodeFS.existsSync(dbPath)).toBe(true);
     }).pipe(Effect.provide(BunServices.layer)),
   );
+
+  it.effect(
+    "total-disable switch keeps raw covers readable, leaves pending queue untouched without retry churn, and resumes when re-enabled",
+    () =>
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const tempDir = yield* fs.makeTempDirectoryScoped({ prefix: "grace-cover-total-disable-" });
+        const dbPath = path.join(tempDir, "grace.sqlite");
+        const musicDir = path.join(tempDir, "music");
+        yield* fs.makeDirectory(musicDir, { recursive: true });
+        const fixture = yield* fs.readFile(path.join(FIXTURES_TRACKS_DIR, "01-grace-note.flac"));
+        const raw = makeLargePng(1024, 1024, 22_200, 0x81);
+        yield* fs.writeFile(
+          path.join(musicDir, "track.flac"),
+          makeFlacWithEmbeddedCover(fixture, raw),
+        );
+
+        yield* withFakeBunImage("shrink", undefined, (fake) =>
+          Effect.gen(function* () {
+            let hash = "";
+            yield* Effect.gen(function* () {
+              const scanner = yield* LibraryScanner.LibraryScanner;
+              const store = yield* LibraryStore.LibraryStore;
+              const optimizer = yield* CoverOptimizer.CoverOptimizer;
+              const sql = yield* SqlClient.SqlClient;
+              yield* TestClock.setTime(4_000_000);
+              const summary = yield* scanner.scanNow();
+              expect(summary.coversExtracted).toBe(1);
+              expect(fake.encodeCalls).toHaveLength(0);
+
+              const tracks = yield* store.searchTracks("");
+              expect(tracks).toHaveLength(1);
+              hash = tracks[0]?.coverHash ?? "";
+              expect(hash.length).toBeGreaterThan(0);
+              const meta = Option.getOrThrow(yield* store.getCoverMeta(hash));
+              expect(meta.mimeType).toBe("image/png");
+              expect(meta.optimizeAttempted).toBe(false);
+              expect(meta.version).toBe(0);
+              const cover = Option.getOrThrow(yield* store.getCover(hash));
+              expect(Array.from(cover.data)).toEqual(Array.from(raw));
+
+              expect(yield* optimizer.processPending(10)).toEqual({
+                checked: 0,
+                optimized: 0,
+                attempted: 0,
+                failed: 0,
+                skipped: 0,
+              });
+              expect(yield* optimizer.optimizeHash(hash)).toBe("skipped");
+              expect(yield* optimizer.requestOptimize(hash)).toBe(false);
+              expect(fake.encodeCalls).toHaveLength(0);
+              expect(fake.spawnCalls()).toBe(0);
+
+              const rows = yield* sql<{
+                readonly optimize_attempts: number;
+                readonly optimize_attempted: number;
+                readonly optimize_next_attempt_at: number;
+              }>`SELECT optimize_attempts, optimize_attempted, optimize_next_attempt_at FROM covers WHERE hash = ${hash}`;
+              expect(rows[0]).toEqual({
+                optimize_attempts: 0,
+                optimize_attempted: 0,
+                optimize_next_attempt_at: 0,
+              });
+              const pending = yield* store.listPendingCoverOptimizations(
+                CoverVariants.CANONICAL_COVER_OPTIMIZE_MIN_BYTES,
+                10,
+                4_000_000,
+                CoverOptimizer.CANONICAL_COVER_OPTIMIZE_MAX_ATTEMPTS,
+              );
+              expect(pending.map((candidate) => candidate.hash)).toEqual([hash]);
+              const rescan = yield* scanner.scanNow();
+              expect(rescan.skippedUnchanged).toBe(1);
+              expect(fake.encodeCalls).toHaveLength(0);
+            }).pipe(
+              Effect.provide(
+                makeFileServicesLayer(dbPath, musicDir, {
+                  deferCoverOptimization: false,
+                  coverOptimizationDisabled: true,
+                }),
+              ),
+            );
+
+            yield* Effect.gen(function* () {
+              const store = yield* LibraryStore.LibraryStore;
+              const optimizer = yield* CoverOptimizer.CoverOptimizer;
+              const pending = yield* store.listPendingCoverOptimizations(
+                CoverVariants.CANONICAL_COVER_OPTIMIZE_MIN_BYTES,
+                10,
+                yield* Clock.currentTimeMillis,
+                CoverOptimizer.CANONICAL_COVER_OPTIMIZE_MAX_ATTEMPTS,
+              );
+              expect(pending.map((candidate) => candidate.hash)).toContain(hash);
+              const result = yield* optimizer.processPending(10);
+              expect(result).toEqual({
+                checked: 1,
+                optimized: 1,
+                attempted: 0,
+                failed: 0,
+                skipped: 0,
+              });
+              expect(fake.encodeCalls).toHaveLength(1);
+              const meta = Option.getOrThrow(yield* store.getCoverMeta(hash));
+              expect(meta.mimeType).toBe("image/webp");
+              expect(meta.optimizeAttempted).toBe(true);
+              expect(meta.version).toBe(1);
+            }).pipe(Effect.provide(makeFileServicesLayer(dbPath, musicDir)));
+          }),
+        );
+      }).pipe(Effect.provide(BunServices.layer)),
+  );
+
+  it.effect("bounds background backlog batches and uses active then idle poll scheduling", () =>
+    withFakeBunImage("shrink", undefined, (fake) =>
+      Effect.gen(function* () {
+        const store = yield* LibraryStore.LibraryStore;
+        const optimizer = yield* CoverOptimizer.CoverOptimizer;
+        for (let i = 0; i < 12; i += 1) {
+          const raw = makeLargePng(1024, 1024, 20_000 + i, 0x90 + i);
+          yield* CoverStorage.storeCanonicalCoverFromSource(store, raw, "image/png");
+        }
+        expect(fake.encodeCalls).toHaveLength(0);
+        const now = yield* Clock.currentTimeMillis;
+        const batchA = yield* optimizer.processPending(3);
+        expect(batchA).toEqual({ checked: 3, optimized: 3, attempted: 0, failed: 0, skipped: 0 });
+        expect(fake.encodeCalls).toHaveLength(3);
+        let pending = yield* store.listPendingCoverOptimizations(
+          CoverVariants.CANONICAL_COVER_OPTIMIZE_MIN_BYTES,
+          20,
+          now,
+          CoverOptimizer.CANONICAL_COVER_OPTIMIZE_MAX_ATTEMPTS,
+        );
+        expect(pending).toHaveLength(9);
+
+        const batchB = yield* optimizer.processPending();
+        expect(batchB.checked).toBe(CoverOptimizer.COVER_OPTIMIZE_BACKGROUND_BATCH_LIMIT);
+        expect(batchB.optimized).toBe(8);
+        expect(fake.encodeCalls).toHaveLength(11);
+        pending = yield* store.listPendingCoverOptimizations(
+          CoverVariants.CANONICAL_COVER_OPTIMIZE_MIN_BYTES,
+          20,
+          now,
+          CoverOptimizer.CANONICAL_COVER_OPTIMIZE_MAX_ATTEMPTS,
+        );
+        expect(pending).toHaveLength(1);
+
+        const batchC = yield* optimizer.processPending();
+        expect(batchC.checked).toBe(1);
+        expect(batchC.optimized).toBe(1);
+        expect(fake.encodeCalls).toHaveLength(12);
+        pending = yield* store.listPendingCoverOptimizations(
+          CoverVariants.CANONICAL_COVER_OPTIMIZE_MIN_BYTES,
+          20,
+          now,
+          CoverOptimizer.CANONICAL_COVER_OPTIMIZE_MAX_ATTEMPTS,
+        );
+        expect(pending).toHaveLength(0);
+        expect(CoverOptimizer.coverOptimizeBackgroundPollDelayMs({ checked: 1 })).toBe(
+          CoverOptimizer.COVER_OPTIMIZE_ACTIVE_POLL_INTERVAL_MS,
+        );
+        expect(CoverOptimizer.coverOptimizeBackgroundPollDelayMs({ checked: 0 })).toBe(
+          CoverOptimizer.COVER_OPTIMIZE_IDLE_POLL_INTERVAL_MS,
+        );
+      }).pipe(Effect.provide(makeTestServicesLayer())),
+    ).pipe(Effect.provide(BunServices.layer)),
+  );
+
+  it("normalizes configured cover optimization batch limits", () => {
+    expect(CoverOptimizer.normalizeCoverOptimizeBatchLimit(undefined)).toBe(
+      CoverOptimizer.COVER_OPTIMIZE_BACKGROUND_BATCH_LIMIT,
+    );
+    expect(CoverOptimizer.normalizeCoverOptimizeBatchLimit(Number.NaN)).toBe(
+      CoverOptimizer.COVER_OPTIMIZE_BACKGROUND_BATCH_LIMIT,
+    );
+    expect(CoverOptimizer.normalizeCoverOptimizeBatchLimit(0)).toBe(1);
+    expect(CoverOptimizer.normalizeCoverOptimizeBatchLimit(-5)).toBe(1);
+    expect(CoverOptimizer.normalizeCoverOptimizeBatchLimit(3.9)).toBe(3);
+    expect(CoverOptimizer.normalizeCoverOptimizeBatchLimit(16)).toBe(16);
+    expect(CoverOptimizer.normalizeCoverOptimizeBatchLimit(1_000)).toBe(
+      CoverOptimizer.COVER_OPTIMIZE_MAX_BATCH_LIMIT,
+    );
+  });
 
   it.effect(
     "guards in-flight optimization against concurrent replaceCover and commits newer bytes",

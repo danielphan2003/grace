@@ -755,6 +755,7 @@ export const applyTrackMetadata = Effect.fn("GraceOperations.applyTrackMetadata"
       acquisitionBaseUrl,
       importBaseUrl,
       deferCoverOptimization: config.deferCoverOptimization !== false,
+      coverOptimizationDisabled: config.coverOptimizationDisabled === true,
     },
     {
       trackId,
@@ -981,7 +982,10 @@ export const saveOnDemandTrack = Effect.fn("GraceOperations.saveOnDemandTrack")(
         store,
         fetched.data,
         fetched.mimeType,
-        { deferOptimization: config.deferCoverOptimization !== false },
+        {
+          deferOptimization: config.deferCoverOptimization !== false,
+          optimizationDisabled: config.coverOptimizationDisabled === true,
+        },
       );
     }
   }

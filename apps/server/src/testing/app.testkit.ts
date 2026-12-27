@@ -64,6 +64,8 @@ export interface TestAppOptions {
   readonly trustProxyAuth?: boolean | undefined;
   readonly devUser?: Option.Option<string> | undefined;
   readonly deferCoverOptimization?: boolean | undefined;
+  readonly coverOptimizationDisabled?: boolean | undefined;
+  readonly coverOptimizationBatchSize?: number | undefined;
   readonly watchMusicDir?: boolean | undefined;
   readonly watchDebounceMs?: number | undefined;
   readonly audioMuseUrl?: Option.Option<string> | undefined;
@@ -98,6 +100,12 @@ export const makeTestConfigLayer = (options: TestAppOptions = {}) =>
     scanIntervalSec: 0,
     ...(options.deferCoverOptimization !== undefined && {
       deferCoverOptimization: options.deferCoverOptimization,
+    }),
+    ...(options.coverOptimizationDisabled !== undefined && {
+      coverOptimizationDisabled: options.coverOptimizationDisabled,
+    }),
+    ...(options.coverOptimizationBatchSize !== undefined && {
+      coverOptimizationBatchSize: options.coverOptimizationBatchSize,
     }),
     ...(options.watchMusicDir !== undefined && { watchMusicDir: options.watchMusicDir }),
     ...(options.watchDebounceMs !== undefined && { watchDebounceMs: options.watchDebounceMs }),

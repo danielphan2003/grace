@@ -644,6 +644,7 @@ const readFlacMetadataBlocks = Effect.fnUntraced(function* (
 const make = Effect.gen(function* () {
   const config = yield* ServerConfig.ServerConfig;
   const deferCoverOptimization = config.deferCoverOptimization !== false;
+  const coverOptimizationDisabled = config.coverOptimizationDisabled === true;
   const fs = yield* FileSystem.FileSystem;
   const path = yield* Path.Path;
   const store = yield* LibraryStore.LibraryStore;
@@ -878,6 +879,7 @@ const make = Effect.gen(function* () {
         const effectiveHash = yield* coverSemaphore.withPermits(1)(
           CoverStorage.storeCanonicalCoverFromSource(store, data, mimeType, {
             deferOptimization: deferCoverOptimization,
+            optimizationDisabled: coverOptimizationDisabled,
           }),
         );
         knownCoverHashes.set(sourceHash, effectiveHash);

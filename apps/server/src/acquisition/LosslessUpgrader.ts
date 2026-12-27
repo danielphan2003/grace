@@ -286,6 +286,7 @@ export const layer = Layer.effect(
                       acquisitionBaseUrl,
                       importBaseUrl,
                       deferCoverOptimization: config.deferCoverOptimization !== false,
+                      coverOptimizationDisabled: config.coverOptimizationDisabled === true,
                     },
                     importedId,
                   );

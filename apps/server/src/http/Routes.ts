@@ -1116,6 +1116,7 @@ const apiRoutes = Effect.gen(function* () {
         acquisitionBaseUrl,
         importBaseUrl,
         deferCoverOptimization: config.deferCoverOptimization !== false,
+        coverOptimizationDisabled: config.coverOptimizationDisabled === true,
       },
       importedId,
     );

@@ -21,7 +21,10 @@ export const storeCanonicalCoverFromSource = Effect.fn(
   store: LibraryStore.LibraryStore["Service"],
   sourceBytes: Uint8Array,
   sourceMimeType: string,
-  options?: { readonly deferOptimization?: boolean },
+  options?: {
+    readonly deferOptimization?: boolean;
+    readonly optimizationDisabled?: boolean;
+  },
 ) {
   const sourceHash = contentHash(sourceBytes);
   const existing = yield* store.getCoverMeta(sourceHash);
@@ -31,8 +34,9 @@ export const storeCanonicalCoverFromSource = Effect.fn(
     return sourceHash;
   }
 
+  const optimizationDisabled = options?.optimizationDisabled === true;
   const deferOptimization = options?.deferOptimization ?? true;
-  if (deferOptimization) {
+  if (optimizationDisabled || deferOptimization) {
     const rawCover = {
       mimeType: sourceMimeType,
       data: sourceBytes,

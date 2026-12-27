@@ -47,6 +47,14 @@ Mint a device pairing code inside the running container:
 docker exec -it grace grace pair --data-dir /data --origin http://localhost:3880
 ```
 
+## Cover optimization
+
+Library scans store new canonical cover bytes immediately and optimize them to WebP in the background. The default background batch is 8 covers every 2 seconds while work is pending, polling every 30 seconds when idle.
+
+- `GRACE_DEFER_COVER_OPTIMIZATION=false` optimizes new canonical covers synchronously during scan instead of deferring them.
+- `GRACE_COVER_OPTIMIZATION_DISABLED=true` disables canonical cover optimization completely. Raw covers remain readable, pending rows stay queued without retry churn, and optimization resumes after the switch is turned off.
+- `GRACE_COVER_OPTIMIZATION_BATCH_SIZE` overrides the background batch size (default 8, clamped from 1 to 64). Requested covers are still optimized promptly through the lazy queue.
+
 ## Acquisition providers
 
 Run `grace _acquisition` on a private interface. The default listener is `127.0.0.1:5031`. Its `GET /providers/status` endpoint reports capabilities, PO-token readiness, the selected Soulseek mode and installed tool versions. The acquisition listener has no authentication.

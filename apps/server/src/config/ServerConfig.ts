@@ -51,6 +51,8 @@ export class ServerConfig extends Context.Service<
     readonly scanOnStart: boolean;
     readonly scanIntervalSec: number;
     readonly deferCoverOptimization?: boolean;
+    readonly coverOptimizationDisabled?: boolean;
+    readonly coverOptimizationBatchSize?: number;
     readonly watchMusicDir?: boolean;
     readonly watchDebounceMs?: number;
     readonly audioMuseUrl: Option.Option<string>;
@@ -94,6 +96,12 @@ const make = Effect.gen(function* () {
   const scanIntervalSec = yield* Config.Int("GRACE_SCAN_INTERVAL_SEC").pipe(Config.withDefault(0));
   const deferCoverOptimization = yield* Config.Boolean("GRACE_DEFER_COVER_OPTIMIZATION").pipe(
     Config.withDefault(true),
+  );
+  const coverOptimizationDisabled = yield* Config.Boolean("GRACE_COVER_OPTIMIZATION_DISABLED").pipe(
+    Config.withDefault(false),
+  );
+  const coverOptimizationBatchSize = yield* Config.Int("GRACE_COVER_OPTIMIZATION_BATCH_SIZE").pipe(
+    Config.withDefault(8),
   );
   const watchMusicDir = yield* Config.Boolean("GRACE_WATCH_MUSIC_DIR").pipe(
     Config.withDefault(true),
@@ -182,6 +190,8 @@ const make = Effect.gen(function* () {
     scanOnStart,
     scanIntervalSec,
     deferCoverOptimization,
+    coverOptimizationDisabled,
+    coverOptimizationBatchSize,
     watchMusicDir,
     watchDebounceMs,
     audioMuseUrl,

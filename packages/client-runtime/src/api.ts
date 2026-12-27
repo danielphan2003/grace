@@ -611,9 +611,17 @@ export class GraceApiClient {
     signal?: GraceAbortSignal,
   ): Promise<SyncEventsResponse> {
     const { sync } = this.clients();
-    return this.runWithSignal(sync.events({ query: { cursor, limit } }), signal, {
-      label: "Sync events failed",
-    });
+    const safeCursor = Number.isFinite(cursor) ? Math.max(0, Math.floor(cursor)) : 0;
+    const safeLimit = Number.isFinite(limit)
+      ? Math.max(1, Math.min(Math.floor(limit), 2000))
+      : 2000;
+    return this.runWithSignal(
+      sync.events({ query: { cursor: safeCursor, limit: safeLimit } }),
+      signal,
+      {
+        label: "Sync events failed",
+      },
+    );
   }
 
   async getQueue(signal?: GraceAbortSignal): Promise<PlaybackQueueState> {
@@ -753,11 +761,17 @@ export class GraceApiClient {
     return result.value;
   }
 
-  async recordPlay(trackId: TrackId, positionMs: number, playedAtMs?: number): Promise<void> {
+  async recordPlay(
+    trackId: TrackId,
+    positionMs: number,
+    playedAtMs?: number,
+    clientPlayId?: string,
+  ): Promise<void> {
     const payload = {
       trackId,
       positionMs: Math.max(0, Math.round(positionMs)),
       ...(playedAtMs !== undefined ? { playedAtMs: Math.max(0, Math.round(playedAtMs)) } : {}),
+      ...(clientPlayId !== undefined && clientPlayId.length > 0 ? { clientPlayId } : {}),
     };
     await this.rpcFirst(
       (client) => client["playback.recordPlay"](payload),

@@ -179,17 +179,62 @@ const CATALOG_PERSIST_DEBOUNCE_MS = 250;
 const FAVORITES_PERSIST_DEBOUNCE_MS = 250;
 const PIN_REVISIONS_FLUSH_DEBOUNCE_MS = 500;
 const TRACK_DELTA_FULL_REBUILD_THRESHOLD = 1024;
-const OFFLINE_REPLAY_CONCURRENCY = 16;
+const DEFAULT_OFFLINE_REPLAY_CONCURRENCY = 16;
+const MAX_OFFLINE_REPLAY_CONCURRENCY = 16;
+
+const normalizeOfflineReplayConcurrency = (
+  concurrency: number | undefined,
+  mode: "concurrent" | "serial" | undefined,
+): number => {
+  if (mode === "serial") return 1;
+  if (concurrency === undefined || Number.isNaN(concurrency)) {
+    return DEFAULT_OFFLINE_REPLAY_CONCURRENCY;
+  }
+  if (!Number.isFinite(concurrency)) {
+    return concurrency > 0 ? MAX_OFFLINE_REPLAY_CONCURRENCY : 1;
+  }
+  return Math.max(1, Math.min(MAX_OFFLINE_REPLAY_CONCURRENCY, Math.floor(concurrency)));
+};
+
+let clientPlayIdSeq = 0;
+
+const randomClientPlaySuffix = (): string => {
+  try {
+    const maybeCrypto = (
+      globalThis as {
+        readonly crypto?: { readonly getRandomValues?: (arr: Uint32Array) => Uint32Array };
+      }
+    ).crypto;
+    if (typeof maybeCrypto?.getRandomValues === "function") {
+      const buf = new Uint32Array(1);
+      maybeCrypto.getRandomValues(buf);
+      return (buf[0]! ^ clientPlayIdSeq).toString(36);
+    }
+  } catch {
+    // Fall back to the monotonic sequence below.
+  }
+  return "";
+};
+
+const makeClientPlayId = (playedAtMs: number): string => {
+  clientPlayIdSeq += 1;
+  return `play_${playedAtMs.toString(36)}_${clientPlayIdSeq.toString(36)}_${randomClientPlaySuffix()}`;
+};
+
+const makeFallbackPlayId = (trackId: TrackId, playedAtMs: number, positionMs: number): string =>
+  `legacy_${trackId}_${playedAtMs.toString(36)}_${positionMs.toString(36)}`;
 
 const runWithConcurrency = async <T>(
   items: ReadonlyArray<T>,
   concurrency: number,
   run: (item: T) => Promise<void>,
+  shouldCancel?: () => boolean,
 ): Promise<void> => {
   let next = 0;
   const workerCount = Math.min(Math.max(1, concurrency), items.length);
   const worker = async (): Promise<void> => {
     while (true) {
+      if (shouldCancel?.()) return;
       const index = next;
       next += 1;
       if (index >= items.length) return;
@@ -362,6 +407,10 @@ export class GraceClientStore {
   private pinRevisionsDirty = false;
   private pendingFavorites: Record<string, boolean> = {};
   private pendingPlays: Array<PendingPlayEvent> = [];
+  private readonly offlineReplayConcurrency: number;
+  private offlineReplayChain: Promise<void> = Promise.resolve();
+  private readonly favoriteMutationChains = new Map<string, Promise<void>>();
+  private readonly playMutationChains = new Map<string, Promise<void>>();
   private queueRevision = 0;
   private queueMembershipRevision = 0;
   private pushQueueTimer: unknown = undefined;
@@ -402,6 +451,10 @@ export class GraceClientStore {
       ? normalizeGraceServerUrl(options.defaultServerUrl)
       : DEFAULT_GRACE_SERVER_URL;
     this.liveHiddenGraceMs = options.liveHiddenGraceMs ?? 15_000;
+    this.offlineReplayConcurrency = normalizeOfflineReplayConcurrency(
+      options.offlineReplayConcurrency,
+      options.offlineReplayMode,
+    );
 
     const httpHost: GraceHttpHost = {
       getConnection: () => this.connection,
@@ -507,10 +560,13 @@ export class GraceClientStore {
             typeof item.playedAtMs === "number" && Number.isFinite(item.playedAtMs)
               ? Math.max(0, Math.round(item.playedAtMs))
               : undefined;
+          const playId =
+            typeof item.playId === "string" && item.playId.length > 0 ? item.playId : undefined;
           this.pendingPlays.push({
             trackId: item.trackId as TrackId,
             positionMs: Math.max(0, Math.round(item.positionMs)),
             ...(playedAtMs !== undefined ? { playedAtMs } : {}),
+            ...(playId !== undefined ? { playId } : {}),
           });
         }
       }
@@ -3153,6 +3209,24 @@ export class GraceClientStore {
     await this.recordPlayWithReplay(trackId, positionMs);
   }
 
+  private enqueueMutation(
+    key: string,
+    chains: Map<string, Promise<void>>,
+    run: () => Promise<void>,
+  ): Promise<void> {
+    const previous = chains.get(key) ?? Promise.resolve();
+    const next = previous.then(run, run);
+    const settled = next.then(
+      () => undefined,
+      () => undefined,
+    );
+    chains.set(key, settled);
+    void settled.then(() => {
+      if (chains.get(key) === settled) chains.delete(key);
+    });
+    return next;
+  }
+
   private async recordPlayWithReplay(trackId: TrackId, positionMs: number): Promise<void> {
     const cleanPos = Math.max(0, Math.round(positionMs));
     const origin = this.getTrackOrigin(trackId);
@@ -3160,10 +3234,13 @@ export class GraceClientStore {
     const api = this.getApiForTrack(trackId);
     if (!api) return;
     const playedAtMs = Date.now();
+    const playId = makeClientPlayId(playedAtMs);
     try {
-      await api.recordPlay(origin.rawTrackId, cleanPos, playedAtMs);
+      await this.enqueueMutation(`play:${trackId}`, this.playMutationChains, () =>
+        api.recordPlay(origin.rawTrackId, cleanPos, playedAtMs, playId),
+      );
     } catch {
-      this.pendingPlays.push({ trackId, positionMs: cleanPos, playedAtMs });
+      this.pendingPlays.push({ trackId, positionMs: cleanPos, playedAtMs, playId });
       if (this.pendingPlays.length > MAX_PENDING_PLAYS) {
         this.pendingPlays = this.pendingPlays.slice(-MAX_PENDING_PLAYS);
       }
@@ -3172,6 +3249,22 @@ export class GraceClientStore {
   }
 
   private async flushOfflineReplayQueue(targetEnvId?: EnvironmentId): Promise<void> {
+    const previous = this.offlineReplayChain;
+    let release!: () => void;
+    const gate = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    this.offlineReplayChain = previous.then(() => gate);
+    await previous;
+    try {
+      if (this.disposed) return;
+      await this.flushOfflineReplayQueueNow(targetEnvId);
+    } finally {
+      release();
+    }
+  }
+
+  private async flushOfflineReplayQueueNow(targetEnvId?: EnvironmentId): Promise<void> {
     const favEntries = Object.entries(this.pendingFavorites);
     let favoritesChanged = false;
     const replayableFavorites: Array<{
@@ -3197,65 +3290,134 @@ export class GraceClientStore {
       replayableFavorites.push({ trackId, favorite, rawTrackId: origin.rawTrackId, api });
     }
     try {
-      await runWithConcurrency(replayableFavorites, OFFLINE_REPLAY_CONCURRENCY, async (entry) => {
-        try {
-          await entry.api.setFavorite(entry.rawTrackId, entry.favorite);
-          if (this.pendingFavorites[entry.trackId] === entry.favorite) {
-            delete this.pendingFavorites[entry.trackId];
-            this.favoritesVersion += 1;
-            favoritesChanged = true;
+      await runWithConcurrency(
+        replayableFavorites,
+        this.offlineReplayConcurrency,
+        async (entry) => {
+          try {
+            await this.enqueueMutation(
+              `favorite:${entry.trackId}`,
+              this.favoriteMutationChains,
+              () => entry.api.setFavorite(entry.rawTrackId, entry.favorite),
+            );
+            if (this.pendingFavorites[entry.trackId] === entry.favorite) {
+              delete this.pendingFavorites[entry.trackId];
+              this.favoritesVersion += 1;
+              favoritesChanged = true;
+            }
+          } catch {
+            // Keep failed mutations queued for the next reconnect.
           }
-        } catch {
-          // Keep failed mutations queued for the next reconnect.
-        }
-      });
+        },
+        () => this.disposed,
+      );
     } finally {
       if (favoritesChanged) this.persistPendingFavorites();
     }
 
-    const playsSnapshot = this.pendingPlays;
-    if (playsSnapshot.length === 0) return;
-    const remainingFlags = new Array<boolean>(playsSnapshot.length).fill(true);
+    if (this.disposed) return;
+    const originalSnapshot = [...this.pendingPlays];
+    if (originalSnapshot.length === 0) return;
     const fallbackBaseMs = Date.now();
-    let nextPlayIndex = 0;
-    let stopScheduling = false;
+    let legacyNormalized = false;
+    const playsSnapshot: Array<PendingPlayEvent> = [];
+    for (let index = 0; index < originalSnapshot.length; index += 1) {
+      const play = originalSnapshot[index]!;
+      if (play.playedAtMs !== undefined) {
+        playsSnapshot.push(play);
+      } else {
+        legacyNormalized = true;
+        playsSnapshot.push({
+          ...play,
+          playedAtMs: Math.max(0, fallbackBaseMs - (originalSnapshot.length - index)),
+        });
+      }
+    }
+    if (legacyNormalized) {
+      // Persist assigned legacy timestamps before replay so retries keep the same order.
+      this.pendingPlays = [...playsSnapshot];
+      this.persistPendingPlays();
+    }
+    const remainingFlags = new Array<boolean>(playsSnapshot.length).fill(true);
     let playsChanged = false;
-    const worker = async (): Promise<void> => {
-      while (!stopScheduling) {
-        const index = nextPlayIndex;
-        nextPlayIndex += 1;
-        if (index >= playsSnapshot.length) return;
-        const play = playsSnapshot[index]!;
-        const origin = this.getTrackOrigin(play.trackId);
-        if (origin.environmentId === LOCAL_ENVIRONMENT_ID) {
-          remainingFlags[index] = false;
-          playsChanged = true;
-          continue;
-        }
-        if (targetEnvId !== undefined && origin.environmentId !== targetEnvId) continue;
-        const api = this.getApiForTrack(play.trackId);
-        if (!api) continue;
-        const playedAtMs =
-          play.playedAtMs ?? Math.max(0, fallbackBaseMs - (playsSnapshot.length - index));
-        try {
-          await api.recordPlay(origin.rawTrackId, play.positionMs, playedAtMs);
-          remainingFlags[index] = false;
-          playsChanged = true;
-        } catch {
-          stopScheduling = true;
-        }
+    const eligibleIndices: Array<number> = [];
+    for (let i = 0; i < playsSnapshot.length; i += 1) {
+      const play = playsSnapshot[i]!;
+      const origin = this.getTrackOrigin(play.trackId);
+      if (origin.environmentId === LOCAL_ENVIRONMENT_ID) {
+        remainingFlags[i] = false;
+        playsChanged = true;
+        continue;
+      }
+      if (targetEnvId !== undefined && origin.environmentId !== targetEnvId) continue;
+      const api = this.getApiForTrack(play.trackId);
+      if (!api) continue;
+      eligibleIndices.push(i);
+    }
+    const attemptPlay = async (index: number): Promise<boolean> => {
+      const play = playsSnapshot[index]!;
+      const origin = this.getTrackOrigin(play.trackId);
+      if (origin.environmentId === LOCAL_ENVIRONMENT_ID) {
+        remainingFlags[index] = false;
+        playsChanged = true;
+        return true;
+      }
+      if (targetEnvId !== undefined && origin.environmentId !== targetEnvId) return false;
+      const api = this.getApiForTrack(play.trackId);
+      if (!api) return false;
+      const playedAtMs = play.playedAtMs ?? 0;
+      const playId = play.playId ?? makeFallbackPlayId(play.trackId, playedAtMs, play.positionMs);
+      try {
+        await this.enqueueMutation(`play:${play.trackId}`, this.playMutationChains, () =>
+          api.recordPlay(origin.rawTrackId, play.positionMs, playedAtMs, playId),
+        );
+        remainingFlags[index] = false;
+        playsChanged = true;
+        return true;
+      } catch {
+        return false;
       }
     };
     try {
-      const workerCount = Math.min(OFFLINE_REPLAY_CONCURRENCY, playsSnapshot.length);
-      await Promise.all(Array.from({ length: workerCount }, () => worker()));
+      if (this.offlineReplayConcurrency <= 1) {
+        const blockedTracks = new Set<TrackId>();
+        for (const index of eligibleIndices) {
+          if (this.disposed) break;
+          const trackId = playsSnapshot[index]!.trackId;
+          if (blockedTracks.has(trackId)) continue;
+          const succeeded = await attemptPlay(index);
+          if (!succeeded) blockedTracks.add(trackId);
+        }
+      } else {
+        const groupsByTrack = new Map<TrackId, Array<number>>();
+        for (const index of eligibleIndices) {
+          const trackId = playsSnapshot[index]!.trackId;
+          const group = groupsByTrack.get(trackId) ?? [];
+          group.push(index);
+          groupsByTrack.set(trackId, group);
+        }
+        const groups = [...groupsByTrack.values()];
+        await runWithConcurrency(
+          groups,
+          this.offlineReplayConcurrency,
+          async (group) => {
+            for (const index of group) {
+              if (this.disposed) return;
+              const succeeded = await attemptPlay(index);
+              if (!succeeded) return;
+            }
+          },
+          () => this.disposed,
+        );
+      }
     } finally {
       const remainingPlays: Array<PendingPlayEvent> = [];
+      const snapshotSet = new Set(playsSnapshot);
       for (let i = 0; i < playsSnapshot.length; i += 1) {
         if (remainingFlags[i]) remainingPlays.push(playsSnapshot[i]!);
       }
-      if (this.pendingPlays.length > playsSnapshot.length) {
-        remainingPlays.push(...this.pendingPlays.slice(playsSnapshot.length));
+      for (const live of this.pendingPlays) {
+        if (!snapshotSet.has(live)) remainingPlays.push(live);
       }
       if (playsChanged || remainingPlays.length !== this.pendingPlays.length) {
         this.pendingPlays = remainingPlays;
@@ -5417,7 +5579,9 @@ export class GraceClientStore {
       return;
     }
     try {
-      await api.setFavorite(origin.rawTrackId, shouldFavorite);
+      await this.enqueueMutation(`favorite:${trackId}`, this.favoriteMutationChains, () =>
+        api.setFavorite(origin.rawTrackId, shouldFavorite),
+      );
       if (trackId in this.pendingFavorites) {
         delete this.pendingFavorites[trackId];
         this.favoritesVersion += 1;

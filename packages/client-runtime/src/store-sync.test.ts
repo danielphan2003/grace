@@ -1477,7 +1477,8 @@ describe("GraceClientStore sync", () => {
     expect(JSON.parse(rawStorage.getItem("grace.pendingFavorites.v1") ?? "{}")).toEqual({});
     expect(JSON.parse(rawStorage.getItem("grace.pendingPlays.v1") ?? "[]")).toEqual([]);
     expect(favoriteRequests).toEqual(["DELETE:trk_fail_2"]);
-    expect(playRequests).toEqual([pendingPlays[2]]);
+    expect(playRequests).toHaveLength(1);
+    expect(playRequests[0]).toMatchObject(pendingPlays[2]!);
     store.dispose();
   });
 

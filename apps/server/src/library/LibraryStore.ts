@@ -646,7 +646,11 @@ export class LibraryStore extends Context.Service<
       input: RecordPlayInput,
       options?: RecordPlayOptions,
     ) => Effect.Effect<
-      { readonly entry: ListeningHistoryEntry; readonly cursor: SyncCursor },
+      {
+        readonly entry: ListeningHistoryEntry;
+        readonly cursor: SyncCursor;
+        readonly deduped?: boolean;
+      },
       LibraryStoreError
     >;
     readonly recordPlayBatch: (
@@ -5502,7 +5506,35 @@ const make = Effect.gen(function* () {
     source: PlayEventSource,
     preservePosition: boolean,
     now: number,
+    dedupeKey?: string,
   ) {
+    if (dedupeKey !== undefined) {
+      const existing = yield* writer`
+        SELECT result_cursor
+        FROM applied_mutations
+        WHERE mutation_id = ${dedupeKey} AND user_id = ${userId}
+        LIMIT 1
+      `.pipe(Effect.flatMap(decodeAppliedMutationRows));
+      if (existing[0] !== undefined) {
+        const historyRows = yield* writer`
+          SELECT track_id, last_played_at_ms, last_position_ms, play_count
+          FROM listening_history
+          WHERE user_id = ${userId} AND track_id = ${trackId}
+          LIMIT 1
+        `.pipe(Effect.flatMap(decodeHistoryRows));
+        const row = historyRows[0];
+        return {
+          entry: ListeningHistoryEntry.make({
+            trackId: TrackId.make(row?.track_id ?? trackId),
+            lastPlayedAtMs: row?.last_played_at_ms ?? playedAtMs,
+            lastPositionMs: row?.last_position_ms ?? positionMs,
+            playCount: row?.play_count ?? 1,
+          }),
+          cursor: SyncCursor.make(existing[0].result_cursor),
+          deduped: true,
+        };
+      }
+    }
     const rows = yield* writer`
       INSERT INTO listening_history (
         user_id, track_id, last_played_at_ms, last_position_ms, play_count
@@ -5543,9 +5575,17 @@ const make = Effect.gen(function* () {
       VALUES ('HistoryChanged', ${entry.trackId}, ${userId}, ${payload}, ${now})
       RETURNING cursor
     `.pipe(Effect.flatMap(decodeCursorRows));
+    const cursor = SyncCursor.make(cursorRows[0]?.cursor ?? 0);
+    if (dedupeKey !== undefined) {
+      yield* writer`
+        INSERT INTO applied_mutations (mutation_id, user_id, result_cursor, created_at_ms)
+        VALUES (${dedupeKey}, ${userId}, ${cursor}, ${now})
+      `;
+    }
     return {
       entry,
-      cursor: SyncCursor.make(cursorRows[0]?.cursor ?? 0),
+      cursor,
+      deduped: false,
     };
   });
 
@@ -5555,6 +5595,8 @@ const make = Effect.gen(function* () {
     options?: RecordPlayOptions,
   ) {
     const now = yield* Clock.currentTimeMillis;
+    const dedupeKey =
+      input.clientPlayId !== undefined ? `play:${userId}:${input.clientPlayId}` : undefined;
     const result = yield* writer.withTransaction(
       recordPlayTx(
         userId,
@@ -5564,6 +5606,7 @@ const make = Effect.gen(function* () {
         options?.source ?? "grace",
         options?.preservePosition === true,
         now,
+        dedupeKey,
       ),
     );
     invalidatePlayStats();

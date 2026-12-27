@@ -2933,8 +2933,12 @@ export class GraceClientStore {
     if (entry?.youtubeVideoId) {
       return api.onDemandStreamUrl(entry.youtubeVideoId);
     }
-    const isSavedInLibrary =
-      this.state.tracks.some((t) => t.id === track.id) || this.state.favoriteIds.has(track.id);
+    const cache = this.cachedTrackIndexKey;
+    const isInTracks =
+      cache !== null && cache.sortedTracks === this.state.tracks
+        ? cache.tracksById.has(track.id)
+        : this.state.tracks.some((t) => t.id === track.id);
+    const isSavedInLibrary = isInTracks || this.state.favoriteIds.has(track.id);
     if (isSavedInLibrary) {
       return api.streamUrl(origin.rawTrackId);
     }
@@ -3279,16 +3283,22 @@ export class GraceClientStore {
 
       const trackIds: Array<TrackId> = [];
       let mappedIndex = -1;
-      let primaryTrackIds: Set<TrackId> | null = null;
+      let primaryTrackIds: ReadonlySet<TrackId> | ReadonlyMap<TrackId, Track> | null = null;
       for (let i = 0; i < this.state.queue.length; i += 1) {
         const track = this.state.queue[i]!;
         const origin = this.getTrackOrigin(track.id);
         if (origin.environmentId !== this.primaryRemoteEnvId) continue;
         if (isOnDemandTrackId(origin.rawTrackId)) {
           if (primaryTrackIds === null) {
-            primaryTrackIds = new Set<TrackId>();
-            for (let j = 0; j < primary.tracks.length; j += 1) {
-              primaryTrackIds.add(primary.tracks[j]!.id);
+            const cachedPrimary = this.sessionTrackStates.get(primary);
+            if (cachedPrimary !== undefined && cachedPrimary.tracks === primary.tracks) {
+              primaryTrackIds = cachedPrimary.byId;
+            } else {
+              const idSet = new Set<TrackId>();
+              for (let j = 0; j < primary.tracks.length; j += 1) {
+                idSet.add(primary.tracks[j]!.id);
+              }
+              primaryTrackIds = idSet;
             }
           }
           if (!primaryTrackIds.has(origin.rawTrackId)) continue;

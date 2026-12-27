@@ -3412,7 +3412,9 @@ export class GraceClientStore {
             await this.enqueueMutation(
               `favorite:${entry.trackId}`,
               this.favoriteMutationChains,
-              () => entry.api.setFavorite(entry.rawTrackId, entry.favorite),
+              async () => {
+                await entry.api.setFavorite(entry.rawTrackId, entry.favorite);
+              },
             );
             if (this.pendingFavorites[entry.trackId] === entry.favorite) {
               delete this.pendingFavorites[entry.trackId];
@@ -5698,9 +5700,9 @@ export class GraceClientStore {
       return;
     }
     try {
-      await this.enqueueMutation(`favorite:${trackId}`, this.favoriteMutationChains, () =>
-        api.setFavorite(origin.rawTrackId, shouldFavorite),
-      );
+      await this.enqueueMutation(`favorite:${trackId}`, this.favoriteMutationChains, async () => {
+        await api.setFavorite(origin.rawTrackId, shouldFavorite);
+      });
       if (trackId in this.pendingFavorites) {
         delete this.pendingFavorites[trackId];
         this.favoritesVersion += 1;

@@ -3225,7 +3225,7 @@ describe("Hillclimb 10 regression fixes", () => {
       "fetch",
       vi.fn(async (url: string) => {
         fetchUrls.push(url);
-        if (url === "/api/sync/events?cursor=1&limit=200&favorites=delta") {
+        if (url === "/api/sync/events?cursor=1&limit=2000&favorites=delta") {
           return Response.json({
             fromCursor: 1,
             cursor: 3,
@@ -3296,7 +3296,7 @@ describe("Hillclimb 10 regression fixes", () => {
         [trackA.id, false, 2_000],
       ]),
     );
-    expect(fetchUrls).toEqual(["/api/sync/events?cursor=1&limit=200&favorites=delta"]);
+    expect(fetchUrls).toEqual(["/api/sync/events?cursor=1&limit=2000&favorites=delta"]);
     expect(favorites).not.toHaveBeenCalled();
     sync.dispose();
   });
@@ -3347,7 +3347,7 @@ describe("Hillclimb 10 regression fixes", () => {
       "fetch",
       vi.fn(async (url: string) => {
         fetchUrls.push(url);
-        if (url === "/api/sync/events?cursor=1&limit=200&favorites=delta") {
+        if (url === "/api/sync/events?cursor=1&limit=2000&favorites=delta") {
           return Response.json({
             fromCursor: 1,
             cursor: 2,
@@ -3402,7 +3402,7 @@ describe("Hillclimb 10 regression fixes", () => {
     });
     await vi.waitFor(() => expect(favorites).toHaveBeenCalledWith([trackA.id]));
     expect(favoriteToggled).not.toHaveBeenCalled();
-    expect(fetchUrls).toEqual(["/api/sync/events?cursor=1&limit=200&favorites=delta"]);
+    expect(fetchUrls).toEqual(["/api/sync/events?cursor=1&limit=2000&favorites=delta"]);
     sync.dispose();
   });
 
@@ -3809,9 +3809,7 @@ describe("Wave 4 Round 4 fixes", () => {
       data: JSON.stringify({ _tag: "LibraryUpdated", syncCursor: 11 }),
     });
     await vi.waitFor(() =>
-      expect(fetchedCursors).toEqual([
-        "/api/sync/events?cursor=10&limit=2000&favorites=delta",
-      ]),
+      expect(fetchedCursors).toEqual(["/api/sync/events?cursor=10&limit=2000&favorites=delta"]),
     );
 
     // While cursor 11 is in-flight, notification 12 arrives on WebSocket.
@@ -3867,7 +3865,7 @@ describe("Wave 4 Round 4 fixes", () => {
       "fetch",
       vi.fn(async (url: string) => {
         requests.push(url);
-        if (url === "/api/sync/events?cursor=10&limit=2000") {
+        if (url === "/api/sync/events?cursor=10&limit=2000&favorites=delta") {
           return Response.json({
             fromCursor: 10,
             cursor: 12,
@@ -3879,7 +3877,7 @@ describe("Wave 4 Round 4 fixes", () => {
             ],
           });
         }
-        if (url === "/api/sync/events?cursor=12&limit=2000") {
+        if (url === "/api/sync/events?cursor=12&limit=2000&favorites=delta") {
           return Response.json({
             fromCursor: 12,
             cursor: 16,
@@ -3920,8 +3918,8 @@ describe("Wave 4 Round 4 fixes", () => {
     });
     await done;
     expect(requests).toEqual([
-      "/api/sync/events?cursor=10&limit=2000",
-      "/api/sync/events?cursor=12&limit=2000",
+      "/api/sync/events?cursor=10&limit=2000&favorites=delta",
+      "/api/sync/events?cursor=12&limit=2000&favorites=delta",
     ]);
     expect(applied).toEqual(["events-a", "events-b", "events-c"]);
     expect(cursorUpdates).toEqual([16]);
@@ -3998,7 +3996,7 @@ describe("Wave 4 Round 4 fixes", () => {
       data: JSON.stringify({ _tag: "LibraryUpdated", syncCursor: 11 }),
     });
     await done;
-    expect(requests).toEqual(["/api/sync/events?cursor=10&limit=2000"]);
+    expect(requests).toEqual(["/api/sync/events?cursor=10&limit=2000&favorites=delta"]);
     expect(applied).not.toHaveBeenCalled();
     sync.dispose();
   });
@@ -4065,7 +4063,7 @@ describe("Wave 4 Round 4 fixes", () => {
       data: JSON.stringify({ _tag: "LibraryUpdated", syncCursor: 11 }),
     });
     await closed;
-    expect(requests).toEqual(["/api/sync/events?cursor=10&limit=2000"]);
+    expect(requests).toEqual(["/api/sync/events?cursor=10&limit=2000&favorites=delta"]);
     expect(applied).not.toHaveBeenCalled();
     sync.dispose();
   });

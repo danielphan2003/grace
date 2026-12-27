@@ -122,7 +122,7 @@ describe("LiveSync sync event page hardening", () => {
       data: JSON.stringify({ _tag: "LibraryUpdated", syncCursor: 2010 }),
     });
     await done;
-    expect(requests).toEqual(["/api/sync/events?cursor=10&limit=2000"]);
+    expect(requests).toEqual(["/api/sync/events?cursor=10&limit=2000&favorites=delta"]);
     expect(applied).toHaveLength(2000);
     expect(new Set(applied).size).toBe(2000);
     expect(cursorUpdates).toEqual([2010]);
@@ -138,7 +138,7 @@ describe("LiveSync sync event page hardening", () => {
       "fetch",
       vi.fn(async (url: string) => {
         if (url.startsWith("/api/sync/events")) fetched.push(url);
-        if (url === "/api/sync/events?cursor=10&limit=2000") {
+        if (url === "/api/sync/events?cursor=10&limit=2000&favorites=delta") {
           return Response.json({
             fromCursor: 10,
             cursor: 11,
@@ -153,7 +153,7 @@ describe("LiveSync sync event page hardening", () => {
             ],
           });
         }
-        if (url === "/api/sync/events?cursor=11&limit=2000") {
+        if (url === "/api/sync/events?cursor=11&limit=2000&favorites=delta") {
           if (failSecondPage) return Response.json({ error: "unavailable" }, { status: 503 });
           return Response.json({
             fromCursor: 11,
@@ -205,8 +205,8 @@ describe("LiveSync sync event page hardening", () => {
     });
     await closed;
     expect(fetched).toEqual([
-      "/api/sync/events?cursor=10&limit=2000",
-      "/api/sync/events?cursor=11&limit=2000",
+      "/api/sync/events?cursor=10&limit=2000&favorites=delta",
+      "/api/sync/events?cursor=11&limit=2000&favorites=delta",
     ]);
     expect(applied).toEqual([]);
     expect(cursorUpdates).toEqual([]);

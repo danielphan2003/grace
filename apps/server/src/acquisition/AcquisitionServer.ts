@@ -65,10 +65,9 @@ type CatalogSong = {
   readonly youtubeVideoId?: string;
 };
 
-class InvalidVideoIdError extends Schema.TaggedError<InvalidVideoIdError>()(
-  "InvalidVideoIdError",
-  { videoId: Schema.String },
-) {
+class InvalidVideoIdError extends Schema.TaggedError<InvalidVideoIdError>()("InvalidVideoIdError", {
+  videoId: Schema.String,
+}) {
   override get message(): string {
     return "invalid video id";
   }

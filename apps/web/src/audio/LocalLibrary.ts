@@ -1,20 +1,21 @@
 // @effect-diagnostics globalDate:off globalTimers:off cryptoRandomUUID:off -- browser-local IndexedDB + OPFS audio library with pure-TypeScript binary metadata parsing and debounced metadata writes.
-import type {
-  AudioCodec,
-  CreateMusicMemoryInput,
-  ListeningHistoryEntry,
-  LyricLine,
-  LyricsDocument,
-  LyricsFormat,
-  LyricVoice,
-  LyricWord,
-  MemoryId,
-  MusicMemory,
-  Track,
-  TrackId,
-  UserId,
+import {
+  isNonEmptyString,
+  type AudioCodec,
+  type CreateMusicMemoryInput,
+  type ListeningHistoryEntry,
+  type LyricLine,
+  type LyricsDocument,
+  type LyricsFormat,
+  type LyricVoice,
+  type LyricWord,
+  type MemoryId,
+  type MusicMemory,
+  type Track,
+  type TrackId,
+  type UserId,
 } from "@grace/contracts";
-import { isInt, isNonEmptyString } from "@grace/client-runtime";
+import { isInt } from "@grace/client-runtime";
 import * as Predicate from "effect/Predicate";
 import { LruCache } from "../lib/lruCache.ts";
 

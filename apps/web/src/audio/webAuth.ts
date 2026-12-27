@@ -2,7 +2,6 @@
 import {
   buildRelayVirtualServerUrl,
   createRelayWebFetch,
-  isNonEmptyString,
   LOCAL_ENVIRONMENT_ID,
   normalizeRelayConfig,
   normalizeServerUrl as normalizeBaseUrl,
@@ -19,6 +18,7 @@ import {
   type LinkedEnvironmentConfig,
   type RelayConfig,
 } from "@grace/client-runtime";
+import { isNonEmptyString } from "@grace/contracts";
 import * as Predicate from "effect/Predicate";
 
 const REMOTE_ENV_STORAGE_KEY = "grace.web.remoteEnv.v1";

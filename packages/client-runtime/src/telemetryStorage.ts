@@ -1,7 +1,17 @@
-import type {
-  FederatedGlobalModelResponse,
-  HistoryMlPriorsResponse,
-  PlaybackTelemetryEvent,
+import {
+  isFiniteNumber,
+  isNonEmptyString,
+  isNonNegativeSafeInt,
+  isSafeInt,
+  PlaybackAudioFlow,
+  PlaybackOutcome,
+  PlaybackPlatform,
+  PlaybackSkipSource,
+  PlaybackSongZone,
+  PlaybackTrigger,
+  type FederatedGlobalModelResponse,
+  type HistoryMlPriorsResponse,
+  type PlaybackTelemetryEvent,
 } from "@grace/contracts";
 import * as Predicate from "effect/Predicate";
 import type { GraceStorageHost } from "./host.ts";
@@ -21,75 +31,33 @@ export interface StoredFederatedState {
   readonly lastSyncMs: number | null;
 }
 
-const isFiniteNumber = (value: unknown): value is number =>
-  typeof value === "number" && Number.isFinite(value);
-
-const isInteger = (value: unknown): value is number =>
-  typeof value === "number" && Number.isInteger(value);
-
-const isNonNegativeInt = (value: unknown): value is number => isInteger(value) && value >= 0;
-
 const isOptionalFinite = (value: unknown): boolean => value === undefined || isFiniteNumber(value);
 
-const isEnumMember = (value: unknown, allowed: ReadonlyArray<string>): boolean =>
-  typeof value === "string" && allowed.includes(value);
+const isEnumMember = (value: unknown, allowed: ReadonlySet<string>): boolean =>
+  typeof value === "string" && allowed.has(value);
 
-const PLAYBACK_SONG_ZONES: ReadonlyArray<string> = ["opening", "early", "middle", "late", "ending"];
-const PLAYBACK_AUDIO_FLOWS: ReadonlyArray<string> = [
-  "silent",
-  "intro",
-  "verse",
-  "chorus",
-  "climax",
-  "outro",
-  "instrumental",
-  "unknown",
-];
-const PLAYBACK_OUTCOMES: ReadonlyArray<string> = [
-  "completed",
-  "skipped",
-  "switched",
-  "interrupted",
-];
-const PLAYBACK_SKIP_SOURCES: ReadonlyArray<string> = [
-  "none",
-  "in_app",
-  "notification",
-  "lockscreen",
-  "volume_key",
-  "media_key",
-  "other_device",
-  "auto",
-  "unknown",
-];
-const PLAYBACK_TRIGGERS: ReadonlyArray<string> = [
-  "manual_pick",
-  "manual_search",
-  "manual_replay",
-  "auto_queue",
-  "auto_shuffle",
-  "auto_tiered_shuffle",
-  "auto_repeat",
-  "unknown",
-];
-const PLAYBACK_PLATFORMS: ReadonlyArray<string> = ["web", "desktop", "mobile"];
+const PLAYBACK_SONG_ZONES: ReadonlySet<string> = new Set(PlaybackSongZone.literals);
+const PLAYBACK_AUDIO_FLOWS: ReadonlySet<string> = new Set(PlaybackAudioFlow.literals);
+const PLAYBACK_OUTCOMES: ReadonlySet<string> = new Set(PlaybackOutcome.literals);
+const PLAYBACK_SKIP_SOURCES: ReadonlySet<string> = new Set(PlaybackSkipSource.literals);
+const PLAYBACK_TRIGGERS: ReadonlySet<string> = new Set(PlaybackTrigger.literals);
+const PLAYBACK_PLATFORMS: ReadonlySet<string> = new Set(PlaybackPlatform.literals);
 
 function sanitizeLocalEvent(raw: unknown): PlaybackTelemetryEvent | null {
   if (!Predicate.isObject(raw)) return null;
   const r = raw;
   if (
-    typeof r.eventId !== "string" ||
-    r.eventId.length === 0 ||
-    (r.trackId !== undefined && typeof r.trackId !== "string") ||
+    !isNonEmptyString(r.eventId) ||
+    (r.trackId !== undefined && !isNonEmptyString(r.trackId)) ||
     typeof r.title !== "string" ||
     typeof r.artist !== "string" ||
     typeof r.album !== "string" ||
-    !isNonNegativeInt(r.durationMs) ||
-    !isInteger(r.startedAtMs) ||
-    !isInteger(r.endedAtMs) ||
-    !isInteger(r.tzOffsetMin) ||
-    !isNonNegativeInt(r.playedMs) ||
-    !isNonNegativeInt(r.endedPositionMs) ||
+    !isNonNegativeSafeInt(r.durationMs) ||
+    !isSafeInt(r.startedAtMs) ||
+    !isSafeInt(r.endedAtMs) ||
+    !isSafeInt(r.tzOffsetMin) ||
+    !isNonNegativeSafeInt(r.playedMs) ||
+    !isNonNegativeSafeInt(r.endedPositionMs) ||
     !isFiniteNumber(r.completionRatio) ||
     !isEnumMember(r.songZone, PLAYBACK_SONG_ZONES) ||
     !isEnumMember(r.audioFlow, PLAYBACK_AUDIO_FLOWS) ||
@@ -97,18 +65,18 @@ function sanitizeLocalEvent(raw: unknown): PlaybackTelemetryEvent | null {
     !isEnumMember(r.skipSource, PLAYBACK_SKIP_SOURCES) ||
     !isEnumMember(r.playTrigger, PLAYBACK_TRIGGERS) ||
     !isEnumMember(r.platform, PLAYBACK_PLATFORMS) ||
-    !isNonNegativeInt(r.queueLength) ||
-    !isInteger(r.queueIndex) ||
-    !isNonNegativeInt(r.sessionSkipStreak) ||
-    !isNonNegativeInt(r.sessionTrackIndex) ||
-    !isNonNegativeInt(r.inactivityGapMs) ||
+    !isNonNegativeSafeInt(r.queueLength) ||
+    !isSafeInt(r.queueIndex) ||
+    !isNonNegativeSafeInt(r.sessionSkipStreak) ||
+    !isNonNegativeSafeInt(r.sessionTrackIndex) ||
+    !isNonNegativeSafeInt(r.inactivityGapMs) ||
     !isOptionalFinite(r.volumeStart) ||
     !isOptionalFinite(r.volumeEnd) ||
     !isOptionalFinite(r.volumeDelta) ||
     !isOptionalFinite(r.volumeFluctuation) ||
     !isOptionalFinite(r.volumeDeltaOpening) ||
     !isOptionalFinite(r.volumeDeltaClimax) ||
-    !isNonNegativeInt(r.volumeArtifactCount) ||
+    !isNonNegativeSafeInt(r.volumeArtifactCount) ||
     !isOptionalFinite(r.audioMuseAffinity)
   ) {
     return null;

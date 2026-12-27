@@ -1,6 +1,5 @@
 // @effect-diagnostics globalFetch:off globalTimers:off cryptoRandomUUID:off globalDate:off globalRandom:off -- Cache Storage holds the shared catalog and cursor together, never user data.
 import {
-  isNonEmptyString,
   isSyncCursor,
   parseLibraryStats,
   parseSyncDeltaResponse,
@@ -8,7 +7,13 @@ import {
   type EnvironmentId,
 } from "@grace/client-runtime";
 import * as Predicate from "effect/Predicate";
-import type { LibraryStats, SyncDeltaResponse, Track, TrackId } from "@grace/contracts";
+import {
+  isNonEmptyString,
+  type LibraryStats,
+  type SyncDeltaResponse,
+  type Track,
+  type TrackId,
+} from "@grace/contracts";
 import {
   getAuthHeaders,
   getAuthHeadersForEnv,

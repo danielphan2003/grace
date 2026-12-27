@@ -5,11 +5,16 @@ import {
   ApplyTrackLyricsResponse as ApplyTrackLyricsResponseSchema,
   ApplyTrackMetadataResponse as ApplyTrackMetadataResponseSchema,
   ArtistDetailResponse as ArtistDetailResponseSchema,
+  AudioCodec,
   EnvironmentCapabilities as EnvironmentCapabilitiesSchema,
   HistoryMlPriorsResponse as HistoryMlPriorsResponseSchema,
   LibraryStats as LibraryStatsSchema,
   LyricsCandidate as LyricsCandidateSchema,
   LyricsDocument as LyricsDocumentSchema,
+  LyricsFormat as LyricsFormatSchema,
+  LyricsTimingSource as LyricsTimingSourceSchema,
+  LyricVoice as LyricVoiceSchema,
+  MemorySource,
   MetadataCandidate as MetadataCandidateSchema,
   PlaybackQueueState as PlaybackQueueStateSchema,
   PlaybackQueueStatePatch as PlaybackQueueStatePatchSchema,
@@ -18,6 +23,11 @@ import {
   TrackLyricsCandidatesResponse as TrackLyricsCandidatesResponseSchema,
   TrackMetadataCandidatesResponse as TrackMetadataCandidatesResponseSchema,
   WsServerMessage as WsServerMessageSchema,
+  isFiniteNumber,
+  isNonEmptyString,
+  isNonNegativeFinite,
+  isNonNegativeSafeInt,
+  isSafeInt,
 } from "@grace/contracts";
 import type {
   AlbumMetadataResponse,
@@ -63,9 +73,6 @@ export class InvalidCapabilitiesError extends Error {
     this.name = "InvalidCapabilitiesError";
   }
 }
-
-export const isNonEmptyString = (value: unknown): value is string =>
-  typeof value === "string" && value.length > 0;
 
 export const isInt = (value: unknown): value is number =>
   typeof value === "number" && Number.isInteger(value);
@@ -230,24 +237,12 @@ const decodeSync = <A, I>(
   }
 };
 
-const isSafeInt = (value: unknown): value is number =>
-  typeof value === "number" && Number.isSafeInteger(value);
-
-const isNonNegativeInt = (value: unknown): value is number =>
-  typeof value === "number" && Number.isSafeInteger(value) && value >= 0;
-
-const isFiniteNumber = (value: unknown): value is number =>
-  typeof value === "number" && Number.isFinite(value);
-
-const isNonNegativeFinite = (value: unknown): value is number =>
-  typeof value === "number" && Number.isFinite(value) && value >= 0;
-
 const decodeNonNegativeIntArray = (raw: unknown): Array<number> | null => {
   if (!Array.isArray(raw)) return null;
   const out = new Array<number>(raw.length);
   for (let i = 0; i < raw.length; i += 1) {
     const value = raw[i];
-    if (!isNonNegativeInt(value)) return null;
+    if (!isNonNegativeSafeInt(value)) return null;
     out[i] = value;
   }
   return out;
@@ -264,34 +259,20 @@ const decodeNonNegativeFiniteArray = (raw: unknown): Array<number> | null => {
   return out;
 };
 
-const isAudioCodec = (value: unknown): value is Track["codec"] => {
-  switch (value) {
-    case "flac":
-    case "opus":
-    case "aac":
-    case "mp3":
-    case "alac":
-    case "wav":
-      return true;
-    default:
-      return false;
-  }
-};
+const AUDIO_CODEC_SET: ReadonlySet<string> = new Set(AudioCodec.literals);
+const LYRICS_FORMAT_SET: ReadonlySet<string> = new Set(LyricsFormatSchema.literals);
+const MEMORY_SOURCE_SET: ReadonlySet<string> = new Set(MemorySource.literals);
+const LYRICS_TIMING_SOURCE_SET: ReadonlySet<string> = new Set(LyricsTimingSourceSchema.literals);
+const LYRIC_VOICE_SET: ReadonlySet<string> = new Set(LyricVoiceSchema.literals);
 
-const isLyricsFormat = (value: unknown): value is NonNullable<Track["lyricsFormat"]> => {
-  switch (value) {
-    case "ttml":
-    case "elrc":
-    case "lrc":
-    case "plain":
-      return true;
-    default:
-      return false;
-  }
-};
+const isAudioCodec = (value: unknown): value is Track["codec"] =>
+  typeof value === "string" && AUDIO_CODEC_SET.has(value);
+
+const isLyricsFormat = (value: unknown): value is NonNullable<Track["lyricsFormat"]> =>
+  typeof value === "string" && LYRICS_FORMAT_SET.has(value);
 
 const isMemorySource = (value: unknown): value is MusicMemory["source"] =>
-  value === "listen" || value === "playback";
+  typeof value === "string" && MEMORY_SOURCE_SET.has(value);
 
 const decodeTrackFast = (raw: unknown): Track | null => {
   if (!Predicate.isObject(raw)) return null;
@@ -309,8 +290,8 @@ const decodeTrackFast = (raw: unknown): Track | null => {
     !isNonEmptyString(title) ||
     !isNonEmptyString(artist) ||
     !isNonEmptyString(album) ||
-    !isNonNegativeInt(durationMs) ||
-    !isNonNegativeInt(sizeBytes) ||
+    !isNonNegativeSafeInt(durationMs) ||
+    !isNonNegativeSafeInt(sizeBytes) ||
     !isAudioCodec(codec) ||
     typeof hasLyrics !== "boolean" ||
     !isSafeInt(updatedAtMs)
@@ -463,7 +444,7 @@ const decodeListeningHistoryEntryFast = (raw: unknown): ListeningHistoryEntry | 
   if (
     !isNonEmptyString(trackId) ||
     !isSafeInt(lastPlayedAtMs) ||
-    !isNonNegativeInt(lastPositionMs) ||
+    !isNonNegativeSafeInt(lastPositionMs) ||
     !isSafeInt(playCount) ||
     playCount < 1
   ) {
@@ -494,8 +475,8 @@ export const parseSyncDeltaResponse = (raw: unknown): SyncDeltaResponse => {
   const rawUpserted = raw.upsertedTracks;
   const rawRemoved = raw.removedTrackIds;
   if (
-    !isNonNegativeInt(fromCursor) ||
-    !isNonNegativeInt(cursor) ||
+    !isNonNegativeSafeInt(fromCursor) ||
+    !isNonNegativeSafeInt(cursor) ||
     typeof hasMore !== "boolean" ||
     !Array.isArray(rawUpserted) ||
     !Array.isArray(rawRemoved)
@@ -548,10 +529,10 @@ export const parseSyncDeltaResponse = (raw: unknown): SyncDeltaResponse => {
 };
 
 const isLyricsTimingSource = (value: unknown): value is LyricsTimingSource =>
-  value === "provider" || value === "aligned";
+  typeof value === "string" && LYRICS_TIMING_SOURCE_SET.has(value);
 
 const isLyricVoice = (value: unknown): value is LyricVoice =>
-  value === "lead" || value === "duet" || value === "background";
+  typeof value === "string" && LYRIC_VOICE_SET.has(value);
 
 const decodeTrackIdArrayFast = (raw: unknown): Array<TrackId> | null => {
   if (!Array.isArray(raw)) return null;
@@ -578,16 +559,16 @@ const decodePlaybackQueueStateFast = (raw: unknown): PlaybackQueueState | null =
     trackIds === null ||
     !isSafeInt(currentIndex) ||
     currentIndex < -1 ||
-    !isNonNegativeInt(positionMs) ||
+    !isNonNegativeSafeInt(positionMs) ||
     typeof isPlaying !== "boolean" ||
-    !isNonNegativeInt(revision) ||
+    !isNonNegativeSafeInt(revision) ||
     !isSafeInt(updatedAtMs)
   ) {
     return null;
   }
   const rawMembershipRevision = raw.membershipRevision;
   const hasMembershipRevision = rawMembershipRevision !== undefined || "membershipRevision" in raw;
-  if (hasMembershipRevision && !isNonNegativeInt(rawMembershipRevision)) return null;
+  if (hasMembershipRevision && !isNonNegativeSafeInt(rawMembershipRevision)) return null;
 
   const out: Record<string, unknown> = {
     userId: userId as UserId,
@@ -617,10 +598,10 @@ const decodePlaybackQueueStatePatchFast = (raw: unknown): PlaybackQueueStatePatc
     !isNonEmptyString(userId) ||
     !isSafeInt(currentIndex) ||
     currentIndex < -1 ||
-    !isNonNegativeInt(positionMs) ||
+    !isNonNegativeSafeInt(positionMs) ||
     typeof isPlaying !== "boolean" ||
-    !isNonNegativeInt(revision) ||
-    !isNonNegativeInt(membershipRevision) ||
+    !isNonNegativeSafeInt(revision) ||
+    !isNonNegativeSafeInt(membershipRevision) ||
     !isSafeInt(updatedAtMs)
   ) {
     return null;
@@ -803,7 +784,7 @@ const decodeSyncEventFast = (raw: unknown): SyncEvent | null => {
   if (!Predicate.isObject(raw)) return null;
   const tag = raw._tag;
   const cursor = raw.cursor;
-  if (!isNonNegativeInt(cursor)) return null;
+  if (!isNonNegativeSafeInt(cursor)) return null;
 
   switch (tag) {
     case "TrackUpserted": {
@@ -893,9 +874,9 @@ const decodeSyncEventsResponseFast = (raw: unknown): SyncEventsResponse | null =
   const hasMore = raw.hasMore;
   const rawEvents = raw.events;
   if (
-    !isNonNegativeInt(fromCursor) ||
-    !isNonNegativeInt(cursor) ||
-    !isNonNegativeInt(serverMaxCursor) ||
+    !isNonNegativeSafeInt(fromCursor) ||
+    !isNonNegativeSafeInt(cursor) ||
+    !isNonNegativeSafeInt(serverMaxCursor) ||
     typeof hasMore !== "boolean" ||
     !Array.isArray(rawEvents)
   ) {
@@ -921,8 +902,8 @@ const decodeHistoryMlTrackPriorFast = (raw: unknown): HistoryMlTrackPrior | null
     !isNonEmptyString(trackId) ||
     !isSafeInt(plays) ||
     plays < 1 ||
-    !isNonNegativeInt(firstPlayedAtMs) ||
-    !isNonNegativeInt(lastPlayedAtMs) ||
+    !isNonNegativeSafeInt(firstPlayedAtMs) ||
+    !isNonNegativeSafeInt(lastPlayedAtMs) ||
     daypartPlays === null
   ) {
     return null;
@@ -953,7 +934,7 @@ const decodeHistoryMlArtistPriorFast = (raw: unknown): HistoryMlArtistPrior | nu
     typeof artist !== "string" ||
     !isSafeInt(plays) ||
     plays < 1 ||
-    !isNonNegativeInt(lastPlayedAtMs)
+    !isNonNegativeSafeInt(lastPlayedAtMs)
   ) {
     return null;
   }
@@ -978,7 +959,7 @@ const decodeHistoryMlPriorsResponseFast = (raw: unknown): HistoryMlPriorsRespons
   const rawTracks = raw.tracks;
   const rawArtists = raw.artists;
   if (
-    !isNonNegativeInt(totalPlays) ||
+    !isNonNegativeSafeInt(totalPlays) ||
     (earliestPlayAtMs !== null && !isSafeInt(earliestPlayAtMs)) ||
     (latestPlayAtMs !== null && !isSafeInt(latestPlayAtMs)) ||
     daypartPlays === null ||

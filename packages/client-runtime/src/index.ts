@@ -72,7 +72,6 @@ export {
   DEFAULT_LYRICS_PREFS,
   IDLE_OFFLINE_PROGRESS,
   isInt,
-  isNonEmptyString,
   isOnDemandTrackId,
   isSyncCursor,
   OFFLINE_POLICIES,

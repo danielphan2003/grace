@@ -9,6 +9,11 @@ import {
   type YoutubeMusicReport,
   AudioCodec,
   FederatedGlobalModelResponse,
+  isNonEmptyString,
+  isNonNegativeSafeInt,
+  isNullOrFinite,
+  isNullOrSafeInt,
+  isNullOrString,
   type FederatedModelUpdateInput,
   FederatedModelWeights,
   HistoryMlArtistPrior,
@@ -21,6 +26,7 @@ import {
   LyricsDocument,
   LyricsFormat,
   MemoryId,
+  MemorySource,
   type ShazamImportReport,
   MusicMemory,
   type MutationEnvelope,
@@ -721,23 +727,13 @@ const TrackRow = Schema.Struct({
   audio_updated_at_ms: Schema.NullOr(Schema.Int),
 });
 type TrackRow = typeof TrackRow.Type;
-const isNonEmptyString = (value: unknown): value is string =>
-  typeof value === "string" && value.length > 0;
 const isNonEmptyStringArray = (value: unknown): value is Array<string> =>
   Array.isArray(value) && value.every(isNonEmptyString);
-const isNullOrString = (value: unknown): value is string | null =>
-  value === null || typeof value === "string";
-const isNullOrSafeInt = (value: unknown): value is number | null =>
-  value === null || Number.isSafeInteger(value);
-const isNullOrFinite = (value: unknown): value is number | null =>
-  value === null || Number.isFinite(value);
-const isNonNegativeSafeInt = (value: unknown): value is number =>
-  typeof value === "number" && Number.isSafeInteger(value) && value >= 0;
 
 const AUDIO_CODEC_SET: ReadonlySet<string> = new Set(AudioCodec.literals);
 const LYRICS_FORMAT_SET: ReadonlySet<string> = new Set(LyricsFormat.literals);
 const PLAY_EVENT_SOURCE_SET: ReadonlySet<string> = new Set(PlayEventSource.literals);
-const MEMORY_SOURCE_SET: ReadonlySet<string> = new Set(["listen", "playback"]);
+const MEMORY_SOURCE_SET: ReadonlySet<string> = new Set(MemorySource.literals);
 
 const makeBulkRowDecoder =
   <T>(name: string, isValidRow: (row: unknown) => row is T) =>
@@ -805,7 +801,7 @@ const isTrackFileRow = (row: unknown): row is typeof TrackFileRow.Type =>
 export const decodeTrackFileRows = makeBulkRowDecoder("TrackFileRow", isTrackFileRow);
 
 const TrackIndexRow = Schema.Struct({
-  id: Schema.String,
+  id: Schema.NonEmptyString,
   file_path: Schema.String,
   mtime_ms: Schema.Int,
   size_bytes: Schema.Int,
@@ -1163,7 +1159,7 @@ const MemoryRow = Schema.Struct({
   heard_at_ms: Schema.Int,
   place_label: Schema.NullOr(Schema.String),
   note: Schema.NullOr(Schema.String),
-  source: Schema.Literals(["listen", "playback"]),
+  source: MemorySource,
 });
 type MemoryRow = typeof MemoryRow.Type;
 const isMemoryRow = (row: unknown): row is MemoryRow =>
@@ -1402,13 +1398,13 @@ export const topK = <T>(
 
 const PlayEventRow = Schema.Struct({
   id: Schema.Int,
-  track_id: Schema.NullOr(Schema.String),
+  track_id: Schema.NullOr(Schema.NonEmptyString),
   title: Schema.String,
   artist: Schema.String,
   album: Schema.String,
   cover_hash: Schema.NullOr(Schema.String),
   played_at_ms: Schema.Int,
-  duration_ms: Schema.Int,
+  duration_ms: Schema.Int.pipe(Schema.check(Schema.isGreaterThanOrEqualTo(0))),
   source: PlayEventSource,
 });
 const isPlayEventRow = (row: unknown): row is typeof PlayEventRow.Type =>

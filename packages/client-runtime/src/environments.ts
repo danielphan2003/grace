@@ -1,7 +1,11 @@
-import type { EnvironmentCapabilities, EnvironmentFeatures } from "@grace/contracts";
+import {
+  isNonEmptyString,
+  type EnvironmentCapabilities,
+  type EnvironmentFeatures,
+} from "@grace/contracts";
 import * as Predicate from "effect/Predicate";
 import type { GraceStorageHost } from "./host.ts";
-import { isNonEmptyString, parseEnvironmentCapabilities } from "./parsers.ts";
+import { parseEnvironmentCapabilities } from "./parsers.ts";
 import { normalizeRelayConfig, type RelayConfig } from "./relayTransport.ts";
 
 export type { EnvironmentCapabilities, EnvironmentFeatures };
@@ -125,8 +129,6 @@ export function mergeEnvironmentCapabilities(
   };
 }
 
-const isEnvironmentAuthKind = (value: unknown): value is EnvironmentAuthKind => value === "bearer";
-
 export function readLinkedEnvironments(
   storage: GraceStorageHost,
 ): ReadonlyArray<LinkedEnvironmentConfig> {
@@ -151,7 +153,7 @@ export function readLinkedEnvironments(
       !isNonEmptyString(entry.id) ||
       !isNonEmptyString(entry.name) ||
       !isNonEmptyString(entry.serverUrl) ||
-      !isEnvironmentAuthKind(entry.authKind) ||
+      entry.authKind !== "bearer" ||
       typeof entry.addedAtMs !== "number" ||
       !Number.isFinite(entry.addedAtMs) ||
       entry.addedAtMs < 0

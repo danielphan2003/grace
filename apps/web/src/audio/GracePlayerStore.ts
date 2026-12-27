@@ -2,10 +2,10 @@
 import {
   audioRevisionOf,
   isInt,
-  isNonEmptyString,
   parsePlaybackQueueState,
   PlaybackClock,
 } from "@grace/client-runtime";
+import { isNonEmptyString } from "@grace/contracts";
 import * as Predicate from "effect/Predicate";
 import { Catalog } from "./Catalog.ts";
 

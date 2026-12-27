@@ -1762,10 +1762,10 @@ index 7db0ff6..ad75e8d 100644
    }
 diff --git a/Tests/NitroUIRendererTests/NativeListSnapshotTests.swift b/Tests/NitroUIRendererTests/NativeListSnapshotTests.swift
 new file mode 100644
-index 0000000..eb0a8c0
+index 0000000..22fe89a
 --- /dev/null
 +++ b/Tests/NitroUIRendererTests/NativeListSnapshotTests.swift
-@@ -0,0 +1,50 @@
+@@ -0,0 +1,58 @@
 +import XCTest
 +@testable import NitroUIRenderer
 +
@@ -1790,6 +1790,11 @@ index 0000000..eb0a8c0
 +    XCTAssertEqual(snapshot.items.map { $0.id }, ["a", "b", "c", "d"])
 +    XCTAssertEqual(snapshot.items.map { $0.version }, [5, 2, 6, 7])
 +    XCTAssertEqual(snapshot.indices, ["a": 0, "b": 1, "c": 2, "d": 3])
++    XCTAssertEqual(snapshot.applyPatch(indices: [1], items: [descriptor("b", 2)]), [])
++  }
++
++  func testDuplicateSnapshotIdentifierThrows() {
++    XCTAssertThrowsError(try self.snapshot(["a", "a"], versions: [1, 2]))
 +  }
 +
 +  func testSharedReorderStaleVector() throws {
@@ -1814,6 +1819,9 @@ index 0000000..eb0a8c0
 +    )
 +    XCTAssertThrowsError(try snapshot.validatePatch(indices: [2], items: []))
 +    XCTAssertThrowsError(try snapshot.validatePatch(indices: [Double.nan], items: [descriptor("d", 5)]))
++    XCTAssertThrowsError(try snapshot.validatePatch(indices: [Double.infinity], items: [descriptor("d", 5)]))
++    XCTAssertThrowsError(try snapshot.validatePatch(indices: [1.5], items: [descriptor("a", 5)]))
++    XCTAssertThrowsError(try snapshot.validatePatch(indices: [-1], items: [descriptor("c", 5)]))
 +  }
 +}
 diff --git a/android/src/main/cpp/AndroidViewFastPath.cpp b/android/src/main/cpp/AndroidViewFastPath.cpp

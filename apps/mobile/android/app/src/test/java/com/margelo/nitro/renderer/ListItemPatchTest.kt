@@ -399,5 +399,160 @@ class ListItemPatchTest {
     assertEquals(listOf(12L, 10L, 13L, 11L), reorderedRows.map { it.stableId })
     assertEquals(listOf(2, 0, 1, 1), reorderedRows.map { it.viewType })
     assertEquals(listOf("plain", "anchor", "plain", "plain"), reorderedRows.map { it.anchor })
+
+    val reorderedIds = reorderedRows.map { it.id }
+    assertNotNull(listItemPatchError(4, { reorderedIds[it] }, doubleArrayOf(1.0), arrayOf("b")))
+    assertNotNull(listItemPatchError(4, { reorderedIds[it] }, doubleArrayOf(4.0), arrayOf("x")))
+    assertNull(listItemPatchError(4, { reorderedIds[it] }, doubleArrayOf(2.0), arrayOf("d")))
+  }
+
+  private class FakeListAdapter(initialRows: List<Row>) {
+    val rows: MutableList<Row> = initialRows.toMutableList()
+    val notifications: MutableList<Pair<Int, Int>> = mutableListOf()
+    val lifecycle = ListSnapshotCompletion()
+    private val pending: MutableList<() -> Unit> = mutableListOf()
+    var appliedSnapshots = 0
+    var appliedPatches = 0
+    val anchorId: String? = initialRows.firstOrNull { it.anchor == "anchor" }?.id
+
+    val anchorPosition: Int
+      get() = anchorId?.let { id -> rows.indexOfFirst { it.id == id } } ?: -1
+
+    fun applySnapshot(nextRows: List<Row>, onApplied: () -> Unit) {
+      rows.clear()
+      rows.addAll(nextRows)
+      appliedSnapshots += 1
+      val generation = lifecycle.begin(onApplied)
+      pending.add { lifecycle.complete(generation) }
+    }
+
+    fun applyItemUpdates(
+      indices: DoubleArray,
+      descriptors: Array<Descriptor>,
+      onApplied: () -> Unit,
+    ): String? {
+      if (lifecycle.isPending) return "List snapshots must be applied serially."
+      val error = listItemPatchError(
+        rows.size,
+        { rows[it].id },
+        indices,
+        Array(descriptors.size) { descriptors[it].id },
+      )
+      if (error != null) return error
+      val changed = applyListItemPatch(
+        rows,
+        indices,
+        descriptors,
+        sameDescriptor = { row, descriptor -> row.id == descriptor.id && row.version == descriptor.version },
+        replace = { row, descriptor -> row.copy(version = descriptor.version) },
+        sameIdentity = { row, descriptor -> row.id == descriptor.id },
+      )
+      notifyContiguousRanges(rows.size, changed) { start, count ->
+        notifications.add(start to count)
+      }
+      appliedPatches += 1
+      val generation = lifecycle.begin(onApplied)
+      pending.add { lifecycle.complete(generation) }
+      return null
+    }
+
+    fun drain() {
+      while (pending.isNotEmpty()) {
+        pending.removeAt(0).invoke()
+      }
+    }
+  }
+
+  @Test
+  fun fakeAdapterTracksPendingCallbacksRangesAnchorAndStructuralFallbacks() {
+    val initial = listOf(
+      Row("a", 1.0, 10, 0, "plain"),
+      Row("b", 2.0, 11, 1, "anchor"),
+      Row("c", 3.0, 12, 2, "plain"),
+      Row("d", 4.0, 13, 1, "plain"),
+    )
+    val adapter = FakeListAdapter(initial)
+    var completed = 0
+    assertNull(
+      adapter.applyItemUpdates(
+        doubleArrayOf(0.0, 2.0),
+        arrayOf(Descriptor("a", 5.0), Descriptor("c", 6.0)),
+      ) { completed++ },
+    )
+    assertEquals(1, adapter.appliedPatches)
+    assertEquals(listOf(0 to 1, 2 to 1), adapter.notifications)
+    assertEquals(0, completed)
+    assertSame(initial[1], adapter.rows[1])
+    assertEquals(1, adapter.anchorPosition)
+
+    assertNotNull(
+      adapter.applyItemUpdates(doubleArrayOf(1.0), arrayOf(Descriptor("b", 7.0))) {
+        completed += 10
+      },
+    )
+    assertEquals(1, adapter.appliedPatches)
+    assertEquals(0, completed)
+    adapter.drain()
+    assertEquals(1, completed)
+    assertEquals(5.0, adapter.rows[0].version, 0.0)
+    assertEquals(6.0, adapter.rows[2].version, 0.0)
+    assertFalse(adapter.lifecycle.complete(adapter.lifecycle.currentGeneration - 1))
+
+    val beforeNotifications = adapter.notifications.toList()
+    assertNotNull(
+      adapter.applyItemUpdates(
+        doubleArrayOf(1.0, 1.0),
+        arrayOf(Descriptor("b", 8.0), Descriptor("b", 9.0)),
+      ) { completed += 100 },
+    )
+    assertNotNull(
+      adapter.applyItemUpdates(doubleArrayOf(1.0), arrayOf(Descriptor("not-b", 8.0))) {
+        completed += 100
+      },
+    )
+    assertNotNull(
+      adapter.applyItemUpdates(doubleArrayOf(9.0), arrayOf(Descriptor("b", 8.0))) {
+        completed += 100
+      },
+    )
+    assertEquals(beforeNotifications, adapter.notifications)
+    assertFalse(adapter.lifecycle.isPending)
+
+    val reordered = listOf(adapter.rows[2], Row("x", 9.0, 19, 3, "plain"), adapter.rows[1], adapter.rows[3])
+    adapter.applySnapshot(reordered) { completed++ }
+    assertEquals(1, adapter.appliedSnapshots)
+    assertEquals(2, adapter.anchorPosition)
+    adapter.drain()
+    assertEquals(2, completed)
+
+    assertNotNull(
+      adapter.applyItemUpdates(doubleArrayOf(1.0), arrayOf(Descriptor("a", 8.0))) {
+        completed += 100
+      },
+    )
+    val anchorRow = adapter.rows[2]
+    assertNull(
+      adapter.applyItemUpdates(doubleArrayOf(3.0), arrayOf(Descriptor("d", 8.0))) {
+        completed++
+      },
+    )
+    adapter.drain()
+    assertEquals(3, completed)
+    assertSame(anchorRow, adapter.rows[2])
+    assertEquals(2, adapter.anchorPosition)
+    assertEquals(listOf("c", "x", "b", "d"), adapter.rows.map { it.id })
+    assertEquals(listOf(12L, 19L, 11L, 13L), adapter.rows.map { it.stableId })
+    assertEquals(listOf(2, 3, 1, 1), adapter.rows.map { it.viewType })
+    assertEquals(listOf(6.0, 9.0, 2.0, 8.0), adapter.rows.map { it.version })
+
+    assertNull(
+      adapter.applyItemUpdates(doubleArrayOf(0.0), arrayOf(Descriptor("c", 8.0))) {
+        completed += 100
+      },
+    )
+    adapter.lifecycle.clear()
+    adapter.drain()
+    assertEquals(3, completed)
+    assertFalse(adapter.lifecycle.isPending)
   }
 }

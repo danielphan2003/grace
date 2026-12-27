@@ -1089,6 +1089,10 @@ describe("nitro renderer List patch updates", () => {
         entries: [makeEntry("z", 5), makeEntry("b", 2), makeEntry("c", 3), makeEntry("d", 4)],
         patch: { indices: [0], entries: [makeEntry("z", 5)] },
       },
+      {
+        entries: [makeEntry("c", 3), makeEntry("a", 1), makeEntry("d", 4), makeEntry("b", 2)],
+        patch: { indices: [1], entries: [makeEntry("b", 5)] },
+      },
     ];
     let expectedSnapshots = initialSnapshots;
     for (const variant of variants) {

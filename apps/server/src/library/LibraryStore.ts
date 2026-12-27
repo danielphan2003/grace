@@ -1512,6 +1512,16 @@ const rowToTrack = (row: TrackRow): Track => {
   } as Track;
 };
 
+export const SEARCH_RESULT_CACHE_MAX_ENTRIES = 128;
+
+const freezeSearchTracks = (tracks: Array<Track>): ReadonlyArray<Track> => {
+  for (const track of tracks) {
+    if (track.artists !== undefined) Object.freeze(track.artists);
+    Object.freeze(track);
+  }
+  return Object.freeze(tracks);
+};
+
 const storeError =
   (operation: string) =>
   <A, E, R>(effect: Effect.Effect<A, E, R>) =>
@@ -1653,6 +1663,8 @@ const make = Effect.gen(function* () {
       }
     | undefined = undefined;
   let catalogCountsGeneration = 0;
+  let searchGeneration = 0;
+  const searchResultCache = new Map<string, ReadonlyArray<Track>>();
   let cachedSongCatalog: Map<string, TrackId> | undefined = undefined;
   let cachedSongCatalogGen = -1;
   let cachedKnownArtistNames:
@@ -1843,8 +1855,14 @@ const make = Effect.gen(function* () {
     invalidateTasteProfiles();
   };
 
+  const invalidateSearchResults = () => {
+    searchGeneration += 1;
+    searchResultCache.clear();
+  };
+
   const invalidateCatalogCounts = () => {
     catalogCountsGeneration += 1;
+    invalidateSearchResults();
     cachedCatalogCounts = undefined;
     cachedSongCatalog = undefined;
     cachedSongCatalogGen = -1;
@@ -2656,6 +2674,28 @@ const make = Effect.gen(function* () {
     const clampedLimit = clampLimit(limit, 500);
     const safeOffset = clampOffset(offset);
     const ftsQuery = SearchText.buildFtsPrefixQuery(query);
+    const generation = searchGeneration;
+    const cacheKey = `${generation}\0${clampedLimit}\0${safeOffset}\0${ftsQuery}`;
+    const cached = searchResultCache.get(cacheKey);
+    if (cached !== undefined) {
+      searchResultCache.delete(cacheKey);
+      searchResultCache.set(cacheKey, cached);
+      return cached;
+    }
+    const cacheResult = (tracks: Array<Track>): ReadonlyArray<Track> => {
+      const frozen = freezeSearchTracks(tracks);
+      if (searchGeneration === generation) {
+        searchResultCache.delete(cacheKey);
+        while (searchResultCache.size >= SEARCH_RESULT_CACHE_MAX_ENTRIES) {
+          const oldestKey = searchResultCache.keys().next().value;
+          if (oldestKey === undefined) break;
+          searchResultCache.delete(oldestKey);
+        }
+        searchResultCache.set(cacheKey, frozen);
+      }
+      return frozen;
+    };
+
     if (ftsQuery.length === 0) {
       const rows = yield* reader
         .unsafe(
@@ -2663,7 +2703,7 @@ const make = Effect.gen(function* () {
           [clampedLimit, safeOffset],
         )
         .pipe(Effect.flatMap(decodeTrackRows));
-      return rows.map(rowToTrack);
+      return cacheResult(rows.map(rowToTrack));
     }
 
     const targetCount = safeOffset + clampedLimit;
@@ -2691,7 +2731,7 @@ const make = Effect.gen(function* () {
       ordered.push(rowToTrack(row));
     }
     if (ordered.length >= targetCount) {
-      return ordered.slice(safeOffset, targetCount);
+      return cacheResult(ordered.slice(safeOffset, targetCount));
     }
 
     const lyricsRows = yield* reader
@@ -2717,7 +2757,7 @@ const make = Effect.gen(function* () {
       ordered.push(rowToTrack(row));
       if (ordered.length >= targetCount) break;
     }
-    return ordered.slice(safeOffset, targetCount);
+    return cacheResult(ordered.slice(safeOffset, targetCount));
   }, storeError("LibraryStore.searchTracks"));
 
   const getTrack = Effect.fn("LibraryStore.getTrack")(function* (id: TrackId) {
@@ -3069,6 +3109,7 @@ const make = Effect.gen(function* () {
     const encoded = yield* Effect.try(() => LyricsCodec.encodeCompactLyricsBlob(doc));
     const lyricsText = SearchText.foldSearchText(LyricsCodec.searchableLyricsText(doc));
     yield* upsertLyricsCacheTx(doc, encoded, lyricsText, sourceMtimeMs);
+    invalidateSearchResults();
   }, storeError("LibraryStore.upsertLyrics"));
 
   const listProviderEnvironment = Effect.fn("LibraryStore.listProviderEnvironment")(function* () {
@@ -3126,6 +3167,7 @@ const make = Effect.gen(function* () {
         return (yield* writeTrackSyncEvent("TrackUpserted", doc.trackId, now)) ?? 0;
       }),
     );
+    invalidateSearchResults();
     return SyncCursor.make(cursor);
   }, storeError("LibraryStore.upsertLyricsAndMarkTrack"));
 

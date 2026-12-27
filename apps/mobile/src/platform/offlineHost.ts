@@ -25,12 +25,14 @@ export function createNativeOfflineHost(
   now: () => number = Date.now,
 ): GraceOfflineHost {
   let pinnedTrackIds: Set<string> | null = null;
+  const failedLocalAudioIds = new Set<string>();
   const coverUriCache = new Map<string, CoverCacheEntry>();
   const invalidateCoverUri = (trackId: string) => {
     coverUriCache.delete(trackId);
   };
   const refreshPinnedTrackIds = (): Set<string> => {
     const refreshed = new Set(platform.listPinnedTrackIds());
+    for (const id of failedLocalAudioIds) refreshed.delete(id);
     pinnedTrackIds = refreshed;
     return refreshed;
   };
@@ -39,6 +41,7 @@ export function createNativeOfflineHost(
   return {
     isTrackPinned: (trackId) => ensurePinnedTrackIds().has(trackId),
     getLocalAudioUri: (trackId) => {
+      if (failedLocalAudioIds.has(trackId)) return null;
       const pinned = ensurePinnedTrackIds();
       if (!pinned.has(trackId)) return null;
       const uri = platform.getLocalAudioUri(trackId) ?? null;
@@ -46,6 +49,7 @@ export function createNativeOfflineHost(
       return uri;
     },
     invalidateLocalAudioUri: (trackId) => {
+      failedLocalAudioIds.add(trackId);
       ensurePinnedTrackIds().delete(trackId);
       invalidateCoverUri(trackId);
     },
@@ -57,7 +61,10 @@ export function createNativeOfflineHost(
       const pinned = pinnedTrackIds;
       if (pinned?.has(trackId)) {
         const uri = platform.getLocalAudioUri(trackId) ?? null;
-        if (uri === null) pinned.delete(trackId);
+        if (uri === null) {
+          failedLocalAudioIds.add(trackId);
+          pinned.delete(trackId);
+        }
       }
     },
     getLocalCoverUri: (trackId) => {
@@ -88,6 +95,7 @@ export function createNativeOfflineHost(
     pinTrack: async (track) => {
       try {
         await platform.pinTrack(track.id, track.streamUrl, track.authHeader ?? "");
+        failedLocalAudioIds.delete(track.id);
         (pinnedTrackIds ?? refreshPinnedTrackIds()).add(track.id);
       } finally {
         invalidateCoverUri(track.id);
@@ -96,6 +104,7 @@ export function createNativeOfflineHost(
     unpinTrack: async (trackId) => {
       try {
         await platform.unpinTrack(trackId);
+        failedLocalAudioIds.delete(trackId);
         (pinnedTrackIds ?? refreshPinnedTrackIds()).delete(trackId);
       } finally {
         invalidateCoverUri(trackId);
@@ -104,13 +113,14 @@ export function createNativeOfflineHost(
     clearAllPins: async () => {
       try {
         await platform.clearOfflineFiles();
+        failedLocalAudioIds.clear();
         pinnedTrackIds = new Set();
       } finally {
         coverUriCache.clear();
       }
     },
     listPinnedTrackIds: () => {
-      const ids = platform.listPinnedTrackIds();
+      const ids = platform.listPinnedTrackIds().filter((id) => !failedLocalAudioIds.has(id));
       pinnedTrackIds = new Set(ids);
       return ids;
     },

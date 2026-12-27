@@ -123,4 +123,171 @@ object OfflinePinIndex {
     }
     return if (value > 0) value else null
   }
+
+  fun readCompactSidecar(compactFile: File): LinkedHashMap<String, String>? {
+    if (!compactFile.isFile) return null
+    val text = runCatching { compactFile.readText(Charsets.UTF_8) }.getOrNull() ?: return null
+    val decoded = decodeCompactIndex(text) ?: return null
+    return LinkedHashMap(decoded)
+  }
+
+  fun loadPinIndexFromFiles(
+    compactFile: File,
+    legacyBlobFile: File,
+    readLegacyFallback: () -> String?,
+    parseLegacyJson: (String) -> Map<String, String>,
+  ): OfflinePinIndexLoad {
+    readCompactSidecar(compactFile)?.let { compact ->
+      return OfflinePinIndexLoad(
+        compact,
+        needsBlobMigration = false,
+        needsCompactWrite = false,
+        fromCompact = true,
+      )
+    }
+    val fromBlob = legacyBlobFile.isFile
+    val raw = if (fromBlob) {
+      runCatching { legacyBlobFile.readText(Charsets.UTF_8) }.getOrNull()
+    } else {
+      runCatching { readLegacyFallback() }.getOrNull()
+    }
+    val out = LinkedHashMap<String, String>()
+    if (raw != null) {
+      runCatching { parseLegacyJson(raw) }.getOrNull()?.forEach { (trackId, fileName) ->
+        if (trackId.isNotEmpty() && fileName.isNotEmpty()) out[trackId] = fileName
+      }
+    }
+    return OfflinePinIndexLoad(
+      out,
+      needsBlobMigration = raw != null && !fromBlob && raw.isNotEmpty(),
+      needsCompactWrite = raw != null && raw.isNotEmpty(),
+      fromCompact = false,
+    )
+  }
+
+  fun loadPinIndexAndPersistCompact(
+    compactFile: File,
+    legacyBlobFile: File,
+    readLegacyFallback: () -> String?,
+    parseLegacyJson: (String) -> Map<String, String>,
+  ): OfflinePinIndexLoad {
+    val loaded = loadPinIndexFromFiles(compactFile, legacyBlobFile, readLegacyFallback, parseLegacyJson)
+    if ((loaded.needsCompactWrite || loaded.needsBlobMigration) && writeCompactSidecar(compactFile, loaded.index)) {
+      return loaded.copy(needsCompactWrite = false)
+    }
+    return loaded
+  }
+
+  fun writeCompactSidecar(compactFile: File, index: Map<String, String>): Boolean {
+    val payload = encodeCompactIndex(index)
+    val dir = compactFile.parentFile ?: return false
+    if (!dir.isDirectory && !dir.mkdirs()) return false
+    val tmp = File(dir, "${compactFile.name}.${System.nanoTime()}.part")
+    return try {
+      tmp.writeText(payload, Charsets.UTF_8)
+      tmp.renameTo(compactFile)
+    } catch (_: Throwable) {
+      false
+    } finally {
+      if (tmp.exists()) tmp.delete()
+    }
+  }
+
+  fun activeValidationDelayMs(nowMs: Long, lastStartedMs: Long, minIntervalMs: Long): Long {
+    if (minIntervalMs <= 0L || lastStartedMs == 0L) return 0L
+    val elapsed = nowMs - lastStartedMs
+    if (elapsed < 0L) return minIntervalMs
+    if (elapsed >= minIntervalMs) return 0L
+    return minIntervalMs - elapsed
+  }
+
+  fun <T> rollingSlice(items: List<T>, cursor: Int, limit: Int): RollingSlice<T> {
+    if (items.isEmpty() || limit <= 0) return RollingSlice(emptyList(), 0)
+    val size = items.size
+    val start = ((cursor % size) + size) % size
+    val count = minOf(limit, size)
+    val out = ArrayList<T>(count)
+    var index = start
+    repeat(count) {
+      out.add(items[index])
+      index = (index + 1) % size
+    }
+    val nextCursor = if (count >= size) 0 else index
+    return RollingSlice(out, nextCursor)
+  }
+
+  fun activeValidationSlice(
+    indexKeys: List<String>,
+    activeIds: List<String>,
+    rollingCursor: Int,
+    rollingLimit: Int,
+  ): ActiveValidationSlice {
+    val out = LinkedHashSet<String>()
+    for (id in activeIds) out.add(id)
+    if (indexKeys.isEmpty() || rollingLimit <= 0) {
+      return ActiveValidationSlice(out.toList(), 0)
+    }
+    val rolling = rollingSlice(indexKeys, rollingCursor, rollingLimit)
+    for (id in rolling.items) out.add(id)
+    return ActiveValidationSlice(out.toList(), rolling.nextCursor)
+  }
+}
+
+data class OfflinePinIndexLoad(
+  val index: LinkedHashMap<String, String>,
+  val needsBlobMigration: Boolean,
+  val needsCompactWrite: Boolean,
+  val fromCompact: Boolean,
+)
+
+data class RollingSlice<T>(
+  val items: List<T>,
+  val nextCursor: Int,
+)
+
+data class ActiveValidationSlice(
+  val ids: List<String>,
+  val nextCursor: Int,
+)
+
+/**
+ * Bounded access-ordered tracker. Recording an existing id refreshes its recency and
+ * overflow evicts only the least recently used id instead of clearing the whole set.
+ */
+class OfflineActiveTracker(private val limit: Int) {
+  init {
+    require(limit > 0) { "limit must be positive" }
+  }
+
+  private val entries = LinkedHashMap<String, Boolean>(16, 0.75f, true)
+
+  @Synchronized
+  fun record(id: String) {
+    entries[id] = true
+    while (entries.size > limit) {
+      val iterator = entries.keys.iterator()
+      if (!iterator.hasNext()) break
+      iterator.next()
+      iterator.remove()
+    }
+  }
+
+  @Synchronized
+  fun remove(id: String) {
+    entries.remove(id)
+  }
+
+  @Synchronized
+  fun contains(id: String): Boolean = entries.containsKey(id)
+
+  @Synchronized
+  fun snapshot(): List<String> = entries.keys.toList()
+
+  @Synchronized
+  fun clear() {
+    entries.clear()
+  }
+
+  @Synchronized
+  fun size(): Int = entries.size
 }

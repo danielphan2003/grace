@@ -159,6 +159,141 @@ class OfflinePinIndexTest {
   }
 
   @Test
+  fun loadPinIndexFromFilesHandlesFirstLaunchLegacyUpgradeAndCorruptSidecar() {
+    val root = Files.createTempDirectory("grace-pin-load-").toFile()
+    try {
+      val compact = File(root, "index.idx")
+      val legacy = File(root, "legacy.json")
+      val parser: (String) -> Map<String, String> = { raw ->
+        when (raw) {
+          "legacy-ok" -> linkedMapOf("trk_a" to "a.audio", "trk_b" to "b.audio")
+          else -> throw IllegalArgumentException("bad legacy")
+        }
+      }
+
+      val firstLaunch = OfflinePinIndex.loadPinIndexFromFiles(compact, legacy, { null }, parser)
+      assertFalse(firstLaunch.fromCompact)
+      assertTrue(firstLaunch.index.isEmpty())
+      assertFalse(firstLaunch.needsBlobMigration)
+      assertFalse(firstLaunch.needsCompactWrite)
+
+      legacy.writeText("legacy-ok", Charsets.UTF_8)
+      val legacyUpgrade = OfflinePinIndex.loadPinIndexAndPersistCompact(compact, legacy, { null }, parser)
+      assertFalse(legacyUpgrade.fromCompact)
+      assertEquals(linkedMapOf("trk_a" to "a.audio", "trk_b" to "b.audio"), legacyUpgrade.index)
+      assertFalse(legacyUpgrade.needsBlobMigration)
+      assertFalse(legacyUpgrade.needsCompactWrite)
+      assertTrue(compact.isFile)
+      assertTrue(root.list()?.none { it.endsWith(".part") } == true)
+
+      val coldRead = OfflinePinIndex.loadPinIndexFromFiles(
+        compact,
+        legacy,
+        { throw AssertionError("legacy fallback must not be read when compact sidecar is valid") },
+        { throw AssertionError("legacy parser must not run when compact sidecar is valid") },
+      )
+      assertTrue(coldRead.fromCompact)
+      assertEquals(legacyUpgrade.index, coldRead.index)
+      assertFalse(coldRead.needsBlobMigration)
+      assertFalse(coldRead.needsCompactWrite)
+
+      compact.writeText("corrupt-sidecar", Charsets.UTF_8)
+      val corruptSidecar = OfflinePinIndex.loadPinIndexAndPersistCompact(compact, legacy, { null }, parser)
+      assertFalse(corruptSidecar.fromCompact)
+      assertEquals(legacyUpgrade.index, corruptSidecar.index)
+      assertFalse(corruptSidecar.needsCompactWrite)
+      val repaired = OfflinePinIndex.loadPinIndexFromFiles(compact, legacy, { null }, parser)
+      assertTrue(repaired.fromCompact)
+      assertEquals(legacyUpgrade.index, repaired.index)
+    } finally {
+      root.deleteRecursively()
+    }
+  }
+
+  @Test
+  fun loadPinIndexFromFilesMigratesPreferencesFallbackAndRejectsCorruptData() {
+    val root = Files.createTempDirectory("grace-pin-prefs-").toFile()
+    try {
+      val compact = File(root, "index.idx")
+      val legacy = File(root, "legacy.json")
+      val parser: (String) -> Map<String, String> = { raw ->
+        if (raw == "prefs-ok") {
+          linkedMapOf("trk_pref" to "pref.audio")
+        } else {
+          throw IllegalArgumentException("bad legacy")
+        }
+      }
+      val prefsUpgrade = OfflinePinIndex.loadPinIndexFromFiles(compact, legacy, { "prefs-ok" }, parser)
+      assertFalse(prefsUpgrade.fromCompact)
+      assertEquals(mapOf("trk_pref" to "pref.audio"), prefsUpgrade.index)
+      assertTrue(prefsUpgrade.needsBlobMigration)
+      assertTrue(prefsUpgrade.needsCompactWrite)
+
+      compact.writeText("garbage", Charsets.UTF_8)
+      val corruptBoth = OfflinePinIndex.loadPinIndexFromFiles(compact, legacy, { "not-valid" }, parser)
+      assertFalse(corruptBoth.fromCompact)
+      assertTrue(corruptBoth.index.isEmpty())
+    } finally {
+      root.deleteRecursively()
+    }
+  }
+
+  @Test
+  fun activeTrackerEvictsLeastRecentlyUsedWithoutClearingRecentEntries() {
+    val tracker = OfflineActiveTracker(3)
+    tracker.record("a")
+    tracker.record("b")
+    tracker.record("c")
+    tracker.record("a")
+    tracker.record("d")
+    assertEquals(listOf("c", "a", "d"), tracker.snapshot())
+    assertFalse(tracker.contains("b"))
+    assertTrue(tracker.contains("c"))
+    tracker.remove("a")
+    assertEquals(listOf("c", "d"), tracker.snapshot())
+    tracker.clear()
+    assertEquals(0, tracker.size())
+  }
+
+  @Test
+  fun rollingSliceAdvancesCursorAndWrapsBounded() {
+    val items = listOf("a", "b", "c", "d", "e")
+    val first = OfflinePinIndex.rollingSlice(items, 0, 3)
+    assertEquals(listOf("a", "b", "c"), first.items)
+    assertEquals(3, first.nextCursor)
+    val second = OfflinePinIndex.rollingSlice(items, first.nextCursor, 3)
+    assertEquals(listOf("d", "e", "a"), second.items)
+    assertEquals(1, second.nextCursor)
+    val all = OfflinePinIndex.rollingSlice(items, 2, 10)
+    assertEquals(listOf("c", "d", "e", "a", "b"), all.items)
+    assertEquals(0, all.nextCursor)
+    val empty = OfflinePinIndex.rollingSlice(emptyList<String>(), 5, 3)
+    assertTrue(empty.items.isEmpty())
+    assertEquals(0, empty.nextCursor)
+  }
+
+  @Test
+  fun activeValidationSliceKeepsActiveIdsFirstAndAddsRollingCoverage() {
+    val keys = listOf("a", "b", "c", "d", "e", "f")
+    val slice = OfflinePinIndex.activeValidationSlice(keys, listOf("f", "b"), 0, 2)
+    assertEquals(listOf("f", "b", "a"), slice.ids)
+    assertEquals(2, slice.nextCursor)
+    val next = OfflinePinIndex.activeValidationSlice(keys, listOf("f", "b"), slice.nextCursor, 2)
+    assertEquals(listOf("f", "b", "c", "d"), next.ids)
+    assertEquals(4, next.nextCursor)
+  }
+
+  @Test
+  fun activeValidationDelayHonorsThrottleAndClockReset() {
+    assertEquals(0L, OfflinePinIndex.activeValidationDelayMs(1_000L, 0L, 5_000L))
+    assertEquals(5_000L, OfflinePinIndex.activeValidationDelayMs(1_000L, 1_000L, 5_000L))
+    assertEquals(2_000L, OfflinePinIndex.activeValidationDelayMs(4_000L, 1_000L, 5_000L))
+    assertEquals(0L, OfflinePinIndex.activeValidationDelayMs(6_000L, 1_000L, 5_000L))
+    assertEquals(5_000L, OfflinePinIndex.activeValidationDelayMs(500L, 1_000L, 5_000L))
+    assertEquals(0L, OfflinePinIndex.activeValidationDelayMs(1_000L, 1_000L, 0L))
+  }
+
+  @Test
   fun largeLookupPathBuildsUrisWithoutStattingMissingFiles() {
     val missingDir = File(System.getProperty("java.io.tmpdir"), "grace-missing-${System.nanoTime()}")
     assertFalse(missingDir.exists())

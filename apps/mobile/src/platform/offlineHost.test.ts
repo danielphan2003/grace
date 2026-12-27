@@ -170,6 +170,69 @@ describe("native offline host pinned-set gating", () => {
     expect(mock.getGetLocalAudioUriCalls()).toBe(1);
   });
 
+  it("keeps a playback-failed track out of local lookups across list refreshes until re-pinned", async () => {
+    const mock = makePlatform(["trk_bad"]);
+    const host = createNativeOfflineHost(mock.platform);
+    expect(host.getLocalCoverUri?.("trk_bad")).toBe("file:///covers/trk_bad.cover");
+    expect(mock.getGetLocalCoverUriCalls()).toBe(1);
+
+    host.invalidateLocalAudioUri?.("trk_bad");
+    expect(host.getLocalAudioUri("trk_bad")).toBeNull();
+    expect(mock.getGetLocalAudioUriCalls()).toBe(0);
+    expect(host.getLocalCoverUri?.("trk_bad")).toBe("file:///covers/trk_bad.cover");
+    expect(mock.getGetLocalCoverUriCalls()).toBe(2);
+
+    expect(host.listPinnedTrackIds()).toEqual([]);
+    expect(host.isTrackPinned("trk_bad")).toBe(false);
+    expect(host.getLocalAudioUri("trk_bad")).toBeNull();
+    expect(mock.getGetLocalAudioUriCalls()).toBe(0);
+
+    await host.pinTrack(makeTrack("trk_bad"));
+    expect(host.isTrackPinned("trk_bad")).toBe(true);
+    expect(host.getLocalAudioUri("trk_bad")).toBe("file:///offline/trk_bad.audio");
+    expect(mock.getGetLocalAudioUriCalls()).toBe(1);
+  });
+
+  it("expires cached cover URIs exactly at the ttl boundary", () => {
+    let currentTime = 1_000;
+    const mock = makePlatform(["trk_cover"]);
+    const host = createNativeOfflineHost(mock.platform, () => currentTime);
+    expect(host.getLocalCoverUri?.("trk_cover")).toBe("file:///covers/trk_cover.cover");
+    expect(mock.getGetLocalCoverUriCalls()).toBe(1);
+
+    currentTime = 1_000 + 14_999;
+    expect(host.getLocalCoverUri?.("trk_cover")).toBe("file:///covers/trk_cover.cover");
+    expect(mock.getGetLocalCoverUriCalls()).toBe(1);
+
+    currentTime = 1_000 + 15_000;
+    expect(host.getLocalCoverUri?.("trk_cover")).toBe("file:///covers/trk_cover.cover");
+    expect(mock.getGetLocalCoverUriCalls()).toBe(2);
+  });
+
+  it("refreshes a cached missing cover after pinCover", async () => {
+    const mock = makePlatform([]);
+    const host = createNativeOfflineHost(mock.platform);
+    expect(host.getLocalCoverUri?.("trk_new")).toBeNull();
+    expect(mock.getGetLocalCoverUriCalls()).toBe(1);
+
+    await host.pinCover?.("trk_new", "https://grace.test/cover", "Bearer token");
+    expect(host.getLocalCoverUri?.("trk_new")).toBe("file:///covers/trk_new.cover");
+    expect(mock.getGetLocalCoverUriCalls()).toBe(2);
+  });
+
+  it("invalidates a cached cover URI on revalidation even when audio remains", () => {
+    const mock = makePlatform(["trk_both"]);
+    const host = createNativeOfflineHost(mock.platform);
+    expect(host.getLocalCoverUri?.("trk_both")).toBe("file:///covers/trk_both.cover");
+    expect(mock.getGetLocalCoverUriCalls()).toBe(1);
+
+    mock.covers.delete("trk_both");
+    host.revalidateLocalTrack?.("trk_both");
+    expect(host.getLocalAudioUri("trk_both")).toBe("file:///offline/trk_both.audio");
+    expect(host.getLocalCoverUri?.("trk_both")).toBeNull();
+    expect(mock.getGetLocalCoverUriCalls()).toBe(2);
+  });
+
   it("drops a pinned id when revalidation hits a deleted audio file", () => {
     const mock = makePlatform(["trk_deleted"]);
     const host = createNativeOfflineHost(mock.platform);

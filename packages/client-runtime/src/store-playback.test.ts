@@ -125,6 +125,60 @@ describe("GraceClientStore playback", () => {
     store.dispose();
   });
 
+  it("invalidates a newly active pinned track even when the playback error text is unchanged", () => {
+    const storage = makeStorage();
+    const audio = makeFakeAudio();
+    const trackB: Track = { ...sampleTrack, id: "trk_2" as TrackId, title: "Houdini" };
+    const pinnedIds = new Set<string>([sampleTrack.id, trackB.id]);
+    const invalidated: Array<string> = [];
+    const store = new GraceClientStore({
+      storage,
+      audio: audio.host,
+      offline: {
+        isTrackPinned: (id) => pinnedIds.has(id),
+        getLocalAudioUri: (id) => (pinnedIds.has(id) ? `file:///offline/${id}.audio` : null),
+        invalidateLocalAudioUri: (id) => {
+          invalidated.push(id);
+          pinnedIds.delete(id);
+        },
+        pinTrack: async (ref) => {
+          pinnedIds.add(ref.id);
+        },
+        unpinTrack: async (id) => {
+          pinnedIds.delete(id);
+        },
+        listPinnedTrackIds: () => [...pinnedIds],
+      },
+      fetch: async (url) => {
+        if (url.includes("/prewarm")) return jsonResponse({ ok: true });
+        return jsonResponse({});
+      },
+    });
+
+    store.setConnection({ serverUrl: "https://grace.c-137.me", token: "tok_pin" });
+    store.playQueue([sampleTrack, trackB], 0, "Library", true);
+    audio.emitSnapshot(
+      makeAudioSnapshot({
+        isPlaying: false,
+        currentIndex: 0,
+        activeTrackId: sampleTrack.id,
+        error: "Audio unavailable",
+      }),
+    );
+    audio.emitSnapshot(
+      makeAudioSnapshot({
+        isPlaying: false,
+        currentIndex: 1,
+        activeTrackId: trackB.id,
+        durationMs: trackB.durationMs,
+        error: "Audio unavailable",
+      }),
+    );
+
+    expect(invalidated).toEqual([sampleTrack.id, trackB.id]);
+    store.dispose();
+  });
+
   it("refreshes local offline state and revalidates the active pinned track on app resume", () => {
     const storage = makeStorage();
     const audio = makeFakeAudio();

@@ -35,7 +35,6 @@ import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicLong
-import java.util.concurrent.atomic.AtomicReference
 import javax.crypto.Cipher
 import javax.crypto.SecretKey
 import javax.crypto.spec.GCMParameterSpec
@@ -85,9 +84,12 @@ class HybridGracePlatform : HybridGracePlatformSpec() {
   private val pinIndexFullValidationRequested = AtomicBoolean(false)
   private val pinIndexActiveValidationRequested = AtomicBoolean(false)
   @Volatile private var pinIndexValidationDone = false
-  private val activePinTrackIds = ConcurrentHashMap.newKeySet<String>()
-  private val activeCoverNames = ConcurrentHashMap.newKeySet<String>()
+  private val activePinTrackIds = OfflineActiveTracker(ACTIVE_VALIDATION_ENTRY_LIMIT)
+  private val activeCoverNames = OfflineActiveTracker(ACTIVE_VALIDATION_ENTRY_LIMIT)
   private val activeValidationStartedAtMs = AtomicLong(0L)
+  private val activeValidationDeferred = AtomicBoolean(false)
+  private val rollingAudioCursor = AtomicInteger(0)
+  private val rollingCoverCursor = AtomicInteger(0)
   private val coverNamesGeneration = AtomicLong(0L)
   private val coverBaseNamesLock = Any()
   private var coverBaseNames: MutableSet<String>? = null
@@ -184,7 +186,7 @@ class HybridGracePlatform : HybridGracePlatformSpec() {
   @Synchronized
   private fun readPinIndex(): MutableMap<String, String> {
     cachedPinIndex?.let { return it }
-    val loaded = prewarmedPinIndex.getAndSet(null) ?: loadPinIndexFromDisk(context())
+    val loaded = loadPinIndexForInstance(context())
     pinIndexLoadedByInstance.set(true)
     cachedPinIndex = loaded.index
     pinIndexValidationDone = false
@@ -192,6 +194,24 @@ class HybridGracePlatform : HybridGracePlatformSpec() {
       markPinIndexDirtyLocked()
     }
     return loaded.index
+  }
+
+  private fun loadPinIndexForInstance(ctx: Context): OfflinePinIndexLoad {
+    // Legacy JSON parsing only runs on the warmup thread; wait for that result when a
+    // warmup is in flight instead of parsing legacy data on the caller's thread.
+    currentPinIndexPrewarmFuture()?.let { future ->
+      return runCatching { future.get() }.getOrElse { emptyPinIndexLoad() }
+    }
+    OfflinePinIndex.readCompactSidecar(pinIndexCompactFile(ctx))?.let { compact ->
+      return OfflinePinIndexLoad(
+        compact,
+        needsBlobMigration = false,
+        needsCompactWrite = false,
+        fromCompact = true,
+      )
+    }
+    val future = startPinIndexPrewarm(ctx)
+    return runCatching { future.get() }.getOrElse { emptyPinIndexLoad() }
   }
 
   private fun markPinIndexDirtyLocked() {
@@ -446,17 +466,11 @@ class HybridGracePlatform : HybridGracePlatformSpec() {
   }
 
   private fun recordActiveTrack(trackId: String) {
-    if (activePinTrackIds.size >= ACTIVE_VALIDATION_ENTRY_LIMIT && !activePinTrackIds.contains(trackId)) {
-      activePinTrackIds.clear()
-    }
-    activePinTrackIds.add(trackId)
+    activePinTrackIds.record(trackId)
   }
 
   private fun recordActiveCover(fileName: String) {
-    if (activeCoverNames.size >= ACTIVE_VALIDATION_ENTRY_LIMIT && !activeCoverNames.contains(fileName)) {
-      activeCoverNames.clear()
-    }
-    activeCoverNames.add(fileName)
+    activeCoverNames.record(fileName)
   }
 
   private fun scheduleFullValidation(force: Boolean = false) {
@@ -477,11 +491,30 @@ class HybridGracePlatform : HybridGracePlatformSpec() {
   private fun scheduleActiveValidation(force: Boolean = false) {
     if (!force) {
       val now = System.nanoTime() / 1_000_000L
-      val last = activeValidationStartedAtMs.get()
-      if (last != 0L && now >= last && now - last < PIN_INDEX_ACTIVE_VALIDATION_MIN_INTERVAL_MS) return
+      val delay = OfflinePinIndex.activeValidationDelayMs(
+        now,
+        activeValidationStartedAtMs.get(),
+        PIN_INDEX_ACTIVE_VALIDATION_MIN_INTERVAL_MS,
+      )
+      if (delay > 0L) {
+        scheduleDeferredActiveValidation(delay)
+        return
+      }
     }
     pinIndexActiveValidationRequested.set(true)
     enqueuePinIndexValidation()
+  }
+
+  private fun scheduleDeferredActiveValidation(delayMs: Long) {
+    if (!activeValidationDeferred.compareAndSet(false, true)) return
+    pinIndexFlushScheduler.schedule(
+      {
+        activeValidationDeferred.set(false)
+        runCatching { scheduleActiveValidation(force = false) }
+      },
+      delayMs,
+      TimeUnit.MILLISECONDS,
+    )
   }
 
   private fun enqueuePinIndexValidation() {
@@ -597,21 +630,30 @@ class HybridGracePlatform : HybridGracePlatformSpec() {
    * removeIfUnchanged guards preserve concurrent pin changes.
    */
   private fun validateActiveOfflineEntriesOnDisk(): Boolean {
-    val audioIds = if (activePinTrackIds.isEmpty()) emptyList() else ArrayList(activePinTrackIds)
-    val coverIds = if (activeCoverNames.isEmpty()) emptyList() else ArrayList(activeCoverNames)
-    if (audioIds.isEmpty() && coverIds.isEmpty()) return true
+    val activeAudioIds = activePinTrackIds.snapshot()
+    val activeCoverIds = activeCoverNames.snapshot()
 
     val audioDir = offlineDir()
-    val (audioSnapshot, gen) = synchronized(this) {
+    val audioPlan = synchronized(this) {
       val index = cachedPinIndex
-      if (index == null || audioIds.isEmpty()) {
+      if (index == null || index.isEmpty()) {
+        rollingAudioCursor.set(0)
         null to 0L
       } else {
+        val slice = OfflinePinIndex.activeValidationSlice(
+          index.keys.toList(),
+          activeAudioIds,
+          rollingAudioCursor.get(),
+          PIN_INDEX_ROLLING_VALIDATION_LIMIT,
+        )
+        rollingAudioCursor.set(slice.nextCursor)
         val snapshot = LinkedHashMap<String, String>()
-        for (trackId in audioIds) index[trackId]?.let { snapshot[trackId] = it }
-        snapshot to pinIndexGeneration.get()
+        for (trackId in slice.ids) index[trackId]?.let { snapshot[trackId] = it }
+        (if (snapshot.isEmpty()) null else snapshot) to pinIndexGeneration.get()
       }
     }
+    val audioSnapshot = audioPlan.first
+    val gen = audioPlan.second
     val staleAudio = if (audioSnapshot != null) {
       OfflinePinIndex.staleEntries(audioSnapshot) { fileName -> isPresentFile(audioDir, fileName) }
     } else {
@@ -619,16 +661,26 @@ class HybridGracePlatform : HybridGracePlatformSpec() {
     }
 
     val coverDir = offlineCoversDir()
-    val (coverSnapshot, coverGen) = synchronized(coverBaseNamesLock) {
+    val coverPlan = synchronized(coverBaseNamesLock) {
       val names = coverBaseNames
-      if (names == null || coverIds.isEmpty()) {
+      if (names == null || names.isEmpty()) {
+        rollingCoverCursor.set(0)
         null to 0L
       } else {
+        val slice = OfflinePinIndex.activeValidationSlice(
+          names.toList(),
+          activeCoverIds,
+          rollingCoverCursor.get(),
+          PIN_INDEX_ROLLING_VALIDATION_LIMIT,
+        )
+        rollingCoverCursor.set(slice.nextCursor)
         val snapshot = HashSet<String>()
-        for (name in coverIds) if (names.contains(name)) snapshot.add(name)
-        snapshot to coverNamesGeneration.get()
+        for (name in slice.ids) if (names.contains(name)) snapshot.add(name)
+        (if (snapshot.isEmpty()) null else snapshot) to coverNamesGeneration.get()
       }
     }
+    val coverSnapshot = coverPlan.first
+    val coverGen = coverPlan.second
     val staleCovers = if (coverSnapshot != null) {
       OfflinePinIndex.staleCoverNames(coverSnapshot) { name -> isPresentFile(coverDir, name) }
     } else {
@@ -831,6 +883,8 @@ class HybridGracePlatform : HybridGracePlatformSpec() {
       clearCoverNames()
       activePinTrackIds.clear()
       activeCoverNames.clear()
+      rollingAudioCursor.set(0)
+      rollingCoverCursor.set(0)
       ensureOfflineLyricsDir().listFiles()?.forEach { it.delete() }
       invalidateOfflineAudioCaches()
     }
@@ -1508,7 +1562,8 @@ class HybridGracePlatform : HybridGracePlatformSpec() {
     private const val PIN_INDEX_COMPACT_FILE = "grace_pin_index_v2.idx"
     private const val PIN_INDEX_ACTIVE_VALIDATION_PERIOD_MS = 60_000L
     private const val PIN_INDEX_ACTIVE_VALIDATION_MIN_INTERVAL_MS = 5_000L
-    private const val ACTIVE_VALIDATION_ENTRY_LIMIT = 256
+    private const val ACTIVE_VALIDATION_ENTRY_LIMIT = 512
+    private const val PIN_INDEX_ROLLING_VALIDATION_LIMIT = 64
     private const val REQUEST_PICK_LOCAL_AUDIO_FOLDER = 4102
     private val kvBlobCache = ConcurrentHashMap<String, String>()
     private val kvBlobWriteGen = ConcurrentHashMap<String, Long>()
@@ -1524,15 +1579,9 @@ class HybridGracePlatform : HybridGracePlatformSpec() {
     private val folderPickLock = Any()
     @Volatile private var legacyMigrationChecked = false
     @Volatile private var legacyOfflineMigrationChecked = false
-    private val pinIndexPrewarmStarted = AtomicBoolean(false)
+    private val pinIndexPrewarmLock = Any()
+    private var pinIndexPrewarmFuture: CompletableFuture<OfflinePinIndexLoad>? = null
     private val pinIndexLoadedByInstance = AtomicBoolean(false)
-    private val prewarmedPinIndex = AtomicReference<PinIndexLoadResult?>(null)
-
-    private data class PinIndexLoadResult(
-      val index: MutableMap<String, String>,
-      val needsBlobMigration: Boolean,
-      val needsCompactWrite: Boolean,
-    )
 
     @Volatile private var appContext: Context? = null
     @Volatile private var activeInstanceRef: WeakReference<HybridGracePlatform>? = null
@@ -1611,63 +1660,78 @@ class HybridGracePlatform : HybridGracePlatformSpec() {
     private fun pinIndexCompactFile(ctx: Context): File =
       File(ctx.filesDir, PIN_INDEX_COMPACT_FILE)
 
-    private fun startPinIndexPrewarm(ctx: Context) {
-      if (!pinIndexPrewarmStarted.compareAndSet(false, true)) return
-      val appCtx = ctx.applicationContext
-      Thread({
-        runCatching {
-          val loaded = loadPinIndexFromDisk(appCtx)
-          if (!pinIndexLoadedByInstance.get()) {
-            prewarmedPinIndex.compareAndSet(null, loaded)
-          }
-          if (pinIndexLoadedByInstance.get()) {
-            prewarmedPinIndex.set(null)
-          }
+    private fun currentPinIndexPrewarmFuture(): CompletableFuture<OfflinePinIndexLoad>? =
+      synchronized(pinIndexPrewarmLock) { pinIndexPrewarmFuture }
+
+    private fun startPinIndexPrewarm(ctx: Context): CompletableFuture<OfflinePinIndexLoad> {
+      synchronized(pinIndexPrewarmLock) {
+        pinIndexPrewarmFuture?.let { return it }
+        val future = CompletableFuture<OfflinePinIndexLoad>()
+        pinIndexPrewarmFuture = future
+        val appCtx = ctx.applicationContext
+        Thread({
+          val result = runCatching {
+            loadPinIndexFromDisk(appCtx, persistCompact = !pinIndexLoadedByInstance.get())
+          }.getOrElse { emptyPinIndexLoad() }
+          future.complete(result)
+        }, "grace-pin-index-warmup").apply {
+          isDaemon = true
+          start()
         }
-      }, "grace-pin-index-warmup").apply {
-        isDaemon = true
-        start()
+        return future
       }
     }
 
-    private fun loadPinIndexFromDisk(ctx: Context): PinIndexLoadResult {
+    fun prewarmPinIndex(ctx: Context) {
+      if (pinIndexLoadedByInstance.get()) return
+      runCatching { startPinIndexPrewarm(ctx.applicationContext) }
+    }
+
+    private fun emptyPinIndexLoad(): OfflinePinIndexLoad =
+      OfflinePinIndexLoad(
+        LinkedHashMap(),
+        needsBlobMigration = false,
+        needsCompactWrite = false,
+        fromCompact = false,
+      )
+
+    private fun loadPinIndexFromDisk(
+      ctx: Context,
+      persistCompact: Boolean = false,
+    ): OfflinePinIndexLoad {
       val compactFile = pinIndexCompactFile(ctx)
-      if (compactFile.isFile) {
-        val decoded = runCatching { compactFile.readText(Charsets.UTF_8) }
-          .getOrNull()
-          ?.let { OfflinePinIndex.decodeCompactIndex(it) }
-        if (decoded != null) {
-          return PinIndexLoadResult(
-            LinkedHashMap(decoded),
-            needsBlobMigration = false,
-            needsCompactWrite = false,
-          )
-        }
-      }
-      val blobFile = kvBlobFile(ctx, KEY_PIN_INDEX)
-      val raw = if (blobFile.isFile) {
-        runCatching { blobFile.readText(Charsets.UTF_8) }.getOrNull()
-      } else {
+      val legacyBlobFile = kvBlobFile(ctx, KEY_PIN_INDEX)
+      val readLegacyFallback = {
         ctx.getSharedPreferences("grace_nitro_kv", Context.MODE_PRIVATE)
           .getString(KEY_PIN_INDEX, null)
       }
-      val out = LinkedHashMap<String, String>()
-      if (raw != null) {
-        runCatching {
-          val obj = JSONObject(raw)
-          val keys = obj.keys()
-          while (keys.hasNext()) {
-            val k = keys.next()
-            val v = obj.optString(k, "")
-            if (k.isNotEmpty() && v.isNotEmpty()) out[k] = v
-          }
-        }
+      return if (persistCompact) {
+        OfflinePinIndex.loadPinIndexAndPersistCompact(
+          compactFile,
+          legacyBlobFile,
+          readLegacyFallback,
+          ::parseLegacyPinIndexJson,
+        )
+      } else {
+        OfflinePinIndex.loadPinIndexFromFiles(
+          compactFile,
+          legacyBlobFile,
+          readLegacyFallback,
+          ::parseLegacyPinIndexJson,
+        )
       }
-      return PinIndexLoadResult(
-        out,
-        needsBlobMigration = raw != null && !blobFile.isFile && raw.isNotEmpty(),
-        needsCompactWrite = raw != null && raw.isNotEmpty(),
-      )
+    }
+
+    private fun parseLegacyPinIndexJson(raw: String): Map<String, String> {
+      val out = LinkedHashMap<String, String>()
+      val obj = JSONObject(raw)
+      val keys = obj.keys()
+      while (keys.hasNext()) {
+        val k = keys.next()
+        val v = obj.optString(k, "")
+        if (k.isNotEmpty() && v.isNotEmpty()) out[k] = v
+      }
+      return out
     }
 
     private fun readKvItemRaw(
@@ -1954,9 +2018,7 @@ class HybridGracePlatform : HybridGracePlatformSpec() {
       currentActivityRef = WeakReference(activity)
       migrateLegacyComposeSessionIfNeeded(activity.applicationContext)
       migrateLegacyComposeOfflineIfNeeded(activity.applicationContext)
-      if (activeInstanceRef?.get() == null) {
-        startPinIndexPrewarm(activity.applicationContext)
-      }
+      prewarmPinIndex(activity.applicationContext)
     }
 
     fun handleOpenUrl(url: String) {

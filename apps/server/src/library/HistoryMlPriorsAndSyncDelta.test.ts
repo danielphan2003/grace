@@ -669,6 +669,78 @@ describe("@grace/server/library/HistoryMlPriorsAndSyncDelta", () => {
   );
 
   it.effect(
+    "direct SQL track writes invalidate cached priors and taste via catalog revision triggers",
+    () =>
+      Effect.gen(function* () {
+        const store = yield* LibraryStore.LibraryStore;
+        const sql = yield* SqlClient.SqlClient;
+        const user = yield* store.upsertUser({
+          username: "direct-sql-artist",
+          displayName: "Direct SQL Artist",
+          role: "member",
+        });
+        const track = makeTrack("trk_direct_sql", {
+          title: "Direct SQL Track",
+          artist: "Original Direct",
+        });
+        yield* store.upsertTrack({ track, filePath: "direct-sql.flac" });
+        yield* store.recordPlay(user.id, {
+          trackId: track.id,
+          positionMs: 0,
+          playedAtMs: BASE_TS,
+        });
+
+        const priorsBefore = yield* store.getHistoryMlPriors(user.id, 0);
+        const tasteBefore = yield* store.getUserTasteProfile(user.id);
+        expect(priorsBefore.artists.some((artist) => artist.artist === "Original Direct")).toBe(
+          true,
+        );
+        expect(tasteBefore.artistPlayCounts.get("original direct")).toBe(1);
+
+        yield* sql`UPDATE tracks SET artist = 'Direct Renamed' WHERE id = ${track.id}`;
+        const priorsRenamed = yield* store.getHistoryMlPriors(user.id, 0);
+        const tasteRenamed = yield* store.getUserTasteProfile(user.id);
+        expect(priorsRenamed).not.toBe(priorsBefore);
+        expect(priorsRenamed.artists.some((artist) => artist.artist === "Direct Renamed")).toBe(
+          true,
+        );
+        expect(priorsRenamed.artists.some((artist) => artist.artist === "Original Direct")).toBe(
+          false,
+        );
+        expect(tasteRenamed.artistPlayCounts.get("direct renamed")).toBe(1);
+        expect(tasteRenamed.artistPlayCounts.has("original direct")).toBe(false);
+
+        yield* sql`DELETE FROM tracks WHERE id = ${track.id}`;
+        const priorsDeleted = yield* store.getHistoryMlPriors(user.id, 0);
+        const tasteDeleted = yield* store.getUserTasteProfile(user.id);
+        expect(priorsDeleted.artists.some((artist) => artist.artist === "Original Direct")).toBe(
+          true,
+        );
+        expect(priorsDeleted.artists.some((artist) => artist.artist === "Direct Renamed")).toBe(
+          false,
+        );
+        expect(tasteDeleted.artistPlayCounts.has("direct renamed")).toBe(false);
+        expect(tasteDeleted.artistPlayCounts.has("original direct")).toBe(false);
+
+        yield* sql`
+          INSERT INTO tracks (
+            id, title, artist, album, duration_ms, size_bytes, codec,
+            has_lyrics, file_path, updated_at_ms
+          ) VALUES (
+            ${track.id}, 'Direct SQL Track', 'Direct Inserted', 'Album', 180000, 1000,
+            'flac', 0, 'direct-sql.flac', ${BASE_TS}
+          )
+        `;
+        const priorsInserted = yield* store.getHistoryMlPriors(user.id, 0);
+        const tasteInserted = yield* store.getUserTasteProfile(user.id);
+        expect(priorsInserted.artists.some((artist) => artist.artist === "Direct Inserted")).toBe(
+          true,
+        );
+        expect(tasteInserted.artistPlayCounts.get("direct inserted")).toBe(1);
+      }).pipe(Effect.provide(testServicesLayer)),
+  );
+
+  it.effect(
     "syncDelta unchecked construction matches Effect Schema JSON key order and optional omission",
     () =>
       Effect.gen(function* () {

@@ -39,22 +39,50 @@ const makeTrack = (id: string, overrides: Partial<Parameters<typeof Track.make>[
     ...overrides,
   });
 
-const makeSpySqlClient = (base: SqlClient.SqlClient, queries: string[]): SqlClient.SqlClient => {
+type AfterQueryHook = (
+  query: string,
+) => Effect.Effect<void, LibraryStore.LibraryStoreError> | undefined;
+
+const runAfterQueryHook = <A, E, R>(
+  query: string,
+  effect: Effect.Effect<A, E, R>,
+  afterQuery?: AfterQueryHook,
+): Effect.Effect<A, E | LibraryStore.LibraryStoreError, R> => {
+  const hook = afterQuery?.(query);
+  if (hook === undefined) return effect;
+  return Effect.flatMap(effect, (value) => hook.pipe(Effect.as(value)));
+};
+
+const makeSpySqlClient = (
+  base: SqlClient.SqlClient,
+  queries: string[],
+  afterQuery?: AfterQueryHook,
+): SqlClient.SqlClient => {
   const recordTemplate = (strings: TemplateStringsArray) => {
-    queries.push(strings.join("?").replace(/\s+/gu, " ").trim());
+    const query = strings.join("?").replace(/\s+/gu, " ").trim();
+    queries.push(query);
+    return query;
   };
   return new Proxy(base, {
     apply(target, thisArg, argArray) {
+      let query: string | undefined;
       if (Array.isArray(argArray[0]) && "raw" in argArray[0]) {
-        recordTemplate(argArray[0] as TemplateStringsArray);
+        query = recordTemplate(argArray[0] as TemplateStringsArray);
       }
-      return Reflect.apply(target, thisArg, argArray);
+      const result = Reflect.apply(target, thisArg, argArray) as Effect.Effect<
+        unknown,
+        never,
+        never
+      >;
+      return query === undefined ? result : runAfterQueryHook(query, result, afterQuery);
     },
     get(target, prop, receiver) {
       if (prop === "unsafe") {
         return (sql: string, params?: ReadonlyArray<unknown>) => {
-          queries.push(sql.replace(/\s+/gu, " ").trim());
-          return target.unsafe(sql, params as ReadonlyArray<never>);
+          const query = sql.replace(/\s+/gu, " ").trim();
+          queries.push(query);
+          const result = target.unsafe(sql, params as ReadonlyArray<never>);
+          return runAfterQueryHook(query, result, afterQuery);
         };
       }
       return Reflect.get(target, prop, receiver);
@@ -62,7 +90,7 @@ const makeSpySqlClient = (base: SqlClient.SqlClient, queries: string[]): SqlClie
   });
 };
 
-const makeSpiedStoreLayer = (queries: string[]) => {
+const makeSpiedStoreLayer = (queries: string[], afterQuery?: AfterQueryHook) => {
   const baseSqlite = Sqlite.makeLayer(bunSqliteDriver, {
     filename: ":memory:",
     backgroundMaintenance: false,
@@ -72,8 +100,8 @@ const makeSpiedStoreLayer = (queries: string[]) => {
       const baseWriter = yield* SqlClient.SqlClient;
       const baseReader = yield* Sqlite.ReadOnlySql;
       return Context.empty().pipe(
-        Context.add(SqlClient.SqlClient, makeSpySqlClient(baseWriter, queries)),
-        Context.add(Sqlite.ReadOnlySql, makeSpySqlClient(baseReader, queries)),
+        Context.add(SqlClient.SqlClient, makeSpySqlClient(baseWriter, queries, afterQuery)),
+        Context.add(Sqlite.ReadOnlySql, makeSpySqlClient(baseReader, queries, afterQuery)),
       );
     }),
   ).pipe(Layer.provide(baseSqlite));
@@ -1249,6 +1277,304 @@ describe("@grace/server/library/LibraryStore performance paths", () => {
         expect(ytmTaste.artistPlayCounts.has("snapshot ghost")).toBe(false);
         expect(queries.some((query) => query.includes("LEFT JOIN tracks"))).toBe(false);
       }).pipe(Effect.provide(makeSpiedStoreLayer(queries)));
+    },
+  );
+
+  it.effect(
+    "large artist lookups reuse a compact catalog map while small lookups stay chunked",
+    () => {
+      const queries: string[] = [];
+      return Effect.gen(function* () {
+        const store = yield* LibraryStore.LibraryStore;
+        const sql = yield* SqlClient.SqlClient;
+        const user = yield* store.upsertUser({
+          username: "large-artist-cache",
+          displayName: "Large Artist Cache",
+          role: "member",
+        });
+        yield* sql`
+          WITH RECURSIVE seq(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM seq WHERE n < 5000)
+          INSERT INTO tracks (
+            id, title, artist, album, duration_ms, size_bytes, codec,
+            has_lyrics, file_path, updated_at_ms
+          )
+          SELECT
+            printf('trk_bulk_art_%05d', n),
+            printf('Bulk %d', n),
+            printf('Bulk Artist %d', n % 25),
+            'Bulk Album',
+            1000,
+            100,
+            'flac',
+            0,
+            printf('bulk/%d.flac', n),
+            1
+          FROM seq
+        `;
+        yield* sql`
+          WITH RECURSIVE seq(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM seq WHERE n < 5000)
+          INSERT INTO play_events (
+            user_id, track_id, title, artist, album, duration_ms, played_at_ms, position_ms, source
+          )
+          SELECT
+            ${user.id},
+            printf('trk_bulk_art_%05d', n),
+            printf('Bulk %d', n),
+            printf('Bulk Artist %d', n % 25),
+            'Bulk Album',
+            1000,
+            1000 + n,
+            0,
+            'grace'
+          FROM seq
+        `;
+        yield* sql`
+          WITH RECURSIVE seq(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM seq WHERE n < 5000)
+          INSERT INTO listening_history (
+            user_id, track_id, last_played_at_ms, last_position_ms, play_count
+          )
+          SELECT
+            ${user.id},
+            printf('trk_bulk_art_%05d', n),
+            1000 + n,
+            0,
+            1
+          FROM seq
+        `;
+        const unicodeTracks = [
+          ["trk_unicode_é", "Unicode Artist É", 6000],
+          ["trk_unicode_🎵", "Emoji Artist", 6001],
+        ] as const;
+        for (const [id, artist, playedAtMs] of unicodeTracks) {
+          yield* sql`
+            INSERT INTO tracks (
+              id, title, artist, album, duration_ms, size_bytes, codec,
+              has_lyrics, file_path, updated_at_ms
+            ) VALUES (${id}, 'Unicode', ${artist}, 'Unicode Album', 1000, 100, 'flac', 0, ${id}, 1)
+          `;
+          yield* sql`
+            INSERT INTO play_events (
+              user_id, track_id, title, artist, album, duration_ms, played_at_ms, position_ms, source
+            ) VALUES (${user.id}, ${id}, 'Unicode', ${artist}, 'Unicode Album', 1000, ${playedAtMs}, 0, 'grace')
+          `;
+          yield* sql`
+            INSERT INTO listening_history (
+              user_id, track_id, last_played_at_ms, last_position_ms, play_count
+            ) VALUES (${user.id}, ${id}, ${playedAtMs}, 0, 1)
+          `;
+        }
+        yield* sql`
+          INSERT INTO play_events (
+            user_id, track_id, title, artist, album, duration_ms, played_at_ms, position_ms, source
+          ) VALUES (
+            ${user.id}, 'trk_bulk_missing', 'Missing', 'Bulk Ghost', 'Bulk Album', 1000, 6002, 0, 'grace'
+          )
+        `;
+        yield* sql`
+          INSERT INTO listening_history (
+            user_id, track_id, last_played_at_ms, last_position_ms, play_count
+          ) VALUES (${user.id}, 'trk_bulk_missing', 6002, 0, 1)
+        `;
+
+        const mapQuery = "SELECT id, artist FROM tracks";
+        const countMapLoads = () => queries.filter((query) => query.includes(mapQuery)).length;
+        queries.length = 0;
+        const priors = yield* store.getHistoryMlPriors(user.id, 0);
+        expect(priors.totalPlays).toBe(5003);
+        expect(priors.artists.some((artist) => artist.artist === "Unicode Artist É")).toBe(true);
+        expect(priors.artists.some((artist) => artist.artist === "Emoji Artist")).toBe(true);
+        expect(priors.artists.some((artist) => artist.artist === "Bulk Ghost")).toBe(true);
+        expect(countMapLoads()).toBe(1);
+        expect(queries.some((query) => query.includes(`${mapQuery} WHERE id IN`))).toBe(false);
+
+        queries.length = 0;
+        const taste = yield* store.getUserTasteProfile(user.id);
+        expect(taste.trackPlayCounts.size).toBe(5003);
+        expect(taste.artistPlayCounts.get("unicode artist é")).toBe(1);
+        expect(taste.artistPlayCounts.get("emoji artist")).toBe(1);
+        expect(taste.artistPlayCounts.has("bulk ghost")).toBe(false);
+        expect(countMapLoads()).toBe(0);
+
+        yield* store.recordPlay(user.id, {
+          trackId: TrackId.make("trk_bulk_art_00001"),
+          positionMs: 0,
+          playedAtMs: 1000 + 5000,
+        });
+        queries.length = 0;
+        const afterPlay = yield* store.getUserTasteProfile(user.id);
+        expect(afterPlay.trackPlayCounts.size).toBe(5003);
+        expect(countMapLoads()).toBe(0);
+
+        const previousArtistCount = afterPlay.artistPlayCounts.get("bulk artist 1") ?? 0;
+        yield* sql`UPDATE tracks SET artist = 'Bulk Renamed' WHERE id = ${"trk_bulk_art_00001"}`;
+        queries.length = 0;
+        const renamedTaste = yield* store.getUserTasteProfile(user.id);
+        expect(renamedTaste.artistPlayCounts.get("bulk renamed")).toBe(2);
+        expect(renamedTaste.artistPlayCounts.get("bulk artist 1")).toBe(previousArtistCount - 2);
+        expect(countMapLoads()).toBe(1);
+      }).pipe(Effect.provide(makeSpiedStoreLayer(queries)));
+    },
+  );
+
+  it.effect("getUserTasteProfile retries when a catalog rename races with history reads", () => {
+    const queries: string[] = [];
+    let rename: (() => Effect.Effect<void, LibraryStore.LibraryStoreError>) | undefined;
+    let triggered = false;
+    const afterQuery: AfterQueryHook = (query) => {
+      if (triggered || !query.includes("FROM listening_history h")) return undefined;
+      triggered = true;
+      return Effect.suspend(() => rename?.() ?? Effect.void);
+    };
+    return Effect.gen(function* () {
+      const store = yield* LibraryStore.LibraryStore;
+      const user = yield* store.upsertUser({
+        username: "race-taste-user",
+        displayName: "Race Taste User",
+        role: "member",
+      });
+      const track = makeTrack("trk_race_taste", {
+        title: "Race Taste",
+        artist: "Before Race",
+        album: "Race Album",
+      });
+      yield* store.upsertTrack({ track, filePath: "race-taste.flac" });
+      yield* store.recordPlay(user.id, {
+        trackId: track.id,
+        positionMs: 0,
+        playedAtMs: 1_796_880_050_000,
+      });
+      rename = () =>
+        store
+          .applyTrackMetadataUpdate({
+            id: track.id,
+            title: track.title,
+            artist: "After Race",
+            artists: ["After Race"],
+            album: track.album,
+            verifiedAtMs: null,
+            source: "test",
+            updatedAtMs: 1_796_880_060_000,
+          })
+          .pipe(Effect.asVoid);
+
+      queries.length = 0;
+      const profile = yield* store.getUserTasteProfile(user.id);
+      expect(triggered).toBe(true);
+      expect(profile.artistPlayCounts.get("after race")).toBe(1);
+      expect(profile.artistPlayCounts.has("before race")).toBe(false);
+      expect(queries.filter((query) => query.includes("FROM listening_history h"))).toHaveLength(2);
+    }).pipe(Effect.provide(makeSpiedStoreLayer(queries, afterQuery)));
+  });
+
+  it.effect("getHistoryMlPriors retries when a catalog rename races with artist lookup", () => {
+    const queries: string[] = [];
+    let rename: (() => Effect.Effect<void, LibraryStore.LibraryStoreError>) | undefined;
+    let triggered = false;
+    const afterQuery: AfterQueryHook = (query) => {
+      if (triggered || !query.includes("SELECT id, artist FROM tracks")) return undefined;
+      triggered = true;
+      return Effect.suspend(() => rename?.() ?? Effect.void);
+    };
+    return Effect.gen(function* () {
+      const store = yield* LibraryStore.LibraryStore;
+      const user = yield* store.upsertUser({
+        username: "race-priors-user",
+        displayName: "Race Priors User",
+        role: "member",
+      });
+      const track = makeTrack("trk_race_priors", {
+        title: "Race Priors",
+        artist: "Before Priors Race",
+        album: "Race Album",
+      });
+      yield* store.upsertTrack({ track, filePath: "race-priors.flac" });
+      yield* store.recordPlay(user.id, {
+        trackId: track.id,
+        positionMs: 0,
+        playedAtMs: 1_796_880_050_000,
+      });
+      rename = () =>
+        store
+          .applyTrackMetadataUpdate({
+            id: track.id,
+            title: track.title,
+            artist: "After Priors Race",
+            artists: ["After Priors Race"],
+            album: track.album,
+            verifiedAtMs: null,
+            source: "test",
+            updatedAtMs: 1_796_880_060_000,
+          })
+          .pipe(Effect.asVoid);
+
+      queries.length = 0;
+      const priors = yield* store.getHistoryMlPriors(user.id, 0);
+      expect(triggered).toBe(true);
+      expect(priors.artists.some((artist) => artist.artist === "After Priors Race")).toBe(true);
+      expect(priors.artists.some((artist) => artist.artist === "Before Priors Race")).toBe(false);
+      expect(
+        queries.filter((query) => query.includes("SELECT id, artist FROM tracks")),
+      ).toHaveLength(2);
+    }).pipe(Effect.provide(makeSpiedStoreLayer(queries, afterQuery)));
+  });
+
+  it.effect(
+    "getHistoryMlPriors falls back to a cold rebuild when a rename races with a dirty delta scan",
+    () => {
+      const queries: string[] = [];
+      let rename: (() => Effect.Effect<void, LibraryStore.LibraryStoreError>) | undefined;
+      let triggered = false;
+      const afterQuery: AfterQueryHook = (query) => {
+        if (triggered || !query.includes("FROM play_events p NOT INDEXED")) return undefined;
+        triggered = true;
+        return Effect.suspend(() => rename?.() ?? Effect.void);
+      };
+      return Effect.gen(function* () {
+        const store = yield* LibraryStore.LibraryStore;
+        const user = yield* store.upsertUser({
+          username: "race-delta-user",
+          displayName: "Race Delta User",
+          role: "member",
+        });
+        const track = makeTrack("trk_race_delta", {
+          title: "Race Delta",
+          artist: "Before Delta Race",
+          album: "Race Album",
+        });
+        yield* store.upsertTrack({ track, filePath: "race-delta.flac" });
+        yield* store.recordPlay(user.id, {
+          trackId: track.id,
+          positionMs: 0,
+          playedAtMs: 1_796_880_050_000,
+        });
+        const cold = yield* store.getHistoryMlPriors(user.id, 0);
+        expect(cold.artists.some((artist) => artist.artist === "Before Delta Race")).toBe(true);
+        yield* store.recordPlay(user.id, {
+          trackId: track.id,
+          positionMs: 0,
+          playedAtMs: 1_796_880_050_000 + 60_000,
+        });
+        rename = () =>
+          store
+            .applyTrackMetadataUpdate({
+              id: track.id,
+              title: track.title,
+              artist: "After Delta Race",
+              artists: ["After Delta Race"],
+              album: track.album,
+              verifiedAtMs: null,
+              source: "test",
+              updatedAtMs: 1_796_880_060_000,
+            })
+            .pipe(Effect.asVoid);
+
+        queries.length = 0;
+        const after = yield* store.getHistoryMlPriors(user.id, 0);
+        expect(triggered).toBe(true);
+        expect(after.totalPlays).toBe(2);
+        expect(after.artists.some((artist) => artist.artist === "After Delta Race")).toBe(true);
+        expect(after.artists.some((artist) => artist.artist === "Before Delta Race")).toBe(false);
+      }).pipe(Effect.provide(makeSpiedStoreLayer(queries, afterQuery)));
     },
   );
 

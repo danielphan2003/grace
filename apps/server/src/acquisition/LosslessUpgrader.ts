@@ -724,6 +724,9 @@ export const layer = Layer.effect(
         LIMIT ${limit}
       `;
         let upgraded = 0;
+        let pendingReadyJobs = 0;
+        let fullScanRequired = false;
+        const changedPaths = new Set<string>();
         for (const { artist, album, album_key: key } of albums) {
           const rows = yield* sql<{
             readonly id: string;
@@ -736,6 +739,7 @@ export const layer = Layer.effect(
           WHERE artist = ${artist} AND album = ${album} AND file_path NOT LIKE '%://%'
           ORDER BY disc_number, track_number, title
         `;
+          const originalPathsById = new Map(rows.map((row) => [row.id, row.file_path]));
           const tracks = rows
             .filter((row) => !["flac", "wav", "alac"].includes(row.codec))
             .map((row) => ({
@@ -785,9 +789,32 @@ export const layer = Layer.effect(
             notes = ${notes} WHERE album_key = ${key}
         `;
           if (ready.length > 0) {
+            upgraded += ready.length;
+            pendingReadyJobs += ready.length;
+            for (const job of ready) {
+              const originalPath = originalPathsById.get(job.trackId);
+              const importedPath = job.relativePath;
+              if (
+                originalPath === undefined ||
+                originalPath.length === 0 ||
+                importedPath === undefined ||
+                importedPath.length === 0
+              ) {
+                fullScanRequired = true;
+                continue;
+              }
+              changedPaths.add(originalPath);
+              changedPaths.add(importedPath);
+            }
+          }
+        }
+        if (pendingReadyJobs > 0) {
+          if (fullScanRequired || changedPaths.size === 0) {
             const summary = yield* scanner.scanNow();
             yield* hub.publishLibrary(summary.syncCursor);
-            upgraded += ready.length;
+          } else {
+            const scanResult = yield* scanner.scanPaths([...changedPaths]);
+            yield* hub.publishLibrary(scanResult.summary.syncCursor);
           }
         }
         return { checked: albums.length, upgraded };

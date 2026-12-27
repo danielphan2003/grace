@@ -1402,7 +1402,8 @@ export class OpfsAudioCache {
     const isOpus = isOpusStreamUrl(targetUrl);
     const budgetCap = Math.min(this.maxCacheBytes, DEFAULT_PREFETCH_BYTE_BUDGET);
     if (!isOpus) {
-      if (track.sizeBytes <= 0 || track.sizeBytes > budgetCap) return null;
+      if (!Number.isFinite(track.sizeBytes) || track.sizeBytes <= 0 || track.sizeBytes > budgetCap)
+        return null;
     } else if (track.durationMs > 0) {
       const estimatedOpusBytes = (track.durationMs / 1_000) * 20_000;
       if (estimatedOpusBytes > budgetCap) return null;

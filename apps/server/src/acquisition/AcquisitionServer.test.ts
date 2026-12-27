@@ -384,7 +384,8 @@ describe("@grace/server/acquisition/AcquisitionServer YouTube disk cache", () =>
     const durationMs = 339_000;
     const piano = {
       id: "zkn9axtNL84",
-      title: "Manatsu no Tooriame 真夏の通り雨 (Piano & String Version) - 宇多田ヒカル Utada Hikaru",
+      title:
+        "Manatsu no Tooriame 真夏の通り雨 (Piano & String Version) - 宇多田ヒカル Utada Hikaru",
       channel: "SamYungOfficial",
       durationMs: 321_000,
       webpageUrl: "https://www.youtube.com/watch?v=zkn9axtNL84",
@@ -426,7 +427,8 @@ describe("@grace/server/acquisition/AcquisitionServer YouTube disk cache", () =>
   it("does not auto-select derivative-only YouTube results", async () => {
     const piano = {
       id: "zkn9axtNL84",
-      title: "Manatsu no Tooriame 真夏の通り雨 (Piano & String Version) - 宇多田ヒカル Utada Hikaru",
+      title:
+        "Manatsu no Tooriame 真夏の通り雨 (Piano & String Version) - 宇多田ヒカル Utada Hikaru",
       channel: "SamYungOfficial",
       durationMs: 321_000,
       webpageUrl: "https://www.youtube.com/watch?v=zkn9axtNL84",

@@ -5,8 +5,10 @@ import * as NodeCrypto from "node:crypto";
 import * as NodeFS from "node:fs";
 import { describe, expect, it } from "../testing/effectTest.ts";
 import { LyricLine, LyricsDocument, TrackId } from "@grace/contracts";
+import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
+import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as Path from "effect/Path";
 import * as TestClock from "effect/testing/TestClock";
@@ -1625,4 +1627,188 @@ describe("@grace/server/scanner", () => {
     }
     expect(cache.size).toBe(3);
   });
+
+  it.effect(
+    "reads each affected directory once and skips unrelated sibling stats on audio-only incremental batches",
+    () =>
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const tempDir = yield* fs.makeTempDirectoryScoped({ prefix: "grace-scan-single-pass-" });
+        const albumDir = path.join(tempDir, "album");
+        yield* fs.makeDirectory(albumDir, { recursive: true });
+
+        const changedPaths: Array<string> = [];
+        for (let i = 0; i < 6; i += 1) {
+          const name = `track-${i}.flac`;
+          yield* fs.copyFile(
+            path.join(FIXTURES_TRACKS_DIR, "02-tau-ceti-dawn.flac"),
+            path.join(albumDir, name),
+          );
+          changedPaths.push(`album/${name}`);
+        }
+        // Unrelated audio siblings in the same directory must not be statted on audio-only batches.
+        for (let i = 0; i < 20; i += 1) {
+          yield* fs.writeFile(path.join(albumDir, `unrelated-${i}.flac`), new Uint8Array());
+        }
+        // Sidecar for track-0 and symlinked folder cover.
+        yield* fs.writeFileString(path.join(albumDir, "track-0.lrc"), "[00:00.00]Sidecar line\n");
+        const coverTarget = path.join(tempDir, "shared-cover.png");
+        yield* fs.copyFile(path.join(FIXTURES_TRACKS_DIR, "cover.png"), coverTarget);
+        yield* fs.symlink(coverTarget, path.join(albumDir, "cover.png"));
+        // Hidden sidecar decoy and directory decoy matching a candidate name.
+        yield* fs.writeFileString(path.join(albumDir, ".track-1.lrc"), "[00:00.00]Hidden\n");
+        yield* fs.makeDirectory(path.join(albumDir, "folder.jpg"));
+
+        // Case-variant sidecar decoy (exact lookup in lookupSidecarLyrics is case-sensitive).
+        yield* fs.writeFileString(path.join(albumDir, "track-2.LRC"), "[00:00.00]Upper\n");
+
+        const readDirCalls: Array<string> = [];
+        const statCalls: Array<string> = [];
+        const appLayer = makeTestServicesLayer({ musicDir: tempDir });
+        const countingLayer = Layer.unwrap(
+          Effect.gen(function* () {
+            const ctx = yield* Layer.build(appLayer);
+            const realFs = Context.get(ctx, FileSystem.FileSystem);
+            const wrappedFs = FileSystem.make({
+              ...realFs,
+              readDirectory: (target, options) =>
+                Effect.suspend(() => {
+                  readDirCalls.push(target);
+                  return realFs.readDirectory(target, options);
+                }),
+              stat: (target) =>
+                Effect.suspend(() => {
+                  statCalls.push(target);
+                  return realFs.stat(target);
+                }),
+            });
+            return LibraryScanner.layer.pipe(
+              Layer.provideMerge(
+                Layer.succeedContext(Context.add(ctx, FileSystem.FileSystem, wrappedFs)),
+              ),
+            );
+          }),
+        );
+
+        const incrementalState = yield* Effect.gen(function* () {
+          const scanner = yield* LibraryScanner.LibraryScanner;
+          const store = yield* LibraryStore.LibraryStore;
+
+          const initial = yield* scanner.scanPaths(changedPaths);
+          expect(initial.summary.scannedFiles).toBe(6);
+          expect(initial.summary.indexedTracks).toBe(6);
+          expect(initial.summary.lyricsIndexed).toBe(1);
+          expect(readDirCalls).toEqual([albumDir]);
+          expect(statCalls.some((p) => path.basename(p).startsWith("unrelated-"))).toBe(false);
+          expect(statCalls.some((p) => path.basename(p) === ".track-1.lrc")).toBe(false);
+          expect(statCalls.some((p) => path.basename(p) === "track-2.LRC")).toBe(false);
+          // 6 changed audio path stats + track-0.lrc + cover.png + folder.jpg directory decoy = 9.
+          expect(statCalls.length).toBe(9);
+
+          const track0Id = initial.trackIdsByPath.get("album/track-0.flac")!;
+          const track1Id = initial.trackIdsByPath.get("album/track-1.flac")!;
+          const track2Id = initial.trackIdsByPath.get("album/track-2.flac")!;
+          expect(Option.isSome(yield* store.getLyrics(track0Id))).toBe(true);
+          expect(Option.isNone(yield* store.getLyrics(track1Id))).toBe(true);
+          expect(Option.isNone(yield* store.getLyrics(track2Id))).toBe(true);
+          const indexRows = yield* store.listTrackIndex();
+          const tracks = yield* store.getTracksByIds(indexRows.map((row) => row.id));
+          const indexById = new Map(indexRows.map((row) => [row.id, row]));
+          expect(tracks.every((t) => t.coverHash !== undefined)).toBe(true);
+
+          // Unchanged re-scan reads the directory once and skips all 6 tracks.
+          readDirCalls.length = 0;
+          statCalls.length = 0;
+          const unchanged = yield* scanner.scanPaths(changedPaths);
+          expect(unchanged.summary.scannedFiles).toBe(6);
+          expect(unchanged.summary.indexedTracks).toBe(0);
+          expect(unchanged.summary.skippedUnchanged).toBe(6);
+          expect(readDirCalls).toEqual([albumDir]);
+          expect(statCalls.some((p) => path.basename(p).startsWith("unrelated-"))).toBe(false);
+          expect(statCalls.length).toBe(9);
+
+          // Mixed batch (audio + cover change) preserves full-directory behavior.
+          readDirCalls.length = 0;
+          statCalls.length = 0;
+          const mixed = yield* scanner.scanPaths(["album/track-0.flac", "album/cover.png"]);
+          expect(mixed.summary.skippedUnchanged).toBeGreaterThanOrEqual(6);
+          expect(statCalls.some((p) => path.basename(p).startsWith("unrelated-"))).toBe(true);
+          expect(readDirCalls).toEqual([albumDir]);
+
+          return tracks
+            .map((t) => {
+              const row = indexById.get(t.id)!;
+              return {
+                filePath: row.filePath,
+                title: t.title,
+                coverHash: t.coverHash,
+                hasLyrics: t.hasLyrics,
+                sourceFingerprint: row.sourceFingerprint,
+              };
+            })
+            .sort((a, b) => a.filePath.localeCompare(b.filePath));
+        }).pipe(Effect.provide(countingLayer), Effect.scoped);
+
+        // Parity check against a fresh full scan over the same 6 tracks and assets.
+        const fullDir = yield* fs.makeTempDirectoryScoped({ prefix: "grace-scan-full-parity-" });
+        const fullAlbumDir = path.join(fullDir, "album");
+        yield* fs.makeDirectory(fullAlbumDir, { recursive: true });
+        for (let i = 0; i < 6; i += 1) {
+          yield* fs.copyFile(
+            path.join(albumDir, `track-${i}.flac`),
+            path.join(fullAlbumDir, `track-${i}.flac`),
+          );
+        }
+        yield* fs.copyFile(
+          path.join(albumDir, "track-0.lrc"),
+          path.join(fullAlbumDir, "track-0.lrc"),
+        );
+        yield* fs.copyFile(
+          path.join(tempDir, "shared-cover.png"),
+          path.join(fullAlbumDir, "cover.png"),
+        );
+        const origLrcStat = NodeFS.statSync(path.join(albumDir, "track-0.lrc"));
+        NodeFS.utimesSync(
+          path.join(fullAlbumDir, "track-0.lrc"),
+          origLrcStat.atime,
+          origLrcStat.mtime,
+        );
+        const origCoverStat = NodeFS.statSync(path.join(tempDir, "shared-cover.png"));
+        NodeFS.utimesSync(
+          path.join(fullAlbumDir, "cover.png"),
+          origCoverStat.atime,
+          origCoverStat.mtime,
+        );
+        yield* fs.writeFileString(path.join(fullAlbumDir, ".track-1.lrc"), "[00:00.00]Hidden\n");
+        yield* fs.makeDirectory(path.join(fullAlbumDir, "folder.jpg"));
+        yield* fs.writeFileString(path.join(fullAlbumDir, "track-2.LRC"), "[00:00.00]Upper\n");
+
+        const fullState = yield* Effect.gen(function* () {
+          const scanner = yield* LibraryScanner.LibraryScanner;
+          const store = yield* LibraryStore.LibraryStore;
+          const full = yield* scanner.scanNow();
+          expect(full.scannedFiles).toBe(6);
+          expect(full.indexedTracks).toBe(6);
+          expect(full.lyricsIndexed).toBe(1);
+          const indexRows = yield* store.listTrackIndex();
+          const tracks = yield* store.getTracksByIds(indexRows.map((row) => row.id));
+          const indexById = new Map(indexRows.map((row) => [row.id, row]));
+          return tracks
+            .map((t) => {
+              const row = indexById.get(t.id)!;
+              return {
+                filePath: row.filePath,
+                title: t.title,
+                coverHash: t.coverHash,
+                hasLyrics: t.hasLyrics,
+                sourceFingerprint: row.sourceFingerprint,
+              };
+            })
+            .sort((a, b) => a.filePath.localeCompare(b.filePath));
+        }).pipe(Effect.provide(makeTestServicesLayer({ musicDir: fullDir })), Effect.scoped);
+
+        expect(incrementalState).toEqual(fullState);
+      }).pipe(Effect.provide(BunServices.layer)),
+  );
 });

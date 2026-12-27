@@ -159,10 +159,9 @@ const generatedCover = Schema.StringFromBase64Url.pipe(
     Schema.fromJsonString(Schema.Tuple([Schema.String, Schema.String, Schema.String])),
   ),
 );
-const encodeCover = Schema.encodeSync(generatedCover);
-const decodeCover = Schema.decodeUnknownOption(generatedCover);
-const generatedCoverId = (album: string, artist: string, title = "") =>
-  `gen_${encodeCover([album, artist, album ? "" : title])}`;
+export const decodeCover = Schema.decodeUnknownOption(generatedCover);
+export const generatedCoverId = (album: string, artist: string, title = "") =>
+  `gen_${Buffer.from(JSON.stringify([album, artist, album ? "" : title]), "utf8").toString("base64url")}`;
 
 const toSubsonicSong = (track: Track) => ({
   id: track.id,

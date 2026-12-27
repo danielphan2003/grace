@@ -690,7 +690,71 @@ const TrackRow = Schema.Struct({
   audio_updated_at_ms: Schema.NullOr(Schema.Int),
 });
 type TrackRow = typeof TrackRow.Type;
-const decodeTrackRows = Schema.decodeUnknownEffect(Schema.Array(TrackRow));
+const isRecord = (value: unknown): value is Record<string, unknown> =>
+  typeof value === "object" && value !== null && !Array.isArray(value);
+const isNullOrString = (value: unknown): value is string | null =>
+  value === null || typeof value === "string";
+const isNullOrSafeInt = (value: unknown): value is number | null =>
+  value === null || Number.isSafeInteger(value);
+const isNullOrFinite = (value: unknown): value is number | null =>
+  value === null || Number.isFinite(value);
+const isNonNegativeSafeInt = (value: unknown): value is number =>
+  typeof value === "number" && Number.isSafeInteger(value) && value >= 0;
+
+const AUDIO_CODEC_SET: ReadonlySet<string> = new Set(AudioCodec.literals);
+const LYRICS_FORMAT_SET: ReadonlySet<string> = new Set(LyricsFormat.literals);
+const PLAY_EVENT_SOURCE_SET: ReadonlySet<string> = new Set(PlayEventSource.literals);
+
+const makeBulkRowDecoder =
+  <T>(name: string, isValidRow: (row: unknown) => row is T) =>
+  (rows: unknown): Effect.Effect<ReadonlyArray<T>, LibraryStoreError> =>
+    Effect.try({
+      try: () => {
+        if (!Array.isArray(rows)) {
+          throw new TypeError(`Invalid ${name} result: expected an array of rows.`);
+        }
+        for (let i = 0; i < rows.length; i += 1) {
+          if (!isValidRow(rows[i])) {
+            throw new TypeError(`Invalid ${name} row at index ${i}.`);
+          }
+        }
+        return rows as ReadonlyArray<T>;
+      },
+      catch: (cause) =>
+        new LibraryStoreError({
+          operation: `decode${name}s`,
+          cause,
+        }),
+    });
+
+const isTrackRowFields = (row: Record<string, unknown>): boolean =>
+  typeof row.id === "string" &&
+  typeof row.title === "string" &&
+  typeof row.artist === "string" &&
+  isNullOrString(row.artists_json) &&
+  typeof row.album === "string" &&
+  isNullOrSafeInt(row.track_number) &&
+  isNullOrSafeInt(row.disc_number) &&
+  Number.isSafeInteger(row.duration_ms) &&
+  Number.isSafeInteger(row.size_bytes) &&
+  isNullOrSafeInt(row.sample_rate_hz) &&
+  isNullOrSafeInt(row.bit_depth) &&
+  isNullOrSafeInt(row.bitrate_kbps) &&
+  typeof row.codec === "string" &&
+  AUDIO_CODEC_SET.has(row.codec) &&
+  isNullOrFinite(row.replay_gain_track_db) &&
+  isNullOrFinite(row.replay_gain_album_db) &&
+  isNullOrFinite(row.replay_gain_track_peak) &&
+  isNullOrFinite(row.replay_gain_album_peak) &&
+  Number.isSafeInteger(row.has_lyrics) &&
+  (row.lyrics_format === null ||
+    (typeof row.lyrics_format === "string" && LYRICS_FORMAT_SET.has(row.lyrics_format))) &&
+  isNullOrString(row.cover_hash) &&
+  Number.isSafeInteger(row.updated_at_ms) &&
+  isNullOrSafeInt(row.audio_updated_at_ms);
+
+const isTrackRow = (row: unknown): row is TrackRow => isRecord(row) && isTrackRowFields(row);
+export const decodeTrackRows = makeBulkRowDecoder("TrackRow", isTrackRow);
 
 const TrackFileRow = TrackRow.pipe(
   Schema.fieldsAssign({
@@ -698,7 +762,12 @@ const TrackFileRow = TrackRow.pipe(
     mtime_ms: Schema.Int,
   }),
 );
-const decodeTrackFileRows = Schema.decodeUnknownEffect(Schema.Array(TrackFileRow));
+const isTrackFileRow = (row: unknown): row is typeof TrackFileRow.Type =>
+  isRecord(row) &&
+  isTrackRowFields(row) &&
+  typeof row.file_path === "string" &&
+  Number.isSafeInteger(row.mtime_ms);
+export const decodeTrackFileRows = makeBulkRowDecoder("TrackFileRow", isTrackFileRow);
 
 const TrackIndexRow = Schema.Struct({
   id: Schema.String,
@@ -708,7 +777,16 @@ const TrackIndexRow = Schema.Struct({
   source_fingerprint: Schema.NullOr(Schema.String),
   audio_updated_at_ms: Schema.NullOr(Schema.Int),
 });
-const decodeTrackIndexRows = Schema.decodeUnknownEffect(Schema.Array(TrackIndexRow));
+const isTrackIndexRow = (row: unknown): row is typeof TrackIndexRow.Type =>
+  isRecord(row) &&
+  typeof row.id === "string" &&
+  row.id.length > 0 &&
+  typeof row.file_path === "string" &&
+  Number.isSafeInteger(row.mtime_ms) &&
+  Number.isSafeInteger(row.size_bytes) &&
+  isNullOrString(row.source_fingerprint) &&
+  isNullOrSafeInt(row.audio_updated_at_ms);
+export const decodeTrackIndexRows = makeBulkRowDecoder("TrackIndexRow", isTrackIndexRow);
 
 const TrackMetadataVerificationRow = Schema.Struct({
   metadata_verified_at: Schema.NullOr(Schema.Int),
@@ -897,7 +975,12 @@ const SyncEventRow = Schema.Struct({
   event_tag: Schema.String,
   entity_id: Schema.String,
 });
-const decodeSyncEventRows = Schema.decodeUnknownEffect(Schema.Array(SyncEventRow));
+const isSyncEventRow = (row: unknown): row is typeof SyncEventRow.Type =>
+  isRecord(row) &&
+  Number.isSafeInteger(row.cursor) &&
+  typeof row.event_tag === "string" &&
+  typeof row.entity_id === "string";
+export const decodeSyncEventRows = makeBulkRowDecoder("SyncEventRow", isSyncEventRow);
 
 const UserRow = Schema.Struct({
   id: Schema.String,
@@ -1117,7 +1200,14 @@ const PlayStatsScanRow = Schema.Struct({
   album: Schema.String,
   duration_ms: Schema.Int,
 });
-const decodePlayStatsScanRows = Schema.decodeUnknownEffect(Schema.Array(PlayStatsScanRow));
+const isPlayStatsScanRow = (row: unknown): row is typeof PlayStatsScanRow.Type =>
+  isRecord(row) &&
+  isNullOrString(row.track_id) &&
+  typeof row.title === "string" &&
+  typeof row.artist === "string" &&
+  typeof row.album === "string" &&
+  Number.isSafeInteger(row.duration_ms);
+export const decodePlayStatsScanRows = makeBulkRowDecoder("PlayStatsScanRow", isPlayStatsScanRow);
 
 const TrackStatsMetaRow = Schema.Struct({
   id: Schema.String,
@@ -1126,20 +1216,37 @@ const TrackStatsMetaRow = Schema.Struct({
   album: Schema.String,
   cover_hash: Schema.NullOr(Schema.String),
 });
-const decodeTrackStatsMetaRows = Schema.decodeUnknownEffect(Schema.Array(TrackStatsMetaRow));
+const isTrackStatsMetaRow = (row: unknown): row is typeof TrackStatsMetaRow.Type =>
+  isRecord(row) &&
+  typeof row.id === "string" &&
+  typeof row.title === "string" &&
+  typeof row.artist === "string" &&
+  typeof row.album === "string" &&
+  isNullOrString(row.cover_hash);
+export const decodeTrackStatsMetaRows = makeBulkRowDecoder(
+  "TrackStatsMetaRow",
+  isTrackStatsMetaRow,
+);
 
 const ArtistCoverRow = Schema.Struct({
   artist: Schema.String,
   cover_hash: Schema.NullOr(Schema.String),
 });
-const decodeArtistCoverRows = Schema.decodeUnknownEffect(Schema.Array(ArtistCoverRow));
+const isArtistCoverRow = (row: unknown): row is typeof ArtistCoverRow.Type =>
+  isRecord(row) && typeof row.artist === "string" && isNullOrString(row.cover_hash);
+export const decodeArtistCoverRows = makeBulkRowDecoder("ArtistCoverRow", isArtistCoverRow);
 
 const AlbumCoverRow = Schema.Struct({
   artist: Schema.String,
   album: Schema.String,
   cover_hash: Schema.NullOr(Schema.String),
 });
-const decodeAlbumCoverRows = Schema.decodeUnknownEffect(Schema.Array(AlbumCoverRow));
+const isAlbumCoverRow = (row: unknown): row is typeof AlbumCoverRow.Type =>
+  isRecord(row) &&
+  typeof row.artist === "string" &&
+  typeof row.album === "string" &&
+  isNullOrString(row.cover_hash);
+export const decodeAlbumCoverRows = makeBulkRowDecoder("AlbumCoverRow", isAlbumCoverRow);
 
 const STATS_FULL_TRACK_SCAN_THRESHOLD = 2000;
 
@@ -1173,6 +1280,33 @@ const sqliteAsciiLower = (value: string): string => {
 
 const compareBinary = (a: string, b: string): number => (a < b ? -1 : a > b ? 1 : 0);
 
+// Stable bounded top-K selection matching Array.from(iterable).sort(compare).slice(0, k).
+export const topK = <T>(
+  iterable: Iterable<T>,
+  k: number,
+  compare: (a: T, b: T) => number,
+): Array<T> => {
+  if (k <= 0) return [];
+  const out: Array<T> = [];
+  for (const item of iterable) {
+    if (out.length === k && compare(item, out[k - 1]!) >= 0) {
+      continue;
+    }
+    let pos = out.length;
+    if (pos < k) {
+      out.push(item);
+    } else {
+      pos = k - 1;
+    }
+    while (pos > 0 && compare(item, out[pos - 1]!) < 0) {
+      out[pos] = out[pos - 1]!;
+      pos -= 1;
+    }
+    out[pos] = item;
+  }
+  return out;
+};
+
 const PlayEventRow = Schema.Struct({
   id: Schema.Int,
   track_id: Schema.NullOr(Schema.String),
@@ -1184,20 +1318,31 @@ const PlayEventRow = Schema.Struct({
   duration_ms: Schema.Int,
   source: PlayEventSource,
 });
-const decodePlayEventRows = Schema.decodeUnknownEffect(Schema.Array(PlayEventRow));
+const isPlayEventRow = (row: unknown): row is typeof PlayEventRow.Type =>
+  isRecord(row) &&
+  Number.isSafeInteger(row.id) &&
+  (row.track_id === null || (typeof row.track_id === "string" && row.track_id.length > 0)) &&
+  typeof row.title === "string" &&
+  typeof row.artist === "string" &&
+  typeof row.album === "string" &&
+  isNullOrString(row.cover_hash) &&
+  Number.isSafeInteger(row.played_at_ms) &&
+  isNonNegativeSafeInt(row.duration_ms) &&
+  typeof row.source === "string" &&
+  PLAY_EVENT_SOURCE_SET.has(row.source);
+export const decodePlayEventRows = makeBulkRowDecoder("PlayEventRow", isPlayEventRow);
 
-const rowToPlayEventEntry = (row: typeof PlayEventRow.Type): PlayEventEntry =>
-  PlayEventEntry.make({
-    id: row.id,
-    ...(row.track_id !== null ? { trackId: TrackId.make(row.track_id) } : {}),
-    title: row.title,
-    artist: row.artist,
-    album: row.album,
-    ...(row.cover_hash !== null ? { coverHash: row.cover_hash } : {}),
-    playedAtMs: row.played_at_ms,
-    durationMs: row.duration_ms,
-    source: row.source,
-  });
+export const rowToPlayEventEntry = (row: typeof PlayEventRow.Type): PlayEventEntry => ({
+  id: row.id,
+  ...(row.track_id !== null ? { trackId: row.track_id as TrackId } : {}),
+  title: row.title,
+  artist: row.artist,
+  album: row.album,
+  ...(row.cover_hash !== null ? { coverHash: row.cover_hash } : {}),
+  playedAtMs: row.played_at_ms,
+  durationMs: row.duration_ms,
+  source: row.source,
+});
 
 const DayBucketRow = Schema.Struct({
   day_bucket: Schema.Int,
@@ -2570,7 +2715,7 @@ const make = Effect.gen(function* () {
   }, storeError("LibraryStore.updateTrackCover"));
 
   const rowToTrackIndexEntry = (row: typeof TrackIndexRow.Type): TrackIndexEntry => ({
-    id: TrackId.make(row.id),
+    id: row.id as TrackId,
     filePath: row.file_path,
     mtimeMs: row.mtime_ms,
     sizeBytes: row.size_bytes,
@@ -5481,30 +5626,31 @@ const make = Effect.gen(function* () {
       }
     }
 
-    resolvedTracks.sort(
+    const topTracksResolved = topK(
+      resolvedTracks,
+      10,
       (a, b) =>
         b.playCount - a.playCount || b.durationMs - a.durationMs || compareBinary(a.title, b.title),
     );
-    const topTracksResolved = resolvedTracks.slice(0, 10);
 
-    const sortedArtists = Array.from(artistAggMap.values());
-    sortedArtists.sort(
+    const topArtistsResolved = topK(
+      artistAggMap.values(),
+      10,
       (a, b) =>
         b.playCount - a.playCount ||
         b.durationMs - a.durationMs ||
         compareBinary(a.artist, b.artist),
     );
-    const topArtistsResolved = sortedArtists.slice(0, 10);
 
-    const sortedAlbums = Array.from(albumAggMap.values());
-    sortedAlbums.sort(
+    const topAlbumsResolved = topK(
+      albumAggMap.values(),
+      10,
       (a, b) =>
         b.playCount - a.playCount ||
         b.durationMs - a.durationMs ||
         compareBinary(a.album, b.album) ||
         compareBinary(a.artist, b.artist),
     );
-    const topAlbumsResolved = sortedAlbums.slice(0, 10);
 
     const artistCoverByName = new Map<string, string | null>();
     if (topArtistsResolved.length > 0) {

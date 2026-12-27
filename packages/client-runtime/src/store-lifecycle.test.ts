@@ -1,5 +1,6 @@
 import type { Track, TrackId } from "@grace/contracts";
 import { describe, expect, it, vi } from "vite-plus/test";
+import { CatalogPersistence } from "./catalogPersistence.ts";
 import { STORAGE_KEY_LINKED_ENVIRONMENTS } from "./environments.ts";
 import { GraceClientStore } from "./store.ts";
 import { makeStorage, makeTrack } from "./test-utils.ts";
@@ -139,7 +140,10 @@ describe("GraceClientStore lifecycle persistence", () => {
           store.dispose();
         }
 
-        expect(JSON.parse(base.getItem("grace.catalog.v1") ?? "[]")).toHaveLength(2);
+        expect(
+          CatalogPersistence.restore(base, "grace.catalog.v1", "grace.cursor.v1", true).tracks,
+        ).toHaveLength(2);
+        expect(base.getItem("grace.catalog.v1")).toBeNull();
         expect(JSON.parse(base.getItem("grace.favorites.v1") ?? "[]")).toContain(TRACK_B.id);
         expect(JSON.parse(base.getItem("grace.favoriteTimestamps.v1") ?? "{}")[TRACK_B.id]).toBe(
           baseTime + 1_000,

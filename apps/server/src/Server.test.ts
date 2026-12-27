@@ -26,6 +26,7 @@ import {
   decodePlaybackQueueStatePatch,
   decodeScanSummary,
   decodeSimilarTracksResponse,
+  decodeStreamTicketResponse,
   decodeSyncDeltaResponse,
   decodeSyncEventsResponse,
   decodeTrackSearchResponse,
@@ -814,6 +815,155 @@ describe("@grace/server", () => {
         }),
       (webHandler) => Effect.promise(() => webHandler.dispose()),
     ),
+  );
+
+  it.effect(
+    "serves Range playback with scoped reusable stream tickets and rejects ticket misuse",
+    () =>
+      Effect.acquireUseRelease(
+        Effect.sync(() =>
+          HttpRouter.toWebHandler(
+            makeTestHttpLayer({ trustProxyAuth: true, devUser: Option.none() }),
+          ),
+        ),
+        (webHandler) =>
+          Effect.gen(function* () {
+            const adminHeaders = {
+              "remote-user": "danie",
+              "remote-name": "Daniel",
+              "remote-groups": "admins",
+            };
+            const memberHeaders = {
+              "remote-user": "katt",
+              "remote-name": "Katt",
+              "remote-groups": "music",
+            };
+            yield* scanLibrary(webHandler, adminHeaders);
+
+            const tracksRes = yield* webRequest(webHandler, "/api/tracks", {
+              headers: adminHeaders,
+            });
+            const search = yield* decodeTrackSearchResponse(yield* responseJson(tracksRes));
+            expect(search.tracks.length).toBeGreaterThanOrEqual(2);
+            const graceTrack =
+              search.tracks.find((item) => item.title === "Grace Note") ?? search.tracks[0]!;
+            const otherTrack = search.tracks.find((item) => item.id !== graceTrack.id)!;
+
+            const memberMintRes = yield* webRequest(webHandler, "/api/tokens", {
+              method: "POST",
+              headers: { ...memberHeaders, "content-type": "application/json" },
+              body: JSON.stringify({ label: "Katt Web" }),
+            });
+            expect(memberMintRes.status).toBe(201);
+            const memberToken = (yield* jsonAs<MintTokenResponse>(memberMintRes)).token;
+            const adminMintRes = yield* webRequest(webHandler, "/api/tokens", {
+              method: "POST",
+              headers: { ...adminHeaders, "content-type": "application/json" },
+              body: JSON.stringify({ label: "Daniel Web" }),
+            });
+            expect(adminMintRes.status).toBe(201);
+            const adminToken = (yield* jsonAs<MintTokenResponse>(adminMintRes)).token;
+
+            const anonTicketRes = yield* webRequest(webHandler, "/api/auth/stream-ticket", {
+              method: "POST",
+              headers: { "content-type": "application/json" },
+              body: JSON.stringify({ trackId: graceTrack.id }),
+            });
+            expect(anonTicketRes.status).toBe(401);
+
+            const ticketRes = yield* webRequest(webHandler, "/api/auth/stream-ticket", {
+              method: "POST",
+              headers: {
+                authorization: `Bearer ${memberToken}`,
+                "content-type": "application/json",
+              },
+              body: JSON.stringify({ trackId: graceTrack.id }),
+            });
+            expect(ticketRes.status).toBe(200);
+            const ticket = yield* decodeStreamTicketResponse(yield* responseJson(ticketRes));
+
+            // Range requests (including seeks) reuse the same ticket within its TTL.
+            const firstRange = yield* webRequest(
+              webHandler,
+              `/api/tracks/${graceTrack.id}/stream?ticket=${encodeURIComponent(ticket.ticket)}`,
+              { headers: { range: "bytes=0-127" } },
+            );
+            expect(firstRange.status).toBe(206);
+            expect(firstRange.headers.get("content-range")).toMatch(/^bytes 0-127\//u);
+            expect((yield* Effect.promise(() => firstRange.arrayBuffer())).byteLength).toBe(128);
+
+            const seekRange = yield* webRequest(
+              webHandler,
+              `/api/tracks/${graceTrack.id}/stream?ticket=${encodeURIComponent(ticket.ticket)}`,
+              { headers: { range: "bytes=64-127" } },
+            );
+            expect(seekRange.status).toBe(206);
+            expect(seekRange.headers.get("content-range")).toMatch(/^bytes 64-127\//u);
+            expect((yield* Effect.promise(() => seekRange.arrayBuffer())).byteLength).toBe(64);
+
+            const wrongTrackRes = yield* webRequest(
+              webHandler,
+              `/api/tracks/${otherTrack.id}/stream?ticket=${encodeURIComponent(ticket.ticket)}`,
+            );
+            expect(wrongTrackRes.status).toBe(401);
+
+            const invalidTicketRes = yield* webRequest(
+              webHandler,
+              `/api/tracks/${graceTrack.id}/stream?ticket=not-a-real-ticket`,
+            );
+            expect(invalidTicketRes.status).toBe(401);
+
+            const wrongUserRes = yield* webRequest(
+              webHandler,
+              `/api/tracks/${graceTrack.id}/stream?ticket=${encodeURIComponent(ticket.ticket)}`,
+              { headers: { authorization: `Bearer ${adminToken}` } },
+            );
+            expect(wrongUserRes.status).toBe(401);
+
+            const nonStreamRes = yield* webRequest(
+              webHandler,
+              `/api/me?ticket=${encodeURIComponent(ticket.ticket)}`,
+            );
+            expect(nonStreamRes.status).toBe(401);
+          }),
+        (webHandler) => Effect.promise(() => webHandler.dispose()),
+      ),
+  );
+
+  it.effect(
+    "expires stream tickets after 60 seconds and keeps them scoped to the issuing user and track",
+    () =>
+      Effect.gen(function* () {
+        const store = yield* LibraryStore.LibraryStore;
+        const auth = yield* AuthService.AuthService;
+        const user = yield* store.upsertUser({
+          username: "katt",
+          displayName: "Katt",
+          role: "member",
+        });
+        const identity = yield* decodeUserIdentity(user);
+        const trackId = TrackId.make("trk_stream_ticket_a");
+        const otherTrackId = TrackId.make("trk_stream_ticket_b");
+        const issued = yield* auth.issueStreamTicket(identity, trackId);
+
+        const resolved = yield* auth.resolveStreamTicket(issued.ticket, trackId);
+        expect(resolved.id).toBe(identity.id);
+        expect(resolved.username).toBe("katt");
+
+        const wrongTrack = yield* Effect.exit(
+          auth.resolveStreamTicket(issued.ticket, otherTrackId),
+        );
+        expect(wrongTrack._tag).toBe("Failure");
+
+        yield* TestClock.adjust("60 seconds");
+        const atExpiry = yield* Effect.exit(auth.resolveStreamTicket(issued.ticket, trackId));
+        expect(atExpiry._tag).toBe("Failure");
+
+        const fresh = yield* auth.issueStreamTicket(identity, trackId);
+        yield* TestClock.adjust("61 seconds");
+        const expired = yield* Effect.exit(auth.resolveStreamTicket(fresh.ticket, trackId));
+        expect(expired._tag).toBe("Failure");
+      }).pipe(Effect.provide(testServicesLayer)),
   );
 
   it.effect(

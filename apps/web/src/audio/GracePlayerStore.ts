@@ -199,6 +199,16 @@ interface PendingFavoriteMutation {
 const syncStateKeyForSession = (envId: EnvironmentId, isPrimary: boolean): string =>
   isPrimary ? SYNC_STATE_STORAGE_KEY : scopedStorageKey(envId, "syncState.v1");
 
+const trackIdFromStreamUrl = (streamUrl: string): string | null => {
+  try {
+    const url = new URL(streamUrl, "http://grace.local");
+    const match = /^\/api\/tracks\/([^/]+)\/stream$/u.exec(url.pathname);
+    return match === null ? null : decodeURIComponent(match[1]!);
+  } catch {
+    return null;
+  }
+};
+
 const pendingFavoritesKeyForSession = (envId: EnvironmentId, isPrimary: boolean): string =>
   isPrimary ? PENDING_FAVORITES_STORAGE_KEY : scopedStorageKey(envId, "pendingFavorites.v1");
 
@@ -855,6 +865,26 @@ export class GracePlayerStore {
           }
           const origin = this.getTrackOrigin(track.id);
           return fetchWithEnvAuth(origin.environmentId, streamUrl);
+        },
+        issueStreamTicket: async (track, streamUrl) => {
+          const origin = this.getTrackOrigin(track.id);
+          if (origin.environmentId === LOCAL_ENVIRONMENT_ID) return null;
+          const conn = getRemoteConnectionById(origin.environmentId);
+          if (conn === null || conn.relay !== undefined) return null;
+          const trackId = trackIdFromStreamUrl(streamUrl);
+          if (trackId === null) return null;
+          try {
+            const res = await fetchWithEnvAuth(origin.environmentId, "/api/auth/stream-ticket", {
+              method: "POST",
+              headers: { "content-type": "application/json" },
+              body: JSON.stringify({ trackId }),
+            });
+            if (!res.ok) return null;
+            const raw: unknown = await res.json();
+            return isRecord(raw) && isNonEmptyString(raw.ticket) ? raw.ticket : null;
+          } catch {
+            return null;
+          }
         },
         resolveCoverUrl: (track) => {
           const origin = this.getTrackOrigin(track.id);

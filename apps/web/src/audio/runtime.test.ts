@@ -16,6 +16,7 @@ import {
   STORAGE_KEY_LINKED_ENVIRONMENTS,
   utf8Decode,
   utf8Encode,
+  writeLinkedEnvironments,
   type EnvironmentId,
   type RelayHttpRequestEnvelope,
 } from "@grace/client-runtime";
@@ -851,6 +852,298 @@ describe("WebAudioEngine streaming TTFA", () => {
     expect(instances[0]?.src).toBe("blob:grace-remote");
     expect(decodeSpy).not.toHaveBeenCalled();
     expect(engine.getSnapshot().isPlaying).toBe(true);
+  });
+
+  it("streams remote uncached tracks with a ticketed URL without fetching or decoding the body", async () => {
+    const decodeSpy = vi.fn(async () => ({ duration: 120, length: 4, numberOfChannels: 2 }));
+    vi.stubGlobal("AudioContext", createDecodeContext(decodeSpy));
+    vi.stubGlobal("navigator", { maxTouchPoints: 0 });
+    vi.stubGlobal("location", { href: "https://grace.test/", origin: "https://grace.test" });
+    const { MockAudio, instances } = createStreamAudioClass();
+    vi.stubGlobal("Audio", MockAudio);
+    const fetchMock = vi.fn(async () => new Response(new ArrayBuffer(4)));
+    vi.stubGlobal("fetch", fetchMock);
+    const fetchStream = vi.fn(async () => new Response(new Uint8Array([1, 2, 3, 4])));
+    const issueStreamTicket = vi.fn(async () => "st_ticket_123");
+    const cache = new OpfsAudioCache();
+    const fetchAndCacheSpy = vi.spyOn(cache, "fetchAndCache");
+    const remoteTrack: Track = {
+      ...track,
+      id: tid("remote-cold"),
+      durationMs: 120_000,
+      sizeBytes: 4_000_000,
+    };
+    const streamUrl = `https://remote.example/api/tracks/${remoteTrack.id}/stream`;
+    const engine = new WebAudioEngine(cache, vi.fn(), vi.fn(), () => streamUrl, undefined, {
+      fetchStream,
+      issueStreamTicket,
+    });
+    await engine.loadAndPlay(remoteTrack);
+    expect(issueStreamTicket).toHaveBeenCalledOnce();
+    expect(issueStreamTicket).toHaveBeenCalledWith(remoteTrack, streamUrl);
+    expect(fetchStream).not.toHaveBeenCalled();
+    expect(fetchMock).not.toHaveBeenCalled();
+    expect(fetchAndCacheSpy).not.toHaveBeenCalled();
+    expect(decodeSpy).not.toHaveBeenCalled();
+    expect(instances).toHaveLength(1);
+    expect(instances[0]?.src).toBe(`${streamUrl}?ticket=st_ticket_123`);
+    expect(instances[0]?.play).toHaveBeenCalledOnce();
+    expect(engine.getSnapshot().isPlaying).toBe(true);
+  });
+
+  it("falls back to blob fetch when remote stream ticket issuance fails", async () => {
+    const decodeSpy = vi.fn(async () => ({ duration: 120, length: 4, numberOfChannels: 2 }));
+    vi.stubGlobal("AudioContext", createDecodeContext(decodeSpy));
+    vi.stubGlobal("navigator", { maxTouchPoints: 0 });
+    vi.stubGlobal("location", { href: "https://grace.test/", origin: "https://grace.test" });
+    const { MockAudio, instances } = createStreamAudioClass();
+    vi.stubGlobal("Audio", MockAudio);
+    vi.stubGlobal("URL", {
+      createObjectURL: vi.fn(() => "blob:grace-remote-fallback"),
+      revokeObjectURL: vi.fn(),
+    });
+    const fetchStream = vi.fn(async () => new Response(new Uint8Array([1, 2, 3, 4])));
+    const issueStreamTicket = vi.fn(async () => {
+      throw new Error("ticket endpoint unavailable");
+    });
+    const cache = new OpfsAudioCache();
+    const fetchAndCacheSpy = vi.spyOn(cache, "fetchAndCache");
+    const remoteTrack: Track = {
+      ...track,
+      id: tid("remote-ticket-fail"),
+      durationMs: 120_000,
+      sizeBytes: 4_000_000,
+    };
+    const streamUrl = `https://remote.example/api/tracks/${remoteTrack.id}/stream`;
+    const engine = new WebAudioEngine(cache, vi.fn(), vi.fn(), () => streamUrl, undefined, {
+      fetchStream,
+      issueStreamTicket,
+    });
+    await engine.loadAndPlay(remoteTrack);
+    expect(issueStreamTicket).toHaveBeenCalledOnce();
+    expect(fetchStream).toHaveBeenCalledOnce();
+    expect(fetchAndCacheSpy).not.toHaveBeenCalled();
+    expect(decodeSpy).not.toHaveBeenCalled();
+    expect(instances).toHaveLength(1);
+    expect(instances[0]?.src).toBe("blob:grace-remote-fallback");
+    expect(instances[0]?.play).toHaveBeenCalledOnce();
+  });
+
+  it("keeps relative same-origin streams local even when a remote environment is linked", async () => {
+    const decodeSpy = vi.fn(async () => ({ duration: 120, length: 4, numberOfChannels: 2 }));
+    vi.stubGlobal("AudioContext", createDecodeContext(decodeSpy));
+    vi.stubGlobal("navigator", { maxTouchPoints: 0 });
+    const { MockAudio, instances } = createStreamAudioClass();
+    vi.stubGlobal("Audio", MockAudio);
+    const fetchMock = vi.fn(async () => new Response(new ArrayBuffer(4)));
+    vi.stubGlobal("fetch", fetchMock);
+    const localMap = new Map<string, string>();
+    vi.stubGlobal("localStorage", {
+      getItem: (key: string) => localMap.get(key) ?? null,
+      setItem: (key: string, value: string) => {
+        localMap.set(key, value);
+      },
+      removeItem: (key: string) => {
+        localMap.delete(key);
+      },
+    });
+    writeLinkedEnvironments(browserStorageHost, [
+      {
+        id: "env_remote" as EnvironmentId,
+        name: "Remote",
+        serverUrl: "https://remote.example",
+        authKind: "bearer",
+        addedAtMs: 1,
+      },
+    ]);
+    try {
+      const fetchStream = vi.fn(async () => new Response(new Uint8Array([1, 2, 3, 4])));
+      const issueStreamTicket = vi.fn(async () => "should-not-be-used");
+      const coldTrack: Track = {
+        ...track,
+        id: tid("relative-cold"),
+        durationMs: 120_000,
+        sizeBytes: 4_000_000,
+      };
+      const streamUrl = `/api/tracks/${coldTrack.id}/stream`;
+      const engine = new WebAudioEngine(
+        new OpfsAudioCache(),
+        vi.fn(),
+        vi.fn(),
+        () => streamUrl,
+        undefined,
+        { fetchStream, issueStreamTicket },
+      );
+      await engine.loadAndPlay(coldTrack);
+      expect(issueStreamTicket).not.toHaveBeenCalled();
+      expect(fetchStream).not.toHaveBeenCalled();
+      expect(fetchMock).not.toHaveBeenCalled();
+      expect(instances).toHaveLength(1);
+      expect(instances[0]?.src).toBe(streamUrl);
+    } finally {
+      disconnectRemote();
+    }
+  });
+
+  it("preloads remote uncached next tracks with a ticketed media URL", async () => {
+    vi.stubGlobal("navigator", { connection: { type: "wifi" }, maxTouchPoints: 0 });
+    vi.stubGlobal("location", { href: "https://grace.test/", origin: "https://grace.test" });
+    const { MockAudio, instances } = createStreamAudioClass();
+    vi.stubGlobal("Audio", MockAudio);
+    const issueStreamTicket = vi.fn(async () => "st_preload");
+    const nextTrack: Track = {
+      ...track,
+      id: tid("remote-next"),
+      durationMs: 120_000,
+      sizeBytes: 4_000_000,
+    };
+    const streamUrl = `https://remote.example/api/tracks/${nextTrack.id}/stream`;
+    const engine = new WebAudioEngine(
+      new OpfsAudioCache(),
+      vi.fn(),
+      vi.fn(),
+      () => streamUrl,
+      undefined,
+      { issueStreamTicket },
+    );
+    const internals = engine as unknown as {
+      preloadNextMedia: (track: Track, signal: AbortSignal) => Promise<void>;
+      nextMedia: { readonly trackId: TrackId } | null;
+    };
+    await internals.preloadNextMedia(nextTrack, new AbortController().signal);
+    expect(issueStreamTicket).toHaveBeenCalledOnce();
+    expect(instances).toHaveLength(1);
+    expect(instances[0]?.src).toBe(`${streamUrl}?ticket=st_preload`);
+    expect(instances[0]?.preload).toBe("metadata");
+    expect(internals.nextMedia?.trackId).toBe(nextTrack.id);
+
+    instances.length = 0;
+    const failingEngine = new WebAudioEngine(
+      new OpfsAudioCache(),
+      vi.fn(),
+      vi.fn(),
+      () => streamUrl,
+      undefined,
+      { issueStreamTicket: vi.fn(async () => null) },
+    );
+    const failingInternals = failingEngine as unknown as {
+      preloadNextMedia: (track: Track, signal: AbortSignal) => Promise<void>;
+      nextMedia: { readonly trackId: TrackId } | null;
+    };
+    await failingInternals.preloadNextMedia(nextTrack, new AbortController().signal);
+    expect(instances).toHaveLength(0);
+    expect(failingInternals.nextMedia).toBeNull();
+  });
+
+  it("starts remote playback from the first stream chunk before the body completes", async () => {
+    const decodeSpy = vi.fn(async () => ({ duration: 120, length: 4, numberOfChannels: 2 }));
+    vi.stubGlobal("AudioContext", createDecodeContext(decodeSpy));
+    vi.stubGlobal("navigator", { maxTouchPoints: 0 });
+    vi.stubGlobal("location", { href: "https://grace.test/", origin: "https://grace.test" });
+    let releaseBody!: () => void;
+    const bodyGate = new Promise<void>((resolve) => {
+      releaseBody = resolve;
+    });
+    let resolveDrained!: () => void;
+    const drained = new Promise<void>((resolve) => {
+      resolveDrained = resolve;
+    });
+    let bodyClosed = false;
+    const fetchMock = vi.fn(async (_input: string) => {
+      let sent = false;
+      const stream = new ReadableStream<Uint8Array>({
+        async pull(controller) {
+          if (!sent) {
+            sent = true;
+            controller.enqueue(new Uint8Array(64 * 1024));
+            return;
+          }
+          await bodyGate;
+          bodyClosed = true;
+          controller.close();
+        },
+      });
+      return new Response(stream, {
+        status: 200,
+        headers: { "content-type": "audio/flac" },
+      });
+    });
+    vi.stubGlobal("fetch", fetchMock);
+    const instances: Array<{
+      src: string;
+      preload: string;
+      volume: number;
+      playbackRate: number;
+      currentTime: number;
+      duration: number;
+      readyState: number;
+    }> = [];
+    class StreamingMockAudio {
+      src = "";
+      preload = "";
+      volume = 1;
+      playbackRate = 1;
+      currentTime = 0;
+      duration = 120;
+      readyState = 1;
+      listeners = new Map<string, Set<() => void>>();
+      pause = vi.fn();
+      load = vi.fn();
+      removeAttribute = vi.fn();
+      addEventListener(event: string, cb: () => void) {
+        let set = this.listeners.get(event);
+        if (!set) {
+          set = new Set();
+          this.listeners.set(event, set);
+        }
+        set.add(cb);
+      }
+      removeEventListener(event: string, cb: () => void) {
+        this.listeners.get(event)?.delete(cb);
+      }
+      async play() {
+        const res = await fetchMock(this.src);
+        const reader = res.body!.getReader();
+        const first = await reader.read();
+        if (first.done) throw new Error("empty stream");
+        void (async () => {
+          try {
+            while (!(await reader.read()).done) {
+              // Drain the rest of the response in the background.
+            }
+          } finally {
+            resolveDrained();
+          }
+        })();
+      }
+      constructor() {
+        instances.push(this);
+      }
+    }
+    vi.stubGlobal("Audio", StreamingMockAudio);
+    const issueStreamTicket = vi.fn(async () => "st_stream");
+    const remoteTrack: Track = {
+      ...track,
+      id: tid("remote-first-byte"),
+      durationMs: 120_000,
+      sizeBytes: 4_000_000,
+    };
+    const streamUrl = `https://remote.example/api/tracks/${remoteTrack.id}/stream`;
+    const engine = new WebAudioEngine(
+      new OpfsAudioCache(),
+      vi.fn(),
+      vi.fn(),
+      () => streamUrl,
+      undefined,
+      { issueStreamTicket },
+    );
+    await engine.loadAndPlay(remoteTrack);
+    expect(instances[0]?.src).toBe(`${streamUrl}?ticket=st_stream`);
+    expect(engine.getSnapshot().isPlaying).toBe(true);
+    expect(bodyClosed).toBe(false);
+    releaseBody();
+    await drained;
+    expect(bodyClosed).toBe(true);
   });
 
   it("binds local fetchers returned by getFetchForEnv so detached calls work", async () => {

@@ -58,6 +58,8 @@ import {
   SoulseekTransferRequest,
   SoulseekTransferResponse,
   StartOnDemandUpgradePayload,
+  StreamTicketRequest,
+  StreamTicketResponse,
   TokensResponse,
   TrackId,
   WsTicketResponse,
@@ -122,6 +124,8 @@ const decodeSoulseekTransferRequest = Schema.decodeUnknownSync(SoulseekTransferR
 const decodeSoulseekTransferResponse = Schema.decodeUnknownSync(SoulseekTransferResponse);
 const decodeStartOnDemandUpgradePayload = Schema.decodeUnknownSync(StartOnDemandUpgradePayload);
 const decodeTokensResponse = Schema.decodeUnknownSync(TokensResponse);
+const decodeWireStreamTicketRequest = Schema.decodeUnknownSync(StreamTicketRequest);
+const decodeWireStreamTicketResponse = Schema.decodeUnknownSync(StreamTicketResponse);
 const decodeWireWsTicketResponse = Schema.decodeUnknownSync(WsTicketResponse);
 const encodeGraceHttpBadRequestError = Schema.encodeSync(GraceHttpBadRequestError);
 const encodeGraceRpcError = Schema.encodeSync(GraceRpcError);
@@ -525,6 +529,7 @@ describe("GraceHttpApi", () => {
     expect(urls.auth.mobileExchange()).toBe("https://grace.c-137.me/api/auth/mobile-exchange");
     expect(urls.auth.logout()).toBe("https://grace.c-137.me/api/auth/logout");
     expect(urls.auth.wsTicket()).toBe("https://grace.c-137.me/api/auth/ws-ticket");
+    expect(urls.auth.streamTicket()).toBe("https://grace.c-137.me/api/auth/stream-ticket");
     expect(urls.auth.pair()).toBe("https://grace.c-137.me/api/auth/pair");
     expect(urls.auth.deviceCode()).toBe("https://grace.c-137.me/api/auth/device-code");
     expect(urls.auth.deviceCodeApprove()).toBe(
@@ -684,6 +689,12 @@ describe("GraceHttpApi", () => {
         query: { format: "opus", bitrate: 160 },
       }),
     ).toBe("https://grace.c-137.me/api/tracks/trk_01/stream?format=opus&bitrate=160");
+    expect(
+      urls.media.streamTrack({
+        params: { id: TrackId.make("trk_01") },
+        query: { ticket: "st_123" },
+      }),
+    ).toBe("https://grace.c-137.me/api/tracks/trk_01/stream?ticket=st_123");
     expect(urls.media.cover({ params: { hash: "coverhash01" }, query: { w: 512 } })).toBe(
       "https://grace.c-137.me/api/covers/coverhash01?w=512",
     );
@@ -1032,6 +1043,13 @@ describe("Grace consolidated wire schemas", () => {
         expiresAtMs: 1_796_880_060_000,
       }).ticket,
     ).toBe("tkt_123");
+    expect(decodeWireStreamTicketRequest({ trackId: "trk_01" }).trackId).toBe("trk_01");
+    expect(
+      decodeWireStreamTicketResponse({
+        ticket: "st_123",
+        expiresAtMs: 1_796_880_060_000,
+      }).ticket,
+    ).toBe("st_123");
 
     const exported = decodeHistoryExportResponse({
       format: "listenbrainz",

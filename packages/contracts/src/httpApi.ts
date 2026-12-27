@@ -52,6 +52,8 @@ import {
   UpdatePlaybackQueueInput,
   UpdatePlaybackStateInput,
   UserIdentity,
+  StreamTicketRequest,
+  StreamTicketResponse,
   WsTicketResponse,
   YoutubeMusicCommit,
   YoutubeMusicInput,
@@ -316,6 +318,13 @@ export class GraceAuthHttpApi extends HttpApiGroup.make("auth")
   .add(
     HttpApiEndpoint.post("wsTicket", "/api/auth/ws-ticket", {
       success: WsTicketResponse,
+      error: AuthReadErrors,
+    }),
+  )
+  .add(
+    HttpApiEndpoint.post("streamTicket", "/api/auth/stream-ticket", {
+      payload: StreamTicketRequest,
+      success: StreamTicketResponse,
       error: AuthReadErrors,
     }),
   )
@@ -826,6 +835,7 @@ export class GraceMediaHttpApi extends HttpApiGroup.make("media")
       query: {
         format: Schema.optionalKey(Schema.Literals(["opus", "aac", "m4a"])),
         bitrate: Schema.optionalKey(Schema.Int),
+        ticket: Schema.optionalKey(Schema.String),
       },
       success: HttpApiSchema.StreamUint8Array({
         contentType: [

@@ -655,6 +655,17 @@ export const WsTicketResponse = Schema.Struct({
 });
 export interface WsTicketResponse extends Schema.Schema.Type<typeof WsTicketResponse> {}
 
+export const StreamTicketRequest = Schema.Struct({
+  trackId: TrackId,
+});
+export interface StreamTicketRequest extends Schema.Schema.Type<typeof StreamTicketRequest> {}
+
+export const StreamTicketResponse = Schema.Struct({
+  ticket: Schema.NonEmptyString,
+  expiresAtMs: Schema.Int,
+});
+export interface StreamTicketResponse extends Schema.Schema.Type<typeof StreamTicketResponse> {}
+
 export const MobilePairResponse = Schema.Struct({
   code: Schema.NonEmptyString,
   expiresAtMs: Schema.Int,
@@ -1237,5 +1248,7 @@ export const decodeDeviceCodeApproveResponse =
 export const decodeDeviceCodePollRequest = Schema.decodeUnknownEffect(DeviceCodePollRequest);
 export const decodeDeviceCodePollResponse = Schema.decodeUnknownEffect(DeviceCodePollResponse);
 export const decodeWsTicketResponse = Schema.decodeUnknownEffect(WsTicketResponse);
+export const decodeStreamTicketRequest = Schema.decodeUnknownEffect(StreamTicketRequest);
+export const decodeStreamTicketResponse = Schema.decodeUnknownEffect(StreamTicketResponse);
 export const decodeWsClientMessage = Schema.decodeUnknownEffect(WsClientMessage);
 export const decodeWsServerMessage = Schema.decodeUnknownEffect(WsServerMessage);

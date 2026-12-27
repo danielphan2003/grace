@@ -1811,7 +1811,8 @@ const make = Effect.gen(function* () {
     if (pairs.length === 0) return;
     const found = new Map<string, typeof AlbumSummaryGroupedRow.Type>();
     for (const chunk of chunked(pairs, ALBUM_SUMMARY_CHUNK)) {
-      const clauses = chunk.map(() => "(artist = ? AND album = ?)").join(" OR ");
+      if (chunk.length === 0) continue;
+      const placeholders = chunk.map(() => "(?, ?)").join(", ");
       const params: Array<unknown> = [];
       for (const [artist, album] of chunk) params.push(artist, album);
       const rows = yield* writer
@@ -1823,7 +1824,7 @@ const make = Effect.gen(function* () {
              COALESCE(SUM(duration_ms), 0) AS duration_ms,
              MIN(CASE WHEN cover_inherited = 0 THEN cover_hash END) AS cover_hash
            FROM tracks
-           WHERE ${clauses}
+           WHERE (artist, album) IN (VALUES ${placeholders})
            GROUP BY artist, album`,
           params,
         )
@@ -1944,7 +1945,7 @@ const make = Effect.gen(function* () {
       if (chunk.length === 0) continue;
       const placeholders = chunk.map(() => "?").join(", ");
       yield* writer.unsafe(
-        `DELETE FROM sync_events
+        `DELETE FROM sync_events INDEXED BY idx_sync_events_entity
          WHERE entity_id IN (${placeholders})
            AND event_tag IN ('TrackUpserted', 'TrackRemoved')`,
         chunk,

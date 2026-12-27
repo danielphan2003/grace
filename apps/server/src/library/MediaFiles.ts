@@ -790,6 +790,7 @@ const openLiveTranscode = async (input: {
   readonly nowMs: number;
   readonly start: number;
   readonly end: number | undefined;
+  readonly waitForBytes?: number | undefined;
   readonly owner: object;
 }): Promise<LiveOpenResult> => {
   let job: LiveTranscodeJob;
@@ -838,7 +839,8 @@ const openLiveTranscode = async (input: {
     }
     releaseWaiter();
 
-    const needed = input.end === undefined ? input.start + 1 : input.end + 1;
+    const needed =
+      input.end === undefined ? Math.max(input.start + 1, input.waitForBytes ?? 0) : input.end + 1;
     await job.waitUntil(() => job.bytesWritten >= needed || job.isTerminal());
     if (job.isTerminal() && job.bytesWritten <= input.start) {
       job.cancelSubscriber(attached.subscriber);
@@ -848,9 +850,25 @@ const openLiveTranscode = async (input: {
       }
       return { kind: "failed" };
     }
-    if (job.isTerminal() && !job.isCommitted() && input.end !== undefined) {
-      // Bounded ranges have not sent headers yet; fall back to the source
-      // file instead of advertising a range the failed transcode cannot fill.
+    if (
+      job.isTerminal() &&
+      input.waitForBytes !== undefined &&
+      job.bytesWritten < input.waitForBytes
+    ) {
+      job.cancelSubscriber(attached.subscriber);
+      if (job.isCommitted()) {
+        await checkCachedTranscode(input.cacheFilePath, input.nowMs);
+        return { kind: "cached" };
+      }
+      return { kind: "failed" };
+    }
+    if (
+      job.isTerminal() &&
+      !job.isCommitted() &&
+      (input.end !== undefined || input.waitForBytes !== undefined)
+    ) {
+      // Bounded and probed ranges have not sent headers yet; fall back to the
+      // source file instead of advertising a range the failed transcode cannot fill.
       job.cancelSubscriber(attached.subscriber);
       return { kind: "failed" };
     }
@@ -950,7 +968,7 @@ export const parseLiveRange = (header: string | undefined): LiveRange | undefine
 
 type RangePlan =
   | { readonly kind: "live"; readonly start: number; readonly end: number | undefined }
-  | { readonly kind: "ignore" }
+  | { readonly kind: "multi"; readonly waitForBytes: number }
   | { readonly kind: "fallback" };
 
 const classifyRangeHeader = (header: string | undefined): RangePlan => {
@@ -962,6 +980,7 @@ const classifyRangeHeader = (header: string | undefined): RangePlan => {
   const parts = trimmed.slice(6).split(",");
   if (parts.length < 2) return { kind: "fallback" };
   let guaranteedSatisfiable = false;
+  let minStart: number | undefined;
   for (const part of parts) {
     const trimmedPart = part.trim();
     const match = /^(\d*)-(\d*)$/u.exec(trimmedPart);
@@ -974,15 +993,20 @@ const classifyRangeHeader = (header: string | undefined): RangePlan => {
       continue;
     }
     const start = Number.parseInt(rawStart, 10);
-    if (!Number.isFinite(start) || start < 0 || start !== 0) continue;
-    if (rawEnd.length === 0) {
-      guaranteedSatisfiable = true;
-    } else {
+    if (!Number.isFinite(start) || start < 0) continue;
+    if (rawEnd.length > 0) {
       const end = Number.parseInt(rawEnd, 10);
-      if (Number.isFinite(end) && end >= 0) guaranteedSatisfiable = true;
+      if (!Number.isFinite(end) || end < start) continue;
+    }
+    if (start === 0) {
+      guaranteedSatisfiable = true;
+    } else if (minStart === undefined || start < minStart) {
+      minStart = start;
     }
   }
-  return guaranteedSatisfiable ? { kind: "ignore" } : { kind: "fallback" };
+  if (guaranteedSatisfiable) return { kind: "multi", waitForBytes: 1 };
+  if (minStart !== undefined) return { kind: "multi", waitForBytes: minStart + 1 };
+  return { kind: "fallback" };
 };
 
 export class MediaFiles extends Context.Service<
@@ -1276,6 +1300,9 @@ const make = Effect.gen(function* () {
       )
         ? input.rangeHeader
         : undefined;
+      // Suffix ranges and invalid range headers still need the completed
+      // transcode length for exact offsets or 416 Content-Range totals, so
+      // they stay on the blocking cached path.
       const rangePlan = classifyRangeHeader(effectiveRangeHeader);
       if (rangePlan.kind !== "fallback") {
         const live = yield* Effect.promise(() =>
@@ -1286,6 +1313,7 @@ const make = Effect.gen(function* () {
             nowMs,
             start: rangePlan.kind === "live" ? rangePlan.start : 0,
             end: rangePlan.kind === "live" ? rangePlan.end : undefined,
+            waitForBytes: rangePlan.kind === "multi" ? rangePlan.waitForBytes : undefined,
             owner: jobOwner,
           }),
         );

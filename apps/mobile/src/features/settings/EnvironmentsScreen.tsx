@@ -70,7 +70,11 @@ export function EnvironmentsScreen(props: { readonly navigation: RootNavigationP
     runLocalScan(pickAndScanLocalAudioFolder, false, "Could not scan the selected folder.");
 
   const handleRescanLocal = () =>
-    runLocalScan(refreshLocalAudioLibrary, true, "Could not rescan local music folders.");
+    runLocalScan(
+      () => refreshLocalAudioLibrary({ forceFull: true }),
+      true,
+      "Could not rescan local music folders.",
+    );
 
   const handleRemoveLocalFolder = (treeUri: string) => {
     const label = formatLocalFolderLabel(treeUri);

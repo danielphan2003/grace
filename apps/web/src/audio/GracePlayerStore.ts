@@ -65,6 +65,7 @@ import {
   fetchWithEnvAuth,
   fetchWithRemoteAuth,
   resolveCoverArtSrc,
+  resolveCoverArtSrcForMediaSession,
   webApiClient,
 } from "./webHost.ts";
 import {
@@ -160,7 +161,7 @@ import {
 } from "@grace/domain";
 
 import { LruCache } from "../lib/lruCache.ts";
-import { getNetworkProfile, OpfsAudioCache } from "./OpfsCache.ts";
+import { getNetworkContext, getNetworkProfile, OpfsAudioCache } from "./OpfsCache.ts";
 import { type AudioEngineSnapshot, type ReplayGainMode, WebAudioEngine } from "./WebAudioEngine.ts";
 
 type SleepTimerMode = "off" | "end-of-track" | "countdown";
@@ -1036,7 +1037,7 @@ export class GracePlayerStore {
           const envId = this.localDuplicateMap.has(track.id)
             ? LOCAL_ENVIRONMENT_ID
             : origin.environmentId;
-          return resolveCoverArtSrc(track.coverHash, 512, envId);
+          return resolveCoverArtSrcForMediaSession(track.coverHash, envId);
         },
       },
     );
@@ -2002,6 +2003,10 @@ export class GracePlayerStore {
   clearError(): void {
     this.engine.clearError();
     this.setState({ statusMessage: null });
+  }
+
+  refreshMediaSessionArtwork(): void {
+    this.engine.refreshMediaSession();
   }
 
   subscribe = (listener: () => void): (() => void) => {
@@ -4115,37 +4120,38 @@ export class GracePlayerStore {
   private prewarmAdjacentMedia(index: number): void {
     const queue = this.state.queue;
     const current = queue[index];
+    const nextOne = this.getNextUpcomingTrack(queue, index);
+    if (nextOne === undefined) return;
     const neighbors = [
-      this.queueTrackAtOffset(queue, index, 1),
+      nextOne,
       this.queueTrackAtOffset(queue, index, 2),
       this.queueTrackAtOffset(queue, index, 3),
       this.queueTrackAtOffset(queue, index, -1),
     ];
-    if (typeof Image !== "undefined") {
-      const seen = new Set<string>();
-      for (const neighbor of neighbors) {
-        if (
-          neighbor?.coverHash &&
-          !isLocalCoverHash(neighbor.coverHash) &&
-          !seen.has(neighbor.coverHash)
-        ) {
-          const neighborEnvId = this.getTrackEnvironmentId(neighbor.id);
-          const cacheKey = `${neighborEnvId}:${neighbor.coverHash}`;
-          seen.add(cacheKey);
-          const resolved = resolveCoverArtSrc(neighbor.coverHash, 1024, neighborEnvId);
-          if (resolved !== undefined) {
-            const img = new Image();
-            img.decoding = "async";
-            img.src = resolved;
-          }
-        }
+    const network = getNetworkContext();
+    if (
+      typeof Image !== "undefined" &&
+      typeof navigator !== "undefined" &&
+      navigator.onLine !== false &&
+      network.profile === "lan-wifi" &&
+      !network.saveData &&
+      nextOne.coverHash &&
+      !isLocalCoverHash(nextOne.coverHash)
+    ) {
+      const neighborEnvId = this.getTrackEnvironmentId(nextOne.id);
+      const resolved = resolveCoverArtSrc(nextOne.coverHash, 1024, neighborEnvId);
+      if (resolved !== undefined) {
+        const img = new Image();
+        img.decoding = "async";
+        img.src = resolved;
       }
     }
     if (
       !this.remoteExplicitlyUnlinked &&
       typeof navigator !== "undefined" &&
       navigator.onLine !== false &&
-      getNetworkProfile() === "cellular" &&
+      network.profile === "cellular" &&
+      !network.saveData &&
       !this.state.cellularLossless
     ) {
       for (const next of neighbors.slice(0, 2)) {

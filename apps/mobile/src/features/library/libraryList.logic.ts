@@ -1,10 +1,13 @@
 import {
+  createTrackSearchIndex,
   filterTracksByEnvironment,
   foldSearchText,
   LOCAL_ENVIRONMENT_ID,
+  searchIndexRevision,
   type EnvironmentId,
   type EnvironmentSummary,
   type GraceClientSnapshot,
+  type TrackSearchIndex,
 } from "@grace/client-runtime";
 import type { MusicMemory, Track, TrackId } from "@grace/contracts";
 import type { ListItem } from "nitro-ui-renderer";
@@ -412,6 +415,123 @@ function matchesTrackQuery(
   );
 }
 
+interface FallbackSearchEntry {
+  readonly index: number;
+  readonly title: string;
+  readonly artist: string;
+  readonly album: string;
+  readonly rawTitle: string;
+  readonly rawArtist: string;
+  readonly rawAlbum: string;
+}
+
+interface MobileSearchIndexEntry {
+  readonly searchIndex: ReadonlyMap<TrackId, string>;
+  readonly searchIndexRevision: number;
+  readonly trackCount: number;
+  readonly index: TrackSearchIndex;
+  readonly fallback: ReadonlyArray<FallbackSearchEntry>;
+}
+
+const mobileSearchIndexCache = new WeakMap<ReadonlyArray<Track>, MobileSearchIndexEntry>();
+
+function mobileFallbackCurrent(
+  tracks: ReadonlyArray<Track>,
+  fallback: ReadonlyArray<FallbackSearchEntry>,
+): boolean {
+  for (let i = 0; i < fallback.length; i += 1) {
+    const field = fallback[i]!;
+    const track = tracks[field.index];
+    if (
+      track === undefined ||
+      track.title !== field.rawTitle ||
+      track.artist !== field.rawArtist ||
+      track.album !== field.rawAlbum
+    ) {
+      return false;
+    }
+  }
+  return true;
+}
+
+function mobileSearchIndexFor(
+  tracks: ReadonlyArray<Track>,
+  searchIndex: ReadonlyMap<TrackId, string>,
+  revision: number,
+): MobileSearchIndexEntry {
+  const cached = mobileSearchIndexCache.get(tracks);
+  if (
+    cached !== undefined &&
+    cached.searchIndex === searchIndex &&
+    cached.searchIndexRevision === revision &&
+    cached.trackCount === tracks.length &&
+    mobileFallbackCurrent(tracks, cached.fallback)
+  ) {
+    return cached;
+  }
+  const haystacks = new Array<string>(tracks.length);
+  const fallback: FallbackSearchEntry[] = [];
+  for (let i = 0; i < tracks.length; i += 1) {
+    const track = tracks[i]!;
+    const indexed = searchIndex.get(track.id);
+    if (indexed !== undefined) {
+      haystacks[i] = indexed;
+    } else {
+      haystacks[i] = "";
+      fallback.push({
+        index: i,
+        title: foldSearchText(track.title),
+        artist: foldSearchText(track.artist),
+        album: foldSearchText(track.album),
+        rawTitle: track.title,
+        rawArtist: track.artist,
+        rawAlbum: track.album,
+      });
+    }
+  }
+  const entry: MobileSearchIndexEntry = {
+    searchIndex,
+    searchIndexRevision: revision,
+    trackCount: tracks.length,
+    index: createTrackSearchIndex(haystacks),
+    fallback,
+  };
+  mobileSearchIndexCache.set(tracks, entry);
+  return entry;
+}
+
+function matchMobileSearchIndices(entry: MobileSearchIndexEntry, query: string): number[] {
+  const primary = entry.index.matchPhrase(query);
+  if (entry.fallback.length === 0) return primary;
+  const fallbackMatches: number[] = [];
+  for (let i = 0; i < entry.fallback.length; i += 1) {
+    const field = entry.fallback[i]!;
+    if (
+      field.title.includes(query) ||
+      field.artist.includes(query) ||
+      field.album.includes(query)
+    ) {
+      fallbackMatches.push(field.index);
+    }
+  }
+  if (fallbackMatches.length === 0) return primary;
+  const merged: number[] = [];
+  let primaryIndex = 0;
+  let fallbackIndex = 0;
+  while (primaryIndex < primary.length && fallbackIndex < fallbackMatches.length) {
+    if (primary[primaryIndex]! <= fallbackMatches[fallbackIndex]!) {
+      merged.push(primary[primaryIndex]!);
+      primaryIndex += 1;
+    } else {
+      merged.push(fallbackMatches[fallbackIndex]!);
+      fallbackIndex += 1;
+    }
+  }
+  while (primaryIndex < primary.length) merged.push(primary[primaryIndex++]!);
+  while (fallbackIndex < fallbackMatches.length) merged.push(fallbackMatches[fallbackIndex++]!);
+  return merged;
+}
+
 function sortTracks(
   tracks: ReadonlyArray<Track>,
   sort: LibrarySort,
@@ -482,13 +602,28 @@ export function filterAndSortTracks(params: {
       ? filterTracksByEnvironment(params.tracks, params.trackEnvironments, params.environmentFilter)
       : params.tracks;
   const needsFilter = params.filter === "Favorites" || params.filter === "Offline" || q.length > 0;
-  const filtered = needsFilter
-    ? envScoped.filter((track) => {
-        if (params.filter === "Favorites" && !params.favoriteIds.has(track.id)) return false;
-        if (params.filter === "Offline" && !params.pinnedTrackIds.has(track.id)) return false;
-        return matchesTrackQuery(track, q, params.searchIndex);
-      })
-    : envScoped;
+  let filtered: ReadonlyArray<Track>;
+  if (q.length > 0 && params.searchIndex !== undefined) {
+    const revision = searchIndexRevision(params.searchIndex);
+    const entry = mobileSearchIndexFor(envScoped, params.searchIndex, revision);
+    const indices = matchMobileSearchIndices(entry, q);
+    const matches: Track[] = [];
+    for (let i = 0; i < indices.length; i += 1) {
+      const track = envScoped[indices[i]!]!;
+      if (params.filter === "Favorites" && !params.favoriteIds.has(track.id)) continue;
+      if (params.filter === "Offline" && !params.pinnedTrackIds.has(track.id)) continue;
+      matches.push(track);
+    }
+    filtered = matches;
+  } else if (needsFilter) {
+    filtered = envScoped.filter((track) => {
+      if (params.filter === "Favorites" && !params.favoriteIds.has(track.id)) return false;
+      if (params.filter === "Offline" && !params.pinnedTrackIds.has(track.id)) return false;
+      return matchesTrackQuery(track, q, params.searchIndex);
+    });
+  } else {
+    filtered = envScoped;
+  }
   if (params.sort === "Title" && params.alreadySortedByTitle && params.filter !== "Favorites") {
     return filtered;
   }
@@ -582,13 +717,16 @@ interface IndexedAlbumGroupHaystack {
   readonly haystack: string;
 }
 
+interface IndexedAlbumGroupingEntry {
+  readonly searchIndex: ReadonlyMap<TrackId, string>;
+  readonly searchIndexRevision: number;
+  readonly groups: ReadonlyArray<IndexedAlbumGroupHaystack>;
+}
+
 interface AlbumGroupingCache {
   readonly groups: ReadonlyArray<CachedAlbumGroup>;
   readonly albumsBySort: Map<LibrarySort, ReadonlyArray<AlbumSummary>>;
-  readonly indexedHaystacks: WeakMap<
-    ReadonlyMap<TrackId, string>,
-    ReadonlyArray<IndexedAlbumGroupHaystack>
-  >;
+  indexedHaystacks: IndexedAlbumGroupingEntry | null;
 }
 
 const albumGroupingCache = new WeakMap<ReadonlyArray<Track>, AlbumGroupingCache>();
@@ -637,7 +775,7 @@ function buildAlbumGrouping(tracks: ReadonlyArray<Track>): AlbumGroupingCache {
     allSeed: value.allSeed,
     tracks: value.tracks,
   }));
-  return { groups, albumsBySort: new Map(), indexedHaystacks: new WeakMap() };
+  return { groups, albumsBySort: new Map(), indexedHaystacks: null };
 }
 
 function albumGroupingFor(tracks: ReadonlyArray<Track>): AlbumGroupingCache {
@@ -700,9 +838,16 @@ function ensureFoldedTitles(group: CachedAlbumGroup): Array<string> {
 function indexedGroupHaystacks(
   cache: AlbumGroupingCache,
   searchIndex: ReadonlyMap<TrackId, string>,
+  revision: number,
 ): ReadonlyArray<IndexedAlbumGroupHaystack> {
-  const cached = cache.indexedHaystacks.get(searchIndex);
-  if (cached !== undefined) return cached;
+  const cached = cache.indexedHaystacks;
+  if (
+    cached !== null &&
+    cached.searchIndex === searchIndex &&
+    cached.searchIndexRevision === revision
+  ) {
+    return cached.groups;
+  }
   const built = cache.groups.map((group) => {
     const perTrack: Array<string> = [];
     for (const track of group.tracks) {
@@ -722,7 +867,7 @@ function indexedGroupHaystacks(
     }
     return { perTrack, haystack: perTrack.join("\u0000") };
   });
-  cache.indexedHaystacks.set(searchIndex, built);
+  cache.indexedHaystacks = { searchIndex, searchIndexRevision: revision, groups: built };
   return built;
 }
 
@@ -737,7 +882,8 @@ export function groupAlbums(
   if (!q) return baseAlbumsFor(cache, sort);
   const albums: Array<AlbumSummary> = [];
   if (searchIndex !== undefined) {
-    const indexedGroups = indexedGroupHaystacks(cache, searchIndex);
+    const revision = searchIndexRevision(searchIndex);
+    const indexedGroups = indexedGroupHaystacks(cache, searchIndex, revision);
     for (let groupIndex = 0; groupIndex < cache.groups.length; groupIndex += 1) {
       const group = cache.groups[groupIndex]!;
       const indexed = indexedGroups[groupIndex]!;
@@ -864,18 +1010,207 @@ export function selectSearchScreenState(s: GraceClientSnapshot) {
     tracks: s.tracks,
     recentTrackIds: s.recentTrackIds,
     searchIndex: s.searchIndex,
-    favoriteIds: s.favoriteIds,
-    pinnedTrackIds: s.pinnedTrackIds,
-    pinningTrackIds: s.pinningTrackIds,
-    unavailableTrackIds: s.unavailableTrackIds,
-    environments: s.environments,
-    activeTrackId: s.currentTrack?.id ?? null,
-    isPlaying: s.audio.isPlaying,
+    hasCurrentTrack: s.currentTrack !== null,
     canAcquisition: s.effectiveCapabilities.acquisition,
     onDemandQuery: s.onDemandQuery,
     onDemandSearching: s.onDemandSearching,
     onDemandResults: s.onDemandResults,
   };
+}
+
+export type SearchScreenState = ReturnType<typeof selectSearchScreenState>;
+
+export function selectTrackRowFlags(trackId: TrackId) {
+  return (s: GraceClientSnapshot): TrackRowFlags => trackRowFlags(s, trackId);
+}
+
+export function dedupeTracksById(tracks: ReadonlyArray<Track>): ReadonlyArray<Track> {
+  if (tracks.length < 2) return tracks;
+  const seen = new Set<TrackId>();
+  let out: Array<Track> | null = null;
+  for (let i = 0; i < tracks.length; i += 1) {
+    const track = tracks[i]!;
+    if (seen.has(track.id)) {
+      if (out === null) out = tracks.slice(0, i);
+      continue;
+    }
+    seen.add(track.id);
+    if (out !== null) out.push(track);
+  }
+  return out ?? tracks;
+}
+
+export function findSearchTrackActionIndex(
+  tracks: ReadonlyArray<Track>,
+  track: Track,
+  fallbackIndex: number,
+): number {
+  if (tracks[fallbackIndex] === track) return fallbackIndex;
+  const byIdentity = tracks.indexOf(track);
+  if (byIdentity >= 0) return byIdentity;
+  for (let i = 0; i < tracks.length; i += 1) {
+    if (tracks[i]!.id === track.id) return i;
+  }
+  return -1;
+}
+
+export function resolveLatestSearchTrack(
+  tracks: ReadonlyArray<Track>,
+  libraryById: ReadonlyMap<TrackId, Track> | null,
+  track: Track,
+): Track {
+  const direct = libraryById?.get(track.id);
+  if (direct !== undefined) return direct;
+  return tracks.find((candidate) => candidate.id === track.id) ?? track;
+}
+
+export type SearchRowTypes = {
+  readonly heading: {
+    readonly title: string;
+    readonly icon?: "public";
+    readonly loading?: boolean;
+  };
+  readonly albumsStrip: {
+    readonly albums: ReadonlyArray<AlbumSummary>;
+  };
+  readonly track: {
+    readonly track: Track;
+    readonly index: number;
+  };
+  readonly onDemand: {
+    readonly result: GraceClientSnapshot["onDemandResults"][number];
+  };
+  readonly empty: {
+    readonly message: string;
+  };
+  readonly spacer: {
+    readonly height: number;
+  };
+};
+
+export interface SearchListItemsInput {
+  readonly trimmed: string;
+  readonly matchingTracks: ReadonlyArray<Track>;
+  readonly matchingAlbums: ReadonlyArray<AlbumSummary>;
+  readonly canAcquisition: boolean;
+  readonly onDemandQuery: string;
+  readonly onDemandSearching: boolean;
+  readonly onDemandResults: GraceClientSnapshot["onDemandResults"];
+  readonly bottomSpacerHeight: number;
+}
+
+export function buildSearchListItems(
+  input: SearchListItemsInput,
+): ReadonlyArray<ListItem<SearchRowTypes>> {
+  const rows: Array<ListItem<SearchRowTypes>> = [];
+  const pushTrackRows = (prefix: string, tracks: ReadonlyArray<Track>): void => {
+    const seen = new Set<string>();
+    let index = 0;
+    for (const track of tracks) {
+      if (seen.has(track.id)) continue;
+      seen.add(track.id);
+      rows.push({
+        key: `${prefix}:${track.id}`,
+        type: "track",
+        data: { track, index },
+      });
+      index += 1;
+    }
+  };
+
+  if (input.trimmed.length === 0) {
+    rows.push({
+      key: "hdr-recent",
+      type: "heading",
+      data: { title: "Recently played" },
+    });
+    if (input.matchingTracks.length === 0) {
+      rows.push({
+        key: "empty-recent",
+        type: "empty",
+        data: { message: "Recently played songs will appear here." },
+      });
+    } else {
+      pushTrackRows("rec", input.matchingTracks);
+    }
+  } else {
+    const seenAlbumKeys = new Set<string>();
+    const albums = input.matchingAlbums.filter((album) => {
+      if (seenAlbumKeys.has(album.key)) return false;
+      seenAlbumKeys.add(album.key);
+      return true;
+    });
+    if (albums.length > 0) {
+      rows.push({
+        key: "hdr-albums",
+        type: "heading",
+        data: { title: "Albums" },
+      });
+      rows.push({
+        key: `albums-strip:${input.trimmed}`,
+        type: "albumsStrip",
+        data: { albums },
+      });
+    }
+
+    rows.push({
+      key: "hdr-library",
+      type: "heading",
+      data: { title: "In Library" },
+    });
+
+    if (input.matchingTracks.length === 0) {
+      rows.push({
+        key: "empty-library",
+        type: "empty",
+        data: { message: "No library matches. Try another title, album, or artist." },
+      });
+    } else {
+      pushTrackRows("lib", input.matchingTracks);
+    }
+
+    if (input.trimmed.length >= 2 && input.canAcquisition) {
+      const isCurrentQuery =
+        input.onDemandQuery.trim().toLowerCase() === input.trimmed.toLowerCase();
+      const odLoading = input.onDemandSearching || !isCurrentQuery;
+      const odResults = isCurrentQuery && !odLoading ? input.onDemandResults : [];
+      rows.push({
+        key: "hdr-ondemand",
+        type: "heading",
+        data: {
+          title: "On Demand",
+          icon: "public",
+          loading: odLoading,
+        },
+      });
+      if (!odLoading && odResults.length === 0) {
+        rows.push({
+          key: "empty-ondemand",
+          type: "empty",
+          data: { message: "No On Demand matches found." },
+        });
+      } else {
+        const seenResultIds = new Set<string>();
+        for (const result of odResults) {
+          if (seenResultIds.has(result.id)) continue;
+          seenResultIds.add(result.id);
+          rows.push({
+            key: `od:${result.id}`,
+            type: "onDemand",
+            data: { result },
+          });
+        }
+      }
+    }
+  }
+
+  rows.push({
+    key: "spacer",
+    type: "spacer",
+    data: { height: input.bottomSpacerHeight },
+  });
+
+  return rows;
 }
 
 export function buildTrackMenuActions(options: {

@@ -5,7 +5,9 @@ import * as NodeOS from "node:os";
 import * as NodePath from "node:path";
 
 import { Track, TrackId } from "@grace/contracts";
+import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
+import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as SqlClient from "effect/sql/SqlClient";
 
@@ -147,6 +149,127 @@ const startImporterFixture = (
     res.end();
   });
 
+interface ScannerCalls {
+  scanNow: number;
+  readonly scanPaths: Array<Array<string>>;
+}
+
+const makeSpyScannerServicesLayer = (
+  options: Parameters<typeof makeTestServicesLayer>[0],
+  calls: ScannerCalls,
+) =>
+  Layer.unwrap(
+    Effect.gen(function* () {
+      const ctx = yield* Layer.build(makeTestServicesLayer(options));
+      const realScanner = Context.get(ctx, LibraryScanner.LibraryScanner);
+      const spyScanner = LibraryScanner.LibraryScanner.of({
+        ...realScanner,
+        scanNow: () =>
+          Effect.suspend(() => {
+            calls.scanNow += 1;
+            return realScanner.scanNow();
+          }),
+        scanPaths: (relativePaths) =>
+          Effect.suspend(() => {
+            calls.scanPaths.push([...relativePaths]);
+            return realScanner.scanPaths(relativePaths);
+          }),
+      });
+      return LosslessUpgrader.layer.pipe(
+        Layer.provideMerge(
+          Layer.succeedContext(Context.add(ctx, LibraryScanner.LibraryScanner, spyScanner)),
+        ),
+      );
+    }),
+  );
+
+interface AlbumUpgradeRequestBody {
+  readonly peerUsername: string;
+  readonly filename: string;
+  readonly relativePath: string;
+}
+
+const albumUpgradeQuality = {
+  codec: "flac",
+  bitrateKbps: 1000,
+  score: 1_160_441,
+  lossless: true,
+} as const;
+
+const startAlbumUpgradeServer = (options: {
+  readonly filesForQuery: (query: string) => ReadonlyArray<{ readonly filename: string }>;
+  readonly onUpgrade: (body: AlbumUpgradeRequestBody) => Response | Promise<Response>;
+}) => {
+  const searchIds = new Map<string, string>();
+  let nextTransferId = 1;
+  return Bun.serve({
+    hostname: "127.0.0.1",
+    port: 0,
+    async fetch(req) {
+      const url = new URL(req.url);
+      if (req.method === "POST" && url.pathname === "/soulseek/searches") {
+        const body = (await req.json()) as { readonly query: string };
+        const id = `search-${searchIds.size + 1}`;
+        searchIds.set(id, body.query);
+        return Response.json({ id });
+      }
+      if (req.method === "GET" && url.pathname.startsWith("/soulseek/searches/")) {
+        const id = decodeURIComponent(url.pathname.slice("/soulseek/searches/".length));
+        const files = options.filesForQuery(searchIds.get(id) ?? "");
+        return Response.json({
+          isComplete: true,
+          responses: files.length > 0 ? [{ username: "peer", hasFreeUploadSlot: true, files }] : [],
+        });
+      }
+      if (req.method === "POST" && url.pathname === "/soulseek/transfers") {
+        nextTransferId += 1;
+        return Response.json({
+          id: nextTransferId,
+          status: "completed",
+          bytesTransferred: 39000,
+          startedAt: 1_700_000_000,
+          endedAt: 1_700_000_002,
+        });
+      }
+      if (req.method === "GET" && url.pathname.startsWith("/soulseek/transfers/")) {
+        return Response.json({ status: "succeeded" });
+      }
+      if (req.method === "POST" && url.pathname === "/upgrade") {
+        const body = (await req.json()) as AlbumUpgradeRequestBody;
+        return options.onUpgrade(body);
+      }
+      return Response.json({});
+    },
+  });
+};
+
+const seedAlbumTrack = (input: {
+  readonly id: string;
+  readonly title: string;
+  readonly artist: string;
+  readonly album: string;
+  readonly filePath: string;
+  readonly updatedAtMs: number;
+}) =>
+  Effect.gen(function* () {
+    const store = yield* LibraryStore.LibraryStore;
+    yield* store.upsertTrack({
+      track: Track.make({
+        id: TrackId.make(input.id),
+        title: input.title,
+        artist: input.artist,
+        artists: [input.artist],
+        album: input.album,
+        durationMs: 2000,
+        sizeBytes: 100,
+        codec: "mp3",
+        hasLyrics: false,
+        updatedAtMs: input.updatedAtMs,
+      }),
+      filePath: input.filePath,
+    });
+  });
+
 // MPEG-1 Layer III mono frames with empty audio data, roughly two seconds.
 const mp3Frames = (kbps: 64 | 128) => {
   const frameSize = Math.floor((144 * kbps * 1000) / 44100);
@@ -253,6 +376,294 @@ describe("@grace/server/acquisition/LosslessUpgrader", () => {
           expect(yield* service.sweepLibraryAlbums()).toEqual({ checked: 0, upgraded: 0 });
         }).pipe(Effect.provide(makeTestServicesLayer({ acquisitionUrl: url, importUrl: url })));
       }),
+  );
+
+  it.live(
+    "targeted album sweep batches ready original and imported paths across albums in one scanPaths call",
+    () =>
+      Effect.gen(function* () {
+        const roots = yield* upgradeRoots;
+        const tracks = [
+          {
+            id: "trk_alpha_first",
+            title: "01 First",
+            artist: "Artist",
+            album: "Alpha",
+            filePath: "Artist/Alpha/01 First.mp3",
+            updatedAtMs: 100,
+          },
+          {
+            id: "trk_alpha_second",
+            title: "02 Second",
+            artist: "Artist",
+            album: "Alpha",
+            filePath: "Artist/Alpha/02 Second.mp3",
+            updatedAtMs: 200,
+          },
+          {
+            id: "trk_beta_other",
+            title: "01 Other",
+            artist: "Artist",
+            album: "Beta",
+            filePath: "Artist/Beta/01 Other.mp3",
+            updatedAtMs: 300,
+          },
+        ] as const;
+        yield* Effect.promise(async () => {
+          for (const track of tracks) {
+            const target = NodePath.join(roots.musicDir, track.filePath);
+            await NodeFSP.mkdir(NodePath.dirname(target), { recursive: true });
+            await NodeFSP.writeFile(target, mp3Frames(128));
+          }
+        });
+        const calls: ScannerCalls = { scanNow: 0, scanPaths: [] };
+        const server = yield* Effect.acquireRelease(
+          Effect.sync(() =>
+            startAlbumUpgradeServer({
+              filesForQuery: (query) => {
+                if (query === "Artist Alpha") {
+                  return [
+                    { filename: "Artist/Alpha/01 First.flac" },
+                    { filename: "Artist/Alpha/02 Second.flac" },
+                  ];
+                }
+                if (query === "Artist Beta") {
+                  return [{ filename: "Artist/Beta/01 Other.flac" }];
+                }
+                return [];
+              },
+              onUpgrade: async (body) => {
+                const nextPath = body.relativePath.replace(/\.mp3$/u, ".flac");
+                await NodeFSP.rm(NodePath.join(roots.musicDir, body.relativePath), { force: true });
+                await NodeFSP.copyFile(
+                  NodePath.join(FIXTURES_TRACKS_DIR, "01-grace-note.flac"),
+                  NodePath.join(roots.musicDir, nextPath),
+                );
+                return Response.json(
+                  {
+                    status: "upgraded",
+                    relativePath: nextPath,
+                    quality: albumUpgradeQuality,
+                  },
+                  { status: 201 },
+                );
+              },
+            }),
+          ),
+          (srv) => Effect.promise(() => srv.stop(true)),
+        );
+        const url = Option.some(server.url.href);
+        yield* Effect.gen(function* () {
+          const upgrader = yield* LosslessUpgrader.LosslessUpgrader;
+          for (const track of tracks) {
+            yield* seedAlbumTrack(track);
+          }
+          expect(yield* upgrader.sweepLibraryAlbums(2)).toEqual({ checked: 2, upgraded: 3 });
+          expect(calls.scanNow).toBe(0);
+          expect(calls.scanPaths).toHaveLength(1);
+          expect(calls.scanPaths[0]).toHaveLength(6);
+          expect(new Set(calls.scanPaths[0])).toEqual(
+            new Set([
+              "Artist/Alpha/01 First.mp3",
+              "Artist/Alpha/01 First.flac",
+              "Artist/Alpha/02 Second.mp3",
+              "Artist/Alpha/02 Second.flac",
+              "Artist/Beta/01 Other.mp3",
+              "Artist/Beta/01 Other.flac",
+            ]),
+          );
+        }).pipe(
+          Effect.provide(
+            makeSpyScannerServicesLayer(
+              {
+                musicDir: roots.musicDir,
+                acquisitionUrl: url,
+                importUrl: url,
+                watchMusicDir: false,
+              },
+              calls,
+            ),
+          ),
+          Effect.scoped,
+        );
+      }),
+  );
+
+  it.live(
+    "extension-changing FLAC upgrade removes the original path and indexes the new path without scanNow",
+    () =>
+      Effect.gen(function* () {
+        const roots = yield* upgradeRoots;
+        const oldPath = "Artist/Album/01 Song.mp3";
+        const newPath = "Artist/Album/01 Song.flac";
+        yield* Effect.promise(async () => {
+          const target = NodePath.join(roots.musicDir, oldPath);
+          await NodeFSP.mkdir(NodePath.dirname(target), { recursive: true });
+          await NodeFSP.writeFile(target, mp3Frames(128));
+        });
+        const calls: ScannerCalls = { scanNow: 0, scanPaths: [] };
+        const server = yield* Effect.acquireRelease(
+          Effect.sync(() =>
+            startAlbumUpgradeServer({
+              filesForQuery: (query) =>
+                query === "Artist Album" ? [{ filename: "Artist/Album/01 Song.flac" }] : [],
+              onUpgrade: async (body) => {
+                await NodeFSP.rm(NodePath.join(roots.musicDir, body.relativePath), { force: true });
+                await NodeFSP.copyFile(
+                  NodePath.join(FIXTURES_TRACKS_DIR, "01-grace-note.flac"),
+                  NodePath.join(roots.musicDir, newPath),
+                );
+                return Response.json(
+                  {
+                    status: "upgraded",
+                    relativePath: newPath,
+                    quality: albumUpgradeQuality,
+                  },
+                  { status: 201 },
+                );
+              },
+            }),
+          ),
+          (srv) => Effect.promise(() => srv.stop(true)),
+        );
+        const url = Option.some(server.url.href);
+        yield* Effect.gen(function* () {
+          const store = yield* LibraryStore.LibraryStore;
+          const upgrader = yield* LosslessUpgrader.LosslessUpgrader;
+          yield* seedAlbumTrack({
+            id: "trk_extension_change",
+            title: "01 Song",
+            artist: "Artist",
+            album: "Album",
+            filePath: oldPath,
+            updatedAtMs: 100,
+          });
+          expect(yield* upgrader.sweepLibraryAlbums()).toEqual({ checked: 1, upgraded: 1 });
+          expect(calls.scanNow).toBe(0);
+          expect(calls.scanPaths).toEqual([[oldPath, newPath]]);
+          const index = yield* store.listTrackIndex();
+          expect(index.map((entry) => entry.filePath)).toEqual([newPath]);
+          const newTrack = Option.getOrThrow(yield* store.getTrack(index[0]!.id));
+          expect(newTrack.codec).toBe("flac");
+        }).pipe(
+          Effect.provide(
+            makeSpyScannerServicesLayer(
+              { musicDir: roots.musicDir, acquisitionUrl: url, importUrl: url },
+              calls,
+            ),
+          ),
+          Effect.scoped,
+        );
+      }),
+  );
+
+  it.live("albums with no ready jobs do not scan the library", () =>
+    Effect.gen(function* () {
+      const roots = yield* upgradeRoots;
+      const calls: ScannerCalls = { scanNow: 0, scanPaths: [] };
+      const server = yield* Effect.acquireRelease(
+        Effect.sync(() =>
+          startAlbumUpgradeServer({
+            filesForQuery: () => [],
+            onUpgrade: () => Response.json({ status: "rejected" }, { status: 422 }),
+          }),
+        ),
+        (srv) => Effect.promise(() => srv.stop(true)),
+      );
+      const url = Option.some(server.url.href);
+      yield* Effect.gen(function* () {
+        const upgrader = yield* LosslessUpgrader.LosslessUpgrader;
+        yield* seedAlbumTrack({
+          id: "trk_no_ready",
+          title: "01 Missing",
+          artist: "Artist",
+          album: "NoMatch",
+          filePath: "Artist/NoMatch/01 Missing.mp3",
+          updatedAtMs: 100,
+        });
+        expect(yield* upgrader.sweepLibraryAlbums()).toEqual({ checked: 1, upgraded: 0 });
+        expect(calls.scanNow).toBe(0);
+        expect(calls.scanPaths).toEqual([]);
+      }).pipe(
+        Effect.provide(
+          makeSpyScannerServicesLayer(
+            { musicDir: roots.musicDir, acquisitionUrl: url, importUrl: url },
+            calls,
+          ),
+        ),
+        Effect.scoped,
+      );
+    }),
+  );
+
+  it.live("falls back to scanNow when any ready job lacks an imported relativePath", () =>
+    Effect.gen(function* () {
+      const roots = yield* upgradeRoots;
+      const calls: ScannerCalls = { scanNow: 0, scanPaths: [] };
+      let upgradeRequests = 0;
+      const server = yield* Effect.acquireRelease(
+        Effect.sync(() =>
+          startAlbumUpgradeServer({
+            filesForQuery: (query) =>
+              query === "Artist Album"
+                ? [
+                    { filename: "Artist/Album/01 First.flac" },
+                    { filename: "Artist/Album/02 Second.flac" },
+                  ]
+                : [],
+            onUpgrade: (body) => {
+              upgradeRequests += 1;
+              if (upgradeRequests === 1) {
+                return Response.json(
+                  {
+                    status: "upgraded",
+                    relativePath: body.relativePath,
+                    quality: albumUpgradeQuality,
+                  },
+                  { status: 201 },
+                );
+              }
+              return Response.json(
+                { status: "upgraded", quality: albumUpgradeQuality },
+                { status: 201 },
+              );
+            },
+          }),
+        ),
+        (srv) => Effect.promise(() => srv.stop(true)),
+      );
+      const url = Option.some(server.url.href);
+      yield* Effect.gen(function* () {
+        const upgrader = yield* LosslessUpgrader.LosslessUpgrader;
+        yield* seedAlbumTrack({
+          id: "trk_fallback_first",
+          title: "01 First",
+          artist: "Artist",
+          album: "Album",
+          filePath: "Artist/Album/01 First.mp3",
+          updatedAtMs: 100,
+        });
+        yield* seedAlbumTrack({
+          id: "trk_fallback_second",
+          title: "02 Second",
+          artist: "Artist",
+          album: "Album",
+          filePath: "Artist/Album/02 Second.mp3",
+          updatedAtMs: 200,
+        });
+        expect(yield* upgrader.sweepLibraryAlbums()).toEqual({ checked: 1, upgraded: 2 });
+        expect(calls.scanNow).toBe(1);
+        expect(calls.scanPaths).toEqual([]);
+      }).pipe(
+        Effect.provide(
+          makeSpyScannerServicesLayer(
+            { musicDir: roots.musicDir, acquisitionUrl: url, importUrl: url },
+            calls,
+          ),
+        ),
+        Effect.scoped,
+      );
+    }),
   );
 
   it.effect(

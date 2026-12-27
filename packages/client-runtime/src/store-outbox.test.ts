@@ -50,8 +50,12 @@ const parsePlayBody = (
   readonly clientPlayId?: string;
 } => JSON.parse(String(init?.body ?? "{}"));
 
+const FAVORITE_PATH_RE = /\/api\/tracks\/([^/?]+)\/favorite(?:\?|$)/u;
+
+const isFavoriteUrl = (url: string): boolean => FAVORITE_PATH_RE.test(url);
+
 const favoriteRawTrackId = (url: string): string => {
-  const match = /\/api\/tracks\/([^/]+)\/favorite$/u.exec(url);
+  const match = FAVORITE_PATH_RE.exec(url);
   return decodeURIComponent(match?.[1] ?? "");
 };
 
@@ -72,7 +76,7 @@ describe("GraceClientStore offline outbox hardening", () => {
     let maxInFlight = 0;
     const fetch: GraceFetchFn = async (url, init) => {
       const envId = envForUrl(url);
-      if (url.endsWith("/favorite")) {
+      if (isFavoriteUrl(url)) {
         inFlight += 1;
         maxInFlight = Math.max(maxInFlight, inFlight);
         log.push(`${init?.method ?? ""}:${favoriteRawTrackId(url)}`);
@@ -189,7 +193,7 @@ describe("GraceClientStore offline outbox hardening", () => {
     let failAfterApply = true;
     const fetch: GraceFetchFn = async (url, init) => {
       const envId = envForUrl(url);
-      if (url.endsWith("/favorite")) {
+      if (isFavoriteUrl(url)) {
         favoriteAttempts.push(`${init?.method ?? ""}:${favoriteRawTrackId(url)}`);
         await Promise.resolve();
         return jsonResponse({ ok: true });
@@ -306,7 +310,7 @@ describe("GraceClientStore offline outbox hardening", () => {
       const favoriteRequests: Array<string> = [];
       const fetch: GraceFetchFn = async (url, init) => {
         const envId = envForUrl(url);
-        if (url.endsWith("/favorite")) {
+        if (isFavoriteUrl(url)) {
           const key = `${init?.method ?? ""}:${favoriteRawTrackId(url)}`;
           favoriteRequests.push(key);
           if (failF2 && key === "PUT:trk_iso_f2") {
@@ -398,7 +402,7 @@ describe("GraceClientStore offline outbox hardening", () => {
     let serverFavorite = false;
     const fetch: GraceFetchFn = async (url, init) => {
       const envId = envForUrl(url);
-      if (url.endsWith("/favorite")) {
+      if (isFavoriteUrl(url)) {
         const key = `${init?.method ?? ""}:${favoriteRawTrackId(url)}`;
         log.push(key);
         if (key === "PUT:trk_toggle_order") await putGate;
@@ -531,7 +535,7 @@ describe("GraceClientStore offline outbox hardening", () => {
         let missingClientPlayId = 0;
         const fetch: GraceFetchFn = async (url, init) => {
           const envId = envForUrl(url);
-          if (url.endsWith("/favorite")) {
+          if (isFavoriteUrl(url)) {
             const rawTrackId = favoriteRawTrackId(url);
             const favorite = init?.method === "PUT";
             const planKey = `${envId}|${rawTrackId}|${favorite}`;

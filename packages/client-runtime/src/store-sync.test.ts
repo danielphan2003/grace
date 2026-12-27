@@ -1060,8 +1060,21 @@ describe("GraceClientStore sync", () => {
       expect(writeKeys.some((key) => key.includes("catalog"))).toBe(false);
       store.flushPersistence();
       expect(
-        JSON.parse(baseStorage.getItem("grace.catalog.v1") ?? "[]").map((t: Track) => t.id),
+        CatalogPersistence.restore(
+          baseStorage,
+          "grace.catalog.v1",
+          "grace.cursor.v1",
+          true,
+        ).tracks.map((track) => track.id),
       ).toEqual([trackA.id]);
+      expect(baseStorage.getItem("grace.catalog.v1")).toBeNull();
+      const baseStorageSnapshot = () =>
+        [...baseStorage.data.entries()]
+          .filter(
+            ([key]) => key.startsWith("grace.catalog.v1.base.") || key === "grace.catalog.v1.meta",
+          )
+          .sort(([left], [right]) => left.localeCompare(right));
+      const baseBeforeDelta = baseStorageSnapshot();
 
       writeKeys.length = 0;
       phase = 1;
@@ -1069,9 +1082,7 @@ describe("GraceClientStore sync", () => {
       expect(writeKeys.some((key) => key.includes("catalog"))).toBe(false);
       await vi.advanceTimersByTimeAsync(250);
       expect(writeKeys.some((key) => key.includes("catalog"))).toBe(true);
-      expect(
-        JSON.parse(baseStorage.getItem("grace.catalog.v1") ?? "[]").map((t: Track) => t.id),
-      ).toEqual([trackA.id]);
+      expect(baseStorageSnapshot()).toEqual(baseBeforeDelta);
       const manifest = JSON.parse(baseStorage.getItem("grace.catalog.v1.delta") ?? "null") as {
         readonly version: number;
         readonly segments: ReadonlyArray<{ readonly index: number }>;
@@ -1330,13 +1341,13 @@ describe("GraceClientStore sync", () => {
     }> = [];
     const serverFavorites = new Set<string>();
     const fetch: GraceFetchFn = async (url, init) => {
-      if (url.endsWith("/favorite")) {
+      const favoriteMatch = /\/api\/tracks\/([^/?]+)\/favorite(?:\?|$)/u.exec(url);
+      if (favoriteMatch) {
         inFlight += 1;
         maxInFlight = Math.max(maxInFlight, inFlight);
         await new Promise<void>((resolve) => releases.push(resolve));
         inFlight -= 1;
-        const match = /\/api\/tracks\/([^/]+)\/favorite$/u.exec(url);
-        const id = decodeURIComponent(match?.[1] ?? "");
+        const id = decodeURIComponent(favoriteMatch[1] ?? "");
         const favorite = init?.method === "PUT";
         if (favorite) serverFavorites.add(id);
         else serverFavorites.delete(id);
@@ -1436,9 +1447,9 @@ describe("GraceClientStore sync", () => {
       readonly playedAtMs: number;
     }> = [];
     const fetch: GraceFetchFn = async (url, init) => {
-      if (url.endsWith("/favorite")) {
-        const match = /\/api\/tracks\/([^/]+)\/favorite$/u.exec(url);
-        const id = decodeURIComponent(match?.[1] ?? "");
+      const favoriteMatch = /\/api\/tracks\/([^/?]+)\/favorite(?:\?|$)/u.exec(url);
+      if (favoriteMatch) {
+        const id = decodeURIComponent(favoriteMatch[1] ?? "");
         if (id === failFavoriteId) return jsonResponse({ error: "failed" }, 503);
         favoriteRequests.push(`${init?.method ?? ""}:${id}`);
         return jsonResponse({ ok: true });
@@ -1534,9 +1545,9 @@ describe("GraceClientStore sync", () => {
     const favoriteRequests: Array<string> = [];
     const playRequests: Array<{ readonly trackId: string; readonly playedAtMs?: number }> = [];
     const fetch: GraceFetchFn = async (url, init) => {
-      if (url.endsWith("/favorite")) {
-        const match = /\/api\/tracks\/([^/]+)\/favorite$/u.exec(url);
-        const id = decodeURIComponent(match?.[1] ?? "");
+      const favoriteMatch = /\/api\/tracks\/([^/?]+)\/favorite(?:\?|$)/u.exec(url);
+      if (favoriteMatch) {
+        const id = decodeURIComponent(favoriteMatch[1] ?? "");
         favoriteRequests.push(`${init?.method ?? ""}:${id}`);
         return jsonResponse({ ok: true });
       }

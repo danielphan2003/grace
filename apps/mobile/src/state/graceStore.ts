@@ -54,6 +54,7 @@ import {
   planOfflinePolicyReconcile,
   runBoundedPool,
 } from "./offlinePolicy.logic.ts";
+import { selectGraceSnapshot, type GraceSelectorCacheRef } from "./graceSelectorCache.ts";
 
 export type { ArtworkStylePref, OfflinePolicyId, SeekbarStylePref };
 
@@ -107,6 +108,7 @@ let storeInstance: GraceClientStore | null = null;
 const localAudioUris = new Map<TrackId, string>();
 const localCoverUris = new Map<TrackId, string>();
 let localScanSeq = 0;
+let localScanTail: Promise<void> = Promise.resolve();
 let lastAppliedLocalTrackRecords: ReadonlyArray<ScannedLocalTrackRecord> | null = null;
 let lastAppliedLocalScanRevision: string | null = null;
 
@@ -164,14 +166,24 @@ export interface RefreshLocalAudioLibraryOptions {
   readonly forceFull?: boolean;
 }
 
-export async function refreshLocalAudioLibrary(
+export function refreshLocalAudioLibrary(
   options: RefreshLocalAudioLibraryOptions = {},
 ): Promise<number> {
+  const forceFull = options.forceFull === true;
+  const run = localScanTail.then(() => runLocalAudioLibraryScan(forceFull));
+  localScanTail = run.then(
+    () => undefined,
+    () => undefined,
+  );
+  return run;
+}
+
+async function runLocalAudioLibraryScan(forceFull: boolean): Promise<number> {
   const store = getGraceStore();
   const seq = ++localScanSeq;
   const platform = gracePlatform();
   const bypassSentinel = resolveLocalScanForceFull(
-    options.forceFull === true,
+    forceFull,
     platform.getItem(STORAGE_LOCAL_SCAN_BYPASS_SENTINEL_V1),
   );
   if (platform.listLocalAudioFolders().length === 0) {
@@ -989,21 +1001,9 @@ export function useGraceSelector<T>(
   selectorRef.current = selector;
   isEqualRef.current = isEqual;
 
-  const cacheRef = useRef<{ snapshot: GraceClientSnapshot; selected: T } | null>(null);
-  const getSelected = (): T => {
-    const snap = store.getSnapshot();
-    const cached = cacheRef.current;
-    if (cached !== null && cached.snapshot === snap) {
-      return cached.selected;
-    }
-    const next = selectorRef.current(snap);
-    if (cached !== null && isEqualRef.current(cached.selected, next)) {
-      cached.snapshot = snap;
-      return cached.selected;
-    }
-    cacheRef.current = { snapshot: snap, selected: next };
-    return next;
-  };
+  const cacheRef = useRef<GraceSelectorCacheRef<T>["current"]>(null);
+  const getSelected = (): T =>
+    selectGraceSnapshot(cacheRef, store.getSnapshot(), selectorRef.current, isEqualRef.current);
   return useSyncExternalStore(store.subscribe, getSelected);
 }
 

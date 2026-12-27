@@ -30,9 +30,11 @@ export type LocalScanRefreshPlan =
 const VALID_CODECS = new Set<string>(["flac", "opus", "aac", "mp3", "alac", "wav"]);
 const MAX_UNCHANGED_LOCAL_SCAN_TOKEN_CHARS = 4_096;
 const MAX_LOCAL_SCAN_REVISION_CHARS = 128;
+const MAX_LOCAL_SCAN_REVISION_RAW_CHARS = MAX_LOCAL_SCAN_REVISION_CHARS * 2;
 
 export function parseLocalScanRevision(rawRevision: string | null | undefined): string | null {
   if (typeof rawRevision !== "string") return null;
+  if (rawRevision.length > MAX_LOCAL_SCAN_REVISION_RAW_CHARS) return null;
   const revision = rawRevision.trim();
   if (revision.length === 0 || revision.length > MAX_LOCAL_SCAN_REVISION_CHARS) return null;
   return revision;
@@ -165,7 +167,7 @@ export function parseUnchangedLocalScanToken(rawJson: string): UnchangedLocalSca
   if (obj.unchanged !== true) return null;
   const revision = parseLocalScanRevision(typeof obj.revision === "string" ? obj.revision : null);
   const count = obj.count;
-  if (revision === null || typeof count !== "number" || !Number.isInteger(count) || count < 0) {
+  if (revision === null || typeof count !== "number" || !Number.isSafeInteger(count) || count < 0) {
     return null;
   }
   return { unchanged: true, revision, count };
@@ -185,13 +187,28 @@ export function parseLocalScanFullRevision(rawJson: string): string | null {
   return parseLocalScanRevision(typeof obj.revision === "string" ? obj.revision : null);
 }
 
+function looksLikeUnchangedLocalScanToken(rawJson: string): boolean {
+  const limit = Math.min(rawJson.length, 32);
+  let index = 0;
+  while (index < limit) {
+    const code = rawJson.charCodeAt(index);
+    if (code !== 0x20 && code !== 0x09 && code !== 0x0a && code !== 0x0d) break;
+    index += 1;
+  }
+  return rawJson.startsWith('{"unchanged":true', index);
+}
+
 export function planLocalScanRefresh(
   rawJson: string,
   appliedRecords: ReadonlyArray<ScannedLocalTrackRecord> | null,
   appliedRevision: string | null,
 ): LocalScanRefreshPlan {
   const token = parseUnchangedLocalScanToken(rawJson);
-  if (token === null) return { kind: "full", rawJson };
+  if (token === null) {
+    return looksLikeUnchangedLocalScanToken(rawJson)
+      ? { kind: "retry-full" }
+      : { kind: "full", rawJson };
+  }
   const revision = parseLocalScanRevision(appliedRevision);
   if (
     appliedRecords === null ||

@@ -150,6 +150,7 @@ export const isPrivateOrLocalOrigin = (
 type BrowserConnection = {
   readonly type?: string;
   readonly effectiveType?: string;
+  readonly downlink?: number;
   readonly saveData?: boolean;
 };
 
@@ -190,6 +191,31 @@ export const getNetworkProfile = () => {
   // Desktop Chrome, Firefox, and Safari omit connection or connection.type.
   if (isMobileNavigator(nav)) return "cellular" as const;
   return "lan-wifi" as const;
+};
+
+export interface NetworkContext {
+  readonly profile: "lan-wifi" | "cellular";
+  readonly effectiveType: string | undefined;
+  readonly downlink: number | undefined;
+  readonly saveData: boolean;
+}
+
+export const getNetworkContext = (): NetworkContext => {
+  if (typeof navigator === "undefined") {
+    return {
+      profile: "cellular",
+      effectiveType: undefined,
+      downlink: undefined,
+      saveData: false,
+    };
+  }
+  const connection = (navigator as BrowserNavigator).connection;
+  return {
+    profile: getNetworkProfile(),
+    effectiveType: connection?.effectiveType,
+    downlink: connection?.downlink,
+    saveData: connection?.saveData === true,
+  };
 };
 
 export interface TrackPinEnvContext {

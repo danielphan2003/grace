@@ -1035,9 +1035,18 @@ class HybridGracePlatform : HybridGracePlatformSpec() {
     }
   }
 
+  private fun invalidLocalScanCacheMeta(): LocalScanCacheMeta =
+    LocalScanCacheMeta(
+      schemaVersion = -1,
+      revision = "",
+      count = -1,
+      cacheBytes = -1L,
+      checksum = "",
+    )
+
   private fun loadLocalScanCacheMeta(ctx: Context): LocalScanCacheMeta? {
     val file = File(ctx.filesDir, LOCAL_SCAN_CACHE_META_FILE)
-    if (!file.isFile || file.length() == 0L) return null
+    if (!file.isFile) return null
     val meta = runCatching {
       val obj = JSONObject(file.readText(Charsets.UTF_8))
       LocalScanCacheMeta(
@@ -1046,23 +1055,30 @@ class HybridGracePlatform : HybridGracePlatformSpec() {
         count = obj.optInt("count", -1),
         cacheBytes = obj.optLong("cacheBytes", -1L),
         checksum = obj.optString("checksum", ""),
+        documentRevision = obj.optString("documentRevision", ""),
+        coverValidatedAtMs = obj.optLong("coverValidatedAtMs", 0L),
+        coverListFingerprint = obj.optString("coverListFingerprint", ""),
       )
-    }.getOrNull() ?: return null
+    }.getOrNull() ?: return invalidLocalScanCacheMeta()
     if (
       meta.schemaVersion <= 0 ||
-      meta.revision.isEmpty() ||
+      !LocalScanRevision.isValidFingerprint(meta.revision) ||
       meta.count < 0 ||
       meta.cacheBytes < 0L ||
-      meta.checksum.isEmpty()
+      !LocalScanChecksum.isValidCrc32Hex(meta.checksum) ||
+      meta.coverValidatedAtMs < 0L ||
+      (meta.documentRevision.isNotEmpty() && !LocalScanRevision.isValidFingerprint(meta.documentRevision)) ||
+      (meta.coverListFingerprint.isNotEmpty() && !LocalScanRevision.isValidFingerprint(meta.coverListFingerprint))
     ) {
-      return null
+      return invalidLocalScanCacheMeta()
     }
     return meta
   }
 
   private fun isLocalScanCacheValid(ctx: Context, meta: LocalScanCacheMeta): Boolean {
     if (meta.schemaVersion != LocalScanRevision.SCHEMA_VERSION) return false
-    if (meta.checksum.isEmpty()) return false
+    if (!LocalScanRevision.isValidFingerprint(meta.revision)) return false
+    if (!LocalScanChecksum.isValidCrc32Hex(meta.checksum)) return false
     val file = File(ctx.filesDir, LOCAL_SCAN_CACHE_FILE)
     if (!file.isFile || file.length() <= 0L || file.length() != meta.cacheBytes) return false
     val actualChecksum = runCatching {
@@ -1152,11 +1168,14 @@ class HybridGracePlatform : HybridGracePlatformSpec() {
       .put("count", meta.count)
       .put("cacheBytes", meta.cacheBytes)
       .put("checksum", meta.checksum)
+      .put("documentRevision", meta.documentRevision)
+      .put("coverValidatedAtMs", meta.coverValidatedAtMs)
+      .put("coverListFingerprint", meta.coverListFingerprint)
       .toString()
     writeFileAtomically(target) { it.writeText(payload, Charsets.UTF_8) }
   }
 
-  private fun localCoverStateLookup(): (String) -> Boolean {
+  private fun localCoverStateLookup(): LocalScanCoverState {
     val dir = localCoversDir()
     val validCoverIds = HashSet<String>()
     if (dir.isDirectory) {
@@ -1170,7 +1189,7 @@ class HybridGracePlatform : HybridGracePlatformSpec() {
         }
       }
     }
-    return { trackId -> validCoverIds.contains(trackId) }
+    return LocalScanCoverState(validCoverIds)
   }
 
   private fun isLocalCoverUriValid(coverUri: String): Boolean {
@@ -1301,54 +1320,63 @@ class HybridGracePlatform : HybridGracePlatformSpec() {
   override fun scanLocalAudioFolders(forceFull: Boolean): Promise<String> =
     Promise.parallel {
       val ctx = context()
-      val folders = readLocalAudioFolders(ctx)
-      if (folders.isEmpty()) {
-        val revision = LocalScanRevision.compute(emptyList(), emptyList()) { false }
-        val written = writeLocalScanCacheRecords(ctx, emptyList())
-        if (written != null) {
-          writeLocalScanCacheMeta(
-            ctx,
-            LocalScanCacheMeta(
-              schemaVersion = LocalScanRevision.SCHEMA_VERSION,
-              revision = revision,
-              count = 0,
-              cacheBytes = written.bytes,
-              checksum = written.checksum,
-            ),
-          )
-        }
-        return@parallel localScanFullEnvelopeJson(revision, "[]")
+      synchronized(localScanLock) {
+        scanLocalAudioFoldersLocked(ctx, forceFull)
       }
-
-      val documents = collectLocalScanDocuments(ctx.contentResolver, folders)
-      val cacheStore = object : LocalScanCacheStore {
-        override fun readMeta(): LocalScanCacheMeta? = loadLocalScanCacheMeta(ctx)
-
-        override fun isCacheValid(meta: LocalScanCacheMeta): Boolean = isLocalScanCacheValid(ctx, meta)
-
-        override fun readRecords(): List<ScannedLocalTrackRecord>? = loadLocalScanCacheRecords(ctx)
-
-        override fun writeRecords(records: List<ScannedLocalTrackRecord>): LocalScanCacheWrite? =
-          writeLocalScanCacheRecords(ctx, records)
-
-        override fun writeMeta(meta: LocalScanCacheMeta) = writeLocalScanCacheMeta(ctx, meta)
-      }
-      val engine = LocalLibraryScanEngine(
-        cache = cacheStore,
-        loadCoverState = { localCoverStateLookup() },
-        extractMetadata = { doc -> extractLocalScanMetadata(ctx, doc) },
-        isCoverUriValid = { coverUri -> isLocalCoverUriValid(coverUri) },
-        forceFullKillSwitch = {
-          prefs().getString(LOCAL_SCAN_BYPASS_SENTINEL_KEY, null) == "1"
-        },
-      )
-      val result = engine.scan(folders, documents, forceFull)
-      result.sentinelJson()
-        ?: localScanFullEnvelopeJson(
-          result.revision,
-          recordsToJsonArray(result.records ?: emptyList()).toString(),
-        )
     }
+
+  private fun scanLocalAudioFoldersLocked(ctx: Context, forceFull: Boolean): String {
+    val folders = readLocalAudioFolders(ctx)
+    if (folders.isEmpty()) {
+      val revision = LocalScanRevision.compute(emptyList(), emptyList()) { false }
+      val written = writeLocalScanCacheRecords(ctx, emptyList())
+      if (written != null) {
+        writeLocalScanCacheMeta(
+          ctx,
+          LocalScanCacheMeta(
+            schemaVersion = LocalScanRevision.SCHEMA_VERSION,
+            revision = revision,
+            count = 0,
+            cacheBytes = written.bytes,
+            checksum = written.checksum,
+            documentRevision = LocalScanRevision.computeDocuments(emptyList(), emptyList()),
+            coverValidatedAtMs = System.currentTimeMillis().coerceAtLeast(0L),
+            coverListFingerprint = LocalScanRevision.computeCoverList(emptySet()),
+          ),
+        )
+      }
+      return localScanFullEnvelopeJson(revision, "[]")
+    }
+
+    val documents = collectLocalScanDocuments(ctx.contentResolver, folders)
+    val cacheStore = object : LocalScanCacheStore {
+      override fun readMeta(): LocalScanCacheMeta? = loadLocalScanCacheMeta(ctx)
+
+      override fun isCacheValid(meta: LocalScanCacheMeta): Boolean = isLocalScanCacheValid(ctx, meta)
+
+      override fun readRecords(): List<ScannedLocalTrackRecord>? = loadLocalScanCacheRecords(ctx)
+
+      override fun writeRecords(records: List<ScannedLocalTrackRecord>): LocalScanCacheWrite? =
+        writeLocalScanCacheRecords(ctx, records)
+
+      override fun writeMeta(meta: LocalScanCacheMeta) = writeLocalScanCacheMeta(ctx, meta)
+    }
+    val engine = LocalLibraryScanEngine(
+      cache = cacheStore,
+      loadCoverState = { localCoverStateLookup() },
+      extractMetadata = { doc -> extractLocalScanMetadata(ctx, doc) },
+      isCoverUriValid = { coverUri -> isLocalCoverUriValid(coverUri) },
+      forceFullKillSwitch = {
+        prefs().getString(LOCAL_SCAN_BYPASS_SENTINEL_KEY, null)?.trim() == "1"
+      },
+    )
+    val result = engine.scan(folders, documents, forceFull)
+    return result.sentinelJson()
+      ?: localScanFullEnvelopeJson(
+        result.revision,
+        recordsToJsonArray(result.records ?: emptyList()).toString(),
+      )
+  }
 
   companion object : HybridGracePlatformSpec.Companion {
     private const val TAG = "GracePlatform"
@@ -1388,6 +1416,7 @@ class HybridGracePlatform : HybridGracePlatformSpec() {
     private val sha256Digest: ThreadLocal<MessageDigest> =
       ThreadLocal.withInitial<MessageDigest> { MessageDigest.getInstance("SHA-256") }
     private val legacyMigrationLock = Any()
+    private val localScanLock = Any()
     private val folderListLock = Any()
     private val folderPickLock = Any()
     @Volatile private var legacyMigrationChecked = false

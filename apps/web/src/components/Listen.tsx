@@ -31,7 +31,11 @@ import {
 } from "react";
 import { gracePlayerStore as player, type GracePlayerState } from "../audio/GracePlayerStore.ts";
 import { resolveEnvApiUrl, resolveRemoteApiUrl } from "../audio/webAuth.ts";
-import { getWebPlayerPrefsSnapshot, subscribeWebPlayerPrefs } from "../audio/webHost.ts";
+import {
+  getWebPlayerPrefsSnapshot,
+  subscribeCoverUrls,
+  subscribeWebPlayerPrefs,
+} from "../audio/webHost.ts";
 import { copyToClipboard, createLongPressHandlers } from "../lib/longPress.ts";
 import { CoverArt } from "./CoverArt.tsx";
 import { KaraokeLyrics } from "./KaraokeLyrics.tsx";
@@ -606,6 +610,13 @@ export function Listen(props: Props) {
   const miniSwipe = useSwipe({ mode: "mini", skip, canNext, canPrevious });
   const mini = mobile && !full;
   const immersive = !mini && !layer && effectiveArtworkStyle === "immersive";
+  // oxlint-disable-next-line grace/no-unreasoned-state-sync -- refresh Media Session artwork when the mobile mini player expands or minimizes and when cover URLs resolve
+  useEffect(() => {
+    player.refreshMediaSessionArtwork();
+    return subscribeCoverUrls(() => {
+      player.refreshMediaSessionArtwork();
+    });
+  }, [mini, track.id]);
   const handleArtworkPointerDown = (event: PointerEvent<HTMLElement>) => {
     coverSwipe.onPointerDown(event);
     if (!prefs.tapArtworkSideToSeek || !event.isPrimary || event.button !== 0) return;
@@ -675,15 +686,15 @@ export function Listen(props: Props) {
     >
       {prevTrack && (
         <div className="peek-cover prev" aria-hidden="true">
-          <CoverArt track={prevTrack} large />
+          <CoverArt track={prevTrack} large defer={mini} />
         </div>
       )}
       <div className="artwork-frame">
-        <CoverArt track={track} large />
+        <CoverArt track={track} large defer={mini} />
       </div>
       {nextTrack && (
         <div className="peek-cover next" aria-hidden="true">
-          <CoverArt track={nextTrack} large />
+          <CoverArt track={nextTrack} large defer={mini} />
         </div>
       )}
       {seekFeedback && (

@@ -624,23 +624,28 @@ describe("GraceClientStore playback", () => {
       expect(store.getSnapshot().favoriteAddedAtMs.get(favOlderTrack.id)).toBe(
         nowMs - 3 * msPerWeek,
       );
-      expect(JSON.parse(storage.getItem("grace.favoriteTimestamps.v1") ?? "{}")).toEqual({
+      expect(
+        JSON.parse(storage.getItem("grace.favoriteSnapshot.v1") ?? "{}").favoriteAddedAtMs,
+      ).toEqual({
         [favRecentTrack.id]: nowMs - 2 * msPerDay,
         [favOlderTrack.id]: nowMs - 3 * msPerWeek,
       });
 
-      // toggleFavorite() updates favoriteAddedAtMs immediately and persists it.
+      // toggleFavorite() updates favoriteAddedAtMs immediately and appends a small journal entry.
       vi.setSystemTime(nowMs + 5_000);
       await store.toggleFavorite(toggledTrack.id);
       expect(store.getSnapshot().favoriteIds.has(toggledTrack.id)).toBe(true);
       expect(store.getSnapshot().favoriteAddedAtMs.get(toggledTrack.id)).toBe(nowMs + 5_000);
-      expect(
-        JSON.parse(storage.getItem("grace.favoriteTimestamps.v1") ?? "{}")[toggledTrack.id],
-      ).toBe(nowMs + 5_000);
+      expect(JSON.parse(storage.getItem("grace.favoriteJournal.v1.1") ?? "null")).toEqual([
+        toggledTrack.id,
+        1,
+        nowMs + 5_000,
+      ]);
 
       await store.toggleFavorite(toggledTrack.id);
       expect(store.getSnapshot().favoriteIds.has(toggledTrack.id)).toBe(false);
       expect(store.getSnapshot().favoriteAddedAtMs.has(toggledTrack.id)).toBe(false);
+      expect(JSON.parse(storage.getItem("grace.favoriteJournal.v1.2") ?? "null")?.[1]).toBe(0);
 
       // updateShuffleConfig() persists config and playShuffledQueue() applies tiered order.
       const tieredConfig = {

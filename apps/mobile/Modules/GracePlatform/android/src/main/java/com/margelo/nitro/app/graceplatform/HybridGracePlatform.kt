@@ -338,6 +338,7 @@ class HybridGracePlatform : HybridGracePlatformSpec() {
 
   private fun enqueueKvBlobWrite(ctx: Context, key: String, value: String) {
     val gen = nextKvBlobWriteGen(key)
+    kvBlobKeys.add(key)
     val trackPending = value.length > KV_BLOB_CACHE_MAX_CHARS
     if (trackPending) {
       kvPendingOversizedWrites[key] = gen to value
@@ -371,11 +372,18 @@ class HybridGracePlatform : HybridGracePlatformSpec() {
   private fun enqueueKvBlobDelete(ctx: Context, key: String) {
     val gen = nextKvBlobWriteGen(key)
     kvPendingOversizedWrites.remove(key)
+    kvBlobKeys.remove(key)
     kvWriteExecutor.execute {
       if (kvBlobWriteGen[key] != gen) return@execute
       runCatching { kvBlobFile(ctx, key).delete() }
     }
   }
+
+  private fun kvKeyMayHaveBlob(ctx: Context, key: String, cached: String?): Boolean =
+    kvBlobKeys.remove(key) ||
+      kvPendingOversizedWrites.containsKey(key) ||
+      cached === KV_OVERSIZED ||
+      (cached == null && kvBlobFile(ctx, key).isFile)
 
   override fun getItem(key: String): String? {
     val ctx = context()
@@ -410,15 +418,19 @@ class HybridGracePlatform : HybridGracePlatformSpec() {
       enqueueKvBlobWrite(ctx, key, value)
       return
     }
+    val cached = kvBlobCache[key]
+    val mayHaveBlob = kvKeyMayHaveBlob(ctx, key, cached)
     kvBlobCache[key] = KV_ABSENT
-    enqueueKvBlobDelete(ctx, key)
+    if (mayHaveBlob) enqueueKvBlobDelete(ctx, key)
     prefs().edit().putString(key, value).apply()
   }
 
   override fun removeItem(key: String) {
     val ctx = context()
+    val cached = kvBlobCache[key]
+    val mayHaveBlob = kvKeyMayHaveBlob(ctx, key, cached)
     kvBlobCache[key] = KV_ABSENT
-    enqueueKvBlobDelete(ctx, key)
+    if (mayHaveBlob) enqueueKvBlobDelete(ctx, key)
     val p = prefs()
     if (p.contains(key)) {
       p.edit().remove(key).apply()
@@ -1407,6 +1419,7 @@ class HybridGracePlatform : HybridGracePlatformSpec() {
     private const val PIN_INDEX_FLUSH_DEBOUNCE_MS = 1_000L
     private const val REQUEST_PICK_LOCAL_AUDIO_FOLDER = 4102
     private val kvBlobCache = ConcurrentHashMap<String, String>()
+    private val kvBlobKeys = ConcurrentHashMap.newKeySet<String>()
     private val kvBlobWriteGen = ConcurrentHashMap<String, Long>()
     private val kvPendingOversizedWrites = ConcurrentHashMap<String, Pair<Long, String>>()
     private val hashBaseNameCache = object : LinkedHashMap<String, String>(256, 0.75f, true) {
@@ -1509,7 +1522,10 @@ class HybridGracePlatform : HybridGracePlatformSpec() {
         val blobFile = kvBlobFile(ctx, key)
         if (blobFile.isFile) {
           val fromFile = runCatching { blobFile.readText(Charsets.UTF_8) }.getOrNull()
-          if (fromFile != null) return fromFile
+          if (fromFile != null) {
+            kvBlobKeys.add(key)
+            return fromFile
+          }
         }
         return prefs.getString(key, null)
       }
@@ -1517,6 +1533,7 @@ class HybridGracePlatform : HybridGracePlatformSpec() {
       if (blobFile.isFile) {
         val fromFile = runCatching { blobFile.readText(Charsets.UTF_8) }.getOrNull()
         if (fromFile != null) {
+          kvBlobKeys.add(key)
           kvBlobCache[key] = if (fromFile.length <= KV_BLOB_CACHE_MAX_CHARS) fromFile else KV_OVERSIZED
           return fromFile
         }

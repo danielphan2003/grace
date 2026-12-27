@@ -171,6 +171,18 @@ describe("localLibrary.logic", () => {
     expect(parseUnchangedLocalScanToken("null")).toBeNull();
     const oversized = `{"unchanged":true,"revision":"r","count":1,"pad":"${"x".repeat(5_000)}"}`;
     expect(parseUnchangedLocalScanToken(oversized)).toBeNull();
+    expect(
+      parseUnchangedLocalScanToken('{"unchanged":true,"revision":"r","count":9007199254740992}'),
+    ).toBeNull();
+    expect(
+      parseUnchangedLocalScanToken('{"unchanged":true,"revision":"r","count":1e30}'),
+    ).toBeNull();
+    expect(
+      parseUnchangedLocalScanToken(`{"unchanged":true,"revision":"${"x".repeat(129)}","count":1}`),
+    ).toBeNull();
+    expect(
+      parseUnchangedLocalScanToken('{"unchanged":true,"revision":"   ","count":1}'),
+    ).toBeNull();
   });
 
   it("plans sentinel no-op refresh only when applied count and revision match", () => {
@@ -186,6 +198,11 @@ describe("localLibrary.logic", () => {
     expect(planLocalScanRefresh(sentinel, applied, "rev-0")).toEqual({ kind: "retry-full" });
     expect(planLocalScanRefresh(sentinel, applied, null)).toEqual({ kind: "retry-full" });
     expect(planLocalScanRefresh(sentinel, applied, "")).toEqual({ kind: "retry-full" });
+    expect(planLocalScanRefresh(sentinel, applied, "  rev-1  ")).toEqual({
+      kind: "unchanged",
+      revision: "rev-1",
+      count: 2,
+    });
   });
 
   it("plans full refresh for full scan JSON and retries once for unmatched sentinels", () => {
@@ -202,6 +219,20 @@ describe("localLibrary.logic", () => {
     expect(planLocalScanRefresh("not json", records, "rev-1")).toEqual({
       kind: "full",
       rawJson: "not json",
+    });
+    expect(
+      planLocalScanRefresh(
+        `{"unchanged":true,"revision":"${"x".repeat(129)}","count":1}`,
+        records,
+        "rev-1",
+      ),
+    ).toEqual({ kind: "retry-full" });
+    expect(planLocalScanRefresh('{"unchanged":true,"revision":"r"', records, "rev-1")).toEqual({
+      kind: "retry-full",
+    });
+    expect(planLocalScanRefresh('{"other":true}', records, "rev-1")).toEqual({
+      kind: "full",
+      rawJson: '{"other":true}',
     });
   });
 
@@ -238,6 +269,10 @@ describe("localLibrary.logic", () => {
     expect(parseLocalScanFullRevision('{"unchanged":true,"revision":"rev","count":1}')).toBeNull();
     expect(parseLocalScanFullRevision("{")).toBeNull();
     expect(parseScannedLocalTracksJson('{"revision":"rev","records":[]}')).toEqual([]);
+    expect(
+      parseLocalScanFullRevision(JSON.stringify({ revision: "x".repeat(129), records: [] })),
+    ).toBeNull();
+    expect(parseLocalScanFullRevision(JSON.stringify({ revision: "   ", records: [] }))).toBeNull();
   });
 
   it("validates persisted revisions and resolves the force-full bypass switch", () => {
@@ -246,9 +281,14 @@ describe("localLibrary.logic", () => {
     expect(parseLocalScanRevision(null)).toBeNull();
     expect(parseLocalScanRevision(undefined)).toBeNull();
     expect(parseLocalScanRevision("x".repeat(129))).toBeNull();
+    expect(parseLocalScanRevision("x".repeat(10_000))).toBeNull();
+    expect(parseLocalScanRevision(" ".repeat(10_000))).toBeNull();
     expect(resolveLocalScanForceFull(false, null)).toBe(false);
     expect(resolveLocalScanForceFull(false, "0")).toBe(false);
     expect(resolveLocalScanForceFull(false, "1")).toBe(true);
+    expect(resolveLocalScanForceFull(false, " 1 ")).toBe(true);
+    expect(resolveLocalScanForceFull(false, "true")).toBe(false);
+    expect(resolveLocalScanForceFull(false, "")).toBe(false);
     expect(resolveLocalScanForceFull(true, null)).toBe(true);
   });
 });

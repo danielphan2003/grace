@@ -107,6 +107,7 @@ let storeInstance: GraceClientStore | null = null;
 const localAudioUris = new Map<TrackId, string>();
 const localCoverUris = new Map<TrackId, string>();
 let localScanSeq = 0;
+let localScanTail: Promise<void> = Promise.resolve();
 let lastAppliedLocalTrackRecords: ReadonlyArray<ScannedLocalTrackRecord> | null = null;
 let lastAppliedLocalScanRevision: string | null = null;
 
@@ -164,14 +165,24 @@ export interface RefreshLocalAudioLibraryOptions {
   readonly forceFull?: boolean;
 }
 
-export async function refreshLocalAudioLibrary(
+export function refreshLocalAudioLibrary(
   options: RefreshLocalAudioLibraryOptions = {},
 ): Promise<number> {
+  const forceFull = options.forceFull === true;
+  const run = localScanTail.then(() => runLocalAudioLibraryScan(forceFull));
+  localScanTail = run.then(
+    () => undefined,
+    () => undefined,
+  );
+  return run;
+}
+
+async function runLocalAudioLibraryScan(forceFull: boolean): Promise<number> {
   const store = getGraceStore();
   const seq = ++localScanSeq;
   const platform = gracePlatform();
   const bypassSentinel = resolveLocalScanForceFull(
-    options.forceFull === true,
+    forceFull,
     platform.getItem(STORAGE_LOCAL_SCAN_BYPASS_SENTINEL_V1),
   );
   if (platform.listLocalAudioFolders().length === 0) {

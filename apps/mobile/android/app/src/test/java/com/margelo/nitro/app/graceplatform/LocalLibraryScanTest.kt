@@ -23,7 +23,8 @@ class LocalLibraryScanTest {
       val bytes = cacheBytes ?: return false
       if (!cacheValid) return false
       if (meta.schemaVersion != LocalScanRevision.SCHEMA_VERSION) return false
-      if (meta.checksum.isEmpty()) return false
+      if (!LocalScanRevision.isValidFingerprint(meta.revision)) return false
+      if (!LocalScanChecksum.isValidCrc32Hex(meta.checksum)) return false
       return meta.cacheBytes == bytes.size.toLong() &&
         meta.checksum == LocalScanChecksum.crc32Hex(bytes)
     }
@@ -63,6 +64,7 @@ class LocalLibraryScanTest {
     val cache = FakeCacheStore()
     val coverState = HashMap<String, Boolean>()
     val extractedIds = ArrayList<String>()
+    var coverListCalls = 0
     var clock = 1_000L
     var metadataByUri: (LocalScanDocument) -> LocalScanExtractedMetadata? = { doc ->
       LocalScanExtractedMetadata(
@@ -77,7 +79,10 @@ class LocalLibraryScanTest {
 
     val engine = LocalLibraryScanEngine(
       cache = cache,
-      loadCoverState = { { trackId -> coverState[trackId] == true } },
+      loadCoverState = {
+        coverListCalls += 1
+        LocalScanCoverState(coverState.filterValues { it }.keys.toSet())
+      },
       extractMetadata = { doc ->
         extractedIds.add(doc.id)
         metadataByUri(doc)
@@ -165,12 +170,14 @@ class LocalLibraryScanTest {
     assertEquals(1, h.cache.readRecordsCalls)
     assertEquals(2, h.extractedIds.size)
 
+    assertEquals(2, h.coverListCalls)
     val forced = h.scan(forceFull = true)
     assertFalse(forced.unchanged)
     assertNotNull(forced.records)
     assertEquals(2, forced.records?.size)
     assertEquals(2, h.cache.writeRecordsCalls)
     assertEquals(2, h.cache.writeMetaCalls)
+    assertEquals(4, h.coverListCalls)
   }
 
   @Test
@@ -311,6 +318,8 @@ class LocalLibraryScanTest {
     assertTrue(h.scan().unchanged)
 
     h.coverState["local_cover"] = false
+    assertTrue(h.scan().unchanged)
+    h.clock += LOCAL_SCAN_COVER_VALIDATION_TTL_MS
     val afterDelete = h.scan()
     assertFalse(afterDelete.unchanged)
     assertEquals(2, h.extractedIds.size)
@@ -335,13 +344,25 @@ class LocalLibraryScanTest {
     }
     val first = h.scan()
     assertEquals(coverUri, first.records?.first()?.coverUri)
+    val firstFingerprint = h.cache.meta?.coverListFingerprint
+    assertEquals(
+      LocalScanRevision.computeCoverList(setOf("local_art")),
+      firstFingerprint,
+    )
 
     h.coverState["local_art"] = false
     h.metadataByUri = { LocalScanExtractedMetadata("Art", "Artist", "Album", 10L, 1, null) }
+    h.clock += LOCAL_SCAN_COVER_VALIDATION_TTL_MS
     val afterDelete = h.scan()
     assertFalse(afterDelete.unchanged)
     assertEquals(2, h.extractedIds.size)
     assertNull(afterDelete.records?.first()?.coverUri)
+    assertTrue(afterDelete.revision != first.revision)
+    assertEquals(
+      LocalScanRevision.computeCoverList(emptySet()),
+      h.cache.meta?.coverListFingerprint,
+    )
+    assertTrue(firstFingerprint != h.cache.meta?.coverListFingerprint)
     val stable = h.scan()
     assertTrue(stable.unchanged)
     assertEquals(afterDelete.revision, stable.revision)
@@ -538,7 +559,7 @@ class LocalLibraryScanTest {
     val extracted = ArrayList<String>()
     val engine = LocalLibraryScanEngine(
       cache = cache,
-      loadCoverState = { { false } },
+      loadCoverState = { LocalScanCoverState() },
       extractMetadata = {
         extracted.add(it.id)
         LocalScanExtractedMetadata("Kill", "Artist", "Album", 1L, 1, null)
@@ -645,5 +666,387 @@ class LocalLibraryScanTest {
     assertEquals("My Song", localTitleFromFilename("My Song.flac"))
     assertEquals("No Extension", localTitleFromFilename("No Extension"))
     assertEquals("Unknown track", localTitleFromFilename("   "))
+  }
+
+  @Test
+  fun freshCoverValidationSkipsListingWithinTtlUntilBoundary() {
+    val doc = makeDoc(
+      id = "local_ttl",
+      audioUri = "content://tree/folder/ttl.flac",
+      displayName = "ttl.flac",
+    )
+    val coverUri = "file:///cache/local_covers/local_ttl.cover"
+    val h = Harness(listOf(doc))
+    h.metadataByUri = { current ->
+      h.coverState[current.id] = true
+      LocalScanExtractedMetadata("TTL", "Artist", "Album", 1L, 1, coverUri)
+    }
+    val first = h.scan()
+    assertFalse(first.unchanged)
+    assertEquals(2, h.coverListCalls)
+    val meta = h.cache.meta!!
+    val validatedAt = meta.coverValidatedAtMs
+    assertEquals(h.clock, validatedAt)
+    assertEquals(LocalScanRevision.computeCoverList(setOf("local_ttl")), meta.coverListFingerprint)
+    assertEquals(
+      LocalScanRevision.computeDocuments(h.folderList, listOf(doc)),
+      meta.documentRevision,
+    )
+
+    h.coverState["local_ttl"] = false
+    h.clock = validatedAt + LOCAL_SCAN_COVER_VALIDATION_TTL_MS - 1L
+    val fresh = h.scan()
+    assertTrue(fresh.unchanged)
+    assertEquals(2, h.coverListCalls)
+    assertEquals(1, h.cache.writeRecordsCalls)
+    assertEquals(1, h.cache.writeMetaCalls)
+    assertEquals(1, h.extractedIds.size)
+
+    h.clock = validatedAt + LOCAL_SCAN_COVER_VALIDATION_TTL_MS
+    val boundary = h.scan()
+    assertFalse(boundary.unchanged)
+    assertEquals(4, h.coverListCalls)
+    assertEquals(2, h.extractedIds.size)
+    assertEquals(2, h.cache.writeRecordsCalls)
+    assertEquals(2, h.cache.writeMetaCalls)
+    assertTrue(h.coverState["local_ttl"] == true)
+    assertTrue(h.scan().unchanged)
+  }
+
+  @Test
+  fun ttlExpiryRevalidatesCoversWithoutReextractingWhenUnchanged() {
+    val doc = makeDoc(
+      id = "local_reval",
+      audioUri = "content://tree/folder/reval.flac",
+      displayName = "reval.flac",
+    )
+    val coverUri = "file:///cache/local_covers/local_reval.cover"
+    val h = Harness(listOf(doc))
+    h.metadataByUri = { current ->
+      h.coverState[current.id] = true
+      LocalScanExtractedMetadata("Reval", "Artist", "Album", 10L, 1, coverUri)
+    }
+    val first = h.scan()
+    assertEquals(2, h.coverListCalls)
+    val firstMeta = h.cache.meta!!
+    val expiry = firstMeta.coverValidatedAtMs + LOCAL_SCAN_COVER_VALIDATION_TTL_MS
+    h.clock = expiry
+    val revalidated = h.scan()
+    assertTrue(revalidated.unchanged)
+    assertEquals(first.revision, revalidated.revision)
+    assertNull(revalidated.records)
+    assertEquals(3, h.coverListCalls)
+    assertEquals(1, h.cache.writeRecordsCalls)
+    assertEquals(2, h.cache.writeMetaCalls)
+    assertEquals(1, h.extractedIds.size)
+    val refreshed = h.cache.meta!!
+    assertEquals(expiry, refreshed.coverValidatedAtMs)
+    assertEquals(firstMeta.revision, refreshed.revision)
+    assertEquals(firstMeta.checksum, refreshed.checksum)
+    assertEquals(firstMeta.cacheBytes, refreshed.cacheBytes)
+    assertEquals(firstMeta.documentRevision, refreshed.documentRevision)
+    assertEquals(firstMeta.coverListFingerprint, refreshed.coverListFingerprint)
+    val again = h.scan()
+    assertTrue(again.unchanged)
+    assertEquals(3, h.coverListCalls)
+    assertEquals(2, h.cache.writeMetaCalls)
+  }
+
+  @Test
+  fun forceFullAndKillSwitchRevalidateCoversAndRefreshTimestamp() {
+    val doc = makeDoc(
+      id = "local_force",
+      audioUri = "content://tree/folder/force.flac",
+      displayName = "force.flac",
+    )
+    var killSwitch = false
+    val cache = FakeCacheStore()
+    val extracted = ArrayList<String>()
+    var coverListCalls = 0
+    var clock = 5_000L
+    val engine = LocalLibraryScanEngine(
+      cache = cache,
+      loadCoverState = {
+        coverListCalls += 1
+        LocalScanCoverState(emptySet())
+      },
+      extractMetadata = {
+        extracted.add(it.id)
+        LocalScanExtractedMetadata("Force", "Artist", "Album", 1L, 1, null)
+      },
+      isCoverUriValid = { false },
+      nowMs = { clock },
+      forceFullKillSwitch = { killSwitch },
+    )
+    val folders = listOf("content://tree/folder")
+    val first = engine.scan(folders, listOf(doc))
+    assertFalse(first.unchanged)
+    assertEquals(2, coverListCalls)
+    assertEquals(clock, cache.meta?.coverValidatedAtMs)
+    clock = 6_000L
+    val fresh = engine.scan(folders, listOf(doc))
+    assertTrue(fresh.unchanged)
+    assertEquals(2, coverListCalls)
+    assertEquals(5_000L, cache.meta?.coverValidatedAtMs)
+
+    val forced = engine.scan(folders, listOf(doc), forceFull = true)
+    assertFalse(forced.unchanged)
+    assertEquals(4, coverListCalls)
+    assertEquals(6_000L, cache.meta?.coverValidatedAtMs)
+    assertEquals(1, extracted.size)
+    clock = 7_000L
+    killSwitch = true
+    val killed = engine.scan(folders, listOf(doc))
+    assertFalse(killed.unchanged)
+    assertEquals(6, coverListCalls)
+    assertEquals(7_000L, cache.meta?.coverValidatedAtMs)
+    assertEquals(3, cache.writeRecordsCalls)
+    assertEquals(3, cache.writeMetaCalls)
+    killSwitch = false
+    clock = 8_000L
+    val afterKill = engine.scan(folders, listOf(doc))
+    assertTrue(afterKill.unchanged)
+    assertEquals(6, coverListCalls)
+    assertEquals(3, cache.writeMetaCalls)
+  }
+
+  @Test
+  fun legacyMetaWithoutCoverValidationFieldsUpgradesAfterValidatingCovers() {
+    val doc = makeDoc(
+      id = "local_legacy_meta",
+      audioUri = "content://tree/folder/legacy-meta.flac",
+      displayName = "legacy-meta.flac",
+    )
+    val h = Harness(listOf(doc))
+    h.scan()
+    val generated = h.cache.meta!!
+    h.cache.meta = LocalScanCacheMeta(
+      schemaVersion = generated.schemaVersion,
+      revision = generated.revision,
+      count = generated.count,
+      cacheBytes = generated.cacheBytes,
+      checksum = generated.checksum,
+    )
+    h.coverListCalls = 0
+    h.clock += 1_000L
+    val upgraded = h.scan()
+    assertTrue(upgraded.unchanged)
+    assertEquals(1, h.coverListCalls)
+    assertEquals(1, h.cache.writeRecordsCalls)
+    assertEquals(2, h.cache.writeMetaCalls)
+    assertEquals(1, h.extractedIds.size)
+    val meta = h.cache.meta!!
+    assertEquals(generated.documentRevision, meta.documentRevision)
+    assertEquals(h.clock, meta.coverValidatedAtMs)
+    assertEquals(generated.coverListFingerprint, meta.coverListFingerprint)
+    assertTrue(h.scan().unchanged)
+    assertEquals(1, h.coverListCalls)
+    assertEquals(2, h.cache.writeMetaCalls)
+  }
+
+  @Test
+  fun futureNegativeAndRolledBackCoverValidationStampsRevalidate() {
+    val doc = makeDoc(
+      id = "local_stamp",
+      audioUri = "content://tree/folder/stamp.flac",
+      displayName = "stamp.flac",
+    )
+    val h = Harness(listOf(doc))
+    h.scan()
+    val baseMeta = h.cache.meta!!
+    h.cache.meta = baseMeta.copy(
+      coverValidatedAtMs = h.clock + LOCAL_SCAN_COVER_VALIDATION_TTL_MS * 10L,
+    )
+    h.coverListCalls = 0
+    val future = h.scan()
+    assertTrue(future.unchanged)
+    assertEquals(1, h.coverListCalls)
+    assertEquals(h.clock, h.cache.meta?.coverValidatedAtMs)
+
+    h.cache.meta = h.cache.meta!!.copy(coverValidatedAtMs = -1L)
+    h.coverListCalls = 0
+    val negative = h.scan()
+    assertTrue(negative.unchanged)
+    assertEquals(1, h.coverListCalls)
+    assertEquals(h.clock, h.cache.meta?.coverValidatedAtMs)
+
+    h.cache.meta = h.cache.meta!!.copy(coverValidatedAtMs = 0L)
+    h.coverListCalls = 0
+    val zero = h.scan()
+    assertTrue(zero.unchanged)
+    assertEquals(1, h.coverListCalls)
+    assertEquals(h.clock, h.cache.meta?.coverValidatedAtMs)
+
+    h.clock -= 1L
+    h.coverListCalls = 0
+    val rolledBack = h.scan()
+    assertTrue(rolledBack.unchanged)
+    assertEquals(1, h.coverListCalls)
+    assertEquals(h.clock, h.cache.meta?.coverValidatedAtMs)
+    assertEquals(1, h.cache.writeRecordsCalls)
+  }
+
+  @Test
+  fun coverFileAppearingWithinTtlIsAttachedAtNextValidation() {
+    val doc = makeDoc(
+      id = "local_appear",
+      audioUri = "content://tree/folder/appear.flac",
+      displayName = "appear.flac",
+    )
+    val coverUri = "file:///cache/local_covers/local_appear.cover"
+    val h = Harness(listOf(doc))
+    h.metadataByUri = { LocalScanExtractedMetadata("Appear", "Artist", "Album", 10L, 1, null) }
+    val first = h.scan()
+    assertNull(first.records?.first()?.coverUri)
+    assertTrue(h.coverState.isEmpty())
+
+    h.coverState["local_appear"] = true
+    h.clock += LOCAL_SCAN_COVER_VALIDATION_TTL_MS - 1L
+    assertTrue(h.scan().unchanged)
+    assertEquals(1, h.extractedIds.size)
+
+    h.clock += 1L
+    h.metadataByUri = {
+      LocalScanExtractedMetadata("Appear", "Artist", "Album", 10L, 1, coverUri)
+    }
+    val afterValidation = h.scan()
+    assertFalse(afterValidation.unchanged)
+    assertEquals(coverUri, afterValidation.records?.first()?.coverUri)
+    assertEquals(2, h.extractedIds.size)
+    assertEquals(2, h.cache.writeRecordsCalls)
+    assertEquals(
+      LocalScanRevision.computeCoverList(setOf("local_appear")),
+      h.cache.meta?.coverListFingerprint,
+    )
+  }
+
+  @Test
+  fun malformedMetaFieldsRebuildOrRevalidateSafely() {
+    val doc = makeDoc(
+      id = "local_meta",
+      audioUri = "content://tree/folder/meta.flac",
+      displayName = "meta.flac",
+    )
+    val h = Harness(listOf(doc))
+    h.scan()
+    val validMeta = h.cache.meta!!
+    assertEquals(1, h.cache.writeRecordsCalls)
+    assertEquals(1, h.cache.writeMetaCalls)
+    assertEquals(1, h.extractedIds.size)
+
+    h.cache.meta = validMeta.copy(revision = "not-a-fingerprint")
+    val badRevision = h.scan()
+    assertFalse(badRevision.unchanged)
+    assertEquals(2, h.cache.writeRecordsCalls)
+    assertEquals(2, h.cache.writeMetaCalls)
+    assertEquals(2, h.extractedIds.size)
+
+    val repairedRevision = h.cache.meta!!
+    h.cache.meta = repairedRevision.copy(checksum = "ZZZZZZZZ")
+    val badChecksumFormat = h.scan()
+    assertFalse(badChecksumFormat.unchanged)
+    assertEquals(3, h.cache.writeRecordsCalls)
+    assertEquals(3, h.cache.writeMetaCalls)
+    assertEquals(3, h.extractedIds.size)
+
+    val repairedChecksum = h.cache.meta!!
+    h.cache.meta = repairedChecksum.copy(checksum = "deadbeef")
+    val wrongChecksum = h.scan()
+    assertFalse(wrongChecksum.unchanged)
+    assertEquals(4, h.cache.writeRecordsCalls)
+    assertEquals(4, h.extractedIds.size)
+
+    val repairedCache = h.cache.meta!!
+    h.cache.meta = repairedCache.copy(documentRevision = "bad")
+    val badDocumentRevision = h.scan()
+    assertFalse(badDocumentRevision.unchanged)
+    assertEquals(5, h.cache.writeRecordsCalls)
+    assertEquals(5, h.cache.writeMetaCalls)
+    assertEquals(4, h.extractedIds.size)
+    assertEquals(
+      LocalScanRevision.computeDocuments(h.folderList, listOf(doc)),
+      h.cache.meta?.documentRevision,
+    )
+
+    val repairedDocuments = h.cache.meta!!
+    h.cache.meta = repairedDocuments.copy(coverListFingerprint = "bad")
+    h.coverListCalls = 0
+    val badCoverFingerprint = h.scan()
+    assertTrue(badCoverFingerprint.unchanged)
+    assertEquals(1, h.coverListCalls)
+    assertEquals(6, h.cache.writeMetaCalls)
+    assertEquals(5, h.cache.writeRecordsCalls)
+    assertEquals(
+      LocalScanRevision.computeCoverList(emptySet()),
+      h.cache.meta?.coverListFingerprint,
+    )
+    assertTrue(LocalScanRevision.isValidFingerprint(h.cache.meta!!.documentRevision))
+  }
+
+  @Test
+  fun fingerprintMixesFullStringContentAndLargeValues() {
+    val folder = listOf("content://tree/folder")
+    val doc = makeDoc(displayName = "Aa.flac")
+    val colliding = doc.copy(displayName = "BB.flac")
+    assertEquals("Aa.flac".hashCode(), "BB.flac".hashCode())
+    val base = LocalScanRevision.computeDocuments(folder, listOf(doc))
+    assertEquals(base, LocalScanRevision.computeDocuments(folder, listOf(doc.copy())))
+    assertTrue(base != LocalScanRevision.computeDocuments(folder, listOf(colliding)))
+    val large = doc.copy(sizeBytes = Long.MAX_VALUE, lastModified = Long.MAX_VALUE)
+    val min = doc.copy(sizeBytes = Long.MIN_VALUE, lastModified = Long.MIN_VALUE)
+    val zero = doc.copy(sizeBytes = 0L, lastModified = 0L)
+    val largeRevision = LocalScanRevision.computeDocuments(folder, listOf(large))
+    assertEquals(largeRevision, LocalScanRevision.computeDocuments(folder, listOf(large.copy())))
+    assertTrue(largeRevision != LocalScanRevision.computeDocuments(folder, listOf(min)))
+    assertTrue(largeRevision != LocalScanRevision.computeDocuments(folder, listOf(zero)))
+    val longName = "x".repeat(10_000)
+    assertTrue(
+      LocalScanRevision.computeDocuments(folder, listOf(doc.copy(displayName = longName))) !=
+        LocalScanRevision.computeDocuments(
+          folder,
+          listOf(doc.copy(displayName = longName.dropLast(1))),
+        ),
+    )
+    val unicodeA = doc.copy(displayName = "\uD83C\uDFB5.flac")
+    val unicodeB = doc.copy(displayName = "\uD83C\uDFB6.flac")
+    assertTrue(
+      LocalScanRevision.computeDocuments(folder, listOf(unicodeA)) !=
+        LocalScanRevision.computeDocuments(folder, listOf(unicodeB)),
+    )
+    val combinedWithoutCover = LocalScanRevision.compute(folder, listOf(doc), LocalScanCoverState())
+    val combinedWithCover = LocalScanRevision.compute(
+      folder,
+      listOf(doc),
+      LocalScanCoverState(setOf(doc.id)),
+    )
+    assertTrue(combinedWithoutCover != combinedWithCover)
+    assertEquals(base, LocalScanRevision.computeDocuments(folder, listOf(doc)))
+    val coverListA = LocalScanRevision.computeCoverList(linkedSetOf("local_b", "local_a"))
+    val coverListB = LocalScanRevision.computeCoverList(linkedSetOf("local_a", "local_b"))
+    assertEquals(coverListA, coverListB)
+    assertTrue(coverListA != LocalScanRevision.computeCoverList(setOf("local_a")))
+    assertTrue(coverListA != LocalScanRevision.computeCoverList(setOf("local_a", "local_c")))
+  }
+
+  @Test
+  fun fingerprintAndChecksumFormatValidationRejectsMalformedValues() {
+    val validRevision = LocalScanRevision.computeDocuments(emptyList(), emptyList())
+    assertEquals(32, validRevision.length)
+    assertTrue(LocalScanRevision.isValidFingerprint(validRevision))
+    assertFalse(LocalScanRevision.isValidFingerprint(""))
+    assertFalse(LocalScanRevision.isValidFingerprint(validRevision.dropLast(1)))
+    assertFalse(LocalScanRevision.isValidFingerprint(validRevision + "a"))
+    assertFalse(LocalScanRevision.isValidFingerprint(validRevision.uppercase()))
+    assertFalse(LocalScanRevision.isValidFingerprint("z".repeat(32)))
+    assertTrue(LocalScanChecksum.isValidCrc32Hex("cbf43926"))
+    assertTrue(LocalScanChecksum.isValidCrc32Hex("00000000"))
+    assertFalse(LocalScanChecksum.isValidCrc32Hex(""))
+    assertFalse(LocalScanChecksum.isValidCrc32Hex("CBF43926"))
+    assertFalse(LocalScanChecksum.isValidCrc32Hex("cbf4392"))
+    assertFalse(LocalScanChecksum.isValidCrc32Hex("cbf439260"))
+    assertEquals("00000000", LocalScanChecksum.crc32Hex(ByteArray(0)))
+    assertTrue(
+      LocalScanChecksum.isValidCrc32Hex(LocalScanChecksum.crc32Hex("123456789".toByteArray())),
+    )
   }
 }

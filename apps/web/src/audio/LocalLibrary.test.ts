@@ -1389,6 +1389,95 @@ describe("LocalLibrary storage and import", () => {
     await lib.removeTrack("local_drop" as TrackId);
     expect(yielded).toBe(1);
   });
+
+  it("reads IndexedDB once per instance while import and remove reuse sorted memory tracks", async () => {
+    vi.stubGlobal("indexedDB", new MemoryIndexedDbFactory());
+    const lib = new LocalLibrary();
+    const internals = lib as unknown as {
+      tracksLoaded: boolean;
+      idbGetAll: (storeName: string) => Promise<unknown>;
+    };
+    const idbSpy = vi.spyOn(internals, "idbGetAll");
+
+    expect(await lib.loadTracks()).toEqual([]);
+    expect(internals.tracksLoaded).toBe(true);
+    expect(idbSpy).toHaveBeenCalledTimes(1);
+
+    const olderBytes = buildFlacFile({ comments: ["TITLE=Older"] });
+    const newerBytes = buildFlacFile({ comments: ["TITLE=Newer"] });
+    const older = createFakeFile("older.flac", olderBytes, "audio/flac", FIXED_NOW_MS);
+    const newer = createFakeFile("newer.flac", newerBytes, "audio/flac", FIXED_NOW_MS + 5_000);
+    const imported = await lib.importFiles([older, newer], FIXED_NOW_MS);
+    expect(imported.importedTracks).toHaveLength(2);
+    expect(internals.tracksLoaded).toBe(true);
+    expect(idbSpy).toHaveBeenCalledTimes(1);
+    const olderTrack = imported.importedTracks.find((track) => track.title === "Older")!;
+    const newerTrack = imported.importedTracks.find((track) => track.title === "Newer")!;
+
+    const sorted = await lib.loadTracks();
+    expect(sorted.map((track) => track.title)).toEqual(["Newer", "Older"]);
+    expect(idbSpy).toHaveBeenCalledTimes(1);
+
+    const reimport = await lib.importFiles([older], FIXED_NOW_MS + 10_000);
+    expect(reimport.importedTracks.map((track) => track.id)).toEqual([olderTrack.id]);
+    expect(reimport.importedTracks[0]?.updatedAtMs).toBe(FIXED_NOW_MS);
+    expect(idbSpy).toHaveBeenCalledTimes(1);
+
+    await lib.removeTrack(newerTrack.id);
+    expect(internals.tracksLoaded).toBe(true);
+    expect(idbSpy).toHaveBeenCalledTimes(1);
+    const remaining = await lib.loadTracks();
+    expect(remaining.map((track) => track.id)).toEqual([olderTrack.id]);
+    expect(idbSpy).toHaveBeenCalledTimes(1);
+
+    const reloaded = new LocalLibrary();
+    const reloadedInternals = reloaded as unknown as {
+      idbGetAll: (storeName: string) => Promise<unknown>;
+    };
+    const reloadedSpy = vi.spyOn(reloadedInternals, "idbGetAll");
+    expect((await reloaded.loadTracks()).map((track) => track.id)).toEqual([olderTrack.id]);
+    expect(reloadedSpy).toHaveBeenCalledTimes(1);
+    expect((await reloaded.loadTracks()).map((track) => track.id)).toEqual([olderTrack.id]);
+    expect(reloadedSpy).toHaveBeenCalledTimes(1);
+  });
+
+  it("keeps tracks unloaded after a failed IndexedDB read and retries until it succeeds", async () => {
+    const factory = new MemoryIndexedDbFactory();
+    vi.stubGlobal("indexedDB", factory);
+    const seeded = new LocalLibrary();
+    const seededBytes = buildFlacFile({ comments: ["TITLE=Retry Me"] });
+    const seededTrack = (
+      await seeded.importFiles(
+        [createFakeFile("retry.flac", seededBytes, "audio/flac")],
+        FIXED_NOW_MS,
+      )
+    ).importedTracks[0]!;
+
+    vi.stubGlobal("indexedDB", {
+      open: () => {
+        throw new Error("IndexedDB unavailable");
+      },
+    });
+    const lib = new LocalLibrary();
+    const internals = lib as unknown as {
+      tracksLoaded: boolean;
+      idbGetAll: (storeName: string) => Promise<unknown>;
+    };
+    const idbSpy = vi.spyOn(internals, "idbGetAll");
+
+    expect(await lib.loadTracks()).toEqual([]);
+    expect(await lib.loadTracks()).toEqual([]);
+    expect(internals.tracksLoaded).toBe(false);
+    expect(idbSpy).toHaveBeenCalledTimes(2);
+
+    vi.stubGlobal("indexedDB", factory);
+    expect((await lib.loadTracks()).map((track) => track.id)).toEqual([seededTrack.id]);
+    expect(internals.tracksLoaded).toBe(true);
+    expect(idbSpy).toHaveBeenCalledTimes(3);
+
+    expect((await lib.loadTracks()).map((track) => track.id)).toEqual([seededTrack.id]);
+    expect(idbSpy).toHaveBeenCalledTimes(3);
+  });
 });
 
 function buildOggPage(options: {

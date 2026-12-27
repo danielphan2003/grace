@@ -249,7 +249,7 @@ const sortTrackRows = (
   const compare = trackComparator(sort, albums, favoriteOrder);
   if (sort !== "Title" && sort !== "Artist") return rows.sort(compare);
   const titleField = albums ? "album" : "title";
-  return sortRowsByKey(rows, compare, tie, (track) =>
+  return sortRowsByKey(rows, compare, (track) =>
     sort === "Artist"
       ? sortKeys.pair(track.artist, track[titleField])
       : sortKeys.single(track[titleField]),

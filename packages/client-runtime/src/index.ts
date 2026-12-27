@@ -225,6 +225,12 @@ export {
   type ServerProbeResult,
 } from "./store.ts";
 export {
+  collationSortKey,
+  compareCollationText,
+  compareCollationWithKeys,
+  setCollationSortKeysEnabled,
+} from "./sortKeys.ts";
+export {
   PlaybackTelemetryEngine,
   STORAGE_FEDERATED_MODEL,
   STORAGE_PLAYBACK_TELEMETRY,

@@ -184,6 +184,19 @@ export const browserStorageHost: GraceStorageHost = {
       // Storage can be disabled in private browsing.
     }
   },
+  listKeys(): ReadonlyArray<string> {
+    try {
+      if (typeof localStorage === "undefined") return [];
+      const keys: Array<string> = [];
+      for (let index = 0; index < localStorage.length; index += 1) {
+        const key = localStorage.key(index);
+        if (key !== null) keys.push(key);
+      }
+      return keys;
+    } catch {
+      return [];
+    }
+  },
 };
 
 const readBool = (value: unknown): boolean | undefined =>

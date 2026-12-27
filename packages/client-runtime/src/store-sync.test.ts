@@ -1074,7 +1074,7 @@ describe("GraceClientStore sync", () => {
         readonly version: number;
         readonly segments: ReadonlyArray<{ readonly index: number }>;
       } | null;
-      expect(manifest?.version).toBe(2);
+      expect(manifest?.version).toBe(3);
       expect(manifest?.segments.map((segment) => segment.index)).toEqual([0]);
       const restored = CatalogPersistence.restore(
         baseStorage,

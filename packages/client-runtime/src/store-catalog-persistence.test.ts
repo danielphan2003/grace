@@ -3,6 +3,8 @@ import { describe, expect, it, vi } from "vite-plus/test";
 import {
   CATALOG_DELTA_MAX_COUNT,
   CATALOG_DELTA_MAX_SEGMENT_CHARS,
+  CATALOG_DELTA_MAX_SEGMENTS,
+  catalogSegmentChecksum,
   CatalogPersistence,
 } from "./catalogPersistence.ts";
 import {
@@ -65,6 +67,7 @@ const makeInstrumentedStorage = (initial: Record<string, string> = {}) => {
     removeItem: (key) => {
       base.removeItem(key);
     },
+    listKeys: () => [...base.data.keys()],
     data: base.data,
   };
   return { storage, base, writes };
@@ -150,8 +153,8 @@ const readJson = <T>(storage: GraceStorageHost, key: string): T => {
   return JSON.parse(raw) as T;
 };
 
-const segmentKeyFor = (generation: string, index: number): string =>
-  `${MANIFEST_KEY}.seg.${encodeURIComponent(generation)}.${index}`;
+const segmentKeyFor = (generation: string, index: number, slot: 0 | 1 = 0): string =>
+  `${MANIFEST_KEY}.seg.${encodeURIComponent(generation)}.${index}.${slot}`;
 
 const sortTracks = (tracks: ReadonlyArray<Track>): Array<Track> => {
   const sorted = [...tracks];
@@ -209,7 +212,7 @@ describe("GraceClientStore segmented catalog persistence", () => {
           readonly itemCount: number;
         }>;
       }>(base, MANIFEST_KEY);
-      expect(manifest.version).toBe(2);
+      expect(manifest.version).toBe(3);
       expect(manifest.generation).toBe(meta.generation);
       expect(manifest.segments).toEqual([
         expect.objectContaining({ index: 0, deltaCount: 2, itemCount: 3 }),
@@ -224,7 +227,7 @@ describe("GraceClientStore segmented catalog persistence", () => {
           readonly removedTrackIds: ReadonlyArray<TrackId>;
         }>;
       }>(base, segmentKey);
-      expect(segment.version).toBe(2);
+      expect(segment.version).toBe(3);
       expect(segment.generation).toBe(meta.generation);
       expect(segment.deltas.map((delta) => delta.cursor)).toEqual([2, 3]);
       const keyOrder = writes.map((write) => write.key);
@@ -257,9 +260,17 @@ describe("GraceClientStore segmented catalog persistence", () => {
     persistence.markCursorOnly(7);
 
     const manifest = readJson<{
-      readonly segments: ReadonlyArray<{ readonly index: number }>;
+      readonly segments: ReadonlyArray<{ readonly index: number; readonly slot: number }>;
     }>(storage, MANIFEST_KEY);
-    expect(manifest.segments.map((segment) => segment.index)).toEqual([0, 1]);
+    expect(manifest.segments.map((segment) => segment.index)).toEqual([0]);
+    expect(manifest.segments[0]!.slot).toBe(1);
+    expect([...storage.data.keys()].filter((key) => key.includes(".seg."))).toEqual([
+      segmentKeyFor(
+        readJson<{ readonly generation: string }>(storage, SNAPSHOT_META_KEY).generation,
+        0,
+        1,
+      ),
+    ]);
     expect(storage.getItem(CURSOR_KEY)).toBe("7");
     const restored = CatalogPersistence.restore(storage, CATALOG_KEY, CURSOR_KEY, true);
     expect(restored.tracks).toEqual([b, c]);
@@ -413,7 +424,7 @@ describe("GraceClientStore segmented catalog persistence", () => {
         readonly version: number;
         readonly segments: ReadonlyArray<{ readonly deltaCount: number }>;
       }>(base, MANIFEST_KEY);
-      expect(manifest.version).toBe(2);
+      expect(manifest.version).toBe(3);
       expect(manifest.segments).toHaveLength(1);
       const restored = CatalogPersistence.restore(base, CATALOG_KEY, CURSOR_KEY, true);
       expect(restored.tracks.map((track) => track.id)).toEqual([a.id, b.id, c.id]);
@@ -818,6 +829,439 @@ describe("GraceClientStore segmented catalog persistence", () => {
     } finally {
       stringifySpy.mockRestore();
       vi.useRealTimers();
+    }
+  });
+
+  it("rejects truncated, same-length corrupt, missing, and mismatched segment metadata", () => {
+    const expectFallback = (
+      mutate: (context: ReturnType<typeof seedSegmentStorage>) => void,
+    ): void => {
+      const context = seedSegmentStorage();
+      mutate(context);
+      const restored = CatalogPersistence.restore(context.storage, CATALOG_KEY, CURSOR_KEY, true);
+      expect(restored.tracks).toEqual([context.baseTrack]);
+      expect(restored.cursor).toBe(1);
+      expect(context.storage.getItem(MANIFEST_KEY)).toBeNull();
+      expect([...context.storage.data.keys()].filter((key) => key.includes(".seg."))).toHaveLength(
+        0,
+      );
+    };
+    expectFallback(({ storage, segmentKey }) => {
+      const raw = storage.getItem(segmentKey) ?? "";
+      storage.setItem(segmentKey, raw.slice(0, raw.length - 5));
+    });
+    expectFallback(({ storage, segmentKey }) => {
+      const raw = storage.getItem(segmentKey) ?? "";
+      expect(raw).toContain("Track 0002");
+      storage.setItem(segmentKey, raw.replace("Track 0002", "Truck 0002"));
+    });
+    expectFallback(({ storage, segmentKey }) => {
+      storage.removeItem(segmentKey);
+    });
+    expectFallback(({ storage }) => {
+      const manifest = readJson<{ segments: Array<Record<string, unknown>> }>(
+        storage,
+        MANIFEST_KEY,
+      );
+      manifest.segments[0]!.byteCount = Number(manifest.segments[0]!.byteCount) + 1;
+      storage.setItem(MANIFEST_KEY, JSON.stringify(manifest));
+    });
+    expectFallback(({ storage }) => {
+      const manifest = readJson<{ segments: Array<Record<string, unknown>> }>(
+        storage,
+        MANIFEST_KEY,
+      );
+      manifest.segments[0]!.deltaCount = Number(manifest.segments[0]!.deltaCount) + 1;
+      storage.setItem(MANIFEST_KEY, JSON.stringify(manifest));
+    });
+    expectFallback(({ storage }) => {
+      const manifest = readJson<{ segments: Array<Record<string, unknown>> }>(
+        storage,
+        MANIFEST_KEY,
+      );
+      manifest.segments[0]!.itemCount = Number(manifest.segments[0]!.itemCount) + 1;
+      storage.setItem(MANIFEST_KEY, JSON.stringify(manifest));
+    });
+    expectFallback(({ storage }) => {
+      const manifest = readJson<{ segments: Array<Record<string, unknown>> }>(
+        storage,
+        MANIFEST_KEY,
+      );
+      manifest.segments[0]!.checksum = "0000000000000000";
+      storage.setItem(MANIFEST_KEY, JSON.stringify(manifest));
+    });
+    expectFallback(({ storage }) => {
+      const manifest = readJson<{ segments: Array<Record<string, unknown>> }>(
+        storage,
+        MANIFEST_KEY,
+      );
+      manifest.segments[0]!.slot = 1;
+      storage.setItem(MANIFEST_KEY, JSON.stringify(manifest));
+    });
+    expectFallback(({ storage, generation }) => {
+      const manifest = readJson<{
+        generation: string;
+        segments: Array<Record<string, unknown>>;
+      }>(storage, MANIFEST_KEY);
+      manifest.generation = `${generation.slice(0, -1)}${generation.endsWith("x") ? "y" : "x"}`;
+      storage.setItem(MANIFEST_KEY, JSON.stringify(manifest));
+    });
+  });
+
+  it("rejects non-monotonic segment cursors even with a matching checksum", () => {
+    const storage = makeStorage();
+    const persistence = CatalogPersistence.empty(storage, CATALOG_KEY, CURSOR_KEY, true);
+    const baseTrack = makeTrack("trk_base", { title: "Track 0001" });
+    const first = makeTrack("trk_first", { title: "Track 0002" });
+    const second = makeTrack("trk_second", { title: "Track 0003" });
+    persistence.markCatalogChanged(1, makeHint([baseTrack]));
+    expect(persistence.flush([baseTrack], 1)).toBe(true);
+    persistence.markCatalogChanged(3, makeHint([first]));
+    expect(persistence.flush(sortTracks([baseTrack, first]), 3)).toBe(true);
+    persistence.markCatalogChanged(4, makeHint([second]));
+    expect(persistence.flush(sortTracks([baseTrack, first, second]), 4)).toBe(true);
+    const meta = readJson<{ readonly generation: string }>(storage, SNAPSHOT_META_KEY);
+    const manifest = readJson<{
+      readonly segments: Array<Record<string, unknown>>;
+    }>(storage, MANIFEST_KEY);
+    const lastRef = manifest.segments[manifest.segments.length - 1]!;
+    const segmentKey = segmentKeyFor(meta.generation, 0, lastRef.slot as 0 | 1);
+    const segment = readJson<{ deltas: Array<{ cursor: number }> }>(storage, segmentKey);
+    expect(segment.deltas.map((delta) => delta.cursor)).toEqual([3, 4]);
+    segment.deltas[1]!.cursor = 2;
+    const tampered = JSON.stringify(segment);
+    lastRef.byteCount = tampered.length;
+    lastRef.checksum = catalogSegmentChecksum(tampered);
+    storage.setItem(segmentKey, tampered);
+    storage.setItem(MANIFEST_KEY, JSON.stringify(manifest));
+
+    const restored = CatalogPersistence.restore(storage, CATALOG_KEY, CURSOR_KEY, true);
+    expect(restored.tracks).toEqual([baseTrack]);
+    expect(restored.cursor).toBe(1);
+    expect(storage.getItem(MANIFEST_KEY)).toBeNull();
+  });
+
+  it("ignores mismatched cursor metadata while preserving validated segments", () => {
+    const { storage, baseTrack, deltaTrack, generation } = seedSegmentStorage();
+    const expectedTracks = sortTracks([baseTrack, deltaTrack]);
+    storage.setItem(
+      CURSOR_META_KEY,
+      JSON.stringify({ version: 1, cursor: 99, generation: `${generation}-other`, deltaCount: 1 }),
+    );
+    let restored = CatalogPersistence.restore(storage, CATALOG_KEY, CURSOR_KEY, true);
+    expect(restored.tracks).toEqual(expectedTracks);
+    expect(restored.cursor).toBe(2);
+
+    storage.setItem(
+      CURSOR_META_KEY,
+      JSON.stringify({ version: 1, cursor: 99, generation, deltaCount: 0 }),
+    );
+    restored = CatalogPersistence.restore(storage, CATALOG_KEY, CURSOR_KEY, true);
+    expect(restored.tracks).toEqual(expectedTracks);
+    expect(restored.cursor).toBe(2);
+
+    storage.setItem(
+      CURSOR_META_KEY,
+      JSON.stringify({ version: 1, cursor: 1, generation, deltaCount: 1 }),
+    );
+    restored = CatalogPersistence.restore(storage, CATALOG_KEY, CURSOR_KEY, true);
+    expect(restored.tracks).toEqual(expectedTracks);
+    expect(restored.cursor).toBe(2);
+
+    storage.setItem(CURSOR_META_KEY, "{");
+    restored = CatalogPersistence.restore(storage, CATALOG_KEY, CURSOR_KEY, true);
+    expect(restored.tracks).toEqual(expectedTracks);
+    expect(restored.cursor).toBe(2);
+
+    storage.setItem(
+      CURSOR_META_KEY,
+      JSON.stringify({ version: 1, cursor: 5, generation, deltaCount: 1 }),
+    );
+    restored = CatalogPersistence.restore(storage, CATALOG_KEY, CURSOR_KEY, true);
+    expect(restored.tracks).toEqual(expectedTracks);
+    expect(restored.cursor).toBe(5);
+  });
+
+  it("recovers every partial flush permutation from coalesced and fresh segment writes", () => {
+    interface StorageOp {
+      readonly kind: "set" | "remove";
+      readonly key: string;
+      readonly value?: string;
+    }
+    const applyOps = (initial: ReadonlyMap<string, string>, ops: ReadonlyArray<StorageOp>) => {
+      const data = new Map(initial);
+      for (const op of ops) {
+        if (op.kind === "set") data.set(op.key, op.value ?? "");
+        else data.delete(op.key);
+      }
+      return makeStorage(Object.fromEntries(data));
+    };
+    const captureFlush = (
+      initial: ReadonlyMap<string, string>,
+      nextTracks: ReadonlyArray<Track>,
+      delta: Track,
+      deltaCursor: number,
+      cursorOnly: number | null,
+      targetCursor: number,
+    ) => {
+      const data = new Map(initial);
+      const ops: Array<StorageOp> = [];
+      const storage: GraceStorageHost = {
+        getItem: (key) => data.get(key) ?? null,
+        setItem: (key, value) => {
+          ops.push({ kind: "set", key, value });
+          data.set(key, value);
+        },
+        removeItem: (key) => {
+          ops.push({ kind: "remove", key });
+          data.delete(key);
+        },
+        listKeys: () => [...data.keys()],
+      };
+      const restored = CatalogPersistence.restore(storage, CATALOG_KEY, CURSOR_KEY, true);
+      ops.length = 0;
+      restored.persistence.markCatalogChanged(deltaCursor, makeHint([delta]));
+      if (cursorOnly !== null) restored.persistence.markCursorOnly(cursorOnly);
+      expect(restored.persistence.flush(nextTracks, targetCursor)).toBe(true);
+      return ops;
+    };
+
+    const baseTrack = makeTrack("trk_base", { title: "Track 0001" });
+    const first = makeTrack("trk_first", { title: "Track 0002" });
+    const second = makeTrack("trk_second", { title: "Track 0003" });
+    const seedStorage = makeStorage();
+    const persistence = CatalogPersistence.empty(seedStorage, CATALOG_KEY, CURSOR_KEY, true);
+    persistence.markCatalogChanged(1, makeHint([baseTrack]));
+    expect(persistence.flush([baseTrack], 1)).toBe(true);
+
+    // Fresh segment write after a base-only snapshot: segment written, manifest not.
+    const baseOnly = new Map(seedStorage.data);
+    const freshOps = captureFlush(baseOnly, sortTracks([baseTrack, first]), first, 2, null, 2);
+    const freshManifestIndex = freshOps.findIndex(
+      (op) => op.kind === "set" && op.key === MANIFEST_KEY,
+    );
+    const freshCursorIndex = freshOps.findIndex((op) => op.kind === "set" && op.key === CURSOR_KEY);
+    expect(freshManifestIndex).toBeGreaterThan(0);
+    expect(freshCursorIndex).toBeGreaterThan(freshManifestIndex);
+    {
+      const crashed = applyOps(baseOnly, freshOps.slice(0, freshManifestIndex));
+      const restored = CatalogPersistence.restore(crashed, CATALOG_KEY, CURSOR_KEY, true);
+      expect(restored.tracks).toEqual([baseTrack]);
+      expect(restored.cursor).toBe(1);
+      expect([...crashed.data.keys()].some((key) => key.includes(".seg."))).toBe(false);
+    }
+    {
+      const crashed = applyOps(baseOnly, freshOps.slice(0, freshCursorIndex));
+      const restored = CatalogPersistence.restore(crashed, CATALOG_KEY, CURSOR_KEY, true);
+      expect(restored.tracks).toEqual(sortTracks([baseTrack, first]));
+      expect(restored.cursor).toBe(2);
+    }
+    {
+      const crashed = applyOps(baseOnly, freshOps);
+      const restored = CatalogPersistence.restore(crashed, CATALOG_KEY, CURSOR_KEY, true);
+      expect(restored.tracks).toEqual(sortTracks([baseTrack, first]));
+      expect(restored.cursor).toBe(2);
+    }
+
+    // Coalesced segment rewrite on top of an existing segment, plus a cursor-only advance.
+    persistence.markCatalogChanged(2, makeHint([first]));
+    expect(persistence.flush(sortTracks([baseTrack, first]), 2)).toBe(true);
+    const coalesceInitial = new Map(seedStorage.data);
+    const coalesceOps = captureFlush(
+      coalesceInitial,
+      sortTracks([baseTrack, first, second]),
+      second,
+      3,
+      5,
+      5,
+    );
+    const manifestIndex = coalesceOps.findIndex(
+      (op) => op.kind === "set" && op.key === MANIFEST_KEY,
+    );
+    const cursorIndex = coalesceOps.findIndex((op) => op.kind === "set" && op.key === CURSOR_KEY);
+    const cursorMetaIndex = coalesceOps.findIndex(
+      (op) => op.kind === "set" && op.key === CURSOR_META_KEY,
+    );
+    expect(manifestIndex).toBeGreaterThan(0);
+    expect(cursorIndex).toBeGreaterThan(manifestIndex);
+    expect(cursorMetaIndex).toBeGreaterThan(cursorIndex);
+    {
+      const crashed = applyOps(coalesceInitial, coalesceOps.slice(0, manifestIndex));
+      const restored = CatalogPersistence.restore(crashed, CATALOG_KEY, CURSOR_KEY, true);
+      expect(restored.tracks).toEqual(sortTracks([baseTrack, first]));
+      expect(restored.cursor).toBe(2);
+      expect([...crashed.data.keys()].filter((key) => key.includes(".seg."))).toHaveLength(1);
+    }
+    {
+      const crashed = applyOps(coalesceInitial, coalesceOps.slice(0, cursorIndex));
+      const restored = CatalogPersistence.restore(crashed, CATALOG_KEY, CURSOR_KEY, true);
+      expect(restored.tracks).toEqual(sortTracks([baseTrack, first, second]));
+      expect(restored.cursor).toBe(3);
+    }
+    {
+      const crashed = applyOps(coalesceInitial, coalesceOps.slice(0, cursorMetaIndex));
+      const restored = CatalogPersistence.restore(crashed, CATALOG_KEY, CURSOR_KEY, true);
+      expect(restored.tracks).toEqual(sortTracks([baseTrack, first, second]));
+      expect(restored.cursor).toBe(3);
+    }
+    {
+      const crashed = applyOps(coalesceInitial, coalesceOps);
+      const restored = CatalogPersistence.restore(crashed, CATALOG_KEY, CURSOR_KEY, true);
+      expect(restored.tracks).toEqual(sortTracks([baseTrack, first, second]));
+      expect(restored.cursor).toBe(5);
+    }
+  });
+
+  it("coalesces repeated flushes into one bounded manifest and one live segment key", () => {
+    const { storage, base, writes } = makeInstrumentedStorage();
+    const persistence = CatalogPersistence.empty(storage, CATALOG_KEY, CURSOR_KEY, true);
+    const seed = makeTrack("trk_seed", { title: "Track seed" });
+    persistence.markCatalogChanged(1, makeHint([seed]));
+    expect(persistence.flush([seed], 1)).toBe(true);
+    const expected = new Map<TrackId, Track>([[seed.id, seed]]);
+    let cursor = 1;
+    for (let index = 0; index < 100; index += 1) {
+      cursor += 1;
+      const track = makeTrack(`trk_${String(index).padStart(3, "0")}`, {
+        title: `Track ${String(index).padStart(3, "0")}`,
+      });
+      persistence.markCatalogChanged(cursor, makeHint([track]));
+      expected.set(track.id, track);
+      expect(persistence.flush(sortTracks([...expected.values()]), cursor)).toBe(true);
+      const manifest = readJson<{
+        readonly segments: ReadonlyArray<{ readonly deltaCount: number }>;
+      }>(base, MANIFEST_KEY);
+      expect(manifest.segments).toHaveLength(1);
+      expect(manifest.segments[0]!.deltaCount).toBe(index + 1);
+      expect((base.getItem(MANIFEST_KEY) ?? "").length).toBeLessThan(512);
+      expect([...base.data.keys()].filter((key) => key.includes(".seg."))).toHaveLength(1);
+    }
+    expect(writes.filter((write) => write.key === CATALOG_KEY)).toHaveLength(1);
+    const restored = CatalogPersistence.restore(base, CATALOG_KEY, CURSOR_KEY, true);
+    expect(restored.tracks).toEqual(sortTracks([...expected.values()]));
+    expect(restored.cursor).toBe(cursor);
+  });
+
+  it("opens bounded segments and compacts at the segment count limit", () => {
+    const { storage, base, writes } = makeInstrumentedStorage();
+    const persistence = CatalogPersistence.empty(storage, CATALOG_KEY, CURSOR_KEY, true);
+    const seed = makeTrack("trk_seed", { title: "Track seed" });
+    persistence.markCatalogChanged(1, makeHint([seed]));
+    expect(persistence.flush([seed], 1)).toBe(true);
+    const expected = new Map<TrackId, Track>([[seed.id, seed]]);
+    const longTitle = "x".repeat(1500);
+    let cursor = 1;
+    let trackIndex = 0;
+    for (let batch = 0; batch < CATALOG_DELTA_MAX_SEGMENTS + 1; batch += 1) {
+      const batchTracks: Array<Track> = [];
+      for (let index = 0; index < 120; index += 1) {
+        trackIndex += 1;
+        const track = makeTrack(`trk_long_${String(trackIndex).padStart(4, "0")}`, {
+          title: `${longTitle}${trackIndex}`,
+        });
+        batchTracks.push(track);
+        expected.set(track.id, track);
+      }
+      cursor += 1;
+      persistence.markCatalogChanged(cursor, makeHint(batchTracks));
+      expect(persistence.flush(sortTracks([...expected.values()]), cursor)).toBe(true);
+      const rawManifest = base.getItem(MANIFEST_KEY);
+      if (rawManifest !== null) {
+        const manifest = JSON.parse(rawManifest) as {
+          readonly segments: ReadonlyArray<{ readonly byteCount: number }>;
+        };
+        expect(manifest.segments.length).toBeLessThanOrEqual(CATALOG_DELTA_MAX_SEGMENTS);
+        expect(
+          manifest.segments.every(
+            (segment) => segment.byteCount <= CATALOG_DELTA_MAX_SEGMENT_CHARS,
+          ),
+        ).toBe(true);
+        expect(rawManifest.length).toBeLessThan(4096);
+      }
+    }
+    expect(base.getItem(MANIFEST_KEY)).toBeNull();
+    expect([...base.data.keys()].some((key) => key.includes(".seg."))).toBe(false);
+    expect(writes.filter((write) => write.key === CATALOG_KEY)).toHaveLength(2);
+    const restored = CatalogPersistence.restore(base, CATALOG_KEY, CURSOR_KEY, true);
+    expect(restored.tracks).toEqual(sortTracks([...expected.values()]));
+    expect(restored.cursor).toBe(cursor);
+  });
+
+  it("cleans derivable segment keys on a corrupt manifest without key listing", () => {
+    const { storage, baseTrack, generation } = seedSegmentStorage();
+    const androidLike: GraceStorageHost & { readonly data: Map<string, string> } = {
+      getItem: (key) => storage.getItem(key),
+      setItem: (key, value) => storage.setItem(key, value),
+      removeItem: (key) => storage.removeItem(key),
+      data: storage.data,
+    };
+    storage.setItem(segmentKeyFor(generation, 7, 0), "stray");
+    storage.setItem(segmentKeyFor(generation, 7, 1), "stray");
+    const unrelatedKey = "grace.env:env_b:catalog.v1.delta.seg.other.0.0";
+    storage.setItem(unrelatedKey, "keep");
+    storage.setItem(MANIFEST_KEY, "{");
+
+    const restored = CatalogPersistence.restore(androidLike, CATALOG_KEY, CURSOR_KEY, true);
+    expect(restored.tracks).toEqual([baseTrack]);
+    expect(restored.cursor).toBe(1);
+    expect(
+      [...storage.data.keys()].filter((key) => key.startsWith(`${MANIFEST_KEY}.seg.`)),
+    ).toHaveLength(0);
+    expect(storage.getItem(unrelatedKey)).toBe("keep");
+  });
+
+  it("uses optional key listing to remove unknown generation orphans", () => {
+    const { storage, baseTrack } = seedSegmentStorage();
+    const orphanKey = `${MANIFEST_KEY}.seg.unknown-generation.3.0`;
+    storage.setItem(orphanKey, "orphan");
+    storage.setItem(MANIFEST_KEY, "{");
+
+    const restored = CatalogPersistence.restore(storage, CATALOG_KEY, CURSOR_KEY, true);
+    expect(restored.tracks).toEqual([baseTrack]);
+    expect(storage.getItem(orphanKey)).toBeNull();
+  });
+
+  it("cleans previous-generation keys from retired metadata and bubbles compaction crashes", () => {
+    {
+      const { storage, baseTrack, generation } = seedSegmentStorage();
+      const retiredKey = segmentKeyFor("retired-generation", 0, 0);
+      storage.setItem(retiredKey, "retired");
+      const meta = readJson<Record<string, unknown>>(storage, SNAPSHOT_META_KEY);
+      storage.setItem(
+        SNAPSHOT_META_KEY,
+        JSON.stringify({
+          ...meta,
+          retiredGeneration: "retired-generation",
+          retiredSegmentCount: 1,
+        }),
+      );
+      const restored = CatalogPersistence.restore(storage, CATALOG_KEY, CURSOR_KEY, true);
+      expect(restored.tracks.map((track) => track.id)).toEqual([baseTrack.id, "trk_delta"]);
+      expect(storage.getItem(retiredKey)).toBeNull();
+      expect(readJson<Record<string, unknown>>(storage, SNAPSHOT_META_KEY)).toEqual({
+        version: 2,
+        generation,
+        cursor: 1,
+      });
+    }
+    {
+      const { storage, baseTrack } = seedSegmentStorage();
+      storage.removeItem(MANIFEST_KEY);
+      const restored = CatalogPersistence.restore(storage, CATALOG_KEY, CURSOR_KEY, true);
+      expect(restored.tracks).toEqual([baseTrack]);
+      expect(restored.cursor).toBe(1);
+      expect([...storage.data.keys()].some((key) => key.includes(".seg."))).toBe(false);
+      expect(storage.getItem(CURSOR_META_KEY)).not.toBeNull();
+    }
+    {
+      const { storage } = seedSegmentStorage();
+      storage.setItem(SNAPSHOT_META_KEY, "{");
+      const restored = CatalogPersistence.restore(storage, CATALOG_KEY, CURSOR_KEY, true);
+      expect(restored.tracks).toEqual([]);
+      expect(restored.cursor).toBe(0);
+      expect(storage.getItem(CATALOG_KEY)).toBeNull();
+      expect(storage.getItem(SNAPSHOT_META_KEY)).toBeNull();
+      expect([...storage.data.keys()].some((key) => key.includes(".seg."))).toBe(false);
     }
   });
 });

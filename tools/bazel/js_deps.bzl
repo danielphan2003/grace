@@ -14,6 +14,7 @@ def _stage_manifests(rctx):
     pairs = []
     for label in rctx.attr.manifests:
         src = rctx.path(label)
+        rctx.watch(src)
         rel = label.package + "/" + label.name if label.package else label.name
         if prefix and rel.startswith(prefix + "/"):
             rel = rel[len(prefix) + 1:]
@@ -32,9 +33,18 @@ def _js_deps_impl(rctx):
     else:
         fail("unsupported JS package manager: " + manager)
 
+    cache_subdir = "bun-cache" if manager == "bun" else "pnpm-store"
     stage_lines = [
         "set -eu",
         "mkdir -p work/.home work/.store",
+        'cache_dir="$PWD/work/.store"',
+        'case "${HOME:-}" in',
+        "  /*)",
+        '    if mkdir -p "$HOME/.cache/bazel/%s" 2>/dev/null && [ -w "$HOME/.cache/bazel/%s" ]; then' % (cache_subdir, cache_subdir),
+        '      cache_dir="$HOME/.cache/bazel/%s"' % cache_subdir,
+        "    fi",
+        "    ;;",
+        "esac",
     ]
     for src, rel in _stage_manifests(rctx):
         stage_lines.append('mkdir -p "work/$(dirname %r)" && cp %r "work/%s"' % (rel, src, rel))
@@ -50,9 +60,9 @@ def _js_deps_impl(rctx):
         env_exports.append('export LD_LIBRARY_PATH="%s${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"' % libstdcpp)
 
     if manager == "bun":
-        install_cmd = '"%s" install --frozen-lockfile --cwd "$PWD/work"' % tool_bin
+        install_cmd = '"%s" install --frozen-lockfile --cache-dir "$cache_dir" --cwd "$PWD/work"' % tool_bin
     else:
-        install_cmd = '(cd work && "%s" install --frozen-lockfile --store-dir "$PWD/.store")' % tool_bin
+        install_cmd = '(cd work && "%s" install --frozen-lockfile --store-dir "$cache_dir")' % tool_bin
 
     pack_cmd = """(
   cd work
@@ -73,6 +83,7 @@ rm -rf work
 ])
 """,
     )
+    return rctx.repo_metadata(reproducible = True)
 
 _js_deps_repo = repository_rule(
     implementation = _js_deps_impl,

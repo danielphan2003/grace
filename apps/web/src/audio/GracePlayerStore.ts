@@ -4,6 +4,7 @@ import {
   isInt,
   parsePlaybackQueueState,
   PlaybackClock,
+  parseFavoriteMutationResponse,
 } from "@grace/client-runtime";
 import { isNonEmptyString } from "@grace/contracts";
 import * as Predicate from "effect/Predicate";
@@ -2745,6 +2746,27 @@ export class GracePlayerStore {
     this.applySessionFavorites(session, [...merged], favoritedAtMs);
   }
 
+  private applySessionFavoriteDelta(
+    session: WebRemoteSession,
+    trackId: TrackId,
+    favorite: boolean,
+    updatedAtMs: number,
+  ): void {
+    const nextIds = new Set(session.favoriteIds);
+    if (favorite) {
+      nextIds.add(trackId);
+      if (updatedAtMs > 0) {
+        session.favoriteAddedAtMs.set(trackId, updatedAtMs);
+      }
+    } else {
+      nextIds.delete(trackId);
+      session.favoriteAddedAtMs.delete(trackId);
+    }
+    session.favoriteIds = nextIds;
+    this.persistSessionSyncState(session);
+    this.recomputeFavoritesOnly();
+  }
+
   private enqueueSessionFavoriteMutation(
     session: WebRemoteSession,
     rawTrackId: TrackId,
@@ -2775,7 +2797,7 @@ export class GracePlayerStore {
     }
     const run = (async () => {
       let replayedAny = false;
-      let appliedServerList = false;
+      let appliedServerResult = false;
       const entries = [...session.pendingFavorites.entries()].sort(
         (a, b) => a[1].updatedAtMs - b[1].updatedAtMs,
       );
@@ -2805,7 +2827,7 @@ export class GracePlayerStore {
             }
             const res = await fetchWithEnvAuth(
               session.isCookieSession ? undefined : session.id,
-              `/api/tracks/${encodeURIComponent(rawTrackId)}/favorite`,
+              `/api/tracks/${encodeURIComponent(rawTrackId)}/favorite?delta=1`,
               {
                 method: mutation.favorited ? "PUT" : "DELETE",
               },
@@ -2831,13 +2853,20 @@ export class GracePlayerStore {
             }
             replayedAny = true;
             try {
-              const payload = (await res.json()) as { readonly trackIds?: ReadonlyArray<TrackId> };
-              if (
-                (session.favoriteSeqByTrack.get(rawTrackId) ?? 0) === seq &&
-                Array.isArray(payload.trackIds)
-              ) {
-                this.applySessionFavorites(session, payload.trackIds);
-                appliedServerList = true;
+              const payload = await res.json();
+              const parsed = parseFavoriteMutationResponse(payload);
+              if ((session.favoriteSeqByTrack.get(rawTrackId) ?? 0) === seq) {
+                if (parsed.kind === "snapshot") {
+                  this.applySessionFavorites(session, parsed.trackIds, parsed.favoritedAtMs);
+                } else {
+                  this.applySessionFavoriteDelta(
+                    session,
+                    parsed.trackId,
+                    parsed.favorite,
+                    parsed.updatedAtMs,
+                  );
+                }
+                appliedServerResult = true;
               }
             } catch {
               // Empty or non-JSON 2xx body; refreshFavorites fallback below handles sync.
@@ -2848,7 +2877,7 @@ export class GracePlayerStore {
         });
         if (networkFailed) break;
       }
-      if (replayedAny && !appliedServerList) {
+      if (replayedAny && !appliedServerResult) {
         try {
           const seqSnapshot = new Map(session.favoriteSeqByTrack);
           const { trackIds, favoritedAtMs } = await session.api.getFavoritesWithTimestamps();
@@ -3056,7 +3085,7 @@ export class GracePlayerStore {
       try {
         const res = await fetchWithEnvAuth(
           session.isCookieSession ? undefined : session.id,
-          `/api/tracks/${encodeURIComponent(rawTrackId)}/favorite`,
+          `/api/tracks/${encodeURIComponent(rawTrackId)}/favorite?delta=1`,
           {
             method: shouldFavorite ? "PUT" : "DELETE",
           },
@@ -3068,12 +3097,19 @@ export class GracePlayerStore {
           session.pendingFavorites.delete(rawTrackId);
           this.persistSessionPendingFavorites(session);
           try {
-            const payload = (await res.json()) as { readonly trackIds?: ReadonlyArray<TrackId> };
-            if (
-              (session.favoriteSeqByTrack.get(rawTrackId) ?? 0) === seq &&
-              payload.trackIds !== undefined
-            ) {
-              this.applySessionFavorites(session, payload.trackIds);
+            const payload = await res.json();
+            const parsed = parseFavoriteMutationResponse(payload);
+            if ((session.favoriteSeqByTrack.get(rawTrackId) ?? 0) === seq) {
+              if (parsed.kind === "snapshot") {
+                this.applySessionFavorites(session, parsed.trackIds, parsed.favoritedAtMs);
+              } else {
+                this.applySessionFavoriteDelta(
+                  session,
+                  parsed.trackId,
+                  parsed.favorite,
+                  parsed.updatedAtMs,
+                );
+              }
             }
           } catch {
             // Empty 2xx body; optimistic state already matches.

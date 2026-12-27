@@ -1096,6 +1096,13 @@ export const SyncEvent = Schema.TaggedUnion({
     userId: UserId,
     trackIds: Schema.Array(TrackId),
   },
+  FavoriteToggled: {
+    cursor: SyncCursor,
+    userId: UserId,
+    trackId: TrackId,
+    favorite: Schema.Boolean,
+    updatedAtMs: Schema.Int,
+  },
   QueueChanged: {
     cursor: SyncCursor,
     queue: PlaybackQueueState,

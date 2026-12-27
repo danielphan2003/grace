@@ -831,7 +831,15 @@ export class LiveSync {
           const removedSet = new Set<TrackId>();
           const recordedMemories = new Map<MemoryId, MusicMemory>();
           const deletedMemoryIds = new Set<MemoryId>();
-          let latestFavorites: ReadonlyArray<TrackId> | null = null;
+          const favoriteUpdates: Array<
+            | { readonly kind: "snapshot"; readonly trackIds: ReadonlyArray<TrackId> }
+            | {
+                readonly kind: "toggle";
+                readonly trackId: TrackId;
+                readonly favorite: boolean;
+                readonly updatedAtMs: number;
+              }
+          > = [];
           const historyEntries: Array<ListeningHistoryEntry> = [];
           const queueUpdate: {
             full: PlaybackQueueState | null;
@@ -839,9 +847,12 @@ export class LiveSync {
           } = { full: null, patch: null };
 
           while (more && !signal.aborted) {
-            const response = await this.fetchApi(`/api/sync/events?cursor=${cursor}&limit=200`, {
-              signal,
-            });
+            const response = await this.fetchApi(
+              `/api/sync/events?cursor=${cursor}&limit=200&favorites=delta`,
+              {
+                signal,
+              },
+            );
             if (response.status === 401) {
               this.handleUnauthorized();
               return;
@@ -870,8 +881,25 @@ export class LiveSync {
                 case "PlaylistsChanged":
                   this.receive.playlists?.(event.playlists);
                   break;
-                case "FavoritesChanged":
-                  latestFavorites = event.trackIds;
+                case "FavoritesChanged": {
+                  const lastFavoriteUpdate = favoriteUpdates[favoriteUpdates.length - 1];
+                  if (lastFavoriteUpdate?.kind === "snapshot") {
+                    favoriteUpdates[favoriteUpdates.length - 1] = {
+                      kind: "snapshot",
+                      trackIds: event.trackIds,
+                    };
+                  } else {
+                    favoriteUpdates.push({ kind: "snapshot", trackIds: event.trackIds });
+                  }
+                  break;
+                }
+                case "FavoriteToggled":
+                  favoriteUpdates.push({
+                    kind: "toggle",
+                    trackId: event.trackId,
+                    favorite: event.favorite,
+                    updatedAtMs: event.updatedAtMs,
+                  });
                   break;
                 case "HistoryChanged":
                   historyEntries.push(event.entry);
@@ -930,11 +958,21 @@ export class LiveSync {
               await this.receive.library();
             }
           }
-          if (latestFavorites !== null) {
+          if (favoriteUpdates.length > 0) {
             const replayed = await this.replayPendingFavoritesIfPending();
             if (signal.aborted) return;
             if (!replayed) {
-              this.receive.favorites(latestFavorites);
+              for (const update of favoriteUpdates) {
+                if (update.kind === "snapshot") {
+                  this.receive.favorites(update.trackIds);
+                } else {
+                  this.receive.favoriteToggled?.(
+                    update.trackId,
+                    update.favorite,
+                    update.updatedAtMs,
+                  );
+                }
+              }
             }
           }
           if (historyEntries.length > 0) {

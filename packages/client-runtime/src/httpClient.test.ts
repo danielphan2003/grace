@@ -14,6 +14,7 @@ import {
 } from "./httpClient.ts";
 import type { GraceAbortSignal, GraceHttpHost, GraceHttpResponse } from "./host.ts";
 import { utf8Encode } from "./relayCrypto.ts";
+import type { GraceRpcClient } from "./rpcClient.ts";
 
 const makeResponse = (
   body: unknown,
@@ -138,6 +139,103 @@ describe("Grace Effect HttpClient adapter", () => {
         expect(error.status).toBe(409);
         expect(error.message).toBe("Track unavailable");
       }
+    }),
+  );
+
+  it.effect("negotiates compact favorite toggles and accepts legacy full responses", () =>
+    Effect.gen(function* () {
+      const requests: Array<{
+        readonly url: string;
+        readonly method: string;
+        readonly auth: string | undefined;
+      }> = [];
+      let mode: "delta" | "legacy" = "delta";
+      const host: GraceHttpHost = {
+        getConnection: () => ({ serverUrl: "https://grace.c-137.me", token: "tok_fav" }),
+        fetch: async (url, init) => {
+          requests.push({
+            url,
+            method: init?.method ?? "GET",
+            auth: init?.headers?.Authorization,
+          });
+          if (mode === "delta") {
+            return makeResponse({
+              trackId: "trk_1",
+              favorite: init?.method === "PUT",
+              updatedAtMs: 1_760_000_000_000,
+            });
+          }
+          return makeResponse({ trackIds: ["trk_1"], favoritedAtMs: { trk_1: 1 } });
+        },
+      };
+      const api = new GraceApiClient(host);
+      const delta = yield* Effect.promise(() => api.setFavorite(TrackId.make("trk_1"), true));
+      expect(delta).toEqual({
+        kind: "delta",
+        trackId: "trk_1",
+        favorite: true,
+        updatedAtMs: 1_760_000_000_000,
+      });
+      expect(requests[0]).toEqual({
+        url: "https://grace.c-137.me/api/tracks/trk_1/favorite?delta=1",
+        method: "PUT",
+        auth: "Bearer tok_fav",
+      });
+
+      mode = "legacy";
+      const legacy = yield* Effect.promise(() => api.setFavorite(TrackId.make("trk_1"), false));
+      expect(legacy).toEqual({
+        kind: "snapshot",
+        trackIds: ["trk_1"],
+        favoritedAtMs: { trk_1: 1 },
+      });
+      expect(requests[1]?.url).toBe("https://grace.c-137.me/api/tracks/trk_1/favorite?delta=1");
+      expect(requests[1]?.method).toBe("DELETE");
+      expect(requests[1]?.auth).toBe("Bearer tok_fav");
+    }),
+  );
+
+  it.effect("accepts a legacy full favorite snapshot from an old RPC server ignoring delta", () =>
+    Effect.gen(function* () {
+      const rpcCalls: Array<{
+        readonly trackId: TrackId;
+        readonly favorite: boolean;
+        readonly delta?: boolean;
+      }> = [];
+      let httpCalls = 0;
+      const legacyRpc = {
+        isConnected: () => true,
+        run: async <T>(value: T) => value,
+        client: {
+          "library.setFavorite": (payload: {
+            readonly trackId: TrackId;
+            readonly favorite: boolean;
+            readonly delta?: boolean;
+          }) => {
+            rpcCalls.push(payload);
+            return Promise.resolve({
+              trackIds: [payload.trackId],
+              favoritedAtMs: { [payload.trackId]: 1_760_000_000_000 },
+            });
+          },
+        },
+      } as unknown as GraceRpcClient;
+      const api = new GraceApiClient({
+        getConnection: () => ({ serverUrl: "https://grace.c-137.me", token: "tok_fav_rpc" }),
+        fetch: async () => {
+          httpCalls += 1;
+          return makeResponse({ error: "unexpected" }, 500);
+        },
+      });
+      api.attachRpcClient(legacyRpc);
+      const result = yield* Effect.promise(() => api.setFavorite(TrackId.make("trk_1"), true));
+      expect(result).toEqual({
+        kind: "snapshot",
+        trackIds: ["trk_1"],
+        favoritedAtMs: { trk_1: 1_760_000_000_000 },
+      });
+      expect(rpcCalls).toEqual([{ trackId: TrackId.make("trk_1"), favorite: true, delta: true }]);
+      expect(httpCalls).toBe(0);
     }),
   );
 

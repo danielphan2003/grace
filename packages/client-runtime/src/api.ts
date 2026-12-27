@@ -62,11 +62,13 @@ import {
   type GraceHttpApiClients,
 } from "./httpClient.ts";
 import {
+  type FavoriteMutationResult,
   type FavoritesResponse,
   InvalidCapabilitiesError,
   type OnDemandCatalogSong,
   type OnDemandUpgradeStatus,
   type OnDemandYoutubeCandidate,
+  parseFavoriteMutationResponse,
   parseHistoryMlPriorsResponse,
 } from "./parsers.ts";
 import {
@@ -681,21 +683,37 @@ export class GraceApiClient {
     });
   }
 
-  async setFavorite(trackId: TrackId, favorite: boolean): Promise<void> {
-    await this.rpcFirst(
-      (client) => client["library.setFavorite"]({ trackId, favorite }),
+  async setFavorite(trackId: TrackId, favorite: boolean): Promise<FavoriteMutationResult | null> {
+    const raw = await this.rpcFirst<unknown, unknown>(
+      (client) => client["library.setFavorite"]({ trackId, favorite, delta: true }),
       async () => {
         const { library } = this.clients();
         const effect = favorite
-          ? library.setFavorite({ params: { id: trackId }, responseMode: "response-only" })
-          : library.unsetFavorite({ params: { id: trackId }, responseMode: "response-only" });
-        await this.requireOkResponse(
-          this.run(effect, { label: "Favorite update failed" }),
-          "Favorite update failed",
-        );
-        return undefined;
+          ? library.setFavorite({
+              params: { id: trackId },
+              query: { delta: "1" },
+              responseMode: "response-only",
+            })
+          : library.unsetFavorite({
+              params: { id: trackId },
+              query: { delta: "1" },
+              responseMode: "response-only",
+            });
+        const response = await this.run(effect, { label: "Favorite update failed" });
+        await this.requireOkResponse(Promise.resolve(response), "Favorite update failed");
+        try {
+          return await this.run(response.json, { label: "Favorite update failed" });
+        } catch {
+          return null;
+        }
       },
     );
+    if (raw === null) return null;
+    try {
+      return parseFavoriteMutationResponse(raw);
+    } catch {
+      return null;
+    }
   }
 
   async getHistory(limit = 24, signal?: GraceAbortSignal): Promise<ListeningHistoryResponse> {

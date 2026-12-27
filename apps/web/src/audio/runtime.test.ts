@@ -3105,7 +3105,7 @@ describe("Hillclimb 10 regression fixes", () => {
       vi.fn(async (url: string, init?: RequestInit) => {
         const method = init?.method ?? "GET";
         callLog.push(`${method} ${url}`);
-        if (url === `/api/tracks/${encodeURIComponent(trackB.id)}/favorite`) {
+        if (url === `/api/tracks/${encodeURIComponent(trackB.id)}/favorite?delta=1`) {
           if (failWrites) {
             return new Response("Unavailable", { status: 503 });
           }
@@ -3149,7 +3149,9 @@ describe("Hillclimb 10 regression fixes", () => {
       }),
     });
     await vi.waitFor(() =>
-      expect(callLog).toContain(`PUT /api/tracks/${encodeURIComponent(trackB.id)}/favorite`),
+      expect(callLog).toContain(
+        `PUT /api/tracks/${encodeURIComponent(trackB.id)}/favorite?delta=1`,
+      ),
     );
     await Promise.resolve();
     await Promise.resolve();
@@ -3162,12 +3164,246 @@ describe("Hillclimb 10 regression fixes", () => {
     await reconnected.refreshFavorites();
 
     expect(callLog).toEqual([
-      `PUT /api/tracks/${encodeURIComponent(trackB.id)}/favorite`,
+      `PUT /api/tracks/${encodeURIComponent(trackB.id)}/favorite?delta=1`,
       "GET /api/favorites",
     ]);
     expect(localMap.has("grace.pendingFavorites.v1")).toBe(false);
     expect(reconnected.getSnapshot().favoriteIds.has(trackB.id)).toBe(true);
     unsubReconnected();
+  });
+
+  it("applies compact favorite toggle responses and replays offline favorites without a full list refresh", async () => {
+    const { localMap } = setupStoreEnv();
+    const nav = { onLine: true };
+    vi.stubGlobal("navigator", nav);
+    const trackB: Track = { ...track, id: tid("fav-delta-b"), title: "Fav Delta B" };
+    const callLog: Array<string> = [];
+    let failWrites = true;
+    const serverUpdatedAtMs = 1_800_000_000_000;
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (url: string, init?: RequestInit) => {
+        const method = init?.method ?? "GET";
+        callLog.push(`${method} ${url}`);
+        if (url === `/api/tracks/${encodeURIComponent(trackB.id)}/favorite?delta=1`) {
+          if (failWrites) return new Response("Unavailable", { status: 503 });
+          return Response.json({
+            trackId: trackB.id,
+            favorite: method === "PUT",
+            updatedAtMs: serverUpdatedAtMs,
+          });
+        }
+        if (url === "/api/favorites") {
+          return Response.json({ trackIds: [], favoritedAtMs: {} });
+        }
+        return Response.json({});
+      }),
+    );
+
+    const store = new GracePlayerStore();
+    const unsub = store.subscribe(() => {});
+    await store.toggleFavorite(trackB.id);
+    expect(store.getSnapshot().favoriteIds.has(trackB.id)).toBe(true);
+    expect(localMap.has("grace.pendingFavorites.v1")).toBe(true);
+
+    failWrites = false;
+    callLog.length = 0;
+    const replayed = await store.replayPendingFavorites();
+    expect(replayed).toBe(true);
+    expect(callLog).toEqual([`PUT /api/tracks/${encodeURIComponent(trackB.id)}/favorite?delta=1`]);
+    expect(localMap.has("grace.pendingFavorites.v1")).toBe(false);
+    expect(store.getSnapshot().favoriteIds.has(trackB.id)).toBe(true);
+    expect(store.getSnapshot().favoriteAddedAtMs.get(trackB.id)).toBe(serverUpdatedAtMs);
+    unsub();
+  });
+
+  it("applies compact FavoriteToggled sync events in order without fetching full favorites", async () => {
+    const { sockets } = setupStoreEnv();
+    const trackA: Track = { ...track, id: tid("fav-sync-a"), title: "Fav Sync A" };
+    const fetchUrls: Array<string> = [];
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (url: string) => {
+        fetchUrls.push(url);
+        if (url === "/api/sync/events?cursor=1&limit=200&favorites=delta") {
+          return Response.json({
+            fromCursor: 1,
+            cursor: 3,
+            serverMaxCursor: 3,
+            hasMore: false,
+            events: [
+              {
+                _tag: "FavoriteToggled",
+                cursor: 2,
+                userId: "u1",
+                trackId: trackA.id,
+                favorite: true,
+                updatedAtMs: 1_000,
+              },
+              {
+                _tag: "FavoriteToggled",
+                cursor: 3,
+                userId: "u1",
+                trackId: trackA.id,
+                favorite: false,
+                updatedAtMs: 2_000,
+              },
+            ],
+          });
+        }
+        throw new Error(`Unexpected fetch: ${url}`);
+      }),
+    );
+    const favorites = vi.fn();
+    const toggles: Array<readonly [TrackId, boolean, number]> = [];
+    const sync = new LiveSync(
+      {
+        status: vi.fn(),
+        library: vi.fn(async () => undefined),
+        libraryDelta: vi.fn(async () => undefined),
+        favorites,
+        favoriteToggled: (trackId, favorite, updatedAtMs) => {
+          toggles.push([trackId, favorite, updatedAtMs]);
+        },
+        onCursor: vi.fn(),
+        historyEntry: vi.fn(),
+        queue: vi.fn(),
+        isPlaying: () => true,
+      },
+      1,
+    );
+    sync.reconcile();
+    const ws = sockets[0]!;
+    ws.emit("message", {
+      data: JSON.stringify({
+        _tag: "Hello",
+        user: { id: "u1", username: "danie", displayName: "Daniel", role: "admin" },
+        syncCursor: 3,
+        queue: {
+          userId: "u1",
+          trackIds: [],
+          currentIndex: -1,
+          positionMs: 0,
+          isPlaying: false,
+          revision: 0,
+          updatedAtMs: 0,
+        },
+      }),
+    });
+    await vi.waitFor(() =>
+      expect(toggles).toEqual([
+        [trackA.id, true, 1_000],
+        [trackA.id, false, 2_000],
+      ]),
+    );
+    expect(fetchUrls).toEqual(["/api/sync/events?cursor=1&limit=200&favorites=delta"]);
+    expect(favorites).not.toHaveBeenCalled();
+    sync.dispose();
+  });
+
+  it("applies legacy full favorite snapshots from an old server ignoring delta=1", async () => {
+    const { localMap } = setupStoreEnv();
+    vi.stubGlobal("navigator", { onLine: true });
+    const trackB: Track = { ...track, id: tid("fav-legacy-b"), title: "Fav Legacy B" };
+    const serverUpdatedAtMs = 1_800_000_000_000;
+    const callLog: Array<string> = [];
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (url: string, init?: RequestInit) => {
+        callLog.push(`${init?.method ?? "GET"} ${url}`);
+        if (url === `/api/tracks/${encodeURIComponent(trackB.id)}/favorite?delta=1`) {
+          return Response.json({
+            trackIds: [trackB.id],
+            favoritedAtMs: { [trackB.id]: serverUpdatedAtMs },
+          });
+        }
+        if (url === "/api/favorites") {
+          return Response.json({ trackIds: [], favoritedAtMs: {} });
+        }
+        return Response.json({});
+      }),
+    );
+    const store = new GracePlayerStore();
+    const unsub = store.subscribe(() => {});
+    await store.toggleFavorite(trackB.id);
+    expect(callLog.filter((entry) => entry.includes("/favorite"))).toEqual([
+      `PUT /api/tracks/${encodeURIComponent(trackB.id)}/favorite?delta=1`,
+    ]);
+    expect(store.getSnapshot().favoriteIds.has(trackB.id)).toBe(true);
+    expect(store.getSnapshot().favoriteAddedAtMs.get(trackB.id)).toBe(serverUpdatedAtMs);
+    expect(localMap.has("grace.pendingFavorites.v1")).toBe(false);
+    unsub();
+  });
+
+  it("applies legacy FavoritesChanged snapshots when an old server ignores favorites=delta", async () => {
+    const { sockets } = setupStoreEnv();
+    const trackA: Track = {
+      ...track,
+      id: tid("fav-legacy-sync-a"),
+      title: "Fav Legacy Sync A",
+    };
+    const fetchUrls: Array<string> = [];
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (url: string) => {
+        fetchUrls.push(url);
+        if (url === "/api/sync/events?cursor=1&limit=200&favorites=delta") {
+          return Response.json({
+            fromCursor: 1,
+            cursor: 2,
+            serverMaxCursor: 2,
+            hasMore: false,
+            events: [
+              {
+                _tag: "FavoritesChanged",
+                cursor: 2,
+                userId: "u1",
+                trackIds: [trackA.id],
+              },
+            ],
+          });
+        }
+        throw new Error(`Unexpected fetch: ${url}`);
+      }),
+    );
+    const favorites = vi.fn();
+    const favoriteToggled = vi.fn();
+    const sync = new LiveSync(
+      {
+        status: vi.fn(),
+        library: vi.fn(async () => undefined),
+        libraryDelta: vi.fn(async () => undefined),
+        favorites,
+        favoriteToggled,
+        onCursor: vi.fn(),
+        historyEntry: vi.fn(),
+        queue: vi.fn(),
+        isPlaying: () => true,
+      },
+      1,
+    );
+    sync.reconcile();
+    const ws = sockets[0]!;
+    ws.emit("message", {
+      data: JSON.stringify({
+        _tag: "Hello",
+        user: { id: "u1", username: "danie", displayName: "Daniel", role: "admin" },
+        syncCursor: 2,
+        queue: {
+          userId: "u1",
+          trackIds: [],
+          currentIndex: -1,
+          positionMs: 0,
+          isPlaying: false,
+          revision: 0,
+          updatedAtMs: 0,
+        },
+      }),
+    });
+    await vi.waitFor(() => expect(favorites).toHaveBeenCalledWith([trackA.id]));
+    expect(favoriteToggled).not.toHaveBeenCalled();
+    expect(fetchUrls).toEqual(["/api/sync/events?cursor=1&limit=200&favorites=delta"]);
+    sync.dispose();
   });
 
   it("invalidates stale OPFS cache and pinned track audio when Catalog updates updatedAtMs", async () => {
@@ -3573,7 +3809,7 @@ describe("Wave 4 Round 4 fixes", () => {
       data: JSON.stringify({ _tag: "LibraryUpdated", syncCursor: 11 }),
     });
     await vi.waitFor(() =>
-      expect(fetchedCursors).toEqual(["/api/sync/events?cursor=10&limit=200"]),
+      expect(fetchedCursors).toEqual(["/api/sync/events?cursor=10&limit=200&favorites=delta"]),
     );
 
     // While cursor 11 is in-flight, notification 12 arrives on WebSocket.
@@ -3584,8 +3820,8 @@ describe("Wave 4 Round 4 fixes", () => {
 
     await vi.waitFor(() => expect(appliedTracks).toEqual(["t-11", "t-12"]));
     expect(fetchedCursors).toEqual([
-      "/api/sync/events?cursor=10&limit=200",
-      "/api/sync/events?cursor=11&limit=200",
+      "/api/sync/events?cursor=10&limit=200&favorites=delta",
+      "/api/sync/events?cursor=11&limit=200&favorites=delta",
     ]);
     expect(cursorUpdates).toEqual([11, 12]);
     sync.dispose();
@@ -6847,7 +7083,7 @@ describe("Wave 8 Round 8 shuffle after remote queue update", () => {
             removedTrackIds: [],
           });
         }
-        if (url === "/api/sync/events?cursor=1&limit=200") {
+        if (url === "/api/sync/events?cursor=1&limit=200&favorites=delta") {
           return Response.json({
             fromCursor: 1,
             cursor: 2,
@@ -6958,7 +7194,7 @@ describe("Wave 8 Round 8 shuffle after remote queue update", () => {
             removedTrackIds: [],
           });
         }
-        if (url === "/api/sync/events?cursor=1&limit=200") {
+        if (url === "/api/sync/events?cursor=1&limit=200&favorites=delta") {
           return Response.json({
             fromCursor: 1,
             cursor: 2,
@@ -8458,7 +8694,7 @@ describe("Multi-environment Web runtime (Wave 2A)", () => {
           }
           if (url.endsWith("/api/favorites"))
             return Response.json({ trackIds: [], favoritedAtMs: {} });
-          if (url.endsWith("/api/tracks/trk_shared/favorite") && method === "PUT") {
+          if (url.endsWith("/api/tracks/trk_shared/favorite?delta=1") && method === "PUT") {
             return Response.json({ trackIds: ["trk_shared"], favoritedAtMs: {} });
           }
           if (url.endsWith("/api/tracks/trk_shared/lyrics")) {
@@ -8645,7 +8881,7 @@ describe("Multi-environment Web runtime (Wave 2A)", () => {
     expect(
       requests.some(
         (r) =>
-          r.url === "https://beta.c-137.me/api/tracks/trk_shared/favorite" &&
+          r.url === "https://beta.c-137.me/api/tracks/trk_shared/favorite?delta=1" &&
           r.method === "PUT" &&
           r.auth === "Bearer grc_beta",
       ),
@@ -9886,7 +10122,7 @@ describe("10WH PR 6 runtime fixes", () => {
       if (url === "/api/favorites") return Response.json({ trackIds: [], favoritedAtMs: {} });
       if (url === "/api/history?limit=24") return Response.json({ entries: [] });
       if (url === "/api/queue") return Response.json(emptyQueue);
-      if (url === "/api/tracks/one/favorite")
+      if (url === "/api/tracks/one/favorite?delta=1")
         return Response.json({ trackIds: [track.id], favoritedAtMs: {} });
       return Response.json({});
     });

@@ -2,6 +2,7 @@ import { describe, expect, it } from "vite-plus/test";
 import * as Predicate from "effect/Predicate";
 import * as Schema from "effect/Schema";
 import {
+  FavoriteMutationResponse as FavoriteMutationResponseSchema,
   FavoritesResponse as FavoritesResponseSchema,
   HistoryMlPriorsResponse as HistoryMlPriorsResponseSchema,
   ListeningHistoryEntry as ListeningHistoryEntrySchema,
@@ -15,6 +16,7 @@ import {
 } from "@grace/contracts";
 
 import {
+  parseFavoriteMutationResponse,
   parseFavoritesWithTimestamps,
   parseHistoryMlPriorsResponse,
   parseListeningHistoryEntry,
@@ -34,6 +36,7 @@ const decodeMusicMemorySchema = Schema.decodeUnknownSync(MusicMemorySchema);
 const decodeHistoryEntrySchema = Schema.decodeUnknownSync(ListeningHistoryEntrySchema);
 const decodeHistoryResponseSchema = Schema.decodeUnknownSync(ListeningHistoryResponseSchema);
 const decodeFavoritesSchema = Schema.decodeUnknownSync(FavoritesResponseSchema);
+const decodeFavoriteMutationSchema = Schema.decodeUnknownSync(FavoriteMutationResponseSchema);
 const decodePlaybackQueueStateSchema = Schema.decodeUnknownSync(PlaybackQueueStateSchema);
 const decodeLyricsDocumentSchema = Schema.decodeUnknownSync(LyricsDocumentSchema);
 const decodeSyncEventsResponseSchema = Schema.decodeUnknownSync(SyncEventsResponseSchema);
@@ -406,6 +409,44 @@ describe("parsers direct validator parity", () => {
     }
   });
 
+  it("parses compact and legacy favorite mutation responses", () => {
+    const deltaRaw = { trackId: "trk_1", favorite: true, updatedAtMs: 1_760_000_000_000 };
+    expect(parseFavoriteMutationResponse(deltaRaw)).toEqual({
+      kind: "delta",
+      trackId: "trk_1",
+      favorite: true,
+      updatedAtMs: 1_760_000_000_000,
+    });
+    expect(parseFavoriteMutationResponse(deltaRaw)).toEqual(
+      decodeFavoriteMutationSchema(deltaRaw) && {
+        kind: "delta",
+        ...decodeFavoriteMutationSchema(deltaRaw),
+      },
+    );
+
+    const fullRaw = {
+      trackIds: ["trk_1", "trk_2"],
+      favoritedAtMs: { trk_1: 1_760_000_000_000 },
+    };
+    expect(parseFavoriteMutationResponse(fullRaw)).toEqual({
+      kind: "snapshot",
+      trackIds: ["trk_1", "trk_2"],
+      favoritedAtMs: { trk_1: 1_760_000_000_000 },
+    });
+
+    for (const invalid of [
+      null,
+      {},
+      { trackId: "", favorite: true, updatedAtMs: 1 },
+      { trackId: "trk_1", favorite: "yes", updatedAtMs: 1 },
+      { trackId: "trk_1", favorite: true, updatedAtMs: 1.5 },
+      { trackIds: [""] },
+    ]) {
+      expect(() => parseFavoriteMutationResponse(invalid)).toThrow();
+      expect(() => decodeFavoriteMutationSchema(invalid)).toThrow();
+    }
+  });
+
   it("matches PlaybackQueueState schema for valid, stripped-extra, and invalid payloads", () => {
     const baseQueue = {
       userId: "usr_1",
@@ -629,8 +670,8 @@ describe("parsers direct validator parity", () => {
   it("matches SyncEventsResponse schema across all event tags, extra-key stripping, and invalid cases", () => {
     const validResponse = {
       fromCursor: 0,
-      cursor: 9,
-      serverMaxCursor: 9,
+      cursor: 10,
+      serverMaxCursor: 10,
       hasMore: false,
       extraTop: "stripped",
       events: [
@@ -658,6 +699,14 @@ describe("parsers direct validator parity", () => {
           ],
         },
         { _tag: "FavoritesChanged", cursor: 6, userId: "usr_1", trackIds: ["trk_001"] },
+        {
+          _tag: "FavoriteToggled",
+          cursor: 10,
+          userId: "usr_1",
+          trackId: "trk_001",
+          favorite: true,
+          updatedAtMs: 1_760_000_000_002,
+        },
         {
           _tag: "QueueChanged",
           cursor: 7,
@@ -752,6 +801,45 @@ describe("parsers direct validator parity", () => {
       {
         ...validResponse,
         events: [{ _tag: "FavoritesChanged", cursor: 1, userId: "usr_1", trackIds: [""] }],
+      },
+      {
+        ...validResponse,
+        events: [
+          {
+            _tag: "FavoriteToggled",
+            cursor: 1,
+            userId: "usr_1",
+            trackId: "",
+            favorite: true,
+            updatedAtMs: 1,
+          },
+        ],
+      },
+      {
+        ...validResponse,
+        events: [
+          {
+            _tag: "FavoriteToggled",
+            cursor: 1,
+            userId: "usr_1",
+            trackId: "trk_001",
+            favorite: "yes",
+            updatedAtMs: 1,
+          },
+        ],
+      },
+      {
+        ...validResponse,
+        events: [
+          {
+            _tag: "FavoriteToggled",
+            cursor: 1,
+            userId: "usr_1",
+            trackId: "trk_001",
+            favorite: true,
+            updatedAtMs: 1.5,
+          },
+        ],
       },
       {
         ...validResponse,

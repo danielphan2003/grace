@@ -34,7 +34,7 @@ import {
 } from "./core.ts";
 import {
   DiscoveryLyricsResponse,
-  FavoritesResponse as WireFavoritesResponse,
+  FavoriteMutationResponse as WireFavoriteMutationResponse,
   MutationResponse,
   OnDemandCatalogSearchResponse,
   OnDemandMatchResponse,
@@ -151,6 +151,7 @@ const LibrarySimilarPayload = Schema.Struct({
 const LibrarySetFavoritePayload = Schema.Struct({
   trackId: TrackId,
   favorite: Schema.Boolean,
+  delta: Schema.optionalKey(Schema.Boolean),
 });
 const DiscoverySearchPayload = Schema.Struct({ query: Schema.NonEmptyString });
 const DiscoveryYoutubeMatchPayload = Schema.Struct({
@@ -240,7 +241,7 @@ const GraceLibraryScanRpc = Rpc.make("library.scan", {
 
 const GraceLibrarySetFavoriteRpc = Rpc.make("library.setFavorite", {
   payload: LibrarySetFavoritePayload,
-  success: WireFavoritesResponse,
+  success: WireFavoriteMutationResponse,
   error: GraceRpcError,
 });
 

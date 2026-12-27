@@ -66,6 +66,7 @@ import {
   DeviceCodeCreateResponse,
   DeviceCodePollInput,
   DiscoveryLyricsResponse,
+  FavoriteMutationResponse,
   FavoritesResponse,
   HistoryExportResponse,
   LogoutResponse,
@@ -488,14 +489,20 @@ export class GraceLibraryHttpApi extends HttpApiGroup.make("library")
   .add(
     HttpApiEndpoint.put("setFavorite", "/api/tracks/:id/favorite", {
       params: { id: TrackId },
-      success: FavoritesResponse,
+      query: {
+        delta: Schema.optionalKey(Schema.String),
+      },
+      success: FavoriteMutationResponse,
       error: [...AuthReadErrors, GraceHttpNotFoundError],
     }),
   )
   .add(
     HttpApiEndpoint.delete("unsetFavorite", "/api/tracks/:id/favorite", {
       params: { id: TrackId },
-      success: FavoritesResponse,
+      query: {
+        delta: Schema.optionalKey(Schema.String),
+      },
+      success: FavoriteMutationResponse,
       error: AuthReadErrors,
     }),
   )
@@ -547,6 +554,7 @@ export class GraceSyncHttpApi extends HttpApiGroup.make("sync")
       query: {
         cursor: Schema.optionalKey(Schema.Int),
         limit: Schema.optionalKey(Schema.Int),
+        favorites: Schema.optionalKey(Schema.String),
       },
       success: SyncEventsResponse,
       error: AuthReadErrors,

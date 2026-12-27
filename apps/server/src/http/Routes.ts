@@ -1259,7 +1259,8 @@ const apiRoutes = Effect.gen(function* () {
     const rawLimit = Number.parseInt(url.searchParams.get("limit") ?? "100", 10);
     const cursor = Number.isFinite(rawCursor) ? rawCursor : 0;
     const limit = Number.isFinite(rawLimit) ? rawLimit : 100;
-    const cacheKey = `${user.id}\0${cursor}\0${limit}`;
+    const favoriteEvents = url.searchParams.get("favorites") === "delta" ? "delta" : "snapshot";
+    const cacheKey = `${user.id}\0${cursor}\0${limit}\0${favoriteEvents}`;
     const globalMaxBefore = yield* store.getGlobalSyncCursor();
     const cached = syncEventsEtagCache.get(cacheKey);
     if (
@@ -1276,10 +1277,12 @@ const apiRoutes = Effect.gen(function* () {
         cached.vary,
       );
     }
-    const feed = yield* store.listSyncEvents(user.id, cursor, limit);
+    const feed = yield* store.listSyncEvents(user.id, cursor, limit, {
+      favoriteEvents,
+    });
     const jsonPayload = buildConditionalJsonPayload(
       feed,
-      `events-${user.id}-${feed.fromCursor}-${feed.cursor}-${feed.serverMaxCursor}`,
+      `events-${user.id}-${feed.fromCursor}-${feed.cursor}-${feed.serverMaxCursor}-${favoriteEvents}`,
     );
     syncEventsEtagCache.set(cacheKey, {
       etag: jsonPayload.etag,
@@ -2072,11 +2075,10 @@ const apiRoutes = Effect.gen(function* () {
       const params = yield* HttpRouter.params;
       const rawId = routeParamOrError(params.id, "missing track id");
       if (typeof rawId !== "string") return rawId;
-      const response = yield* GraceOperations.setTrackFavorite(
-        user.id,
-        TrackId.make(rawId),
-        favorite,
-      );
+      const delta = requestUrl(request).searchParams.get("delta") === "1";
+      const response = yield* delta
+        ? GraceOperations.setTrackFavoriteDelta(user.id, TrackId.make(rawId), favorite)
+        : GraceOperations.setTrackFavorite(user.id, TrackId.make(rawId), favorite);
       return yield* HttpConditional.jsonResponse(request, response);
     },
     catchHttpFailures({

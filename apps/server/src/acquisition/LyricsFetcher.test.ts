@@ -35,6 +35,146 @@ const NETEASE_SEARCH_BODY = JSON.stringify({
   },
 });
 
+const PARALLEL_REF_LRC = [
+  "[00:01.00]alpha line one",
+  "[00:04.00]beta line two",
+  "[00:07.00]gamma line three",
+  "[00:10.00]delta line four",
+  "[00:13.00]epsilon line five",
+].join("\n");
+
+const PARALLEL_WORD_TTML = `<?xml version="1.0" encoding="UTF-8"?>
+<tt xmlns="http://www.w3.org/ns/ttml" xmlns:itunes="http://music.apple.com/lyric-ttml-internal" itunes:timing="Word">
+  <body dur="03:20.000">
+    <div>
+      <p begin="00:01.000" end="00:03.000"><span begin="00:01.000" end="00:01.500">alpha</span><span begin="00:01.500" end="00:03.000"> line one</span></p>
+      <p begin="00:04.000" end="00:06.000"><span begin="00:04.000" end="00:04.500">beta</span><span begin="00:04.500" end="00:06.000"> line two</span></p>
+      <p begin="00:07.000" end="00:09.000"><span begin="00:07.000" end="00:07.500">gamma</span><span begin="00:07.500" end="00:09.000"> line three</span></p>
+      <p begin="00:10.000" end="00:12.000"><span begin="00:10.000" end="00:10.500">delta</span><span begin="00:10.500" end="00:12.000"> line four</span></p>
+      <p begin="00:13.000" end="00:15.000"><span begin="00:13.000" end="00:13.500">epsilon</span><span begin="00:13.500" end="00:15.000"> line five</span></p>
+    </div>
+  </body>
+</tt>`;
+
+const PARALLEL_BETTER_WORD_BODY = JSON.stringify({ ttml: PARALLEL_WORD_TTML });
+
+const PARALLEL_UNISON_WORD_BODY = JSON.stringify({
+  success: true,
+  data: {
+    format: "ttml",
+    syncType: "richsync",
+    lyrics: PARALLEL_WORD_TTML,
+    song: "Test Song",
+    artist: "Test Artist",
+  },
+});
+
+const makeDeferred = <T>() => {
+  let resolve!: (value: T) => void;
+  let reject!: (error: unknown) => void;
+  const promise = new Promise<T>((res, rej) => {
+    resolve = res;
+    reject = rej;
+  });
+  return { promise, resolve, reject };
+};
+
+const hangingResponse = (signal: AbortSignal | null | undefined): Promise<Response> => {
+  if (signal?.aborted) return Promise.reject(new Error("aborted"));
+  return new Promise<Response>((_resolve, reject) => {
+    signal?.addEventListener(
+      "abort",
+      () => {
+        reject(new Error("aborted"));
+      },
+      { once: true },
+    );
+  });
+};
+
+const isLrclibRequest = (url: string): boolean => url.includes("lrclib.net");
+
+const lrclibSyncedResponse = (lyrics = PARALLEL_REF_LRC): Response =>
+  new Response(JSON.stringify({ syncedLyrics: lyrics }), { status: 200 });
+
+const PARALLEL_LINE_TTML = `<?xml version="1.0" encoding="UTF-8"?>
+<tt xmlns="http://www.w3.org/ns/ttml" xmlns:itunes="http://music.apple.com/lyric-ttml-internal" itunes:timing="Line">
+  <body dur="03:20.000">
+    <div>
+      <p begin="00:01.000" end="00:03.000">alpha line one</p>
+      <p begin="00:04.000" end="00:06.000">beta line two</p>
+      <p begin="00:07.000" end="00:09.000">gamma line three</p>
+      <p begin="00:10.000" end="00:12.000">delta line four</p>
+      <p begin="00:13.000" end="00:15.000">epsilon line five</p>
+    </div>
+  </body>
+</tt>`;
+
+const PARALLEL_WRONG_REF_LRC = [
+  "[00:01.00]wrong line one",
+  "[00:04.00]wrong line two",
+  "[00:07.00]wrong line three",
+  "[00:10.00]wrong line four",
+  "[00:13.00]wrong line five",
+].join("\n");
+
+const NCT_TEST_KEY = Buffer.from("Lyr1cjust4nct", "ascii");
+
+const rc4Reference = (key: Buffer, data: Buffer): Buffer => {
+  const box = new Uint8Array(256);
+  for (let i = 0; i < 256; i++) box[i] = i;
+  let j = 0;
+  for (let i = 0; i < 256; i++) {
+    j = (j + box[i]! + key[i % key.length]!) & 0xff;
+    const tmp = box[i]!;
+    box[i] = box[j]!;
+    box[j] = tmp;
+  }
+  const out = Buffer.allocUnsafe(data.length);
+  let i = 0;
+  j = 0;
+  for (let k = 0; k < data.length; k++) {
+    i = (i + 1) & 0xff;
+    j = (j + box[i]!) & 0xff;
+    const tmp = box[i]!;
+    box[i] = box[j]!;
+    box[j] = tmp;
+    out[k] = data[k]! ^ box[(box[i]! + box[j]!) & 0xff]!;
+  }
+  return out;
+};
+
+const nuxtPage = (payload: unknown): string =>
+  `<html><script id="__NUXT_DATA__" type="application/json">${JSON.stringify([payload])}</script></html>`;
+
+const nctSearchPage = (key: string, title: string, artist: string, seconds: number): string =>
+  nuxtPage({
+    result: {
+      key,
+      name: title,
+      duration: seconds,
+      artistName: artist,
+    },
+  });
+
+const nctDetailPage = (key: string, timedUrl: string): string =>
+  nuxtPage({
+    data: {
+      [`dataDetail:${key}`]: {
+        LyricDetail: {
+          timedLyric: timedUrl,
+        },
+      },
+    },
+  });
+
+const nctEncryptedLrc = (lrc: string): string =>
+  rc4Reference(NCT_TEST_KEY, Buffer.from(lrc, "utf8")).toString("hex");
+
+const flushMicrotasks = async (): Promise<void> => {
+  for (let index = 0; index < 20; index += 1) await Promise.resolve();
+};
+
 const withFetchMock = async <A>(
   handler: (url: string, init?: RequestInit) => Promise<Response>,
   run: (requests: Array<string>) => Promise<A>,
@@ -251,7 +391,7 @@ describe("@grace/server/acquisition/LyricsFetcher", () => {
         expect(requests.filter((url) => url.includes("/api/search/get"))).toHaveLength(1);
         expect(requests.filter((url) => url.includes("/api/song/lyric/v1"))).toHaveLength(1);
         expect(requests.filter((url) => url.includes("amll-ttml-db"))).toHaveLength(1);
-        expect(requests).toHaveLength(3);
+        expect(requests.filter(isLrclibRequest).length).toBeGreaterThanOrEqual(1);
         resolveNeteaseLyrics?.(new Response("{}", { status: 200 }));
       },
     );
@@ -282,7 +422,9 @@ describe("@grace/server/acquisition/LyricsFetcher", () => {
         expect(result.source).toBe("amll");
         expect(result.level).toBe("word");
         expect(result.content).toContain("Hello");
-        expect(requests).toHaveLength(3);
+        expect(requests.filter((url) => url.includes("/api/search/get"))).toHaveLength(1);
+        expect(requests.filter((url) => url.includes("/api/song/lyric/v1"))).toHaveLength(1);
+        expect(requests.filter((url) => url.includes("amll-ttml-db"))).toHaveLength(1);
       },
     );
   });
@@ -684,6 +826,810 @@ describe("@grace/server/acquisition/LyricsFetcher", () => {
         expect(parsed.lines[4]?.romanization).toBe("doushite na no");
       },
     );
+  });
+
+  it("returns a line fallback in under 500ms when word providers hang and aborts them", async () => {
+    resetBetterLyricsThrottleForTest();
+    const hangingSignals: Array<AbortSignal> = [];
+    await withFetchMock(
+      async (url, init) => {
+        if (isLrclibRequest(url)) return lrclibSyncedResponse();
+        if (init?.signal) hangingSignals.push(init.signal);
+        return hangingResponse(init?.signal);
+      },
+      async () => {
+        const started = Bun.nanoseconds();
+        const result = await lookupBestLyrics("Test Artist", "Test Song", "Test Album", 200);
+        const elapsedMs = (Bun.nanoseconds() - started) / 1_000_000;
+        expect(result.source).toBe("lrclib");
+        expect(result.level).toBe("line");
+        expect(elapsedMs).toBeLessThan(500);
+        expect(hangingSignals.length).toBeGreaterThan(0);
+        expect(hangingSignals.every((signal) => signal.aborted)).toBe(true);
+      },
+    );
+  });
+
+  it("accepts a validated word source arriving inside the grace window over a line fallback", async () => {
+    resetBetterLyricsThrottleForTest();
+    const lrclibServed = makeDeferred<void>();
+    const betterStarted = makeDeferred<void>();
+    const betterResponse = makeDeferred<Response>();
+    await withFetchMock(
+      async (url) => {
+        if (isLrclibRequest(url)) {
+          queueMicrotask(() => lrclibServed.resolve());
+          return lrclibSyncedResponse();
+        }
+        if (url.includes("api.betterlyrics.org")) {
+          betterStarted.resolve();
+          return betterResponse.promise;
+        }
+        return new Response("not found", { status: 404 });
+      },
+      async () => {
+        const lookup = lookupBestLyrics("Test Artist", "Test Song", "Test Album", 200);
+        await Promise.all([lrclibServed.promise, betterStarted.promise]);
+        betterResponse.resolve(new Response(PARALLEL_BETTER_WORD_BODY, { status: 200 }));
+        const result = await lookup;
+        expect(result.source).toBe("betterlyrics");
+        expect(result.level).toBe("word");
+      },
+    );
+  });
+
+  it("preserves provider priority when word sources settle together", async () => {
+    resetBetterLyricsThrottleForTest();
+    await withFetchMock(
+      async (url) => {
+        if (isLrclibRequest(url)) return lrclibSyncedResponse();
+        if (url.includes("unison.betterlyrics.org")) {
+          return new Response(PARALLEL_UNISON_WORD_BODY, { status: 200 });
+        }
+        if (url.includes("api.betterlyrics.org")) {
+          return new Response(PARALLEL_BETTER_WORD_BODY, { status: 200 });
+        }
+        return new Response("not found", { status: 404 });
+      },
+      async () => {
+        const result = await lookupBestLyrics("Test Artist", "Test Song", "Test Album", 200);
+        expect(result.source).toBe("unison");
+        expect(result.level).toBe("word");
+      },
+    );
+  });
+
+  it("returns none when every provider misses", async () => {
+    resetBetterLyricsThrottleForTest();
+    await withFetchMock(
+      async () => new Response("missing", { status: 404 }),
+      async (requests) => {
+        const result = await lookupBestLyrics("No Artist", "No Song", "No Album", 200);
+        expect(result).toEqual({
+          level: "none",
+          extension: null,
+          content: null,
+          source: null,
+        });
+        expect(requests.length).toBeGreaterThan(0);
+      },
+    );
+  });
+
+  it("aborts background word providers and suppresses upgrades when the caller cancels", async () => {
+    resetBetterLyricsThrottleForTest();
+    const controller = new AbortController();
+    const betterSignals: Array<AbortSignal> = [];
+    const betterStarted = makeDeferred<void>();
+    const betterResponse = makeDeferred<Response>();
+    let upgrades = 0;
+    await withFetchMock(
+      async (url, init) => {
+        if (isLrclibRequest(url)) return lrclibSyncedResponse();
+        if (url.includes("api.betterlyrics.org")) {
+          if (init?.signal) betterSignals.push(init.signal);
+          betterStarted.resolve();
+          return betterResponse.promise;
+        }
+        return new Response("not found", { status: 404 });
+      },
+      async () => {
+        const result = await lookupBestLyrics(
+          "Test Artist",
+          "Test Song",
+          "Test Album",
+          200,
+          undefined,
+          {
+            graceMs: 0,
+            onUpgrade: () => {
+              upgrades += 1;
+            },
+            signal: controller.signal,
+          },
+        );
+        expect(result.source).toBe("lrclib");
+        await betterStarted.promise;
+        const signal = betterSignals[0];
+        expect(signal).toBeDefined();
+        expect(signal?.aborted).toBe(false);
+        controller.abort();
+        expect(signal?.aborted).toBe(true);
+        betterResponse.resolve(new Response(PARALLEL_BETTER_WORD_BODY, { status: 200 }));
+        await Promise.resolve();
+        await Promise.resolve();
+        expect(upgrades).toBe(0);
+      },
+    );
+  });
+
+  it("supports GRACE_LYRICS_LOOKUP_MODE=sequential fallback", async () => {
+    resetBetterLyricsThrottleForTest();
+    const previousMode = process.env.GRACE_LYRICS_LOOKUP_MODE;
+    process.env.GRACE_LYRICS_LOOKUP_MODE = "sequential";
+    const amllStarted = makeDeferred<void>();
+    const amllResponse = makeDeferred<Response>();
+    try {
+      await withFetchMock(
+        async (url) => {
+          if (url.includes("/api/search/get")) {
+            return new Response(NETEASE_SEARCH_BODY, { status: 200 });
+          }
+          if (url.includes("/api/song/lyric/v1")) return new Response("{}", { status: 200 });
+          if (url.includes("amll-ttml-db")) {
+            amllStarted.resolve();
+            return amllResponse.promise;
+          }
+          if (isLrclibRequest(url)) return lrclibSyncedResponse();
+          return new Response("not found", { status: 404 });
+        },
+        async (requests) => {
+          const lookup = lookupBestLyrics("Test Artist", "Test Song", "Test Album", 200);
+          await amllStarted.promise;
+          expect(requests.some(isLrclibRequest)).toBe(false);
+          amllResponse.resolve(new Response("missing", { status: 404 }));
+          const result = await lookup;
+          expect(result.source).toBe("lrclib");
+          expect(requests.some(isLrclibRequest)).toBe(true);
+        },
+      );
+    } finally {
+      if (previousMode === undefined) delete process.env.GRACE_LYRICS_LOOKUP_MODE;
+      else process.env.GRACE_LYRICS_LOOKUP_MODE = previousMode;
+    }
+  });
+
+  it("survives malformed payloads and 401/404/500 provider errors", async () => {
+    resetBetterLyricsThrottleForTest();
+    await withFetchMock(
+      async (url) => {
+        if (isLrclibRequest(url)) return lrclibSyncedResponse();
+        if (url.includes("/api/search/get")) return new Response("{not-json", { status: 200 });
+        if (url.includes("unison.betterlyrics.org")) {
+          return new Response("missing", { status: 404 });
+        }
+        if (url.includes("api.betterlyrics.org")) {
+          return new Response("unauthorized", { status: 401 });
+        }
+        if (url.includes("qq.com")) return new Response("server error", { status: 500 });
+        if (url.includes("kugou.com")) return new Response("{", { status: 200 });
+        if (url.includes("zingmp3.vn")) return new Response("missing", { status: 404 });
+        return new Response("missing", { status: 404 });
+      },
+      async () => {
+        const result = await lookupBestLyrics("Test Artist", "Test Song", "Test Album", 200);
+        expect(result.source).toBe("lrclib");
+        expect(result.level).toBe("line");
+      },
+    );
+  });
+
+  it("skips throttled BetterLyrics requests without waiting for the global throttle window", async () => {
+    resetBetterLyricsThrottleForTest();
+    let betterRequests = 0;
+    await withFetchMock(
+      async (url) => {
+        if (isLrclibRequest(url)) return lrclibSyncedResponse();
+        if (url.includes("api.betterlyrics.org")) {
+          betterRequests += 1;
+          return new Response(PARALLEL_BETTER_WORD_BODY, { status: 200 });
+        }
+        return new Response("not found", { status: 404 });
+      },
+      async () => {
+        const first = await lookupBestLyrics("Test Artist", "Test Song", "Test Album", 200);
+        expect(first.source).toBe("betterlyrics");
+        expect(betterRequests).toBe(1);
+        const started = Bun.nanoseconds();
+        const second = await lookupBestLyrics("Test Artist", "Test Song", "Test Album", 200);
+        const elapsedMs = (Bun.nanoseconds() - started) / 1_000_000;
+        expect(second.source).toBe("lrclib");
+        expect(second.level).toBe("line");
+        expect(betterRequests).toBe(1);
+        expect(elapsedMs).toBeLessThan(500);
+      },
+    );
+    resetBetterLyricsThrottleForTest();
+  });
+
+  it("upgrades a returned fallback once in the background when word timing arrives later", async () => {
+    resetBetterLyricsThrottleForTest();
+    const unisonStarted = makeDeferred<void>();
+    const unisonResponse = makeDeferred<Response>();
+    const betterStarted = makeDeferred<void>();
+    const betterResponse = makeDeferred<Response>();
+    const upgraded = makeDeferred<{ readonly source: string | null; readonly level: string }>();
+    let upgrades = 0;
+    await withFetchMock(
+      async (url) => {
+        if (isLrclibRequest(url)) return lrclibSyncedResponse();
+        if (url.includes("unison.betterlyrics.org")) {
+          unisonStarted.resolve();
+          return unisonResponse.promise;
+        }
+        if (url.includes("api.betterlyrics.org")) {
+          betterStarted.resolve();
+          return betterResponse.promise;
+        }
+        return new Response("not found", { status: 404 });
+      },
+      async () => {
+        const initial = await lookupBestLyrics(
+          "Test Artist",
+          "Test Song",
+          "Test Album",
+          200,
+          undefined,
+          {
+            graceMs: 0,
+            totalBudgetMs: 5_000,
+            onUpgrade: (result) => {
+              upgrades += 1;
+              upgraded.resolve({ source: result.source, level: result.level });
+            },
+          },
+        );
+        expect(initial.source).toBe("lrclib");
+        expect(initial.level).toBe("line");
+        await Promise.all([unisonStarted.promise, betterStarted.promise]);
+        unisonResponse.resolve(new Response(PARALLEL_UNISON_WORD_BODY, { status: 200 }));
+        betterResponse.resolve(new Response(PARALLEL_BETTER_WORD_BODY, { status: 200 }));
+        expect(await upgraded.promise).toEqual({ source: "unison", level: "word" });
+        await Promise.resolve();
+        await Promise.resolve();
+        expect(upgrades).toBe(1);
+      },
+    );
+    resetBetterLyricsThrottleForTest();
+  });
+
+  it("resolves none cleanly when every provider rejects or throws synchronously", async () => {
+    resetBetterLyricsThrottleForTest();
+    let calls = 0;
+    await withFetchMock(
+      (url) => {
+        calls += 1;
+        if (calls % 2 === 1) throw new Error(`sync failure ${url}`);
+        return Promise.reject(new Error(`async failure ${url}`));
+      },
+      async (requests) => {
+        const result = await lookupBestLyrics(
+          "Throw Artist",
+          "Throw Song",
+          "Throw Album",
+          200,
+          undefined,
+          { graceMs: 0, totalBudgetMs: 1_000 },
+        );
+        expect(result).toEqual({
+          level: "none",
+          extension: null,
+          content: null,
+          source: null,
+        });
+        expect(requests.length).toBeGreaterThan(0);
+      },
+    );
+  });
+
+  it("aborts hanging providers at the total budget when no fallback exists", async () => {
+    resetBetterLyricsThrottleForTest();
+    const hangingSignals: Array<AbortSignal> = [];
+    await withFetchMock(
+      async (_url, init) => {
+        if (init?.signal) hangingSignals.push(init.signal);
+        return hangingResponse(init?.signal);
+      },
+      async () => {
+        const started = Bun.nanoseconds();
+        const result = await lookupBestLyrics(
+          "Budget Artist",
+          "Budget Song",
+          "Budget Album",
+          200,
+          undefined,
+          { graceMs: 0, totalBudgetMs: 40 },
+        );
+        const elapsedMs = (Bun.nanoseconds() - started) / 1_000_000;
+        expect(result.level).toBe("none");
+        expect(elapsedMs).toBeLessThan(500);
+        expect(hangingSignals.length).toBeGreaterThan(0);
+        expect(hangingSignals.every((signal) => signal.aborted)).toBe(true);
+      },
+    );
+  });
+
+  it("resolves none and aborts all provider tasks when cancelled during an all-none lookup", async () => {
+    resetBetterLyricsThrottleForTest();
+    const controller = new AbortController();
+    const signals: Array<AbortSignal> = [];
+    const firstStarted = makeDeferred<void>();
+    await withFetchMock(
+      async (_url, init) => {
+        if (init?.signal) signals.push(init.signal);
+        firstStarted.resolve();
+        return hangingResponse(init?.signal);
+      },
+      async () => {
+        const lookup = lookupBestLyrics(
+          "Cancel Artist",
+          "Cancel Song",
+          "Cancel Album",
+          200,
+          undefined,
+          { signal: controller.signal, totalBudgetMs: 3_000 },
+        );
+        await firstStarted.promise;
+        await flushMicrotasks();
+        controller.abort();
+        const result = await lookup;
+        expect(result.level).toBe("none");
+        expect(signals.length).toBeGreaterThan(0);
+        expect(signals.every((signal) => signal.aborted)).toBe(true);
+      },
+    );
+  });
+
+  it("handles abort before start and double abort without starting work or upgrades", async () => {
+    resetBetterLyricsThrottleForTest();
+    const preAborted = new AbortController();
+    preAborted.abort();
+    let fetchCalls = 0;
+    await withFetchMock(
+      async () => {
+        fetchCalls += 1;
+        return new Response("not found", { status: 404 });
+      },
+      async () => {
+        const result = await lookupBestLyrics(
+          "Pre Abort Artist",
+          "Pre Abort Song",
+          "Pre Abort Album",
+          200,
+          undefined,
+          { signal: preAborted.signal },
+        );
+        expect(result.level).toBe("none");
+        expect(fetchCalls).toBe(0);
+      },
+    );
+
+    const controller = new AbortController();
+    const betterSignals: Array<AbortSignal> = [];
+    const betterStarted = makeDeferred<void>();
+    const betterResponse = makeDeferred<Response>();
+    let upgrades = 0;
+    await withFetchMock(
+      async (url, init) => {
+        if (isLrclibRequest(url)) return lrclibSyncedResponse();
+        if (url.includes("api.betterlyrics.org")) {
+          if (init?.signal) betterSignals.push(init.signal);
+          betterStarted.resolve();
+          return betterResponse.promise;
+        }
+        return new Response("not found", { status: 404 });
+      },
+      async () => {
+        const lookup = lookupBestLyrics(
+          "Double Abort Artist",
+          "Double Abort Song",
+          "Double Abort Album",
+          200,
+          undefined,
+          {
+            graceMs: 0,
+            onUpgrade: () => {
+              upgrades += 1;
+            },
+            signal: controller.signal,
+          },
+        );
+        const initial = await lookup;
+        expect(initial.source).toBe("lrclib");
+        expect(initial.level).toBe("line");
+        await betterStarted.promise;
+        const signal = betterSignals[0];
+        expect(signal?.aborted).toBe(false);
+        controller.abort();
+        controller.abort();
+        expect(signal?.aborted).toBe(true);
+        betterResponse.resolve(new Response(PARALLEL_BETTER_WORD_BODY, { status: 200 }));
+        await flushMicrotasks();
+        expect(upgrades).toBe(0);
+      },
+    );
+  });
+
+  it("matches parallel results in sequential mode for a deterministic fixture", async () => {
+    resetBetterLyricsThrottleForTest();
+    const handler = async (url: string): Promise<Response> => {
+      if (isLrclibRequest(url)) return lrclibSyncedResponse();
+      if (url.includes("unison.betterlyrics.org")) {
+        return new Response(PARALLEL_UNISON_WORD_BODY, { status: 200 });
+      }
+      return new Response("not found", { status: 404 });
+    };
+    const parallel = await withFetchMock(handler, () =>
+      lookupBestLyrics("Test Artist", "Test Song", "Test Album", 200, undefined, {
+        mode: "parallel",
+      }),
+    );
+    resetBetterLyricsThrottleForTest();
+    const sequential = await withFetchMock(handler, () =>
+      lookupBestLyrics("Test Artist", "Test Song", "Test Album", 200, undefined, {
+        mode: "sequential",
+      }),
+    );
+    expect(parallel.source).toBe("unison");
+    expect(parallel.level).toBe("word");
+    expect(sequential).toEqual(parallel);
+  });
+
+  it("uses a later higher-priority timed reference to validate in-flight word providers", async () => {
+    resetBetterLyricsThrottleForTest();
+    const lrclibStarted = makeDeferred<void>();
+    const lrclibResponse = makeDeferred<Response>();
+    const unisonStarted = makeDeferred<void>();
+    const unisonResponse = makeDeferred<Response>();
+    const neteasePayload = JSON.stringify({ lrc: { lyric: PARALLEL_WRONG_REF_LRC } });
+    await withFetchMock(
+      async (url) => {
+        if (url.includes("/api/search/get")) {
+          return new Response(NETEASE_SEARCH_BODY, { status: 200 });
+        }
+        if (url.includes("/api/song/lyric/v1")) {
+          return new Response(neteasePayload, { status: 200 });
+        }
+        if (isLrclibRequest(url)) {
+          lrclibStarted.resolve();
+          return lrclibResponse.promise;
+        }
+        if (url.includes("unison.betterlyrics.org")) {
+          unisonStarted.resolve();
+          return unisonResponse.promise;
+        }
+        return new Response("not found", { status: 404 });
+      },
+      async () => {
+        const lookup = lookupBestLyrics("Test Artist", "Test Song", "Test Album", 200);
+        await Promise.all([lrclibStarted.promise, unisonStarted.promise]);
+        lrclibResponse.resolve(lrclibSyncedResponse());
+        await flushMicrotasks();
+        unisonResponse.resolve(new Response(PARALLEL_UNISON_WORD_BODY, { status: 200 }));
+        const result = await lookup;
+        expect(result.source).toBe("unison");
+        expect(result.level).toBe("word");
+        expect(result.extension).toBe(".ttml");
+        expect(result.content).toContain(">alpha</span>");
+      },
+    );
+  });
+
+  it("drops a word candidate that disagrees with a higher-priority reference before acceptance", async () => {
+    resetBetterLyricsThrottleForTest();
+    const lrclibStarted = makeDeferred<void>();
+    const lrclibResponse = makeDeferred<Response>();
+    const unisonStarted = makeDeferred<void>();
+    const unisonResponse = makeDeferred<Response>();
+    const neteasePayload = JSON.stringify({ lrc: { lyric: PARALLEL_REF_LRC } });
+    await withFetchMock(
+      async (url) => {
+        if (url.includes("/api/search/get")) {
+          return new Response(NETEASE_SEARCH_BODY, { status: 200 });
+        }
+        if (url.includes("/api/song/lyric/v1")) {
+          return new Response(neteasePayload, { status: 200 });
+        }
+        if (isLrclibRequest(url)) {
+          lrclibStarted.resolve();
+          return lrclibResponse.promise;
+        }
+        if (url.includes("unison.betterlyrics.org")) {
+          unisonStarted.resolve();
+          return unisonResponse.promise;
+        }
+        return new Response("not found", { status: 404 });
+      },
+      async () => {
+        const lookup = lookupBestLyrics("Test Artist", "Test Song", "Test Album", 200);
+        await Promise.all([lrclibStarted.promise, unisonStarted.promise]);
+        unisonResponse.resolve(new Response(PARALLEL_UNISON_WORD_BODY, { status: 200 }));
+        await flushMicrotasks();
+        lrclibResponse.resolve(lrclibSyncedResponse(PARALLEL_WRONG_REF_LRC));
+        const result = await lookup;
+        expect(result.source).toBe("lrclib");
+        expect(result.level).toBe("line");
+        expect(result.content).toContain("wrong line one");
+      },
+    );
+  });
+
+  it("starts BetterLyrics once timed reference arrives late from NhacCuaTui", async () => {
+    resetBetterLyricsThrottleForTest();
+    const nctKey = "nctkey";
+    const timedUrl = "https://cdn.nct.test/timed.hex";
+    const nctStarted = makeDeferred<void>();
+    const nctResponse = makeDeferred<Response>();
+    const betterStarted = makeDeferred<void>();
+    const betterResponse = makeDeferred<Response>();
+    let betterRequests = 0;
+    const plainLyrics = PARALLEL_REF_LRC.split("\n")
+      .map((line) => line.replace(/^\[[^\]]+\]/u, ""))
+      .join("\n");
+    await withFetchMock(
+      async (url) => {
+        if (isLrclibRequest(url)) {
+          return new Response(JSON.stringify({ plainLyrics }), { status: 200 });
+        }
+        if (url.includes("nhaccuatui.com/search")) {
+          nctStarted.resolve();
+          return nctResponse.promise;
+        }
+        if (url.includes("nhaccuatui.com/song/")) {
+          return new Response(nctDetailPage(nctKey, timedUrl), { status: 200 });
+        }
+        if (url === timedUrl) {
+          return new Response(nctEncryptedLrc(PARALLEL_REF_LRC), { status: 200 });
+        }
+        if (url.includes("api.betterlyrics.org")) {
+          betterRequests += 1;
+          betterStarted.resolve();
+          return betterResponse.promise;
+        }
+        return new Response("not found", { status: 404 });
+      },
+      async () => {
+        const lookup = lookupBestLyrics("Test Artist", "Test Song", "Test Album", 200);
+        await nctStarted.promise;
+        await flushMicrotasks();
+        expect(betterRequests).toBe(0);
+        nctResponse.resolve(
+          new Response(nctSearchPage(nctKey, "Test Song", "Test Artist", 200), { status: 200 }),
+        );
+        await betterStarted.promise;
+        betterResponse.resolve(new Response(PARALLEL_BETTER_WORD_BODY, { status: 200 }));
+        const result = await lookup;
+        expect(result.source).toBe("betterlyrics");
+        expect(result.level).toBe("word");
+        expect(betterRequests).toBe(1);
+      },
+    );
+    resetBetterLyricsThrottleForTest();
+  });
+
+  it("promotes a late BetterLyrics line TTML over a delivered LRC fallback", async () => {
+    resetBetterLyricsThrottleForTest();
+    const betterStarted = makeDeferred<void>();
+    const betterResponse = makeDeferred<Response>();
+    const upgraded = makeDeferred<{
+      readonly source: string | null;
+      readonly level: string;
+      readonly extension: string | null;
+    }>();
+    let upgrades = 0;
+    await withFetchMock(
+      async (url) => {
+        if (isLrclibRequest(url)) return lrclibSyncedResponse();
+        if (url.includes("api.betterlyrics.org")) {
+          betterStarted.resolve();
+          return betterResponse.promise;
+        }
+        return new Response("not found", { status: 404 });
+      },
+      async () => {
+        const initial = await lookupBestLyrics(
+          "Test Artist",
+          "Test Song",
+          "Test Album",
+          200,
+          undefined,
+          {
+            graceMs: 0,
+            totalBudgetMs: 5_000,
+            onUpgrade: (result) => {
+              upgrades += 1;
+              upgraded.resolve({
+                source: result.source,
+                level: result.level,
+                extension: result.extension,
+              });
+            },
+          },
+        );
+        expect(initial.source).toBe("lrclib");
+        expect(initial.level).toBe("line");
+        await betterStarted.promise;
+        betterResponse.resolve(
+          new Response(JSON.stringify({ ttml: PARALLEL_LINE_TTML }), { status: 200 }),
+        );
+        expect(await upgraded.promise).toEqual({
+          source: "betterlyrics",
+          level: "line",
+          extension: ".ttml",
+        });
+        await flushMicrotasks();
+        expect(upgrades).toBe(1);
+      },
+    );
+    resetBetterLyricsThrottleForTest();
+  });
+
+  it("bounds concurrent outbound provider requests with an env limit", async () => {
+    resetBetterLyricsThrottleForTest();
+    const previousLimit = process.env.GRACE_LYRICS_MAX_CONCURRENT_REQUESTS;
+    process.env.GRACE_LYRICS_MAX_CONCURRENT_REQUESTS = "1";
+    try {
+      let calls = 0;
+      let active = 0;
+      let maxConcurrent = 0;
+      const firstStarted = makeDeferred<void>();
+      const firstResponse = makeDeferred<Response>();
+      await withFetchMock(
+        async () => {
+          calls += 1;
+          active += 1;
+          maxConcurrent = Math.max(maxConcurrent, active);
+          if (calls === 1) {
+            firstStarted.resolve();
+            try {
+              return await firstResponse.promise;
+            } finally {
+              active -= 1;
+            }
+          }
+          active -= 1;
+          return new Response("not found", { status: 404 });
+        },
+        async () => {
+          const first = lookupBestLyrics(
+            "Request Limit Artist",
+            "Request Limit Song",
+            "Request Limit Album",
+            200,
+            undefined,
+            { graceMs: 0, totalBudgetMs: 1_000 },
+          );
+          const second = lookupBestLyrics(
+            "Request Limit Artist Two",
+            "Request Limit Song Two",
+            "Request Limit Album Two",
+            200,
+            undefined,
+            { graceMs: 0, totalBudgetMs: 1_000 },
+          );
+          await firstStarted.promise;
+          await flushMicrotasks();
+          expect(calls).toBe(1);
+          firstResponse.resolve(new Response("not found", { status: 404 }));
+          const [firstResult, secondResult] = await Promise.all([first, second]);
+          expect(firstResult.level).toBe("none");
+          expect(secondResult.level).toBe("none");
+          expect(maxConcurrent).toBe(1);
+        },
+      );
+    } finally {
+      if (previousLimit === undefined) delete process.env.GRACE_LYRICS_MAX_CONCURRENT_REQUESTS;
+      else process.env.GRACE_LYRICS_MAX_CONCURRENT_REQUESTS = previousLimit;
+      resetBetterLyricsThrottleForTest();
+    }
+  });
+
+  it("bounds concurrent lookup sessions and holds the slot through background upgrades", async () => {
+    resetBetterLyricsThrottleForTest();
+    const previousLimit = process.env.GRACE_LYRICS_MAX_CONCURRENT_LOOKUPS;
+    process.env.GRACE_LYRICS_MAX_CONCURRENT_LOOKUPS = "1";
+    const betterStarted = makeDeferred<void>();
+    const betterResponse = makeDeferred<Response>();
+    const upgraded = makeDeferred<void>();
+    try {
+      await withFetchMock(
+        async (url) => {
+          if (isLrclibRequest(url)) return lrclibSyncedResponse();
+          if (url.includes("api.betterlyrics.org")) {
+            betterStarted.resolve();
+            return betterResponse.promise;
+          }
+          return new Response("not found", { status: 404 });
+        },
+        async (requests) => {
+          const first = await lookupBestLyrics(
+            "Lookup Limit Artist",
+            "Lookup Limit Song",
+            "Lookup Limit Album",
+            200,
+            undefined,
+            {
+              graceMs: 0,
+              totalBudgetMs: 2_000,
+              onUpgrade: () => upgraded.resolve(),
+            },
+          );
+          expect(first.source).toBe("lrclib");
+          expect(first.level).toBe("line");
+          await betterStarted.promise;
+          const requestsWhileBackground = requests.length;
+          const secondLookup = lookupBestLyrics(
+            "Lookup Limit Artist Two",
+            "Lookup Limit Song Two",
+            "Lookup Limit Album Two",
+            200,
+            undefined,
+            { graceMs: 0, totalBudgetMs: 1_000 },
+          );
+          await flushMicrotasks();
+          expect(requests.length).toBe(requestsWhileBackground);
+          betterResponse.resolve(new Response(PARALLEL_BETTER_WORD_BODY, { status: 200 }));
+          await upgraded.promise;
+          const second = await secondLookup;
+          expect(second.source).toBe("lrclib");
+          expect(second.level).toBe("line");
+          expect(requests.length).toBeGreaterThan(requestsWhileBackground);
+          expect(requests.filter(isLrclibRequest)).toHaveLength(2);
+        },
+      );
+    } finally {
+      if (previousLimit === undefined) delete process.env.GRACE_LYRICS_MAX_CONCURRENT_LOOKUPS;
+      else process.env.GRACE_LYRICS_MAX_CONCURRENT_LOOKUPS = previousLimit;
+      resetBetterLyricsThrottleForTest();
+    }
+  });
+
+  it("skips all outbound requests when GRACE_LYRICS_LOOKUP_DISABLED is set", async () => {
+    resetBetterLyricsThrottleForTest();
+    const previousDisabled = process.env.GRACE_LYRICS_LOOKUP_DISABLED;
+    process.env.GRACE_LYRICS_LOOKUP_DISABLED = "1";
+    try {
+      let fetchCalls = 0;
+      await withFetchMock(
+        async () => {
+          fetchCalls += 1;
+          return new Response("not found", { status: 404 });
+        },
+        async () => {
+          const parallel = await lookupBestLyrics(
+            "Disabled Artist",
+            "Disabled Song",
+            "Disabled Album",
+            200,
+          );
+          const sequential = await lookupBestLyrics(
+            "Disabled Artist",
+            "Disabled Song",
+            "Disabled Album",
+            200,
+            undefined,
+            { mode: "sequential" },
+          );
+          expect(parallel.level).toBe("none");
+          expect(sequential.level).toBe("none");
+          expect(fetchCalls).toBe(0);
+        },
+      );
+    } finally {
+      if (previousDisabled === undefined) delete process.env.GRACE_LYRICS_LOOKUP_DISABLED;
+      else process.env.GRACE_LYRICS_LOOKUP_DISABLED = previousDisabled;
+      resetBetterLyricsThrottleForTest();
+    }
   });
 
   it("fixSpaces and uncensor preserve exact parity across timed, untimed, eLRC, Unicode, and censored inputs", () => {

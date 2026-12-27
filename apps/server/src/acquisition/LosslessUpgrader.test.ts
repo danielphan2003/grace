@@ -1140,4 +1140,288 @@ describe("@grace/server/acquisition/LosslessUpgrader", () => {
         ]);
       }).pipe(Effect.provide(makeTestServicesLayer())),
   );
+
+  it.effect(
+    "reconcileSavedOnDemandMatches preserves checked parity across zero local and non-matching local libraries",
+    () =>
+      Effect.gen(function* () {
+        const store = yield* LibraryStore.LibraryStore;
+        const upgrader = yield* LosslessUpgrader.LosslessUpgrader;
+
+        yield* store.upsertTrack({
+          track: Track.make({
+            id: TrackId.make("od_yt_only_virtual"),
+            title: "Ghost Song",
+            artist: "Ghost Artist",
+            artists: ["Ghost Artist"],
+            album: "Ghost Album",
+            durationMs: 180_000,
+            sizeBytes: 0,
+            bitrateKbps: 160,
+            codec: "opus",
+            hasLyrics: false,
+            updatedAtMs: 1_700_000_000_000,
+          }),
+          filePath: "youtube://ghost0001",
+        });
+
+        // Case 1: only virtual tracks exist, so artist matches itself in SELECT DISTINCT artist
+        // but filtered local query returns 0 rows -> must still report checked: 0.
+        expect(yield* upgrader.reconcileSavedOnDemandMatches()).toEqual({ checked: 0, merged: 0 });
+
+        // Case 2: add a virtual track with empty/punctuation-only artist and still no local tracks.
+        yield* store.upsertTrack({
+          track: Track.make({
+            id: TrackId.make("od_yt_blank_artist"),
+            title: "Blank Artist Song",
+            artist: "   ",
+            artists: [],
+            album: "Ghost Album",
+            durationMs: 180_000,
+            sizeBytes: 0,
+            bitrateKbps: 160,
+            codec: "opus",
+            hasLyrics: false,
+            updatedAtMs: 1_700_000_000_000,
+          }),
+          filePath: "youtube://blank0001",
+        });
+        expect(yield* upgrader.reconcileSavedOnDemandMatches()).toEqual({ checked: 0, merged: 0 });
+
+        // Case 3: add an unrelated local track -> checked must now equal virtualRows.length (2).
+        yield* store.upsertTrack({
+          track: Track.make({
+            id: TrackId.make("trk_unrelated_local"),
+            title: "Completely Different",
+            artist: "Unrelated Band",
+            artists: ["Unrelated Band"],
+            album: "Other Album",
+            durationMs: 210_000,
+            sizeBytes: 20_000_000,
+            bitrateKbps: 1000,
+            codec: "flac",
+            hasLyrics: false,
+            updatedAtMs: 1_700_000_000_000,
+          }),
+          filePath: "Unrelated Band/Other Album/01 Completely Different.flac",
+        });
+        expect(yield* upgrader.reconcileSavedOnDemandMatches()).toEqual({ checked: 2, merged: 0 });
+      }).pipe(Effect.provide(makeTestServicesLayer())),
+  );
+
+  it.effect(
+    "reconcileSavedOnDemandMatches matches feat splits, CJK parenthetical aliases, and solo-credit fallbacks with alias prefilter",
+    () =>
+      Effect.gen(function* () {
+        const store = yield* LibraryStore.LibraryStore;
+        const upgrader = yield* LosslessUpgrader.LosslessUpgrader;
+
+        // Local tracks
+        const featLocalId = TrackId.make("trk_feat_local");
+        const cjkLocalId = TrackId.make("trk_cjk_local");
+        const soloLocalId = TrackId.make("trk_solo_local");
+        const noiseLocalId = TrackId.make("trk_noise_local");
+
+        yield* store.upsertTrack({
+          track: Track.make({
+            id: featLocalId,
+            title: "Night Drive",
+            artist: "Lead Artist",
+            artists: ["Lead Artist"],
+            album: "Midnight",
+            durationMs: 200_000,
+            sizeBytes: 25_000_000,
+            bitrateKbps: 1000,
+            codec: "flac",
+            hasLyrics: false,
+            updatedAtMs: 1_700_000_000_000,
+          }),
+          filePath: "Lead Artist/Midnight/01 Night Drive.flac",
+        });
+        yield* store.upsertTrack({
+          track: Track.make({
+            id: cjkLocalId,
+            title: "Qilixiang",
+            artist: "周杰倫 (Jay Chou)",
+            artists: ["周杰倫 (Jay Chou)"],
+            album: "Common Jasmine Orange",
+            durationMs: 240_000,
+            sizeBytes: 28_000_000,
+            bitrateKbps: 1000,
+            codec: "flac",
+            hasLyrics: false,
+            updatedAtMs: 1_700_000_000_000,
+          }),
+          filePath: "Jay Chou/Common Jasmine Orange/01 Qilixiang.flac",
+        });
+        yield* store.upsertTrack({
+          track: Track.make({
+            id: soloLocalId,
+            title: "Sugarcoat",
+            artist: "KISS OF LIFE",
+            artists: ["KISS OF LIFE"],
+            album: "KISS OF LIFE",
+            durationMs: 180_500,
+            sizeBytes: 24_000_000,
+            bitrateKbps: 1024,
+            codec: "flac",
+            hasLyrics: false,
+            updatedAtMs: 1_700_000_000_000,
+          }),
+          filePath: "KISS OF LIFE/KISS OF LIFE/03 Sugarcoat.flac",
+        });
+        yield* store.upsertTrack({
+          track: Track.make({
+            id: noiseLocalId,
+            title: "Unrelated Song",
+            artist: "Some Other Artist",
+            artists: ["Some Other Artist"],
+            album: "Other",
+            durationMs: 180_000,
+            sizeBytes: 18_000_000,
+            bitrateKbps: 900,
+            codec: "flac",
+            hasLyrics: false,
+            updatedAtMs: 1_700_000_000_000,
+          }),
+          filePath: "Some Other Artist/Other/01 Unrelated Song.flac",
+        });
+
+        // Virtual tracks
+        const odFeatId = TrackId.make("od_yt_feat0001");
+        const odCjkId = TrackId.make("od_yt_cjk00001");
+        const odSoloId = TrackId.make("od_yt_solo0001");
+        const odMissId = TrackId.make("od_yt_miss0001");
+
+        yield* store.upsertTrack({
+          track: Track.make({
+            id: odFeatId,
+            title: "Night Drive",
+            artist: "Lead Artist feat. Guest Vocal",
+            artists: ["Lead Artist", "Guest Vocal"],
+            album: "Midnight",
+            durationMs: 200_200,
+            sizeBytes: 0,
+            bitrateKbps: 160,
+            codec: "opus",
+            hasLyrics: false,
+            updatedAtMs: 1_700_000_000_000,
+          }),
+          filePath: "youtube://feat0001",
+        });
+        yield* store.upsertTrack({
+          track: Track.make({
+            id: odCjkId,
+            title: "Qilixiang",
+            artist: "Jay Chou",
+            artists: ["Jay Chou"],
+            album: "Common Jasmine Orange",
+            durationMs: 240_100,
+            sizeBytes: 0,
+            bitrateKbps: 160,
+            codec: "opus",
+            hasLyrics: false,
+            updatedAtMs: 1_700_000_000_000,
+          }),
+          filePath: "youtube://cjk00001",
+        });
+        yield* store.upsertTrack({
+          track: Track.make({
+            id: odSoloId,
+            title: "Sugarcoat (NATTY Solo)",
+            artist: "KISS OF LIFE",
+            artists: ["KISS OF LIFE"],
+            album: "KISS OF LIFE",
+            durationMs: 180_000,
+            sizeBytes: 0,
+            bitrateKbps: 160,
+            codec: "opus",
+            hasLyrics: false,
+            updatedAtMs: 1_700_000_000_000,
+          }),
+          filePath: "youtube://solo0001",
+        });
+        yield* store.upsertTrack({
+          track: Track.make({
+            id: odMissId,
+            title: "Missing Track",
+            artist: "Unknown Artist",
+            artists: ["Unknown Artist"],
+            album: "Unknown",
+            durationMs: 190_000,
+            sizeBytes: 0,
+            bitrateKbps: 160,
+            codec: "opus",
+            hasLyrics: false,
+            updatedAtMs: 1_700_000_000_000,
+          }),
+          filePath: "youtube://miss0001",
+        });
+
+        const result = yield* upgrader.reconcileSavedOnDemandMatches();
+        expect(result).toEqual({ checked: 4, merged: 3 });
+
+        expect(Option.isNone(yield* store.getTrack(odFeatId))).toBe(true);
+        expect(Option.isNone(yield* store.getTrack(odCjkId))).toBe(true);
+        expect(Option.isNone(yield* store.getTrack(odSoloId))).toBe(true);
+        expect(Option.isSome(yield* store.getTrack(odMissId))).toBe(true);
+        expect(Option.isSome(yield* store.getTrack(featLocalId))).toBe(true);
+        expect(Option.isSome(yield* store.getTrack(cjkLocalId))).toBe(true);
+        expect(Option.isSome(yield* store.getTrack(soloLocalId))).toBe(true);
+        expect(Option.isSome(yield* store.getTrack(noiseLocalId))).toBe(true);
+      }).pipe(Effect.provide(makeTestServicesLayer())),
+  );
+
+  it.effect(
+    "reconcileSavedOnDemandMatches chunks queries across more than 500 matching artists and preserves id sort tie-breaks",
+    () =>
+      Effect.gen(function* () {
+        const sql = yield* SqlClient.SqlClient;
+        const upgrader = yield* LosslessUpgrader.LosslessUpgrader;
+        const store = yield* LibraryStore.LibraryStore;
+
+        const user = yield* store.upsertUser({
+          username: "danie",
+          displayName: "Daniel",
+          role: "admin",
+        });
+
+        const totalArtists = 520;
+        for (let i = 0; i < totalArtists; i += 1) {
+          const pad = String(i).padStart(3, "0");
+          const artist = `Chunk Artist ${pad}`;
+          yield* sql`
+            INSERT INTO tracks (id, title, artist, album, duration_ms, size_bytes, codec, has_lyrics, file_path, updated_at_ms)
+            VALUES (${`trk_chunk_${pad}`}, ${`Song ${pad}`}, ${artist}, ${`Album ${pad}`}, 180000, 10000000, 'flac', 0, ${`chunk/${pad}.flac`}, 1700000000000)
+          `;
+          yield* sql`
+            INSERT INTO tracks (id, title, artist, album, duration_ms, size_bytes, codec, has_lyrics, file_path, updated_at_ms)
+            VALUES (${`od_chunk_${pad}`}, ${`Song ${pad}`}, ${artist}, ${`Album ${pad}`}, 180000, 0, 'opus', 0, ${`youtube://chunk${pad}`}, 1700000000000)
+          `;
+        }
+
+        // Add two identical-score local candidates for the same virtual track spanning different artist strings
+        // so chunk ordering + JS sort must still pick trk_tie_a over trk_tie_b.
+        yield* sql`
+          INSERT INTO tracks (id, title, artist, album, duration_ms, size_bytes, codec, has_lyrics, file_path, updated_at_ms)
+          VALUES ('trk_tie_b', 'Shared Title', 'Tie Artist', 'Tie Album', 200000, 10000000, 'flac', 0, 'tie/b.flac', 1700000000000)
+        `;
+        yield* sql`
+          INSERT INTO tracks (id, title, artist, album, duration_ms, size_bytes, codec, has_lyrics, file_path, updated_at_ms)
+          VALUES ('trk_tie_a', 'Shared Title', 'Tie Artist feat. Extra', 'Tie Album', 200000, 10000000, 'flac', 0, 'tie/a.flac', 1700000000000)
+        `;
+        const odTieId = TrackId.make("od_tie_match");
+        yield* sql`
+          INSERT INTO tracks (id, title, artist, album, duration_ms, size_bytes, codec, has_lyrics, file_path, updated_at_ms)
+          VALUES (${odTieId}, 'Shared Title', 'Tie Artist', 'Tie Album', 200000, 0, 'opus', 0, 'youtube://tiematch', 1700000000000)
+        `;
+        yield* store.setFavorite(user.id, odTieId, true);
+
+        const result = yield* upgrader.reconcileSavedOnDemandMatches();
+        expect(result).toEqual({ checked: totalArtists + 1, merged: totalArtists + 1 });
+
+        const favorites = yield* store.listFavorites(user.id);
+        expect(favorites).toEqual([TrackId.make("trk_tie_a")]);
+      }).pipe(Effect.provide(makeTestServicesLayer())),
+  );
 });

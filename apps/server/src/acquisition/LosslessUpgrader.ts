@@ -11,6 +11,7 @@ import * as ServerConfig from "../config/ServerConfig.ts";
 import * as CoverVariants from "../library/CoverVariants.ts";
 import * as LibraryStore from "../library/LibraryStore.ts";
 import {
+  artistAliases,
   cleanSongTitle,
   createLibraryTrackMatcher,
   isVirtualFilePath,
@@ -36,6 +37,7 @@ const MAX_NO_MATCH_COOLDOWN_MS = 7 * 24 * 60 * 60_000;
 const FAILED_COOLDOWN_MS = 60 * 60_000;
 const MAX_FAILED_COOLDOWN_MS = 24 * 60 * 60_000;
 const DEFAULT_SWEEP_LIMIT = 25;
+const ARTIST_QUERY_CHUNK_SIZE = 500;
 
 export const computeTrackUpgradeRetryCooldownMs = (
   status: "no_match" | "failed",
@@ -524,7 +526,40 @@ export const layer = Layer.effect(
       `;
         if (virtualRows.length === 0) return { checked: 0, merged: 0 };
 
-        const localRows = yield* sql<{
+        const wantedAliases = new Set<string>();
+        for (const virtualRow of virtualRows) {
+          for (const alias of artistAliases(virtualRow.artist)) {
+            wantedAliases.add(alias);
+          }
+        }
+
+        const hasLocalTrack = () =>
+          sql<{ readonly found: number }>`
+            SELECT 1 AS found
+            FROM tracks
+            WHERE id NOT LIKE 'od_%' AND file_path NOT LIKE '%://%'
+            LIMIT 1
+          `.pipe(Effect.map((rows) => rows.length > 0));
+
+        const matchingArtists: string[] = [];
+        if (wantedAliases.size > 0) {
+          const artistRows = yield* sql<{ readonly artist: string }>`
+            SELECT DISTINCT artist FROM tracks
+          `;
+          for (const row of artistRows) {
+            if (artistAliases(row.artist).some((alias) => wantedAliases.has(alias))) {
+              matchingArtists.push(row.artist);
+            }
+          }
+        }
+
+        if (matchingArtists.length === 0) {
+          return (yield* hasLocalTrack())
+            ? { checked: virtualRows.length, merged: 0 }
+            : { checked: 0, merged: 0 };
+        }
+
+        type LocalCandidateRow = {
           readonly id: string;
           readonly title: string;
           readonly artist: string;
@@ -532,13 +567,31 @@ export const layer = Layer.effect(
           readonly duration_ms: number;
           readonly codec: string;
           readonly file_path: string;
-        }>`
-        SELECT id, title, artist, album, duration_ms, codec, file_path
-        FROM tracks
-        WHERE id NOT LIKE 'od_%' AND file_path NOT LIKE '%://%'
-        ORDER BY id
-      `;
-        if (localRows.length === 0) return { checked: 0, merged: 0 };
+        };
+
+        const localRows: LocalCandidateRow[] = [];
+        for (let offset = 0; offset < matchingArtists.length; offset += ARTIST_QUERY_CHUNK_SIZE) {
+          const chunk = matchingArtists.slice(offset, offset + ARTIST_QUERY_CHUNK_SIZE);
+          const placeholders = chunk.map(() => "?").join(", ");
+          const chunkRows = yield* sql.unsafe<LocalCandidateRow>(
+            `SELECT id, title, artist, album, duration_ms, codec, file_path
+             FROM tracks
+             WHERE artist IN (${placeholders}) AND id NOT LIKE 'od_%' AND file_path NOT LIKE '%://%'
+             ORDER BY id`,
+            chunk,
+          );
+          for (const row of chunkRows) localRows.push(row);
+        }
+
+        if (localRows.length === 0) {
+          return (yield* hasLocalTrack())
+            ? { checked: virtualRows.length, merged: 0 }
+            : { checked: 0, merged: 0 };
+        }
+
+        if (matchingArtists.length > ARTIST_QUERY_CHUNK_SIZE) {
+          localRows.sort((a, b) => (a.id < b.id ? -1 : a.id > b.id ? 1 : 0));
+        }
 
         const matcher = createLibraryTrackMatcher(
           localRows.map((row) => ({

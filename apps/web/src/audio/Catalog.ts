@@ -783,11 +783,12 @@ export class Catalog {
       stats.syncCursor < this.cursor ||
       (stats.syncCursor === this.cursor && stats.trackCount !== this.tracks.size);
     let cursor = reset ? 0 : this.cursor;
+    const isColdOrReset = cursor === 0;
     const tracks = reset ? new Map<TrackId, Track>() : new Map(this.tracks);
     let tracksChanged = reset;
     while (cursor < stats.syncCursor) {
       if (document.hidden) return;
-      const pageLimit = cursor === 0 ? 1000 : 200;
+      const pageLimit = isColdOrReset || stats.syncCursor - cursor > 200 ? 1000 : 200;
       const syncUrl = this.resolveApi(`/api/sync?cursor=${cursor}&limit=${pageLimit}`);
       const response = init !== undefined ? await fetchFn(syncUrl, init) : await fetchFn(syncUrl);
       if (!response.ok)

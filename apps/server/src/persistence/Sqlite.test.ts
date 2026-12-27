@@ -9,10 +9,10 @@ import * as SqlClient from "effect/sql/SqlClient";
 
 import { describe, expect, it } from "../testing/effectTest.ts";
 import * as Migrations from "./Migrations.ts";
+import Migration0035 from "./Migrations/035_CoverOptimizationQueue.ts";
 import Migration0025 from "./Migrations/025_CoverOptimizeAttemptedAndPartialIndexes.ts";
 import Migration0029 from "./Migrations/029_UpgraderAndCoverIndexes.ts";
 import Migration0030 from "./Migrations/030_NormalizeArtistCredits.ts";
-import Migration0035 from "./Migrations/035_CoverOptimizationQueue.ts";
 import * as Sqlite from "./Sqlite.ts";
 
 const bunDriver: Sqlite.SqliteDriver = {

@@ -1,4 +1,11 @@
-import { HistoryMlPriorsResponse, SyncDeltaResponse, Track, TrackId } from "@grace/contracts";
+import {
+  HistoryMlPriorsResponse,
+  SyncDeltaResponse,
+  Track,
+  TrackId,
+  type YoutubeMusicCommit,
+  type YoutubeMusicExport,
+} from "@grace/contracts";
 import * as Effect from "effect/Effect";
 import * as Schema from "effect/Schema";
 import * as SqlClient from "effect/sql/SqlClient";
@@ -267,7 +274,7 @@ describe("@grace/server/library/HistoryMlPriorsAndSyncDelta", () => {
   );
 
   it.effect(
-    "getHistoryMlPriors and getUserTasteProfile match LEFT JOIN reference after rename and missing track",
+    "getHistoryMlPriors and getUserTasteProfile match LEFT JOIN reference across rename, upsert, delete, transfer, YTM creation, and missing track",
     () =>
       Effect.gen(function* () {
         const store = yield* LibraryStore.LibraryStore;
@@ -389,6 +396,275 @@ describe("@grace/server/library/HistoryMlPriorsAndSyncDelta", () => {
         expect(removed.taste.has("beta trio")).toBe(false);
         expect(removed.taste.get("renamed alpha")).toBe(1);
         expect(removed.taste.has("snapshot ghost")).toBe(false);
+
+        yield* store.upsertTrack({
+          track: makeTrack("trk_parity_a", {
+            title: "Upserted Parity A",
+            artist: "Upserted Alpha",
+          }),
+          filePath: "parity/a.flac",
+        });
+        const upserted = yield* checkParity();
+        expect(upserted.priors.has("renamed alpha")).toBe(false);
+        expect(upserted.priors.get("upserted alpha")).toBe(1);
+        expect(upserted.priors.get("snapshot ghost")).toBe(1);
+        expect(upserted.taste.has("renamed alpha")).toBe(false);
+        expect(upserted.taste.get("upserted alpha")).toBe(1);
+        expect(upserted.taste.has("snapshot ghost")).toBe(false);
+
+        const virtualTrack = makeTrack("od_yt_parity_vid", {
+          title: "Parity Virtual",
+          artist: "Virtual Singer",
+        });
+        const targetTrack = makeTrack("trk_parity_target", {
+          title: "Parity Target",
+          artist: "Target Singer",
+        });
+        yield* store.upsertTrack({
+          track: virtualTrack,
+          filePath: "youtube://parityVid",
+        });
+        yield* store.upsertTrack({
+          track: targetTrack,
+          filePath: "parity/target.flac",
+        });
+        yield* store.recordPlay(user.id, {
+          trackId: virtualTrack.id,
+          positionMs: 0,
+          playedAtMs: BASE_TS + 20 * MINUTE_MS,
+        });
+        yield* store.recordPlay(user.id, {
+          trackId: targetTrack.id,
+          positionMs: 0,
+          playedAtMs: BASE_TS + 25 * MINUTE_MS,
+        });
+        const beforeMerge = yield* checkParity();
+        expect(beforeMerge.priors.get("virtual singer")).toBe(1);
+        expect(beforeMerge.taste.get("virtual singer")).toBe(1);
+
+        yield* store.transferFavoritesAndRemoveTrack(virtualTrack.id, targetTrack.id);
+        const merged = yield* checkParity();
+        expect(merged.priors.has("virtual singer")).toBe(false);
+        expect(merged.priors.get("target singer")).toBe(2);
+        expect(merged.priors.get("snapshot ghost")).toBe(1);
+        expect(merged.taste.has("virtual singer")).toBe(false);
+        expect(merged.taste.get("target singer")).toBe(2);
+        expect(merged.taste.has("snapshot ghost")).toBe(false);
+
+        const ytmExport: YoutubeMusicExport = {
+          schemaVersion: 1,
+          source: "ytmusic-snippet",
+          exportedAt: "2026-12-24T00:00:00Z",
+          likedTracks: [
+            {
+              videoId: "parityVid01",
+              title: "Parity Imported",
+              artists: ["Imported Artist"],
+              album: "Parity Import Album",
+              durationMs: 180_000,
+              orderIndex: 0,
+            },
+          ],
+          playHistory: [
+            {
+              videoId: "parityVid01",
+              title: "Parity Imported",
+              artists: ["Imported Artist"],
+              playedAtMs: BASE_TS + 35 * MINUTE_MS,
+            },
+          ],
+          playlists: [],
+        };
+        const ytmCommit: YoutubeMusicCommit = {
+          payload: ytmExport,
+          importLiked: true,
+          importHistory: true,
+          selectedPlaylists: [],
+          playlistCollisionMode: "merge",
+          queueMissingForAcquisition: true,
+        };
+        const imported = yield* store.importYoutubeMusic(user.id, ytmExport, ytmCommit, {
+          acquisitionAvailable: true,
+        });
+        expect(imported.report.createdTracks).toBe(1);
+        const afterImport = yield* checkParity();
+        expect(afterImport.priors.get("imported artist")).toBe(1);
+        expect(afterImport.priors.get("snapshot ghost")).toBe(1);
+        expect(afterImport.taste.get("imported artist")).toBe(1);
+        expect(afterImport.taste.has("snapshot ghost")).toBe(false);
+      }).pipe(Effect.provide(testServicesLayer)),
+  );
+
+  it.effect(
+    "getHistoryMlPriors and getUserTasteProfile match LEFT JOIN reference across randomized edits",
+    () =>
+      Effect.gen(function* () {
+        const store = yield* LibraryStore.LibraryStore;
+        const sql = yield* SqlClient.SqlClient;
+        const user = yield* store.upsertUser({
+          username: "artist-cache-random",
+          displayName: "Artist Cache Random",
+          role: "member",
+        });
+        const trackIds = Array.from({ length: 6 }, (_, index) => TrackId.make(`trk_rand_${index}`));
+        const alive = new Set<string>(trackIds);
+        for (const [index, id] of trackIds.entries()) {
+          yield* store.upsertTrack({
+            track: makeTrack(id, {
+              title: `Random ${id}`,
+              artist: `Seed Artist ${index}`,
+              album: "Random Album",
+            }),
+            filePath: `rand/${id}.flac`,
+          });
+          yield* store.recordPlay(user.id, {
+            trackId: id,
+            positionMs: 1_000,
+            playedAtMs: BASE_TS + index * MINUTE_MS,
+          });
+        }
+        const missingTrackId = "trk_rand_missing";
+        const missingPlayedAtMs = BASE_TS + 20 * MINUTE_MS;
+        yield* sql`
+          INSERT INTO play_events (
+            user_id, track_id, title, artist, album, duration_ms, played_at_ms, position_ms, source
+          ) VALUES (
+            ${user.id}, ${missingTrackId}, 'Random Missing', 'Missing Snapshot', 'Missing Album',
+            180000, ${missingPlayedAtMs}, 0, 'import'
+          )
+        `;
+        yield* sql`
+          INSERT INTO listening_history (
+            user_id, track_id, last_played_at_ms, last_position_ms, play_count
+          ) VALUES (${user.id}, ${missingTrackId}, ${missingPlayedAtMs}, 0, 1)
+        `;
+
+        const sortedEntries = (map: ReadonlyMap<string, number>) =>
+          [...map.entries()].sort(([a], [b]) => a.localeCompare(b));
+        const checkParity = Effect.fn("checkRandomArtistParity")(function* () {
+          const priorRows = yield* sql<{ readonly artist: string }>`
+            SELECT COALESCE(t.artist, p.artist) AS artist
+            FROM play_events p
+            LEFT JOIN tracks t ON t.id = p.track_id
+            WHERE p.user_id = ${user.id} AND p.played_at_ms > 0
+          `;
+          const expectedPriors = new Map<string, number>();
+          for (const row of priorRows) {
+            const key = row.artist.trim().toLowerCase();
+            if (key.length > 0) expectedPriors.set(key, (expectedPriors.get(key) ?? 0) + 1);
+          }
+          const tasteRows = yield* sql<{
+            readonly artist: string | null;
+            readonly play_count: number;
+          }>`
+            SELECT t.artist, h.play_count
+            FROM listening_history h
+            LEFT JOIN tracks t ON t.id = h.track_id
+            WHERE h.user_id = ${user.id} AND h.play_count > 0
+          `;
+          const expectedTaste = new Map<string, number>();
+          for (const row of tasteRows) {
+            const key = row.artist?.trim().toLowerCase();
+            if (key !== undefined && key.length > 0) {
+              expectedTaste.set(key, (expectedTaste.get(key) ?? 0) + row.play_count);
+            }
+          }
+          const priors = yield* store.getHistoryMlPriors(user.id, 0);
+          const actualPriors = new Map(
+            priors.artists.map((artist) => [artist.artist.trim().toLowerCase(), artist.plays]),
+          );
+          expect(sortedEntries(actualPriors)).toEqual(sortedEntries(expectedPriors));
+          expect(actualPriors.get("missing snapshot")).toBe(1);
+          const taste = yield* store.getUserTasteProfile(user.id);
+          expect(sortedEntries(taste.artistPlayCounts)).toEqual(sortedEntries(expectedTaste));
+          expect(taste.artistPlayCounts.has("missing snapshot")).toBe(false);
+        });
+
+        yield* checkParity();
+        let seed = 0x51f15e;
+        const nextInt = () => {
+          seed = (Math.imul(seed, 1_664_525) + 1_013_904_223) >>> 0;
+          return seed;
+        };
+        const pickAlive = () => {
+          const list = [...alive];
+          return list[nextInt() % list.length]!;
+        };
+        for (let step = 0; step < 30; step += 1) {
+          const op = step % 5;
+          const ts = BASE_TS + (30 + step) * MINUTE_MS;
+          if (op === 0) {
+            const id = pickAlive();
+            const artist = `Renamed Artist ${step}`;
+            yield* store.applyTrackMetadataUpdate({
+              id: TrackId.make(id),
+              title: `Random ${id}`,
+              artist,
+              artists: [artist],
+              album: "Random Album",
+              verifiedAtMs: null,
+              source: "test",
+              updatedAtMs: ts,
+            });
+          } else if (op === 1) {
+            const id = trackIds[nextInt() % trackIds.length]!;
+            const artist = `Upserted Artist ${step}`;
+            yield* store.upsertTrack({
+              track: makeTrack(id, {
+                title: `Random ${id}`,
+                artist,
+                album: "Random Album",
+                updatedAtMs: ts,
+              }),
+              filePath: `rand/${id}.flac`,
+            });
+            alive.add(id);
+          } else if (op === 2) {
+            if (alive.size > 2) {
+              const id = pickAlive();
+              yield* store.removeTrackById(TrackId.make(id));
+              alive.delete(id);
+            } else {
+              const id = pickAlive();
+              const artist = `Fallback Artist ${step}`;
+              yield* store.upsertTrack({
+                track: makeTrack(id, {
+                  title: `Random ${id}`,
+                  artist,
+                  album: "Random Album",
+                  updatedAtMs: ts,
+                }),
+                filePath: `rand/${id}.flac`,
+              });
+            }
+          } else if (op === 3) {
+            if (alive.size > 1) {
+              const from = pickAlive();
+              let to = pickAlive();
+              if (to === from) {
+                const list = [...alive];
+                to = list[(list.indexOf(from) + 1) % list.length]!;
+              }
+              yield* store.transferFavoritesAndRemoveTrack(TrackId.make(from), TrackId.make(to));
+              alive.delete(from);
+            } else {
+              const id = pickAlive();
+              yield* store.recordPlay(user.id, {
+                trackId: TrackId.make(id),
+                positionMs: 1_000,
+                playedAtMs: ts,
+              });
+            }
+          } else {
+            const id = pickAlive();
+            yield* store.recordPlay(user.id, {
+              trackId: TrackId.make(id),
+              positionMs: 1_000,
+              playedAtMs: ts,
+            });
+          }
+          yield* checkParity();
+        }
       }).pipe(Effect.provide(testServicesLayer)),
   );
 

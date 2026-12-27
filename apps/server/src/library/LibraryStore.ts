@@ -1654,6 +1654,10 @@ const make = Effect.gen(function* () {
   let cachedKnownArtistNames:
     | { readonly generation: number; readonly names: ReadonlySet<string> }
     | undefined = undefined;
+  // Shared by priors and taste, cleared on every catalog generation bump (retained memory
+  // is bounded by the current catalog, ~100k entries is single-digit to low-tens MiB).
+  // Every track add/remove/artist write must call invalidateCatalogCounts: upsertTrackBatch
+  // (scan, YTM/on-demand), applyTrackMetadataUpdate, removeTrackBatch, and YTM/transfer paths.
   let cachedTrackArtistById:
     | { readonly generation: number; readonly artists: ReadonlyMap<string, string> }
     | undefined = undefined;
@@ -2185,7 +2189,7 @@ const make = Effect.gen(function* () {
   const loadTrackArtistById = Effect.fnUntraced(function* () {
     const generation = catalogCountsGeneration;
     if (cachedTrackArtistById !== undefined && cachedTrackArtistById.generation === generation) {
-      return cachedTrackArtistById.artists;
+      return cachedTrackArtistById;
     }
     const rows = yield* reader<{ readonly id: string; readonly artist: string }>`
       SELECT id, artist FROM tracks
@@ -2194,10 +2198,20 @@ const make = Effect.gen(function* () {
     for (const row of rows) {
       artists.set(row.id, row.artist);
     }
+    const snapshot = { generation, artists };
     if (catalogCountsGeneration === generation) {
-      cachedTrackArtistById = { generation, artists };
+      cachedTrackArtistById = snapshot;
     }
-    return artists;
+    return snapshot;
+  });
+
+  // Untraced helper: if a catalog mutation races with the full-table scan, retry once.
+  const loadConsistentTrackArtistById = Effect.fnUntraced(function* () {
+    const snapshot = yield* loadTrackArtistById();
+    if (snapshot.generation === catalogCountsGeneration) {
+      return snapshot;
+    }
+    return yield* loadTrackArtistById();
   });
 
   const resolveTrackArtists = (
@@ -6655,36 +6669,50 @@ const make = Effect.gen(function* () {
     if (cached !== undefined) {
       cachedTasteProfiles.delete(cacheKey);
     }
-    const generation = tasteProfileGeneration;
+    // Untraced helper: internal snapshot read covered by getUserTasteProfile span.
+    const readTasteInputs = Effect.fnUntraced(function* () {
+      const generation = tasteProfileGeneration;
+      const favRows = yield* reader<{ readonly track_id: string }>`
+        SELECT track_id FROM favorite_tracks WHERE user_id = ${userId}
+      `;
+      const histRows = yield* reader<{
+        readonly track_id: string;
+        readonly play_count: number;
+      }>`
+        SELECT h.track_id, h.play_count
+        FROM listening_history h
+        WHERE h.user_id = ${userId} AND h.play_count > 0
+      `;
+      const recentRows = yield* reader<{
+        readonly track_id: string;
+        readonly played_at_ms: number;
+      }>`
+        SELECT track_id, played_at_ms
+        FROM play_events INDEXED BY idx_play_events_user_played_at
+        WHERE user_id = ${userId}
+          AND track_id IS NOT NULL
+          AND played_at_ms >= ${recentCutoffMs}
+      `;
+      const artistSnapshot =
+        histRows.length > 0 ? yield* loadConsistentTrackArtistById() : undefined;
+      const consistent =
+        generation === tasteProfileGeneration &&
+        (artistSnapshot === undefined || artistSnapshot.generation === catalogCountsGeneration);
+      return { favRows, histRows, recentRows, artistSnapshot, consistent };
+    });
+    let inputs = yield* readTasteInputs();
+    if (!inputs.consistent) {
+      inputs = yield* readTasteInputs();
+    }
+    const { favRows, histRows, recentRows } = inputs;
+    const artistById = inputs.artistSnapshot?.artists;
 
-    const favRows = yield* reader<{ readonly track_id: string }>`
-      SELECT track_id FROM favorite_tracks WHERE user_id = ${userId}
-    `;
-    const histRows = yield* reader<{
-      readonly track_id: string;
-      readonly play_count: number;
-    }>`
-      SELECT h.track_id, h.play_count
-      FROM listening_history h
-      WHERE h.user_id = ${userId} AND h.play_count > 0
-    `;
-    const recentRows = yield* reader<{
-      readonly track_id: string;
-      readonly played_at_ms: number;
-    }>`
-      SELECT track_id, played_at_ms
-      FROM play_events INDEXED BY idx_play_events_user_played_at
-      WHERE user_id = ${userId}
-        AND track_id IS NOT NULL
-        AND played_at_ms >= ${recentCutoffMs}
-    `;
-
-    const artistById = histRows.length > 0 ? yield* loadTrackArtistById() : undefined;
     const favoriteTrackIds = new Set(favRows.map((row) => row.track_id));
     const trackPlayCounts = new Map<string, number>();
     const artistPlayCounts = new Map<string, number>();
     for (const row of histRows) {
       trackPlayCounts.set(row.track_id, row.play_count);
+      // Missing tracks have no map entry and add no artist, matching LEFT JOIN tracks.
       const artistKey = artistById?.get(row.track_id)?.trim().toLowerCase();
       if (artistKey !== undefined && artistKey.length > 0) {
         artistPlayCounts.set(artistKey, (artistPlayCounts.get(artistKey) ?? 0) + row.play_count);
@@ -6705,7 +6733,7 @@ const make = Effect.gen(function* () {
       artistPlayCounts,
       recentlyPlayedTrackIds,
     };
-    if (generation === tasteProfileGeneration) {
+    if (inputs.consistent) {
       writeCacheEntry(
         cachedTasteProfiles,
         cacheKey,
@@ -6845,6 +6873,9 @@ const make = Effect.gen(function* () {
       entry.daypartPlays[dpIdx] = (entry.daypartPlays[dpIdx] ?? 0) + 1;
     }
 
+    // Missing track ids are deleted tracks: fall back to the event snapshot artist, matching
+    // LEFT JOIN COALESCE(t.artist, p.artist). Existing-track ids are always in the map at
+    // the current catalog generation, and racing snapshots are retried before folding.
     const artist =
       (row.track_id !== null ? artistById?.get(row.track_id) : undefined) ?? row.artist;
     const trimmedArtist = artist.trim();
@@ -7023,10 +7054,13 @@ const make = Effect.gen(function* () {
           prevTs = row.played_at_ms;
         }
         if (monotonic) {
-          const artistById = yield* loadTrackArtistById();
-          if (generation === statsGeneration) {
+          const artistSnapshot = yield* loadConsistentTrackArtistById();
+          if (
+            generation === statsGeneration &&
+            artistSnapshot.generation === catalogCountsGeneration
+          ) {
             for (const row of deltaRows) {
-              foldHistoryMlEvent(existing, row, clampedTz, artistById);
+              foldHistoryMlEvent(existing, row, clampedTz, artistSnapshot.artists);
             }
             existing.response = buildHistoryMlPriorsResponse(existing, clampedTz);
             existing.dirty = false;
@@ -7036,26 +7070,38 @@ const make = Effect.gen(function* () {
       }
     }
 
-    const generation = statsGeneration;
-    const rows = yield* reader<HistoryMlPlayEventRow>`
-      SELECT
-        p.id,
-        p.track_id,
-        p.artist,
-        p.played_at_ms
-      FROM play_events p
-      WHERE p.user_id = ${userId} AND p.played_at_ms > 0
-      ORDER BY p.played_at_ms ASC, p.id ASC
-    `;
-    const artistById = rows.length > 0 ? yield* loadTrackArtistById() : undefined;
+    // Untraced helper: internal snapshot read covered by getHistoryMlPriors span.
+    const readColdHistoryMlInput = Effect.fnUntraced(function* () {
+      const generation = statsGeneration;
+      const rows = yield* reader<HistoryMlPlayEventRow>`
+        SELECT
+          p.id,
+          p.track_id,
+          p.artist,
+          p.played_at_ms
+        FROM play_events p
+        WHERE p.user_id = ${userId} AND p.played_at_ms > 0
+        ORDER BY p.played_at_ms ASC, p.id ASC
+      `;
+      const artistSnapshot = rows.length > 0 ? yield* loadConsistentTrackArtistById() : undefined;
+      const consistent =
+        generation === statsGeneration &&
+        (artistSnapshot === undefined || artistSnapshot.generation === catalogCountsGeneration);
+      return { rows, artistSnapshot, consistent };
+    });
+    let cold = yield* readColdHistoryMlInput();
+    if (!cold.consistent) {
+      cold = yield* readColdHistoryMlInput();
+    }
 
     const acc = createEmptyHistoryMlAcc();
-    for (const row of rows) {
+    const artistById = cold.artistSnapshot?.artists;
+    for (const row of cold.rows) {
       foldHistoryMlEvent(acc, row, clampedTz, artistById);
     }
     const response = buildHistoryMlPriorsResponse(acc, clampedTz);
     acc.response = response;
-    if (generation === statsGeneration) {
+    if (cold.consistent) {
       writeCacheEntry(cachedHistoryMlPriors, cacheKey, acc, MAX_HISTORY_ML_PRIOR_CACHE_ENTRIES);
     }
     return response;

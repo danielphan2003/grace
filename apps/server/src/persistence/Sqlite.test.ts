@@ -48,6 +48,9 @@ describe("@grace/server/persistence/Sqlite", () => {
           expect(status.journalSizeLimitBytes).toBe(Sqlite.WAL_SIZE_LIMIT_BYTES);
           expect(status.databaseBytes).toBeGreaterThan(0);
 
+          const manifestIds = Migrations.migrationManifest.map(([id]) => id);
+          expect(manifestIds).toEqual([...manifestIds].sort((a, b) => a - b));
+          expect(new Set(manifestIds).size).toBe(manifestIds.length);
           const applied = yield* writer<{ readonly migration_id: number; readonly name: string }>`
             SELECT migration_id, name FROM effect_sql_migrations ORDER BY migration_id ASC
           `;
@@ -849,22 +852,26 @@ describe("@grace/server/persistence/Sqlite", () => {
 
           yield* Migration0034;
 
-          const created = yield* writer<{ readonly name: string }>`
-            SELECT name FROM sqlite_schema
+          const created = yield* writer<{
+            readonly name: string;
+            readonly sql: string;
+          }>`
+            SELECT name, sql FROM sqlite_schema
             WHERE type = 'index' AND name = 'idx_play_events_user_played_at_id'
           `;
           expect(created.map((row) => row.name)).toEqual(["idx_play_events_user_played_at_id"]);
+          expect(created[0]?.sql).toContain("WHERE played_at_ms > 0");
 
           yield* writer`
             INSERT INTO users (id, username, display_name, role, created_at_ms)
-            VALUES ('user_m33', 'm33', 'M33', 'member', 1)
+            VALUES ('user_m34', 'm34', 'M34', 'member', 1)
           `;
           yield* writer`
             WITH RECURSIVE seq(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM seq WHERE n < 100)
             INSERT INTO play_events (
               user_id, track_id, title, artist, album, duration_ms, played_at_ms, position_ms, source
             )
-            SELECT 'user_m33', NULL, 'Title', 'Artist', 'Album', 1000, 1000 + n, 0, 'grace'
+            SELECT 'user_m34', NULL, 'Title', 'Artist', 'Album', 1000, 1000 + n, 0, 'grace'
             FROM seq
           `;
           yield* writer`ANALYZE`;
@@ -873,7 +880,7 @@ describe("@grace/server/persistence/Sqlite", () => {
             EXPLAIN QUERY PLAN
             SELECT p.id, p.track_id, p.artist, p.played_at_ms
             FROM play_events p
-            WHERE p.user_id = ${"user_m33"} AND p.played_at_ms > 0
+            WHERE p.user_id = ${"user_m34"} AND p.played_at_ms > 0
             ORDER BY p.played_at_ms ASC, p.id ASC
           `;
           const fullDetails = fullPlan.map((row) => row.detail).join("\n");
@@ -885,7 +892,7 @@ describe("@grace/server/persistence/Sqlite", () => {
             EXPLAIN QUERY PLAN
             SELECT p.id, p.track_id, p.artist, p.played_at_ms
             FROM play_events p NOT INDEXED
-            WHERE p.user_id = ${"user_m33"} AND p.id > ${1} AND p.played_at_ms > 0
+            WHERE p.user_id = ${"user_m34"} AND p.id > ${1} AND p.played_at_ms > 0
             ORDER BY p.id ASC
           `;
           const deltaDetails = deltaPlan.map((row) => row.detail).join("\n");

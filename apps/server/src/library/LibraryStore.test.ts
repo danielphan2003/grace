@@ -1057,6 +1057,202 @@ describe("@grace/server/library/LibraryStore performance paths", () => {
   );
 
   it.effect(
+    "artist map cache reloads once after each catalog mutation and keeps missing-track fallbacks",
+    () => {
+      const queries: string[] = [];
+      return Effect.gen(function* () {
+        const store = yield* LibraryStore.LibraryStore;
+        const sql = yield* SqlClient.SqlClient;
+        const user = yield* store.upsertUser({
+          username: "artist-map-refresh",
+          displayName: "Artist Map Refresh",
+          role: "member",
+        });
+        const trackA = makeTrack("trk_map_a", {
+          title: "Map A",
+          artist: "Original Alpha",
+          album: "Map Album",
+        });
+        const trackB = makeTrack("trk_map_b", {
+          title: "Map B",
+          artist: "Original Beta",
+          album: "Map Album",
+        });
+        const virtualTrack = makeTrack("od_yt_map_vid", {
+          title: "Map Virtual",
+          artist: "Virtual Artist",
+          album: "Map Album",
+        });
+        const targetTrack = makeTrack("trk_map_target", {
+          title: "Map Target",
+          artist: "Target Artist",
+          album: "Map Album",
+        });
+        const baseTs = 1_796_880_000_000;
+        for (const [track, filePath, offsetMin] of [
+          [trackA, "map-a.flac", 1],
+          [trackB, "map-b.flac", 2],
+          [virtualTrack, "youtube://mapVid", 3],
+          [targetTrack, "map-target.flac", 4],
+        ] as const) {
+          yield* store.upsertTrack({ track, filePath });
+          yield* store.recordPlay(user.id, {
+            trackId: track.id,
+            positionMs: 0,
+            playedAtMs: baseTs + offsetMin * 60_000,
+          });
+        }
+        const missingId = "trk_map_missing";
+        const missingPlayedAtMs = baseTs + 5 * 60_000;
+        yield* sql`
+          INSERT INTO play_events (
+            user_id, track_id, title, artist, album, duration_ms, played_at_ms, position_ms, source
+          ) VALUES (
+            ${user.id}, ${missingId}, 'Map Missing', 'Snapshot Ghost', 'Map Album',
+            180000, ${missingPlayedAtMs}, 0, 'import'
+          )
+        `;
+        yield* sql`
+          INSERT INTO listening_history (
+            user_id, track_id, last_played_at_ms, last_position_ms, play_count
+          ) VALUES (${user.id}, ${missingId}, ${missingPlayedAtMs}, 0, 1)
+        `;
+
+        const mapQuery = "SELECT id, artist FROM tracks";
+        const countMapLoads = () => queries.filter((query) => query.includes(mapQuery)).length;
+        const artistPlays = (
+          priors: {
+            readonly artists: ReadonlyArray<{ readonly artist: string; readonly plays: number }>;
+          },
+          artist: string,
+        ) => priors.artists.find((entry) => entry.artist === artist)?.plays;
+
+        queries.length = 0;
+        const coldPriors = yield* store.getHistoryMlPriors(user.id, 0);
+        expect(countMapLoads()).toBe(1);
+        expect(artistPlays(coldPriors, "Virtual Artist")).toBe(1);
+        expect(artistPlays(coldPriors, "Snapshot Ghost")).toBe(1);
+        const coldTaste = yield* store.getUserTasteProfile(user.id);
+        expect(countMapLoads()).toBe(1);
+        expect(coldTaste.artistPlayCounts.get("target artist")).toBe(1);
+        expect(coldTaste.artistPlayCounts.has("snapshot ghost")).toBe(false);
+
+        yield* store.applyTrackMetadataUpdate({
+          id: trackA.id,
+          title: trackA.title,
+          artist: "Renamed Alpha",
+          artists: ["Renamed Alpha"],
+          album: trackA.album,
+          verifiedAtMs: null,
+          source: "test",
+          updatedAtMs: baseTs + 10 * 60_000,
+        });
+        queries.length = 0;
+        const renamedPriors = yield* store.getHistoryMlPriors(user.id, 0);
+        expect(countMapLoads()).toBe(1);
+        expect(artistPlays(renamedPriors, "Renamed Alpha")).toBe(1);
+        expect(artistPlays(renamedPriors, "Original Alpha")).toBeUndefined();
+        expect(artistPlays(renamedPriors, "Snapshot Ghost")).toBe(1);
+        const renamedTaste = yield* store.getUserTasteProfile(user.id);
+        expect(countMapLoads()).toBe(1);
+        expect(renamedTaste.artistPlayCounts.get("renamed alpha")).toBe(1);
+        expect(renamedTaste.artistPlayCounts.has("original alpha")).toBe(false);
+        expect(renamedTaste.artistPlayCounts.has("snapshot ghost")).toBe(false);
+
+        yield* store.upsertTrack({
+          track: makeTrack("trk_map_b", {
+            title: trackB.title,
+            artist: "Upserted Beta",
+            album: trackB.album,
+            updatedAtMs: baseTs + 11 * 60_000,
+          }),
+          filePath: "map-b.flac",
+        });
+        queries.length = 0;
+        const upsertedTaste = yield* store.getUserTasteProfile(user.id);
+        expect(countMapLoads()).toBe(1);
+        expect(upsertedTaste.artistPlayCounts.get("upserted beta")).toBe(1);
+        expect(upsertedTaste.artistPlayCounts.has("original beta")).toBe(false);
+        const upsertedPriors = yield* store.getHistoryMlPriors(user.id, 0);
+        expect(countMapLoads()).toBe(1);
+        expect(artistPlays(upsertedPriors, "Upserted Beta")).toBe(1);
+        expect(artistPlays(upsertedPriors, "Snapshot Ghost")).toBe(1);
+
+        yield* store.removeTrackById(trackA.id);
+        queries.length = 0;
+        const deletedPriors = yield* store.getHistoryMlPriors(user.id, 0);
+        expect(countMapLoads()).toBe(1);
+        expect(artistPlays(deletedPriors, "Renamed Alpha")).toBeUndefined();
+        expect(artistPlays(deletedPriors, "Original Alpha")).toBe(1);
+        expect(artistPlays(deletedPriors, "Snapshot Ghost")).toBe(1);
+        const deletedTaste = yield* store.getUserTasteProfile(user.id);
+        expect(countMapLoads()).toBe(1);
+        expect(deletedTaste.artistPlayCounts.has("renamed alpha")).toBe(false);
+        expect(deletedTaste.artistPlayCounts.has("original alpha")).toBe(false);
+
+        yield* store.transferFavoritesAndRemoveTrack(virtualTrack.id, targetTrack.id);
+        queries.length = 0;
+        const mergedTaste = yield* store.getUserTasteProfile(user.id);
+        expect(countMapLoads()).toBe(1);
+        expect(mergedTaste.artistPlayCounts.get("target artist")).toBe(2);
+        expect(mergedTaste.artistPlayCounts.has("virtual artist")).toBe(false);
+        const mergedPriors = yield* store.getHistoryMlPriors(user.id, 0);
+        expect(countMapLoads()).toBe(1);
+        expect(artistPlays(mergedPriors, "Target Artist")).toBe(2);
+        expect(artistPlays(mergedPriors, "Virtual Artist")).toBeUndefined();
+        expect(artistPlays(mergedPriors, "Snapshot Ghost")).toBe(1);
+
+        const ytmExport: YoutubeMusicExport = {
+          schemaVersion: 1,
+          source: "ytmusic-snippet",
+          exportedAt: "2026-12-24T00:00:00Z",
+          likedTracks: [
+            {
+              videoId: "mapVidNew01",
+              title: "Map Imported",
+              artists: ["Imported Map Artist"],
+              album: "Map Album",
+              durationMs: 180_000,
+              orderIndex: 0,
+            },
+          ],
+          playHistory: [
+            {
+              videoId: "mapVidNew01",
+              title: "Map Imported",
+              artists: ["Imported Map Artist"],
+              playedAtMs: baseTs + 55 * 60_000,
+            },
+          ],
+          playlists: [],
+        };
+        const ytmCommit: YoutubeMusicCommit = {
+          payload: ytmExport,
+          importLiked: true,
+          importHistory: true,
+          selectedPlaylists: [],
+          playlistCollisionMode: "merge",
+          queueMissingForAcquisition: true,
+        };
+        const imported = yield* store.importYoutubeMusic(user.id, ytmExport, ytmCommit, {
+          acquisitionAvailable: true,
+        });
+        expect(imported.report.createdTracks).toBe(1);
+        queries.length = 0;
+        const ytmPriors = yield* store.getHistoryMlPriors(user.id, 0);
+        expect(countMapLoads()).toBe(1);
+        expect(artistPlays(ytmPriors, "Imported Map Artist")).toBe(1);
+        expect(artistPlays(ytmPriors, "Snapshot Ghost")).toBe(1);
+        const ytmTaste = yield* store.getUserTasteProfile(user.id);
+        expect(countMapLoads()).toBe(1);
+        expect(ytmTaste.artistPlayCounts.get("imported map artist")).toBe(1);
+        expect(ytmTaste.artistPlayCounts.has("snapshot ghost")).toBe(false);
+        expect(queries.some((query) => query.includes("LEFT JOIN tracks"))).toBe(false);
+      }).pipe(Effect.provide(makeSpiedStoreLayer(queries)));
+    },
+  );
+
+  it.effect(
     "getUserTasteProfile caches per-user results and invalidates on every history, favorite, and track-artist mutation",
     () =>
       Effect.gen(function* () {

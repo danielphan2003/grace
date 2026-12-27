@@ -1095,8 +1095,16 @@ export const updateProviderEnvironment = Effect.fn("GraceOperations.updateProvid
 );
 
 const METADATA_CACHE_TTL_MS = 7 * 24 * 60 * 60 * 1000;
+const METADATA_PENDING_CACHE_TTL_MS = 60_000;
+const MAX_BACKGROUND_METADATA_REFRESHES = 4;
 const inflightArtistRefreshes = new Set<string>();
 const inflightAlbumRefreshes = new Set<string>();
+let activeBackgroundMetadataRefreshes = 0;
+const backgroundMetadataCompletions = new Set<Promise<void>>();
+
+export const waitForMetadataRefreshesForTest = async (): Promise<void> => {
+  await Promise.all(backgroundMetadataCompletions);
+};
 
 const normalizeMetadataKey = (value: string): string =>
   value
@@ -1140,6 +1148,7 @@ const ExternalArtistCachePayload = Schema.Struct({
   ),
   fetchedAtMs: Schema.optionalKey(Schema.Int),
   cacheVersion: Schema.optionalKey(Schema.Int),
+  enrichmentPending: Schema.optionalKey(Schema.Boolean),
 });
 type ExternalArtistCachePayload = typeof ExternalArtistCachePayload.Type;
 const decodeExternalArtistPayload = Schema.decodeUnknownOption(ExternalArtistCachePayload);
@@ -1152,6 +1161,7 @@ const ExternalAlbumCachePayload = Schema.Struct({
   note: Schema.optionalKey(Schema.String),
   coverUrl: Schema.optionalKey(Schema.String),
   fetchedAtMs: Schema.optionalKey(Schema.Int),
+  enrichmentPending: Schema.optionalKey(Schema.Boolean),
 });
 type ExternalAlbumCachePayload = typeof ExternalAlbumCachePayload.Type;
 const decodeExternalAlbumPayload = Schema.decodeUnknownOption(ExternalAlbumCachePayload);
@@ -1169,12 +1179,13 @@ const parseJsonOption = (raw: string): Option.Option<unknown> => {
 const ARTIST_METADATA_CACHE_VERSION = 2;
 
 const fetchAndCacheArtistMetadata = Effect.fn("GraceOperations.fetchAndCacheArtistMetadata")(
-  function* (cacheKey: string, artistName: string) {
+  function* (cacheKey: string, artistName: string, background = false) {
     const store = yield* LibraryStore.LibraryStore;
     const now = yield* Clock.currentTimeMillis;
+    const enrichmentQuery = background ? "&enrichment=full" : "";
     const upstream = yield* fetchAcquisitionJson(
-      `/artist/metadata?name=${encodeURIComponent(artistName)}`,
-      { timeoutMs: 10_000 },
+      `/artist/metadata?name=${encodeURIComponent(artistName)}${enrichmentQuery}`,
+      { timeoutMs: background ? 15_000 : 10_000 },
     ).pipe(Effect.option);
     if (Option.isNone(upstream) || !upstream.value.ok) {
       return Option.none<ExternalArtistCachePayload>();
@@ -1188,12 +1199,28 @@ const fetchAndCacheArtistMetadata = Effect.fn("GraceOperations.fetchAndCacheArti
       fetchedAtMs: decoded.value.fetchedAtMs ?? now,
       cacheVersion: ARTIST_METADATA_CACHE_VERSION,
     };
+    const enrichmentPending = payload.enrichmentPending === true;
+    if (background && enrichmentPending) {
+      const existing = yield* store.getArtistMetadataCache(cacheKey);
+      if (Option.isSome(existing)) {
+        if (now >= existing.value.expiresAtMs) {
+          yield* store
+            .setArtistMetadataCache({
+              ...existing.value,
+              expiresAtMs: now + METADATA_PENDING_CACHE_TTL_MS,
+            })
+            .pipe(Effect.ignore);
+        }
+        return Option.none<ExternalArtistCachePayload>();
+      }
+    }
     yield* store
       .setArtistMetadataCache({
         cacheKey,
         payloadJson: JSON.stringify(payload),
         fetchedAtMs: now,
-        expiresAtMs: now + METADATA_CACHE_TTL_MS,
+        expiresAtMs:
+          now + (enrichmentPending ? METADATA_PENDING_CACHE_TTL_MS : METADATA_CACHE_TTL_MS),
       })
       .pipe(Effect.ignore);
     return Option.some(payload);
@@ -1201,12 +1228,13 @@ const fetchAndCacheArtistMetadata = Effect.fn("GraceOperations.fetchAndCacheArti
 );
 
 const fetchAndCacheAlbumMetadata = Effect.fn("GraceOperations.fetchAndCacheAlbumMetadata")(
-  function* (cacheKey: string, artist: string, album: string) {
+  function* (cacheKey: string, artist: string, album: string, background = false) {
     const store = yield* LibraryStore.LibraryStore;
     const now = yield* Clock.currentTimeMillis;
+    const enrichmentQuery = background ? "&enrichment=full" : "";
     const upstream = yield* fetchAcquisitionJson(
-      `/album/metadata?artist=${encodeURIComponent(artist)}&album=${encodeURIComponent(album)}`,
-      { timeoutMs: 10_000 },
+      `/album/metadata?artist=${encodeURIComponent(artist)}&album=${encodeURIComponent(album)}${enrichmentQuery}`,
+      { timeoutMs: background ? 15_000 : 10_000 },
     ).pipe(Effect.option);
     if (Option.isNone(upstream) || !upstream.value.ok) {
       return Option.none<ExternalAlbumCachePayload>();
@@ -1219,17 +1247,97 @@ const fetchAndCacheAlbumMetadata = Effect.fn("GraceOperations.fetchAndCacheAlbum
       ...decoded.value,
       fetchedAtMs: decoded.value.fetchedAtMs ?? now,
     };
+    const enrichmentPending = payload.enrichmentPending === true;
+    if (background && enrichmentPending) {
+      const existing = yield* store.getAlbumMetadataCache(cacheKey);
+      if (Option.isSome(existing)) {
+        if (now >= existing.value.expiresAtMs) {
+          yield* store
+            .setAlbumMetadataCache({
+              ...existing.value,
+              expiresAtMs: now + METADATA_PENDING_CACHE_TTL_MS,
+            })
+            .pipe(Effect.ignore);
+        }
+        return Option.none<ExternalAlbumCachePayload>();
+      }
+    }
     yield* store
       .setAlbumMetadataCache({
         cacheKey,
         payloadJson: JSON.stringify(payload),
         fetchedAtMs: now,
-        expiresAtMs: now + METADATA_CACHE_TTL_MS,
+        expiresAtMs:
+          now + (enrichmentPending ? METADATA_PENDING_CACHE_TTL_MS : METADATA_CACHE_TTL_MS),
       })
       .pipe(Effect.ignore);
     return Option.some(payload);
   },
 );
+
+const startArtistMetadataRefresh = Effect.fn("GraceOperations.startArtistMetadataRefresh")(
+  function* (cacheKey: string, artistName: string) {
+    if (
+      inflightArtistRefreshes.has(cacheKey) ||
+      activeBackgroundMetadataRefreshes >= MAX_BACKGROUND_METADATA_REFRESHES
+    ) {
+      return;
+    }
+    inflightArtistRefreshes.add(cacheKey);
+    activeBackgroundMetadataRefreshes += 1;
+    let resolveCompletion = () => {};
+    const completion = new Promise<void>((resolve) => {
+      resolveCompletion = resolve;
+    });
+    backgroundMetadataCompletions.add(completion);
+    yield* Effect.forkDetach(
+      fetchAndCacheArtistMetadata(cacheKey, artistName, true).pipe(
+        Effect.ensuring(
+          Effect.sync(() => {
+            inflightArtistRefreshes.delete(cacheKey);
+            activeBackgroundMetadataRefreshes -= 1;
+            backgroundMetadataCompletions.delete(completion);
+            resolveCompletion();
+          }),
+        ),
+        Effect.ignore,
+      ),
+    );
+  },
+);
+
+const startAlbumMetadataRefresh = Effect.fn("GraceOperations.startAlbumMetadataRefresh")(function* (
+  cacheKey: string,
+  artist: string,
+  album: string,
+) {
+  if (
+    inflightAlbumRefreshes.has(cacheKey) ||
+    activeBackgroundMetadataRefreshes >= MAX_BACKGROUND_METADATA_REFRESHES
+  ) {
+    return;
+  }
+  inflightAlbumRefreshes.add(cacheKey);
+  activeBackgroundMetadataRefreshes += 1;
+  let resolveCompletion = () => {};
+  const completion = new Promise<void>((resolve) => {
+    resolveCompletion = resolve;
+  });
+  backgroundMetadataCompletions.add(completion);
+  yield* Effect.forkDetach(
+    fetchAndCacheAlbumMetadata(cacheKey, artist, album, true).pipe(
+      Effect.ensuring(
+        Effect.sync(() => {
+          inflightAlbumRefreshes.delete(cacheKey);
+          activeBackgroundMetadataRefreshes -= 1;
+          backgroundMetadataCompletions.delete(completion);
+          resolveCompletion();
+        }),
+      ),
+      Effect.ignore,
+    ),
+  );
+});
 
 export const getArtistDetail = Effect.fn("GraceOperations.getArtistDetail")(function* (
   rawName: string,
@@ -1256,18 +1364,8 @@ export const getArtistDetail = Effect.fn("GraceOperations.getArtistDetail")(func
     if (Option.isSome(parsed) && parsed.value.cacheVersion === ARTIST_METADATA_CACHE_VERSION) {
       external = parsed.value;
       fetchedAtMs = cachedOpt.value.fetchedAtMs;
-      if (now >= cachedOpt.value.expiresAtMs && !inflightArtistRefreshes.has(cacheKey)) {
-        inflightArtistRefreshes.add(cacheKey);
-        yield* Effect.forkDetach(
-          fetchAndCacheArtistMetadata(cacheKey, artistName).pipe(
-            Effect.ensuring(
-              Effect.sync(() => {
-                inflightArtistRefreshes.delete(cacheKey);
-              }),
-            ),
-            Effect.ignore,
-          ),
-        );
+      if (now >= cachedOpt.value.expiresAtMs) {
+        yield* startArtistMetadataRefresh(cacheKey, artistName);
       }
     }
   }
@@ -1277,6 +1375,9 @@ export const getArtistDetail = Effect.fn("GraceOperations.getArtistDetail")(func
     if (Option.isSome(fresh)) {
       external = fresh.value;
       fetchedAtMs = fresh.value.fetchedAtMs ?? now;
+      if (fresh.value.enrichmentPending === true) {
+        yield* startArtistMetadataRefresh(cacheKey, artistName);
+      }
     }
   }
 
@@ -1429,18 +1530,8 @@ export const getAlbumMetadata = Effect.fn("GraceOperations.getAlbumMetadata")(fu
     if (Option.isSome(parsed)) {
       external = parsed.value;
       fetchedAtMs = cachedOpt.value.fetchedAtMs;
-      if (now >= cachedOpt.value.expiresAtMs && !inflightAlbumRefreshes.has(cacheKey)) {
-        inflightAlbumRefreshes.add(cacheKey);
-        yield* Effect.forkDetach(
-          fetchAndCacheAlbumMetadata(cacheKey, artist, album).pipe(
-            Effect.ensuring(
-              Effect.sync(() => {
-                inflightAlbumRefreshes.delete(cacheKey);
-              }),
-            ),
-            Effect.ignore,
-          ),
-        );
+      if (now >= cachedOpt.value.expiresAtMs) {
+        yield* startAlbumMetadataRefresh(cacheKey, artist, album);
       }
     }
   }
@@ -1450,6 +1541,9 @@ export const getAlbumMetadata = Effect.fn("GraceOperations.getAlbumMetadata")(fu
     if (Option.isSome(fresh)) {
       external = fresh.value;
       fetchedAtMs = fresh.value.fetchedAtMs ?? now;
+      if (fresh.value.enrichmentPending === true) {
+        yield* startAlbumMetadataRefresh(cacheKey, artist, album);
+      }
     }
   }
 

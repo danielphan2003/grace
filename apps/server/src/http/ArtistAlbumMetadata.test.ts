@@ -9,6 +9,7 @@ import {
   fetchArtistMetadata,
   sanitizeExternalImageUrl,
 } from "../acquisition/ArtistAlbumMetadata.ts";
+import { waitForMetadataRefreshesForTest } from "./GraceOperations.ts";
 import {
   closeLoopbackServer,
   makeTestHttpLayer,
@@ -68,6 +69,208 @@ describe("Artist and Album metadata aggregation and routes", () => {
     const metadata = await fetchArtistMetadata("june", { fetchImpl: fakeFetch });
     expect(metadata.bio).toBeUndefined();
     expect(requestedUrls.some((url) => url.includes("wikipedia.org"))).toBe(false);
+  });
+
+  it("still merges MusicBrainz biography, origin, and genres when enrichment is fast", async () => {
+    const fakeFetch = (async (input: string | URL) => {
+      const url = String(input);
+      if (url.startsWith("https://musicbrainz.org/ws/2/artist/?")) {
+        return new Response(
+          JSON.stringify({
+            artists: [
+              {
+                id: "mb-daft-punk",
+                name: "Daft Punk",
+                "begin-area": { name: "Paris" },
+                area: { name: "Île-de-France" },
+                "life-span": { begin: "1993" },
+                tags: [
+                  { name: "electronic", count: 8 },
+                  { name: "house", count: 4 },
+                ],
+              },
+            ],
+          }),
+          { status: 200 },
+        );
+      }
+      if (url.startsWith("https://musicbrainz.org/ws/2/artist/mb-daft-punk")) {
+        return new Response(
+          JSON.stringify({
+            relations: [{ url: { resource: "https://en.wikipedia.org/wiki/Daft_Punk" } }],
+          }),
+          { status: 200 },
+        );
+      }
+      if (url.startsWith("https://en.wikipedia.org/api/rest_v1/page/summary/Daft_Punk")) {
+        return new Response(
+          JSON.stringify({
+            type: "standard",
+            extract: "Daft Punk were a French electronic music duo.",
+          }),
+          { status: 200 },
+        );
+      }
+      if (url.startsWith("https://musicbrainz.org/ws/2/release/?")) {
+        return new Response(
+          JSON.stringify({
+            releases: [
+              {
+                date: "2013-05-17",
+                "label-info": [{ label: { name: "Columbia" } }],
+              },
+            ],
+          }),
+          { status: 200 },
+        );
+      }
+      if (url.startsWith("https://en.wikipedia.org/api/rest_v1/page/summary/")) {
+        return new Response(
+          JSON.stringify({
+            type: "standard",
+            extract: "Random Access Memories is the fourth studio album by Daft Punk.",
+          }),
+          { status: 200 },
+        );
+      }
+      return new Response("not found", { status: 404 });
+    }) as typeof fetch;
+
+    const artist = await fetchArtistMetadata("Daft Punk", { fetchImpl: fakeFetch });
+    expect(artist.bio).toBe("Daft Punk were a French electronic music duo.");
+    expect(artist.origin).toBe("Paris, Île-de-France");
+    expect(artist.activeSince).toBe("Since 1993");
+    expect(artist.genres).toEqual(["Electronic", "House"]);
+    expect(artist.enrichmentPending).toBeUndefined();
+
+    const album = await fetchAlbumMetadata("Daft Punk", "Random Access Memories", {
+      fetchImpl: fakeFetch,
+    });
+    expect(album.releaseDate).toBe("2013-05-17");
+    expect(album.label).toBe("Columbia");
+    expect(album.note).toContain("fourth studio album");
+    expect(album.enrichmentPending).toBeUndefined();
+  });
+
+  it("returns primary artist metadata within the deadline when MusicBrainz hangs for 8s", async () => {
+    let mbAborted = false;
+    const fakeFetch = (async (input: string | URL, init?: RequestInit) => {
+      const url = String(input);
+      if (url.startsWith("https://musicbrainz.org/")) {
+        // MusicBrainz hangs past the enrichment deadline until the request is aborted.
+        return await new Promise<Response>((_resolve, reject) => {
+          const signal = init?.signal ?? undefined;
+          const onAbort = () => {
+            mbAborted = true;
+            reject(new DOMException("Aborted", "AbortError"));
+          };
+          if (signal === undefined) reject(new Error("missing abort signal"));
+          else if (signal.aborted) onAbort();
+          else signal.addEventListener("abort", onAbort, { once: true });
+        });
+      }
+      if (url.startsWith("https://api.deezer.com/search/artist")) {
+        return new Response(
+          JSON.stringify({
+            data: [
+              {
+                id: 7,
+                name: "Daft Punk",
+                picture_xl: "https://e-cdns-images.dzcdn.net/images/artist/daft.jpg",
+              },
+            ],
+          }),
+          { status: 200 },
+        );
+      }
+      if (url === "https://api.deezer.com/artist/7/top?limit=10") {
+        return new Response(
+          JSON.stringify({
+            data: [
+              { title: "Get Lucky", duration: 369, album: { title: "Random Access Memories" } },
+            ],
+          }),
+          { status: 200 },
+        );
+      }
+      if (url === "https://api.deezer.com/artist/7/albums?limit=40") {
+        return new Response(
+          JSON.stringify({
+            data: [
+              { title: "Random Access Memories", release_date: "2013-05-17", record_type: "album" },
+            ],
+          }),
+          { status: 200 },
+        );
+      }
+      if (url === "https://api.deezer.com/artist/7/related?limit=12") {
+        return new Response(JSON.stringify({ data: [] }), { status: 200 });
+      }
+      return new Response("not found", { status: 404 });
+    }) as typeof fetch;
+
+    const metadata = await fetchArtistMetadata("Daft Punk", {
+      fetchImpl: fakeFetch,
+      enrichmentDeadlineMs: 25,
+    });
+    expect(metadata.name).toBe("Daft Punk");
+    expect(metadata.portraitUrl).toBe("https://e-cdns-images.dzcdn.net/images/artist/daft.jpg");
+    expect(metadata.topSongs.map((song) => song.title)).toEqual(["Get Lucky"]);
+    expect(metadata.bio).toBeUndefined();
+    expect(metadata.origin).toBeUndefined();
+    expect(metadata.enrichmentPending).toBe(true);
+    expect(mbAborted).toBe(true);
+  });
+
+  it("returns primary album metadata within the deadline when MusicBrainz hangs for 8s", async () => {
+    let mbAborted = false;
+    const fakeFetch = (async (input: string | URL, init?: RequestInit) => {
+      const url = String(input);
+      if (url.startsWith("https://musicbrainz.org/")) {
+        // MusicBrainz hangs past the enrichment deadline until the request is aborted.
+        return await new Promise<Response>((_resolve, reject) => {
+          const signal = init?.signal ?? undefined;
+          const onAbort = () => {
+            mbAborted = true;
+            reject(new DOMException("Aborted", "AbortError"));
+          };
+          if (signal === undefined) reject(new Error("missing abort signal"));
+          else if (signal.aborted) onAbort();
+          else signal.addEventListener("abort", onAbort, { once: true });
+        });
+      }
+      if (url.startsWith("https://api.deezer.com/search/album")) {
+        return new Response(
+          JSON.stringify({
+            data: [
+              {
+                id: 99,
+                title: "Random Access Memories",
+                cover_xl: "https://e-cdns-images.dzcdn.net/images/cover/ram-xl.jpg",
+              },
+            ],
+          }),
+          { status: 200 },
+        );
+      }
+      if (url === "https://api.deezer.com/album/99") {
+        return new Response(JSON.stringify({ release_date: "2013-05-17", label: "Columbia" }), {
+          status: 200,
+        });
+      }
+      return new Response("not found", { status: 404 });
+    }) as typeof fetch;
+
+    const album = await fetchAlbumMetadata("Daft Punk", "Random Access Memories", {
+      fetchImpl: fakeFetch,
+      enrichmentDeadlineMs: 25,
+    });
+    expect(album.releaseDate).toBe("2013-05-17");
+    expect(album.label).toBe("Columbia");
+    expect(album.coverUrl).toBe("https://e-cdns-images.dzcdn.net/images/cover/ram-xl.jpg");
+    expect(album.note).toBeUndefined();
+    expect(album.enrichmentPending).toBe(true);
+    expect(mbAborted).toBe(true);
   });
 
   it("aggregates artist and album metadata with graceful partial degradation", async () => {
@@ -345,6 +548,291 @@ describe("Artist and Album metadata aggregation and routes", () => {
           ),
         ({ server }) => Effect.promise(() => closeLoopbackServer(server)),
       ),
+  );
+
+  it.effect(
+    "returns cached partial metadata and refreshes enriched metadata once in the background",
+    () =>
+      Effect.acquireUseRelease(
+        Effect.promise(async () => {
+          let artistHits = 0;
+          let fullArtistHits = 0;
+          let albumHits = 0;
+          let fullAlbumHits = 0;
+          let releaseArtist!: () => void;
+          let markArtistStarted!: () => void;
+          let releaseAlbum!: () => void;
+          let markAlbumStarted!: () => void;
+          const artistGate = new Promise<void>((resolve) => {
+            releaseArtist = resolve;
+          });
+          const artistStarted = new Promise<void>((resolve) => {
+            markArtistStarted = resolve;
+          });
+          const albumGate = new Promise<void>((resolve) => {
+            releaseAlbum = resolve;
+          });
+          const albumStarted = new Promise<void>((resolve) => {
+            markAlbumStarted = resolve;
+          });
+          const server = await startLoopbackServer(async (req, res) => {
+            const url = new URL(req.url ?? "/", "http://127.0.0.1");
+            if (url.pathname === "/artist/metadata") {
+              const full = url.searchParams.get("enrichment") === "full";
+              if (full) {
+                fullArtistHits += 1;
+                markArtistStarted();
+                await artistGate;
+                res.writeHead(200, { "content-type": "application/json" });
+                res.end(
+                  JSON.stringify({
+                    name: url.searchParams.get("name") ?? "Erid Ensemble",
+                    portraitUrl: "https://lh3.googleusercontent.com/erid=w800",
+                    bio: "Background enrichment bio.",
+                    origin: "Kyoto, Japan",
+                    genres: ["Chamber", "Ambient"],
+                    topSongs: [],
+                    discography: [],
+                    similarArtists: [],
+                    fetchedAtMs: 1_796_880_000_000,
+                  }),
+                );
+                return;
+              }
+              artistHits += 1;
+              res.writeHead(200, { "content-type": "application/json" });
+              res.end(
+                JSON.stringify({
+                  name: url.searchParams.get("name") ?? "Erid Ensemble",
+                  portraitUrl: "https://lh3.googleusercontent.com/erid=w800",
+                  topSongs: [{ title: "Grace Note", album: "Tau Ceti Sessions" }],
+                  discography: [{ title: "Tau Ceti Sessions", type: "album" }],
+                  similarArtists: [],
+                  fetchedAtMs: 1_796_880_000_000,
+                  enrichmentPending: true,
+                }),
+              );
+              return;
+            }
+            if (url.pathname === "/album/metadata") {
+              const full = url.searchParams.get("enrichment") === "full";
+              if (full) {
+                fullAlbumHits += 1;
+                markAlbumStarted();
+                await albumGate;
+                res.writeHead(200, { "content-type": "application/json" });
+                res.end(
+                  JSON.stringify({
+                    artist: url.searchParams.get("artist") ?? "Erid Ensemble",
+                    album: url.searchParams.get("album") ?? "Tau Ceti Sessions",
+                    releaseDate: "2024-06-14",
+                    label: "Tau Records",
+                    note: "Background album note.",
+                    fetchedAtMs: 1_796_880_000_000,
+                  }),
+                );
+                return;
+              }
+              albumHits += 1;
+              res.writeHead(200, { "content-type": "application/json" });
+              res.end(
+                JSON.stringify({
+                  artist: url.searchParams.get("artist") ?? "Erid Ensemble",
+                  album: url.searchParams.get("album") ?? "Tau Ceti Sessions",
+                  releaseDate: "2024-06-14",
+                  label: "Tau Records",
+                  fetchedAtMs: 1_796_880_000_000,
+                  enrichmentPending: true,
+                }),
+              );
+              return;
+            }
+            res.writeHead(404);
+            res.end();
+          });
+          return {
+            server,
+            getArtistHits: () => artistHits,
+            getFullArtistHits: () => fullArtistHits,
+            getAlbumHits: () => albumHits,
+            getFullAlbumHits: () => fullAlbumHits,
+            artistStarted,
+            albumStarted,
+            releaseArtist: () => releaseArtist(),
+            releaseAlbum: () => releaseAlbum(),
+          };
+        }),
+        (fixture) =>
+          Effect.acquireUseRelease(
+            Effect.sync(() =>
+              HttpRouter.toWebHandler(
+                makeTestHttpLayer({ acquisitionUrl: Option.some(serverUrl(fixture.server)) }),
+              ),
+            ),
+            (webHandler) =>
+              Effect.gen(function* () {
+                const firstArtistRes = yield* webRequest(
+                  webHandler,
+                  `/api/artists/${encodeURIComponent("Erid Ensemble")}`,
+                );
+                expect(firstArtistRes.status).toBe(200);
+                const firstArtist = yield* decodeArtistDetailResponse(
+                  yield* responseJson(firstArtistRes),
+                );
+                expect(firstArtist.bio).toBeUndefined();
+                expect(firstArtist.portraitUrl).toBe("https://lh3.googleusercontent.com/erid=w800");
+                yield* Effect.promise(() => fixture.artistStarted);
+                for (let i = 0; i < 3; i += 1) {
+                  const duplicateRes = yield* webRequest(
+                    webHandler,
+                    `/api/artists/${encodeURIComponent("Erid Ensemble")}`,
+                  );
+                  expect(duplicateRes.status).toBe(200);
+                  const duplicate = yield* decodeArtistDetailResponse(
+                    yield* responseJson(duplicateRes),
+                  );
+                  expect(duplicate.bio).toBeUndefined();
+                }
+                expect(fixture.getArtistHits()).toBe(1);
+                expect(fixture.getFullArtistHits()).toBe(1);
+                fixture.releaseArtist();
+                yield* Effect.promise(() => waitForMetadataRefreshesForTest());
+                const refreshedRes = yield* webRequest(
+                  webHandler,
+                  `/api/artists/${encodeURIComponent("Erid Ensemble")}`,
+                );
+                const refreshed = yield* decodeArtistDetailResponse(
+                  yield* responseJson(refreshedRes),
+                );
+                expect(refreshed.bio).toBe("Background enrichment bio.");
+                expect(refreshed.origin).toBe("Kyoto, Japan");
+                expect(refreshed.genres).toEqual(["Chamber", "Ambient"]);
+                expect(fixture.getArtistHits()).toBe(1);
+                expect(fixture.getFullArtistHits()).toBe(1);
+
+                const firstAlbumRes = yield* webRequest(
+                  webHandler,
+                  `/api/albums/metadata?artist=${encodeURIComponent("Erid Ensemble")}&album=${encodeURIComponent("Tau Ceti Sessions")}`,
+                );
+                expect(firstAlbumRes.status).toBe(200);
+                const firstAlbum = yield* decodeAlbumMetadataResponse(
+                  yield* responseJson(firstAlbumRes),
+                );
+                expect(firstAlbum.note).toBeUndefined();
+                yield* Effect.promise(() => fixture.albumStarted);
+                const duplicateAlbumRes = yield* webRequest(
+                  webHandler,
+                  `/api/albums/metadata?artist=${encodeURIComponent("Erid Ensemble")}&album=${encodeURIComponent("Tau Ceti Sessions")}`,
+                );
+                expect(duplicateAlbumRes.status).toBe(200);
+                expect(fixture.getAlbumHits()).toBe(1);
+                expect(fixture.getFullAlbumHits()).toBe(1);
+                fixture.releaseAlbum();
+                yield* Effect.promise(() => waitForMetadataRefreshesForTest());
+                const refreshedAlbumRes = yield* webRequest(
+                  webHandler,
+                  `/api/albums/metadata?artist=${encodeURIComponent("Erid Ensemble")}&album=${encodeURIComponent("Tau Ceti Sessions")}`,
+                );
+                const refreshedAlbum = yield* decodeAlbumMetadataResponse(
+                  yield* responseJson(refreshedAlbumRes),
+                );
+                expect(refreshedAlbum.note).toBe("Background album note.");
+                expect(fixture.getAlbumHits()).toBe(1);
+                expect(fixture.getFullAlbumHits()).toBe(1);
+              }),
+            (webHandler) => Effect.promise(() => webHandler.dispose()),
+          ),
+        (fixture) => Effect.promise(() => closeLoopbackServer(fixture.server)),
+      ),
+  );
+
+  it.effect("bounds concurrent background metadata refreshes", () =>
+    Effect.acquireUseRelease(
+      Effect.promise(async () => {
+        let artistHits = 0;
+        let fullHits = 0;
+        let releaseAll!: () => void;
+        let markFourStarted!: () => void;
+        const gate = new Promise<void>((resolve) => {
+          releaseAll = resolve;
+        });
+        const fourStarted = new Promise<void>((resolve) => {
+          markFourStarted = resolve;
+        });
+        const server = await startLoopbackServer(async (req, res) => {
+          const url = new URL(req.url ?? "/", "http://127.0.0.1");
+          if (url.pathname !== "/artist/metadata") {
+            res.writeHead(404);
+            res.end();
+            return;
+          }
+          const name = url.searchParams.get("name") ?? "Artist";
+          if (url.searchParams.get("enrichment") === "full") {
+            fullHits += 1;
+            if (fullHits === 4) markFourStarted();
+            await gate;
+            res.writeHead(200, { "content-type": "application/json" });
+            res.end(
+              JSON.stringify({
+                name,
+                bio: "Enriched.",
+                topSongs: [],
+                discography: [],
+                similarArtists: [],
+                fetchedAtMs: 1_796_880_000_000,
+              }),
+            );
+            return;
+          }
+          artistHits += 1;
+          res.writeHead(200, { "content-type": "application/json" });
+          res.end(
+            JSON.stringify({
+              name,
+              topSongs: [],
+              discography: [],
+              similarArtists: [],
+              fetchedAtMs: 1_796_880_000_000,
+              enrichmentPending: true,
+            }),
+          );
+        });
+        return {
+          server,
+          fourStarted,
+          releaseAll: () => releaseAll(),
+          getArtistHits: () => artistHits,
+          getFullHits: () => fullHits,
+        };
+      }),
+      (fixture) =>
+        Effect.acquireUseRelease(
+          Effect.sync(() =>
+            HttpRouter.toWebHandler(
+              makeTestHttpLayer({ acquisitionUrl: Option.some(serverUrl(fixture.server)) }),
+            ),
+          ),
+          (webHandler) =>
+            Effect.gen(function* () {
+              for (let i = 0; i < 6; i += 1) {
+                const response = yield* webRequest(
+                  webHandler,
+                  `/api/artists/${encodeURIComponent(`Artist ${i}`)}`,
+                );
+                expect(response.status).toBe(200);
+                yield* Effect.promise(() => response.arrayBuffer());
+              }
+              yield* Effect.promise(() => fixture.fourStarted);
+              expect(fixture.getArtistHits()).toBe(6);
+              expect(fixture.getFullHits()).toBe(4);
+              fixture.releaseAll();
+              yield* Effect.promise(() => waitForMetadataRefreshesForTest());
+              expect(fixture.getFullHits()).toBe(4);
+            }),
+          (webHandler) => Effect.promise(() => webHandler.dispose()),
+        ),
+      (fixture) => Effect.promise(() => closeLoopbackServer(fixture.server)),
+    ),
   );
 
   it.effect("degrades gracefully to local library tracks when acquisition is unavailable", () =>

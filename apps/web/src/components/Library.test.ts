@@ -545,6 +545,177 @@ describe("libraryRows differential equivalence", () => {
       );
     }
   });
+
+  it("matches reference across randomized sort corpora and ASCII key fallbacks", () => {
+    let seed = 0x9e3779b9;
+    const random = () => {
+      seed = (Math.imul(seed, 1664525) + 1013904223) >>> 0;
+      return seed / 4294967296;
+    };
+    const randomText = (alphabet: ReadonlyArray<string>, maxLength: number) => {
+      const length = Math.floor(random() * (maxLength + 1));
+      let text = "";
+      for (let index = 0; index < length; index += 1) {
+        text += alphabet[Math.floor(random() * alphabet.length)]!;
+      }
+      return text;
+    };
+    const printableAscii = Array.from({ length: 95 }, (_, index) =>
+      String.fromCharCode(32 + index),
+    );
+    const mixedAlphabet = [
+      "a",
+      "b",
+      "c",
+      "d",
+      "e",
+      "g",
+      "h",
+      "i",
+      "l",
+      "m",
+      "n",
+      "o",
+      "r",
+      "s",
+      "t",
+      "z",
+      "A",
+      "B",
+      "C",
+      "D",
+      "E",
+      "Z",
+      " ",
+      "-",
+      "_",
+      "'",
+      '"',
+      "(",
+      ")",
+      "[",
+      "]",
+      "!",
+      "?",
+      "/",
+      "\\",
+      "&",
+      "#",
+      "%",
+      "+",
+      "<",
+      ">",
+      "|",
+      "~",
+      "$",
+      ",",
+      ";",
+      ":",
+      ".",
+      "@",
+      "*",
+      "`",
+      "^",
+      "=",
+      "0",
+      "1",
+      "2",
+      "3",
+      "4",
+      "5",
+      "6",
+      "7",
+      "8",
+      "9",
+      "é",
+      "É",
+      "đ",
+      "Đ",
+      "ł",
+      "Ł",
+      "ö",
+      "Ö",
+      "ß",
+      "æ",
+      "Æ",
+      "ø",
+      "Ø",
+      "İ",
+      "ı",
+      "東",
+      "京",
+      "夜",
+      "😀",
+    ];
+    const longDigits = "1234567890".repeat(2);
+    const longTitle = "Long ".repeat(60);
+    const fixedSeeds: ReadonlyArray<TrackSeed> = [
+      { id: "s01", title: "", artist: "", album: "" },
+      { id: "s02", title: "Track 02", artist: "Band 2", album: "Album 02" },
+      { id: "s03", title: "Track 2", artist: "Band 02", album: "Album 2" },
+      { id: "s04", title: "Track 002", artist: "Band 2", album: "Album 002" },
+      { id: "s05", title: "Track 10", artist: "Band 10", album: "Album 10" },
+      { id: "s06", title: "a-b", artist: "A-B", album: "Punctuation" },
+      { id: "s07", title: "ab", artist: "AB", album: "Punctuation" },
+      { id: "s08", title: "a b", artist: "A B", album: "Punctuation" },
+      { id: "s09", title: "a_b", artist: "A_B", album: "Punctuation" },
+      { id: "s10", title: "a'b", artist: "A'B", album: "Punctuation" },
+      { id: "s11", title: 'a"b', artist: 'A"B', album: "Punctuation" },
+      { id: "s12", title: "a,b", artist: "A,B", album: "Punctuation" },
+      { id: "s13", title: "Straße", artist: "Weiß", album: "ß" },
+      { id: "s14", title: "Strasse", artist: "Weiss", album: "ss" },
+      { id: "s15", title: "Æther", artist: "Œuvre", album: "Ångström" },
+      { id: "s16", title: "Aether", artist: "Oeuvre", album: "Angstrom" },
+      { id: "s17", title: "Đêm", artist: "Łukasz", album: "Việt" },
+      { id: "s18", title: "Dem", artist: "Lukasz", album: "Viet" },
+      { id: "s19", title: "Café", artist: "Élodie", album: "Saison" },
+      { id: "s20", title: "Cafe", artist: "Elodie", album: "Saison" },
+      { id: "s21", title: "東京", artist: "Aoi", album: "夜" },
+      { id: "s22", title: "夜に駆ける", artist: "YOASOBI", album: "夜" },
+      { id: "s23", title: `Track ${longDigits}`, artist: `Band ${longDigits}`, album: longTitle },
+      { id: "s24", title: "Track 123456789012345", artist: "Band 123456789012345", album: "Album" },
+      { id: "s25", title: longTitle, artist: "Long Artist ".repeat(30), album: "Long Album" },
+      { id: "s26", title: "same", artist: "same", album: "same" },
+      { id: "s27", title: "SAME", artist: "SAME", album: "SAME" },
+      { id: "s28", title: "0000", artist: "0", album: "000" },
+      { id: "s29", title: "0", artist: "00", album: "0" },
+      { id: "s30", title: "Later Take", artist: "Dup", album: "Same Album", updatedAtMs: 5000 },
+      { id: "s31", title: "Earlier Take", artist: "Dup", album: "Same Album", updatedAtMs: 10 },
+    ];
+    const tracks: Track[] = [
+      ...fixedSeeds.map(makeTrack),
+      ...Array.from({ length: 180 }, (_, index) =>
+        makeTrack({
+          id: `a${String(index).padStart(3, "0")}`,
+          title: randomText(printableAscii, 16),
+          artist: randomText(printableAscii, 14),
+          album: randomText(printableAscii, 12),
+          updatedAtMs: Math.floor(random() * 20),
+        }),
+      ),
+      ...Array.from({ length: 30 }, (_, index) =>
+        makeTrack({
+          id: `m${String(index).padStart(3, "0")}`,
+          title: randomText(mixedAlphabet, 20),
+          artist: randomText(mixedAlphabet, 18),
+          album: randomText(mixedAlphabet, 14),
+          updatedAtMs: Math.floor(random() * 20),
+        }),
+      ),
+    ];
+    const favoriteIds = new Set(tracks.map((track) => track.id));
+    const state = makeState({ favoriteIds }, tracks);
+    for (const sort of ["Title", "Artist"] as const) {
+      for (const tab of ["Songs", "Albums", "Favorites"] as const) {
+        expectEquivalent(propsFor(state, { sort, tab }), false);
+      }
+      expectEquivalent(propsFor(state, { sort, query: "a", search: true }), true);
+      expectEquivalent(
+        propsFor(state, { sort, query: "track", search: true, lyricMatches: [tracks[0]!] }),
+        true,
+      );
+    }
+  });
 });
 
 describe("libraryRows cache behavior", () => {

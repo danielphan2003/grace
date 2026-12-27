@@ -38,6 +38,7 @@ import {
 import { LOCAL_AUDIO_ACCEPT, supportsDirectoryPicker } from "../audio/LocalLibrary.ts";
 import { copyToClipboard, createLongPressHandlers } from "../lib/longPress.ts";
 import { pickLocalFiles } from "../lib/fileInput.ts";
+import { createAsciiSortKeys, sortRowsByKey } from "../lib/trackSortKey.ts";
 import type { MenuAnchor } from "./Menu.tsx";
 import { CoverArt } from "./CoverArt.tsx";
 import { WindowedList } from "./WindowedList.tsx";
@@ -101,6 +102,7 @@ export interface Props {
   onMemory: (memory: MusicMemory, linked: Track | undefined, anchor: MenuAnchor) => void;
 }
 const collator = new Intl.Collator(undefined, { numeric: true, sensitivity: "base" });
+const sortKeys = createAsciiSortKeys(collator);
 const albumKey = (track: Track) => track.artist + "\0" + track.album;
 const tie = (a: Track, b: Track) => (a.id === b.id ? 0 : a.id < b.id ? -1 : 1);
 const newest = (a: Track, b: Track) => b.updatedAtMs - a.updatedAtMs || tie(a, b);
@@ -243,7 +245,16 @@ const sortTrackRows = (
   sort: Sort,
   albums: boolean,
   favoriteOrder: ReadonlyMap<TrackId, number> | null,
-) => rows.sort(trackComparator(sort, albums, favoriteOrder));
+) => {
+  const compare = trackComparator(sort, albums, favoriteOrder);
+  if (sort !== "Title" && sort !== "Artist") return rows.sort(compare);
+  const titleField = albums ? "album" : "title";
+  return sortRowsByKey(rows, compare, tie, (track) =>
+    sort === "Artist"
+      ? sortKeys.pair(track.artist, track[titleField])
+      : sortKeys.single(track[titleField]),
+  );
+};
 function sortedEnvironmentTracks(state: GracePlayerState, sort: Sort): Track[] {
   return cachedByKey(sortedEnvRowsCache, state.tracks, [...environmentCacheKey(state), sort], () =>
     sortTrackRows([...environmentTracks(state)], sort, false, null),

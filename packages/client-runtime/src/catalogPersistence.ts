@@ -16,9 +16,10 @@
 // an orphan is only possible if the manifest and all metadata are corrupt at once, and it never affects
 // restored data. Quota failures on any segment/manifest write fall back to a full snapshot, or retain
 // pending changes for retry when the full snapshot also fails.
-import type { Track, TrackId } from "@grace/contracts";
+import { isNonEmptyString, type Track, type TrackId } from "@grace/contracts";
+import * as Predicate from "effect/Predicate";
 import type { GraceStorageHost } from "./host.ts";
-import { isNonEmptyString, isRecord, isSyncCursor, parseTrack } from "./parsers.ts";
+import { isSyncCursor, parseTrack } from "./parsers.ts";
 import { compareTrackTitles, parseCachedTracks } from "./storeSupport.ts";
 
 const CATALOG_SNAPSHOT_META_VERSION = 2;
@@ -232,7 +233,7 @@ const readLegacyCursor = (storage: GraceStorageHost, key: string): number => {
 
 const parseSnapshotMeta = (raw: unknown): PersistedCatalogSnapshotMeta | null => {
   if (
-    !isRecord(raw) ||
+    !Predicate.isObject(raw) ||
     (raw.version !== 1 && raw.version !== CATALOG_SNAPSHOT_META_VERSION) ||
     !isNonEmptyString(raw.generation) ||
     !isSyncCursor(raw.cursor)
@@ -266,7 +267,7 @@ const parseSnapshotMeta = (raw: unknown): PersistedCatalogSnapshotMeta | null =>
 
 const parseCursorMeta = (raw: unknown): PersistedCatalogCursorMeta | null => {
   if (
-    !isRecord(raw) ||
+    !Predicate.isObject(raw) ||
     raw.version !== CATALOG_CURSOR_META_VERSION ||
     !isSyncCursor(raw.cursor) ||
     !isNonEmptyString(raw.generation) ||
@@ -288,7 +289,7 @@ const parsePersistedDeltaEntry = (
   entry: unknown,
   previousCursor: number,
 ): { readonly delta: PersistedCatalogDelta; readonly itemCount: number } | null => {
-  if (!isRecord(entry)) return null;
+  if (!Predicate.isObject(entry)) return null;
   const cursor = entry.cursor;
   const rawUpserted = entry.upsertedTracks;
   const rawRemoved = entry.removedTrackIds;
@@ -323,7 +324,7 @@ const parsePersistedDeltaManifest = (
   expectedGeneration: string,
 ): ParsedManifest | null => {
   if (
-    !isRecord(raw) ||
+    !Predicate.isObject(raw) ||
     raw.version !== CATALOG_DELTA_MANIFEST_VERSION ||
     raw.generation !== expectedGeneration ||
     !Array.isArray(raw.segments) ||
@@ -337,7 +338,7 @@ const parsePersistedDeltaManifest = (
   let byteCount = 0;
   for (let index = 0; index < raw.segments.length; index += 1) {
     const entry = raw.segments[index];
-    if (!isRecord(entry) || entry.index !== index) return null;
+    if (!Predicate.isObject(entry) || entry.index !== index) return null;
     if (entry.slot !== 0 && entry.slot !== 1) return null;
     const segmentDeltaCount = entry.deltaCount;
     const segmentItemCount = entry.itemCount;
@@ -405,7 +406,7 @@ const parsePersistedDeltaSegments = (
       return null;
     }
     if (
-      !isRecord(raw) ||
+      !Predicate.isObject(raw) ||
       raw.version !== CATALOG_DELTA_SEGMENT_VERSION ||
       raw.generation !== generation ||
       !Array.isArray(raw.deltas) ||
@@ -464,7 +465,7 @@ const collectManifestSegmentKeys = (
 ): Set<string> => {
   const segmentKeys = new Set<string>();
   if (
-    !isRecord(rawManifest) ||
+    !Predicate.isObject(rawManifest) ||
     !isNonEmptyString(rawManifest.generation) ||
     !Array.isArray(rawManifest.segments)
   ) {
@@ -472,7 +473,7 @@ const collectManifestSegmentKeys = (
   }
   for (const entry of rawManifest.segments) {
     if (
-      !isRecord(entry) ||
+      !Predicate.isObject(entry) ||
       typeof entry.index !== "number" ||
       !Number.isInteger(entry.index) ||
       entry.index < 0 ||
@@ -496,7 +497,7 @@ const collectMetadataGenerations = (
 ): Set<string> => {
   const generations = new Set<string>();
   const addGeneration = (raw: unknown): void => {
-    if (!isRecord(raw)) return;
+    if (!Predicate.isObject(raw)) return;
     if (isNonEmptyString(raw.generation)) generations.add(raw.generation);
     if (isNonEmptyString(raw.retiredGeneration)) generations.add(raw.retiredGeneration);
   };
@@ -538,7 +539,7 @@ const cleanupDeltaStorage = (
   const keySet = new Set(knownSegmentKeys);
   for (const key of collectManifestSegmentKeys(keys, rawManifest)) keySet.add(key);
   const generations = collectMetadataGenerations(storage, keys);
-  if (isRecord(rawManifest) && isNonEmptyString(rawManifest.generation)) {
+  if (Predicate.isObject(rawManifest) && isNonEmptyString(rawManifest.generation)) {
     generations.add(rawManifest.generation);
   }
   for (const generation of generations) {

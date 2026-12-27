@@ -22,6 +22,7 @@ import {
   RELAY_FRAME_VERSION,
   RELAY_FRAME_VERSION_V2,
   sha256,
+  supportsAsyncAesGcm,
   supportsSyncAesGcm,
   utf8Decode,
   utf8Encode,
@@ -417,6 +418,49 @@ describe("relayCrypto", () => {
       globals.Buffer = savedBuffer;
       globals.btoa = savedBtoa;
       globals.atob = savedAtob;
+    }
+  });
+
+  it("reports async AES-GCM support from native backends or WebCrypto", () => {
+    expect(supportsSyncAesGcm()).toBe(false);
+    expect(supportsAsyncAesGcm()).toBe(true);
+    try {
+      registerNativeAesGcmBackend(makeFakeSyncAesBackend());
+      expect(supportsAsyncAesGcm()).toBe(true);
+    } finally {
+      registerNativeAesGcmBackend(undefined);
+    }
+    vi.stubGlobal("crypto", {
+      getRandomValues: (arr: Uint8Array) => arr,
+    });
+    try {
+      expect(supportsAsyncAesGcm()).toBe(false);
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it("round-trips large relay frames identically across v1 ChaCha20-Poly1305 and v2 AES-GCM", async () => {
+    const { encKey } = deriveRelayKeys(generateRelayKey((len) => new Uint8Array(len).fill(23)));
+    for (const size of [16 * 1024, 128 * 1024, 1024 * 1024]) {
+      const payload = new Uint8Array(size);
+      for (let i = 0; i < size; i += 1) {
+        payload[i] = (i * 29 + 3) & 0xff;
+      }
+      const nonce = new Uint8Array(12).fill(9);
+      const v1Frame = encryptRelayFrame(encKey, payload, "ws-c2n", nonce);
+      expect(v1Frame[0]).toBe(RELAY_FRAME_VERSION);
+      expect(ctEqual(decryptRelayFrame(encKey, v1Frame, "ws-c2n"), payload)).toBe(true);
+
+      const v2Frame = await encryptRelayFrameAsync(encKey, payload, "ws-c2n", nonce);
+      expect(v2Frame[0]).toBe(RELAY_FRAME_VERSION_V2);
+      expect(ctEqual(await decryptRelayFrameAsync(encKey, v2Frame, "ws-c2n"), payload)).toBe(true);
+
+      const downgraded = new Uint8Array(v2Frame);
+      downgraded[0] = RELAY_FRAME_VERSION;
+      expect(() => decryptRelayFrame(encKey, downgraded, "ws-c2n")).toThrow(
+        "Relay decryption failed",
+      );
     }
   });
 

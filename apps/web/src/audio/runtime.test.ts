@@ -4,7 +4,6 @@ import {
   base64UrlToBytes,
   buildRelayVirtualServerUrl,
   bytesToBase64Url,
-  decryptRelayFrame,
   decryptRelayFrameAsync,
   deriveRelayKeys,
   encodeLengthPrefixedFrame,
@@ -8836,11 +8835,13 @@ describe("E2EE Relay transport, pairing links, and desktop node UI state (Wave 2
     await vi.waitFor(() => expect(socketsByUrl.has(expectedRelayWsUrl)).toBe(true));
 
     const relayWs = socketsByUrl.get(expectedRelayWsUrl)![0]!;
-    expect(relayWs.send).toHaveBeenCalledOnce();
+    await vi.waitFor(() => expect(relayWs.send).toHaveBeenCalledOnce());
     const sentAuthCipher = String(relayWs.send.mock.calls[0]?.[0]);
     expect(sentAuthCipher).not.toContain("ws_desk_ticket");
     const decryptedWsAuth = JSON.parse(
-      utf8Decode(decryptRelayFrame(keys.encKey, base64UrlToBytes(sentAuthCipher), "ws-c2n")),
+      utf8Decode(
+        await decryptRelayFrameAsync(keys.encKey, base64UrlToBytes(sentAuthCipher), "ws-c2n"),
+      ),
     ) as { readonly type: string; readonly ticket: string };
     expect(decryptedWsAuth).toEqual({ type: "auth", ticket: "ws_desk_ticket" });
 

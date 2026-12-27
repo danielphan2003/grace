@@ -4,7 +4,6 @@ import {
   base64UrlToBytes,
   buildRelayVirtualServerUrl,
   bytesToBase64Url,
-  decryptRelayFrame,
   deriveRelayKeys,
   encodeLengthPrefixedFrame,
   encryptRelayFrame,
@@ -467,6 +466,10 @@ describe("GraceClientStore sync", () => {
     const wsUrls: Array<string> = [];
     const wsSentFrames: Array<string> = [];
     const wsMessageListeners: Array<(ev: { readonly data?: unknown }) => void> = [];
+    let resolveWsSent!: () => void;
+    const wsSent = new Promise<void>((resolve) => {
+      resolveWsSent = resolve;
+    });
 
     const encodeTunnelJson = (status: number, body: unknown): Uint8Array<ArrayBuffer> => {
       const rand = (len: number) => new Uint8Array(len).fill(0x17);
@@ -518,6 +521,7 @@ describe("GraceClientStore sync", () => {
           },
           send: (data: string | Uint8Array) => {
             wsSentFrames.push(String(data));
+            resolveWsSent();
           },
           close: () => {},
         };
@@ -605,6 +609,7 @@ describe("GraceClientStore sync", () => {
     expect(store.getLinkedEnvironments()).toHaveLength(1);
     expect(store.getLinkedEnvironments()[0]?.relay).toEqual(relay);
 
+    await wsSent;
     expect(wsUrls.length).toBeGreaterThanOrEqual(1);
     expect(wsSentFrames.length).toBeGreaterThanOrEqual(1);
     expect(wsMessageListeners.length).toBeGreaterThanOrEqual(1);
@@ -619,7 +624,7 @@ describe("GraceClientStore sync", () => {
     );
     const firstWsRaw = wsSentFrames[0]!;
     const authPayload = JSON.parse(
-      utf8Decode(decryptRelayFrame(keys.encKey, base64UrlToBytes(firstWsRaw), "ws-c2n")),
+      utf8Decode(await decryptRelayFrameAsync(keys.encKey, base64UrlToBytes(firstWsRaw), "ws-c2n")),
     ) as { readonly type: string; readonly ticket: string };
     expect(authPayload).toEqual({ type: "auth", ticket: "tkt_relay_ws" });
 

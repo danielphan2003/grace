@@ -1113,11 +1113,16 @@ export const getOrCreateVariant = Effect.fn("CoverVariants.getOrCreateVariant")(
       if (Option.isNone(original)) {
         return Exit.succeed(Option.none<CoverVariantResult>());
       }
-      // Canonical covers are capped at CANONICAL_COVER_MAX_WIDTH WebP or AVIF; pass them
-      // through directly for matching requests to avoid double-lossy re-encoding.
+      // Canonical WebP/AVIF covers are already compressed; pass them through when the
+      // requested tier does not require downscaling to avoid double-lossy re-encoding.
       const originalMime = original.value.mimeType.trim().toLowerCase();
+      const originalDimensions = readCoverDimensions(original.value.data);
+      const originalMinWidth =
+        originalDimensions === undefined
+          ? 1024
+          : Math.min(originalDimensions.width, originalDimensions.height);
       if (
-        options.width === CANONICAL_COVER_MAX_WIDTH &&
+        options.width >= originalMinWidth &&
         ((options.format === "webp" &&
           originalMime === "image/webp" &&
           isValidWebpPayload(original.value.data)) ||

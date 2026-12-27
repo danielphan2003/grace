@@ -86,5 +86,6 @@ describe("@grace/server/library/CoverResolution", () => {
       );
       expect(upgraded).not.toBe(sourceHash);
       expect(inserted.concat(replaced)).toContain(upgraded);
-    }));
+    }),
+  );
 });

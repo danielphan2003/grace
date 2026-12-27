@@ -35,6 +35,7 @@ import { DEFAULT_GRACE_HUE, NEUTRAL_ARTWORK_HUE } from "../ui/materialYou.logic.
 import { useBlurredCoverLoader } from "../ui/RemoteImage.tsx";
 import type { GraceAppearancePref } from "../ui/theme.ts";
 import { applyAppearanceMode } from "../ui/uikit.ts";
+import { selectGraceSnapshot, type GraceSelectorCacheRef } from "./graceSelectorCache.ts";
 import { shouldSkipLocalTrackRefresh, type ScannedLocalTrackRecord } from "./localLibrary.logic.ts";
 import {
   computeDesiredOfflineTrackIds,
@@ -982,21 +983,9 @@ export function useGraceSelector<T>(
   selectorRef.current = selector;
   isEqualRef.current = isEqual;
 
-  const cacheRef = useRef<{ snapshot: GraceClientSnapshot; selected: T } | null>(null);
-  const getSelected = (): T => {
-    const snap = store.getSnapshot();
-    const cached = cacheRef.current;
-    if (cached !== null && cached.snapshot === snap) {
-      return cached.selected;
-    }
-    const next = selectorRef.current(snap);
-    if (cached !== null && isEqualRef.current(cached.selected, next)) {
-      cached.snapshot = snap;
-      return cached.selected;
-    }
-    cacheRef.current = { snapshot: snap, selected: next };
-    return next;
-  };
+  const cacheRef = useRef<GraceSelectorCacheRef<T>["current"]>(null);
+  const getSelected = (): T =>
+    selectGraceSnapshot(cacheRef, store.getSnapshot(), selectorRef.current, isEqualRef.current);
   return useSyncExternalStore(store.subscribe, getSelected);
 }
 

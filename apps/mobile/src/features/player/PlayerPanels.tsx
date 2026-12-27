@@ -33,6 +33,7 @@ import { areAnimatorsEnabled, type NativeMenuAction, triggerHaptic } from "../..
 import {
   buildPlayerQueueListItems,
   createTrackFavoriteSelector,
+  playerQueueListContentEqual,
   resolvePlayerQueueReorder,
   resolvePlayerQueueRowMutation,
   selectPlayerLyricsViewState,
@@ -234,7 +235,11 @@ const QueueItemRow = memo(function QueueItemRow(props: {
   readonly canMoveDown: boolean;
   readonly resetKey: string;
 }) {
-  const isFavorite = useGraceSelector(createTrackFavoriteSelector(props.track.id));
+  const selectFavorite = useMemo(
+    () => createTrackFavoriteSelector(props.track.id),
+    [props.track.id],
+  );
+  const isFavorite = useGraceSelector(selectFavorite);
   return (
     <QueueTrackRow
       track={props.track}
@@ -503,21 +508,7 @@ export function PlayerQueueList(props: {
     items,
     () =>
       new ListDataSource<QueueRowTypes>({
-        isContentEqualByType: {
-          header: (a, b) =>
-            a.data.count === b.data.count &&
-            a.data.totalMs === b.data.totalMs &&
-            a.data.themeKey === b.data.themeKey,
-          empty: (a, b) => a.data.themeKey === b.data.themeKey,
-          item: (a, b) =>
-            a.data.track === b.data.track &&
-            a.data.occurrence === b.data.occurrence &&
-            a.data.realIdx === b.data.realIdx &&
-            a.data.queueIndex === b.data.queueIndex &&
-            a.data.canMoveUp === b.data.canMoveUp &&
-            a.data.canMoveDown === b.data.canMoveDown &&
-            a.data.themeKey === b.data.themeKey,
-        },
+        isContentEqualByType: playerQueueListContentEqual,
       }),
   );
 

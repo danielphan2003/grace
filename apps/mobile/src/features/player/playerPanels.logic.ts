@@ -40,6 +40,35 @@ export type QueueRowTypes = {
   };
 };
 
+export const playerQueueListContentEqual: {
+  readonly header: (
+    a: ListItem<QueueRowTypes, "header">,
+    b: ListItem<QueueRowTypes, "header">,
+  ) => boolean;
+  readonly empty: (
+    a: ListItem<QueueRowTypes, "empty">,
+    b: ListItem<QueueRowTypes, "empty">,
+  ) => boolean;
+  readonly item: (
+    a: ListItem<QueueRowTypes, "item">,
+    b: ListItem<QueueRowTypes, "item">,
+  ) => boolean;
+} = {
+  header: (a, b) =>
+    a.data.count === b.data.count &&
+    a.data.totalMs === b.data.totalMs &&
+    a.data.themeKey === b.data.themeKey,
+  empty: (a, b) => a.data.themeKey === b.data.themeKey,
+  item: (a, b) =>
+    a.data.track === b.data.track &&
+    a.data.occurrence === b.data.occurrence &&
+    a.data.realIdx === b.data.realIdx &&
+    a.data.queueIndex === b.data.queueIndex &&
+    a.data.canMoveUp === b.data.canMoveUp &&
+    a.data.canMoveDown === b.data.canMoveDown &&
+    a.data.themeKey === b.data.themeKey,
+};
+
 export interface PlayerQueueListInputs {
   readonly upcoming: ReadonlyArray<Track>;
   readonly queueIndex: number;

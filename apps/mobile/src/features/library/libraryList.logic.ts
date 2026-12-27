@@ -3,6 +3,7 @@ import {
   filterTracksByEnvironment,
   foldSearchText,
   LOCAL_ENVIRONMENT_ID,
+  searchIndexRevision,
   type EnvironmentId,
   type EnvironmentSummary,
   type GraceClientSnapshot,
@@ -427,26 +428,52 @@ interface FallbackSearchEntry {
   readonly title: string;
   readonly artist: string;
   readonly album: string;
+  readonly rawTitle: string;
+  readonly rawArtist: string;
+  readonly rawAlbum: string;
 }
 
 interface MobileSearchIndexEntry {
   readonly searchIndex: ReadonlyMap<TrackId, string>;
-  readonly searchIndexSize: number;
+  readonly searchIndexRevision: number;
+  readonly trackCount: number;
   readonly index: TrackSearchIndex;
   readonly fallback: ReadonlyArray<FallbackSearchEntry>;
 }
 
 const mobileSearchIndexCache = new WeakMap<ReadonlyArray<Track>, MobileSearchIndexEntry>();
 
+function mobileFallbackCurrent(
+  tracks: ReadonlyArray<Track>,
+  fallback: ReadonlyArray<FallbackSearchEntry>,
+): boolean {
+  for (let i = 0; i < fallback.length; i += 1) {
+    const field = fallback[i]!;
+    const track = tracks[field.index];
+    if (
+      track === undefined ||
+      track.title !== field.rawTitle ||
+      track.artist !== field.rawArtist ||
+      track.album !== field.rawAlbum
+    ) {
+      return false;
+    }
+  }
+  return true;
+}
+
 function mobileSearchIndexFor(
   tracks: ReadonlyArray<Track>,
   searchIndex: ReadonlyMap<TrackId, string>,
+  revision: number,
 ): MobileSearchIndexEntry {
   const cached = mobileSearchIndexCache.get(tracks);
   if (
     cached !== undefined &&
     cached.searchIndex === searchIndex &&
-    cached.searchIndexSize === searchIndex.size
+    cached.searchIndexRevision === revision &&
+    cached.trackCount === tracks.length &&
+    mobileFallbackCurrent(tracks, cached.fallback)
   ) {
     return cached;
   }
@@ -464,12 +491,16 @@ function mobileSearchIndexFor(
         title: foldSearchText(track.title),
         artist: foldSearchText(track.artist),
         album: foldSearchText(track.album),
+        rawTitle: track.title,
+        rawArtist: track.artist,
+        rawAlbum: track.album,
       });
     }
   }
   const entry: MobileSearchIndexEntry = {
     searchIndex,
-    searchIndexSize: searchIndex.size,
+    searchIndexRevision: revision,
+    trackCount: tracks.length,
     index: createTrackSearchIndex(haystacks),
     fallback,
   };
@@ -554,7 +585,8 @@ export function filterAndSortTracks(params: {
   const needsFilter = params.filter === "Favorites" || params.filter === "Offline" || q.length > 0;
   let filtered: ReadonlyArray<Track>;
   if (q.length > 0 && params.searchIndex !== undefined) {
-    const entry = mobileSearchIndexFor(envScoped, params.searchIndex);
+    const revision = searchIndexRevision(params.searchIndex);
+    const entry = mobileSearchIndexFor(envScoped, params.searchIndex, revision);
     const indices = matchMobileSearchIndices(entry, q);
     const matches: Track[] = [];
     for (let i = 0; i < indices.length; i += 1) {
@@ -666,13 +698,16 @@ interface IndexedAlbumGroupHaystack {
   readonly haystack: string;
 }
 
+interface IndexedAlbumGroupingEntry {
+  readonly searchIndex: ReadonlyMap<TrackId, string>;
+  readonly searchIndexRevision: number;
+  readonly groups: ReadonlyArray<IndexedAlbumGroupHaystack>;
+}
+
 interface AlbumGroupingCache {
   readonly groups: ReadonlyArray<CachedAlbumGroup>;
   readonly albumsBySort: Map<LibrarySort, ReadonlyArray<AlbumSummary>>;
-  readonly indexedHaystacks: WeakMap<
-    ReadonlyMap<TrackId, string>,
-    ReadonlyArray<IndexedAlbumGroupHaystack>
-  >;
+  indexedHaystacks: IndexedAlbumGroupingEntry | null;
 }
 
 const albumGroupingCache = new WeakMap<ReadonlyArray<Track>, AlbumGroupingCache>();
@@ -721,7 +756,7 @@ function buildAlbumGrouping(tracks: ReadonlyArray<Track>): AlbumGroupingCache {
     allSeed: value.allSeed,
     tracks: value.tracks,
   }));
-  return { groups, albumsBySort: new Map(), indexedHaystacks: new WeakMap() };
+  return { groups, albumsBySort: new Map(), indexedHaystacks: null };
 }
 
 function albumGroupingFor(tracks: ReadonlyArray<Track>): AlbumGroupingCache {
@@ -768,9 +803,16 @@ function ensureFoldedTitles(group: CachedAlbumGroup): Array<string> {
 function indexedGroupHaystacks(
   cache: AlbumGroupingCache,
   searchIndex: ReadonlyMap<TrackId, string>,
+  revision: number,
 ): ReadonlyArray<IndexedAlbumGroupHaystack> {
-  const cached = cache.indexedHaystacks.get(searchIndex);
-  if (cached !== undefined) return cached;
+  const cached = cache.indexedHaystacks;
+  if (
+    cached !== null &&
+    cached.searchIndex === searchIndex &&
+    cached.searchIndexRevision === revision
+  ) {
+    return cached.groups;
+  }
   const built = cache.groups.map((group) => {
     const perTrack: Array<string> = [];
     for (const track of group.tracks) {
@@ -790,7 +832,7 @@ function indexedGroupHaystacks(
     }
     return { perTrack, haystack: perTrack.join("\u0000") };
   });
-  cache.indexedHaystacks.set(searchIndex, built);
+  cache.indexedHaystacks = { searchIndex, searchIndexRevision: revision, groups: built };
   return built;
 }
 
@@ -805,7 +847,8 @@ export function groupAlbums(
   if (!q) return baseAlbumsFor(cache, sort);
   const albums: Array<AlbumSummary> = [];
   if (searchIndex !== undefined) {
-    const indexedGroups = indexedGroupHaystacks(cache, searchIndex);
+    const revision = searchIndexRevision(searchIndex);
+    const indexedGroups = indexedGroupHaystacks(cache, searchIndex, revision);
     for (let groupIndex = 0; groupIndex < cache.groups.length; groupIndex += 1) {
       const group = cache.groups[groupIndex]!;
       const indexed = indexedGroups[groupIndex]!;

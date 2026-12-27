@@ -6,6 +6,7 @@ import {
   formatDuration,
   LOCAL_ENVIRONMENT_ID,
   type OfflinePolicy,
+  searchIndexRevision,
   type TrackSearchIndex,
 } from "@grace/client-runtime";
 import type { MusicMemory, Track, TrackId } from "@grace/contracts";
@@ -179,7 +180,18 @@ const searchRowsCache = new WeakMap<ReadonlyArray<Track>, CacheEntry<Track[]>[]>
 const baseRowsCache = new WeakMap<ReadonlyArray<Track>, CacheEntry<Track[]>[]>();
 const envTracksCache = new WeakMap<ReadonlyArray<Track>, CacheEntry<ReadonlyArray<Track>>[]>();
 const envTrackMapCache = new WeakMap<ReadonlyArray<Track>, Map<TrackId, Track>>();
-const normalizedSearchTextCache = new WeakMap<ReadonlyArray<Track>, Map<TrackId, string>>();
+interface NormalizedSearchTextEntry {
+  readonly track: Track;
+  readonly title: string;
+  readonly album: string;
+  readonly artist: string;
+  readonly artists: ReadonlyArray<string> | undefined;
+  readonly text: string;
+}
+const normalizedSearchTextCache = new WeakMap<
+  ReadonlyArray<Track>,
+  Map<TrackId, NormalizedSearchTextEntry>
+>();
 const environmentCacheKey = (state: GracePlayerState): CacheKey => [
   state.environmentFilter === "all" ? null : state.trackEnvironments,
   state.environmentFilter,
@@ -199,20 +211,46 @@ function trackMapFor(tracks: ReadonlyArray<Track>): Map<TrackId, Track> {
   }
   return map;
 }
+function sameStringList(
+  a: ReadonlyArray<string> | undefined,
+  b: ReadonlyArray<string> | undefined,
+): boolean {
+  if (a === b) return true;
+  if (a === undefined || b === undefined || a.length !== b.length) return false;
+  for (let i = 0; i < a.length; i += 1) {
+    if (a[i] !== b[i]) return false;
+  }
+  return true;
+}
 function searchTextFor(tracks: ReadonlyArray<Track>, track: Track): string {
   let texts = normalizedSearchTextCache.get(tracks);
   if (texts === undefined) {
     texts = new Map();
     normalizedSearchTextCache.set(tracks, texts);
   }
-  let text = texts.get(track.id);
-  if (text === undefined) {
-    text = [track.title, track.album, formatTrackArtist(track), ...trackArtists(track)]
-      .join(" ")
-      .normalize("NFC")
-      .toLowerCase();
-    texts.set(track.id, text);
+  const cached = texts.get(track.id);
+  if (
+    cached !== undefined &&
+    cached.track === track &&
+    cached.title === track.title &&
+    cached.album === track.album &&
+    cached.artist === track.artist &&
+    sameStringList(cached.artists, track.artists)
+  ) {
+    return cached.text;
   }
+  const text = [track.title, track.album, formatTrackArtist(track), ...trackArtists(track)]
+    .join(" ")
+    .normalize("NFC")
+    .toLowerCase();
+  texts.set(track.id, {
+    track,
+    title: track.title,
+    album: track.album,
+    artist: track.artist,
+    artists: track.artists === undefined ? undefined : [...track.artists],
+    text,
+  });
   return text;
 }
 function trackComparator(
@@ -254,7 +292,7 @@ function sortedEnvironmentTracks(state: GracePlayerState, sort: Sort): Track[] {
 interface WebSearchIndexEntry {
   readonly sorted: ReadonlyArray<Track>;
   readonly searchIndex: ReadonlyMap<TrackId, string>;
-  readonly searchIndexSize: number;
+  readonly searchIndexRevision: number;
   readonly index: TrackSearchIndex;
 }
 const webSearchIndexCache = new WeakMap<ReadonlyArray<Track>, WebSearchIndexEntry>();
@@ -262,13 +300,14 @@ function webSearchIndexFor(
   sorted: ReadonlyArray<Track>,
   tracks: ReadonlyArray<Track>,
   searchIndex: ReadonlyMap<TrackId, string>,
+  revision: number,
 ): TrackSearchIndex {
   const cached = webSearchIndexCache.get(tracks);
   if (
     cached !== undefined &&
     cached.sorted === sorted &&
     cached.searchIndex === searchIndex &&
-    cached.searchIndexSize === searchIndex.size
+    cached.searchIndexRevision === revision
   ) {
     return cached.index;
   }
@@ -285,7 +324,7 @@ function webSearchIndexFor(
   webSearchIndexCache.set(tracks, {
     sorted,
     searchIndex,
-    searchIndexSize: searchIndex.size,
+    searchIndexRevision: revision,
     index,
   });
   return index;
@@ -295,6 +334,7 @@ function filterTracksBySearch(
   tracks: ReadonlyArray<Track>,
   query: string,
   searchIndex: ReadonlyMap<TrackId, string>,
+  revision: number,
 ): Track[] {
   const terms = query
     .trim()
@@ -303,7 +343,7 @@ function filterTracksBySearch(
     .split(/\s+/u)
     .map((term) => ({ term, folded: foldSearchText(term) === term }));
   if (terms.every((entry) => entry.folded)) {
-    const index = webSearchIndexFor(sorted, tracks, searchIndex);
+    const index = webSearchIndexFor(sorted, tracks, searchIndex, revision);
     const matched = index.matchTerms(terms.map((entry) => entry.term));
     const rows = new Array<Track>(matched.length);
     for (let i = 0; i < matched.length; i += 1) rows[i] = sorted[matched[i]!]!;
@@ -380,11 +420,19 @@ export function libraryRows(
   if (searching) {
     const trimmedQuery = query.trim();
     const envKey = environmentCacheKey(state);
+    const searchRevision = searchIndexRevision(searchIndex);
     const rows = cachedByKey(
       searchRowsCache,
       tracks,
-      ["search", ...envKey, sort, trimmedQuery, searchIndex],
-      () => filterTracksBySearch(sortedEnvironmentTracks(state, sort), tracks, query, searchIndex),
+      ["search", ...envKey, sort, trimmedQuery, searchIndex, searchRevision],
+      () =>
+        filterTracksBySearch(
+          sortedEnvironmentTracks(state, sort),
+          tracks,
+          query,
+          searchIndex,
+          searchRevision,
+        ),
     );
     const extras: Track[] = [];
     if (lyricMatches !== undefined && lyricMatches.length > 0) {

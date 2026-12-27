@@ -219,6 +219,7 @@ export {
   buildFtsPrefixQuery,
   createTrackSearchIndex,
   foldSearchText,
+  searchIndexRevision,
   type TrackSearchIndex,
 } from "./search.ts";
 export {

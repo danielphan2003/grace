@@ -45,6 +45,48 @@ export interface TrackSearchIndex {
   readonly matchPhrase: (phrase: string) => number[];
 }
 
+interface SearchIndexSnapshot {
+  keys: unknown[];
+  values: string[];
+  revision: number;
+}
+
+const searchIndexSnapshots = new WeakMap<ReadonlyMap<unknown, string>, SearchIndexSnapshot>();
+
+export const searchIndexRevision = (searchIndex: ReadonlyMap<unknown, string>): number => {
+  let snapshot = searchIndexSnapshots.get(searchIndex);
+  if (snapshot === undefined) {
+    const keys: unknown[] = [];
+    const values: string[] = [];
+    for (const [key, value] of searchIndex) {
+      keys.push(key);
+      values.push(value);
+    }
+    searchIndexSnapshots.set(searchIndex, { keys, values, revision: 0 });
+    return 0;
+  }
+  if (snapshot.keys.length === searchIndex.size) {
+    let index = 0;
+    let unchanged = true;
+    for (const [key, value] of searchIndex) {
+      if (key !== snapshot.keys[index] || value !== snapshot.values[index]) {
+        unchanged = false;
+        break;
+      }
+      index += 1;
+    }
+    if (unchanged) return snapshot.revision;
+  }
+  snapshot.keys = [];
+  snapshot.values = [];
+  for (const [key, value] of searchIndex) {
+    snapshot.keys.push(key);
+    snapshot.values.push(value);
+  }
+  snapshot.revision += 1;
+  return snapshot.revision;
+};
+
 export const createTrackSearchIndex = (haystacks: readonly string[]): TrackSearchIndex => {
   const count = haystacks.length;
   let charMask: Int32Array | null = null;

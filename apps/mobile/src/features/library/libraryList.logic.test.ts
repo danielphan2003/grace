@@ -1086,13 +1086,26 @@ describe("libraryList.logic", () => {
       "r",
       "t",
       " ",
+      "\t",
+      "\n",
       "é",
+      "\u0301",
       "Đ",
+      "Ł",
+      "ß",
+      "İ",
       "東",
       "'",
+      "’",
+      "“",
       "-",
+      ".",
+      ",",
+      "_",
+      ":",
       "1",
       "9",
+      "😀",
     ];
     const randomText = (maxLength: number) => {
       const length = Math.floor(random() * (maxLength + 1));
@@ -1132,23 +1145,34 @@ describe("libraryList.logic", () => {
     const queries = [
       "",
       "   ",
+      "\t\n",
       "a",
       "A",
       "ab",
       "a b",
       "a  b",
       "a\tb",
+      "a\n\nb",
       "é",
+      "é\u0301",
       "Đ",
+      "Ł",
+      "ß",
+      "İstanbul",
       "東",
+      "😀",
       "é 東",
+      "Don’t café",
       "don't",
       "--",
+      "a a a a",
       "aa bb",
       "zzz",
       "missing query",
       "a".repeat(40),
-      ...Array.from({ length: 24 }, () => randomText(10)),
+      "a".repeat(120),
+      "東京 café",
+      ...Array.from({ length: 32 }, () => randomText(12)),
     ];
     const collator = new Intl.Collator(undefined, { sensitivity: "variant" });
     const referenceSearch = (
@@ -1230,6 +1254,15 @@ describe("libraryList.logic", () => {
     };
 
     assertParity();
+    searchIndex.set("r1" as TrackId, foldSearchText("cafe 東 night"));
+    assertParity();
+    searchIndex.set("r1" as TrackId, foldSearchText("zzz no match"));
+    assertParity();
+    const swappedValue = searchIndex.get("r2" as TrackId);
+    searchIndex.delete("r2" as TrackId);
+    searchIndex.set("r0" as TrackId, swappedValue ?? "");
+    assertParity();
+
     catalog = catalog.map((track, index) =>
       index % 4 === 0
         ? makeTrack({
@@ -1250,6 +1283,9 @@ describe("libraryList.logic", () => {
     searchIndex = mutableIndex;
     assertParity();
 
+    searchIndex.set("r1" as TrackId, foldSearchText("café 東京"));
+    assertParity();
+
     catalog = [
       ...catalog,
       makeTrack({ id: "r36", title: "Night Dream", artist: "Artist 1999", album: "Late" }),
@@ -1260,6 +1296,124 @@ describe("libraryList.logic", () => {
     catalog = catalog.slice(0, 20);
     searchIndex = buildIndex(catalog);
     assertParity();
+  });
+
+  it("invalidates mobile fallback search entries when track fields mutate in place", () => {
+    const track = makeTrack({
+      id: "f1",
+      title: "Old Thing",
+      artist: "Artist",
+      album: "Album",
+    });
+    const tracks = [track];
+    const missingIndex = new Map<TrackId, string>();
+    const query = (value: string) =>
+      filterAndSortTracks({
+        tracks,
+        favoriteIds: new Set(),
+        pinnedTrackIds: new Set(),
+        filter: "Songs",
+        sort: "Title",
+        query: value,
+        searchIndex: missingIndex,
+      }).map((row) => row.id);
+    expect(query("new thing")).toEqual([]);
+    (track as unknown as { title: string }).title = "New Thing";
+    expect(query("new thing")).toEqual(["f1"]);
+    expect(query("old thing")).toEqual([]);
+
+    const emptyEntry = new Map<TrackId, string>([["f1" as TrackId, ""]]);
+    const withEmpty = (value: string) =>
+      filterAndSortTracks({
+        tracks,
+        favoriteIds: new Set(),
+        pinnedTrackIds: new Set(),
+        filter: "Songs",
+        sort: "Title",
+        query: value,
+        searchIndex: emptyEntry,
+      }).map((row) => row.id);
+    expect(withEmpty("new thing")).toEqual([]);
+  });
+
+  it("invalidates cached album grouping when searchIndex mutates in place", () => {
+    const albumTracks = [
+      makeTrack({
+        id: "g1",
+        title: "Alpha",
+        artist: "Artist A",
+        album: "Same Album",
+        updatedAtMs: 100,
+      }),
+      makeTrack({
+        id: "g2",
+        title: "Beta",
+        artist: "Artist A",
+        album: "Same Album",
+        updatedAtMs: 300,
+      }),
+      makeTrack({
+        id: "g3",
+        title: "Gamma",
+        artist: "Artist B",
+        album: "Other Album",
+        updatedAtMs: 200,
+      }),
+      makeTrack({
+        id: "g4",
+        title: "Lonely",
+        artist: "",
+        album: "",
+        updatedAtMs: 400,
+      }),
+    ];
+    const searchIndex = new Map<TrackId, string>([
+      ["g1" as TrackId, foldSearchText("alpha artist a same album")],
+      ["g2" as TrackId, foldSearchText("beta artist a same album")],
+      ["g3" as TrackId, foldSearchText("gamma artist b other album")],
+      ["g4" as TrackId, foldSearchText("lonely")],
+    ]);
+    const queries = ["alpha", "beta", "gamma", "singles", "unknown artist", "東京"];
+    for (const sort of ["Newest", "Oldest", "Title", "Artist"] as const) {
+      for (const query of queries) {
+        expect(
+          groupAlbums(albumTracks, query, sort, searchIndex).map((album) => [
+            album.album,
+            album.artist,
+            album.trackCount,
+            album.seed.id,
+          ]),
+        ).toEqual(
+          groupAlbums(albumTracks, query, sort, new Map(searchIndex)).map((album) => [
+            album.album,
+            album.artist,
+            album.trackCount,
+            album.seed.id,
+          ]),
+        );
+      }
+    }
+    searchIndex.set("g2" as TrackId, foldSearchText("東京 night"));
+    searchIndex.set("g4" as TrackId, "");
+    for (const sort of ["Newest", "Title"] as const) {
+      for (const query of queries) {
+        expect(
+          groupAlbums(albumTracks, query, sort, searchIndex).map((album) => [
+            album.album,
+            album.artist,
+            album.trackCount,
+            album.seed.id,
+          ]),
+        ).toEqual(
+          groupAlbums(albumTracks, query, sort, new Map(searchIndex)).map((album) => [
+            album.album,
+            album.artist,
+            album.trackCount,
+            album.seed.id,
+          ]),
+        );
+      }
+    }
   });
 
   it("keeps Songs filter output invariant to favoriteIds and pinnedTrackIds", () => {

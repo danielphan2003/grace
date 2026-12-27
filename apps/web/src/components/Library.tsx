@@ -1,10 +1,12 @@
 import {
+  createTrackSearchIndex,
   filterTracksByEnvironment,
   foldSearchText,
   formatBytes,
   formatDuration,
   LOCAL_ENVIRONMENT_ID,
   type OfflinePolicy,
+  type TrackSearchIndex,
 } from "@grace/client-runtime";
 import type { MusicMemory, Track, TrackId } from "@grace/contracts";
 import { WEB_TRANSIENT_CACHE_DEFAULT_BYTES } from "@grace/domain";
@@ -249,6 +251,45 @@ function sortedEnvironmentTracks(state: GracePlayerState, sort: Sort): Track[] {
     sortTrackRows([...environmentTracks(state)], sort, false, null),
   );
 }
+interface WebSearchIndexEntry {
+  readonly sorted: ReadonlyArray<Track>;
+  readonly searchIndex: ReadonlyMap<TrackId, string>;
+  readonly searchIndexSize: number;
+  readonly index: TrackSearchIndex;
+}
+const webSearchIndexCache = new WeakMap<ReadonlyArray<Track>, WebSearchIndexEntry>();
+function webSearchIndexFor(
+  sorted: ReadonlyArray<Track>,
+  tracks: ReadonlyArray<Track>,
+  searchIndex: ReadonlyMap<TrackId, string>,
+): TrackSearchIndex {
+  const cached = webSearchIndexCache.get(tracks);
+  if (
+    cached !== undefined &&
+    cached.sorted === sorted &&
+    cached.searchIndex === searchIndex &&
+    cached.searchIndexSize === searchIndex.size
+  ) {
+    return cached.index;
+  }
+  const haystacks = new Array<string>(sorted.length);
+  for (let i = 0; i < sorted.length; i += 1) {
+    const track = sorted[i]!;
+    const indexed = searchIndex.get(track.id);
+    haystacks[i] =
+      indexed !== undefined && indexed.length > 0
+        ? indexed
+        : foldSearchText(searchTextFor(tracks, track));
+  }
+  const index = createTrackSearchIndex(haystacks);
+  webSearchIndexCache.set(tracks, {
+    sorted,
+    searchIndex,
+    searchIndexSize: searchIndex.size,
+    index,
+  });
+  return index;
+}
 function filterTracksBySearch(
   sorted: ReadonlyArray<Track>,
   tracks: ReadonlyArray<Track>,
@@ -262,10 +303,11 @@ function filterTracksBySearch(
     .split(/\s+/u)
     .map((term) => ({ term, folded: foldSearchText(term) === term }));
   if (terms.every((entry) => entry.folded)) {
-    return sorted.filter((track) => {
-      const haystack = searchIndex.get(track.id) || foldSearchText(searchTextFor(tracks, track));
-      return terms.every(({ term }) => haystack.includes(term));
-    });
+    const index = webSearchIndexFor(sorted, tracks, searchIndex);
+    const matched = index.matchTerms(terms.map((entry) => entry.term));
+    const rows = new Array<Track>(matched.length);
+    for (let i = 0; i < matched.length; i += 1) rows[i] = sorted[matched[i]!]!;
+    return rows;
   }
   return sorted.filter((track) => {
     const raw = searchTextFor(tracks, track);

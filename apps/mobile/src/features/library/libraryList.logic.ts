@@ -1,10 +1,12 @@
 import {
+  createTrackSearchIndex,
   filterTracksByEnvironment,
   foldSearchText,
   LOCAL_ENVIRONMENT_ID,
   type EnvironmentId,
   type EnvironmentSummary,
   type GraceClientSnapshot,
+  type TrackSearchIndex,
 } from "@grace/client-runtime";
 import type { MusicMemory, Track, TrackId } from "@grace/contracts";
 import type { ListItem } from "nitro-ui-renderer";
@@ -420,6 +422,93 @@ function matchesTrackQuery(
   );
 }
 
+interface FallbackSearchEntry {
+  readonly index: number;
+  readonly title: string;
+  readonly artist: string;
+  readonly album: string;
+}
+
+interface MobileSearchIndexEntry {
+  readonly searchIndex: ReadonlyMap<TrackId, string>;
+  readonly searchIndexSize: number;
+  readonly index: TrackSearchIndex;
+  readonly fallback: ReadonlyArray<FallbackSearchEntry>;
+}
+
+const mobileSearchIndexCache = new WeakMap<ReadonlyArray<Track>, MobileSearchIndexEntry>();
+
+function mobileSearchIndexFor(
+  tracks: ReadonlyArray<Track>,
+  searchIndex: ReadonlyMap<TrackId, string>,
+): MobileSearchIndexEntry {
+  const cached = mobileSearchIndexCache.get(tracks);
+  if (
+    cached !== undefined &&
+    cached.searchIndex === searchIndex &&
+    cached.searchIndexSize === searchIndex.size
+  ) {
+    return cached;
+  }
+  const haystacks = new Array<string>(tracks.length);
+  const fallback: FallbackSearchEntry[] = [];
+  for (let i = 0; i < tracks.length; i += 1) {
+    const track = tracks[i]!;
+    const indexed = searchIndex.get(track.id);
+    if (indexed !== undefined) {
+      haystacks[i] = indexed;
+    } else {
+      haystacks[i] = "";
+      fallback.push({
+        index: i,
+        title: foldSearchText(track.title),
+        artist: foldSearchText(track.artist),
+        album: foldSearchText(track.album),
+      });
+    }
+  }
+  const entry: MobileSearchIndexEntry = {
+    searchIndex,
+    searchIndexSize: searchIndex.size,
+    index: createTrackSearchIndex(haystacks),
+    fallback,
+  };
+  mobileSearchIndexCache.set(tracks, entry);
+  return entry;
+}
+
+function matchMobileSearchIndices(entry: MobileSearchIndexEntry, query: string): number[] {
+  const primary = entry.index.matchPhrase(query);
+  if (entry.fallback.length === 0) return primary;
+  const fallbackMatches: number[] = [];
+  for (let i = 0; i < entry.fallback.length; i += 1) {
+    const field = entry.fallback[i]!;
+    if (
+      field.title.includes(query) ||
+      field.artist.includes(query) ||
+      field.album.includes(query)
+    ) {
+      fallbackMatches.push(field.index);
+    }
+  }
+  if (fallbackMatches.length === 0) return primary;
+  const merged: number[] = [];
+  let primaryIndex = 0;
+  let fallbackIndex = 0;
+  while (primaryIndex < primary.length && fallbackIndex < fallbackMatches.length) {
+    if (primary[primaryIndex]! <= fallbackMatches[fallbackIndex]!) {
+      merged.push(primary[primaryIndex]!);
+      primaryIndex += 1;
+    } else {
+      merged.push(fallbackMatches[fallbackIndex]!);
+      fallbackIndex += 1;
+    }
+  }
+  while (primaryIndex < primary.length) merged.push(primary[primaryIndex++]!);
+  while (fallbackIndex < fallbackMatches.length) merged.push(fallbackMatches[fallbackIndex++]!);
+  return merged;
+}
+
 function sortTracks(
   tracks: ReadonlyArray<Track>,
   sort: LibrarySort,
@@ -463,13 +552,27 @@ export function filterAndSortTracks(params: {
       ? filterTracksByEnvironment(params.tracks, params.trackEnvironments, params.environmentFilter)
       : params.tracks;
   const needsFilter = params.filter === "Favorites" || params.filter === "Offline" || q.length > 0;
-  const filtered = needsFilter
-    ? envScoped.filter((track) => {
-        if (params.filter === "Favorites" && !params.favoriteIds.has(track.id)) return false;
-        if (params.filter === "Offline" && !params.pinnedTrackIds.has(track.id)) return false;
-        return matchesTrackQuery(track, q, params.searchIndex);
-      })
-    : envScoped;
+  let filtered: ReadonlyArray<Track>;
+  if (q.length > 0 && params.searchIndex !== undefined) {
+    const entry = mobileSearchIndexFor(envScoped, params.searchIndex);
+    const indices = matchMobileSearchIndices(entry, q);
+    const matches: Track[] = [];
+    for (let i = 0; i < indices.length; i += 1) {
+      const track = envScoped[indices[i]!]!;
+      if (params.filter === "Favorites" && !params.favoriteIds.has(track.id)) continue;
+      if (params.filter === "Offline" && !params.pinnedTrackIds.has(track.id)) continue;
+      matches.push(track);
+    }
+    filtered = matches;
+  } else if (needsFilter) {
+    filtered = envScoped.filter((track) => {
+      if (params.filter === "Favorites" && !params.favoriteIds.has(track.id)) return false;
+      if (params.filter === "Offline" && !params.pinnedTrackIds.has(track.id)) return false;
+      return matchesTrackQuery(track, q, params.searchIndex);
+    });
+  } else {
+    filtered = envScoped;
+  }
   if (params.sort === "Title" && params.alreadySortedByTitle && params.filter !== "Favorites") {
     return filtered;
   }

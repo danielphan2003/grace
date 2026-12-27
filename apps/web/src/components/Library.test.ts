@@ -708,4 +708,116 @@ describe("libraryRows cache behavior", () => {
     expect(libraryRows(reindexedProps, true)).toEqual(referenceLibraryRows(reindexedProps, true));
     expect(libraryRows(reindexedProps, true).some((track) => track.id === tid("t08"))).toBe(true);
   });
+
+  it("matches reference across randomized catalogs, queries, and index mutations", () => {
+    let seed = 0x51ea5eed;
+    const random = () => {
+      seed = (Math.imul(seed, 1664525) + 1013904223) >>> 0;
+      return seed / 4294967296;
+    };
+    const alphabet = [
+      "a",
+      "b",
+      "c",
+      "d",
+      "e",
+      "g",
+      "h",
+      "i",
+      "m",
+      "n",
+      "r",
+      "t",
+      " ",
+      "é",
+      "Đ",
+      "東",
+      "'",
+      "-",
+      "1",
+      "9",
+    ];
+    const randomText = (maxLength: number) => {
+      const length = Math.floor(random() * (maxLength + 1));
+      let text = "";
+      for (let i = 0; i < length; i += 1) {
+        text += alphabet[Math.floor(random() * alphabet.length)]!;
+      }
+      return text;
+    };
+    let tracks: ReadonlyArray<Track> = Array.from({ length: 36 }, (_, index) =>
+      makeTrack({
+        id: `r${index}`,
+        title: randomText(14),
+        artist: randomText(10),
+        album: randomText(12),
+        updatedAtMs: Math.floor(random() * 5000),
+      }),
+    );
+    let searchIndex = buildSearchIndex(tracks);
+    const queries = [
+      "",
+      "   ",
+      "a",
+      "A",
+      "ab",
+      "a b",
+      "a  b",
+      "a\tb",
+      "é",
+      "Đ",
+      "東",
+      "é 東",
+      "don't",
+      "--",
+      "aa bb",
+      "zzz",
+      "missing query",
+      "a".repeat(40),
+      ...Array.from({ length: 24 }, () => randomText(10)),
+    ];
+    const assertParity = () => {
+      for (const sort of allSorts) {
+        for (const query of queries) {
+          const state = makeState({ searchIndex }, tracks);
+          const props = propsFor(state, { sort, query, search: true });
+          const actual = libraryRows(props, true);
+          const expected = referenceLibraryRows(props, true);
+          expect(actual.map((track) => track.id)).toEqual(expected.map((track) => track.id));
+        }
+      }
+    };
+
+    assertParity();
+    tracks = tracks.map((track, index) =>
+      index % 4 === 0
+        ? makeTrack({
+            id: track.id,
+            title: `${track.title} night`,
+            artist: track.artist,
+            album: track.album,
+            updatedAtMs: track.updatedAtMs,
+          })
+        : track,
+    );
+    searchIndex = buildSearchIndex(tracks);
+    assertParity();
+
+    const mutableIndex = new Map(searchIndex);
+    mutableIndex.set(tid("r1"), foldSearchText("cafe 東"));
+    tracks = [...tracks];
+    searchIndex = mutableIndex;
+    assertParity();
+
+    tracks = [
+      ...tracks,
+      makeTrack({ id: "r36", title: "Night Dream", artist: "Artist 1999", album: "Late" }),
+    ];
+    searchIndex = buildSearchIndex(tracks);
+    assertParity();
+
+    tracks = tracks.slice(0, 20);
+    searchIndex = buildSearchIndex(tracks);
+    assertParity();
+  });
 });

@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from "react";
+import { useLayoutEffect, useMemo, useRef, useState } from "react";
 import type { Track } from "@grace/contracts";
 import { ListDataSource, type ListItem } from "nitro-ui-renderer";
 import {
@@ -14,15 +14,11 @@ function createSearchListDataSource(): ListDataSource<SearchRowTypes> {
       heading: (a, b) =>
         a.data.title === b.data.title &&
         a.data.icon === b.data.icon &&
-        a.data.loading === b.data.loading &&
-        a.data.themeKey === b.data.themeKey,
-      albumsStrip: (a, b) => a.data.albums === b.data.albums && a.data.themeKey === b.data.themeKey,
-      track: (a, b) =>
-        a.data.track === b.data.track &&
-        a.data.index === b.data.index &&
-        a.data.themeKey === b.data.themeKey,
-      onDemand: (a, b) => a.data.result === b.data.result && a.data.themeKey === b.data.themeKey,
-      empty: (a, b) => a.data.message === b.data.message && a.data.themeKey === b.data.themeKey,
+        a.data.loading === b.data.loading,
+      albumsStrip: (a, b) => a.data.albums === b.data.albums,
+      track: (a, b) => a.data.track === b.data.track && a.data.index === b.data.index,
+      onDemand: (a, b) => a.data.result === b.data.result,
+      empty: (a, b) => a.data.message === b.data.message,
       spacer: (a, b) => a.data.height === b.data.height,
     },
   });
@@ -34,12 +30,11 @@ export function useSearchScreenList(params: {
   readonly matchingTracks: ReadonlyArray<Track>;
   readonly matchingAlbums: ReadonlyArray<AlbumSummary>;
   readonly bottomSpacerHeight: number;
-  readonly themeKey: string;
 }): {
   readonly items: ReadonlyArray<ListItem<SearchRowTypes>>;
   readonly dataSource: ListDataSource<SearchRowTypes>;
 } {
-  const { state, trimmed, matchingTracks, matchingAlbums, bottomSpacerHeight, themeKey } = params;
+  const { state, trimmed, matchingTracks, matchingAlbums, bottomSpacerHeight } = params;
 
   const items = useMemo(
     () =>
@@ -52,7 +47,6 @@ export function useSearchScreenList(params: {
         onDemandSearching: state.onDemandSearching,
         onDemandResults: state.onDemandResults,
         bottomSpacerHeight,
-        themeKey,
       }),
     [
       trimmed,
@@ -63,7 +57,6 @@ export function useSearchScreenList(params: {
       state.onDemandSearching,
       state.onDemandResults,
       bottomSpacerHeight,
-      themeKey,
     ],
   );
 
@@ -72,9 +65,12 @@ export function useSearchScreenList(params: {
     ds.replaceData(items, false);
     return ds;
   });
+  const appliedItemsRef = useRef(items);
 
-  // oxlint-disable-next-line grace/no-unreasoned-state-sync -- updates virtualized Search results list when query or results change
-  useEffect(() => {
+  // oxlint-disable-next-line grace/no-unreasoned-state-sync -- updates virtualized Search results list before paint when query or results change
+  useLayoutEffect(() => {
+    if (appliedItemsRef.current === items) return;
+    appliedItemsRef.current = items;
     dataSource.replaceData(items, false);
   }, [dataSource, items]);
 

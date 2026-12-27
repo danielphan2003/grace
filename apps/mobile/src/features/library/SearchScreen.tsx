@@ -35,44 +35,32 @@ import { CONTENT_GUTTER, MINI_PLAYER_HEIGHT, useSafeAreaInsets, useTheme } from 
 import { dismissKeyboard, triggerHaptic } from "../../ui/uikit.ts";
 import { formatClock } from "../player/playerMotion.logic.ts";
 import {
+  dedupeTracksById,
   filterAndSortTracks,
+  findSearchTrackActionIndex,
   groupAlbums,
-  sameTrackRowFlags,
+  resolveLatestSearchTrack,
   type SearchRowTypes,
   selectSearchScreenState,
-  selectTrackRowFlags,
   tracksByIdFor,
 } from "./libraryList.logic.ts";
+import { SearchTrackRow, type SearchTrackActions } from "./SearchTrackRow.tsx";
 import { useSearchScreenList } from "./searchScreenList.ts";
-import { TrackRow } from "./TrackRow.tsx";
 
 const EMPTY_STRING_SET: ReadonlySet<string> = new Set();
+const NO_TRACKS: ReadonlyArray<Track> = [];
 
-const SearchTrackRow = memo(function SearchTrackRow(props: {
-  readonly track: Track;
-  readonly onPress: () => void;
-  readonly onOpenAlbum: () => void;
-  readonly onOpenArtist: () => void;
-  readonly onSaveMemory: () => void;
-  readonly onOpenAudioSource: () => void;
-  readonly onRefetchMetadata: () => void;
-}) {
-  const flags = useGraceSelector(selectTrackRowFlags(props.track.id), sameTrackRowFlags);
+const SearchBackdrop = memo(function SearchBackdrop() {
+  const blurredCover = useActiveBlurredCover();
+  const theme = useTheme();
+  if (!blurredCover) return null;
   return (
-    <TrackRow
-      track={props.track}
-      isActive={flags.isActive}
-      isPlaying={flags.isPlaying}
-      isFavorite={flags.isFavorite}
-      isPinned={flags.isPinned}
-      isPinning={flags.isPinning}
-      isUnavailable={flags.isUnavailable}
-      onPress={props.onPress}
-      onOpenAlbum={props.onOpenAlbum}
-      onOpenArtist={props.onOpenArtist}
-      onSaveMemory={props.onSaveMemory}
-      onOpenAudioSource={props.onOpenAudioSource}
-      onRefetchMetadata={props.onRefetchMetadata}
+    <Image
+      image={blurredCover}
+      resizeMode="cover"
+      isUserInteractionEnabled={false}
+      layout={{ position: "absolute", top: 0, left: 0, right: 0, bottom: 0 }}
+      style={{ opacity: theme.dark ? 0.09 : 0.06 }}
     />
   );
 });
@@ -87,7 +75,6 @@ export function SearchScreen(props: {
   const theme = useTheme();
   const insets = useSafeAreaInsets();
   const keyboardInset = useKeyboardInset();
-  const blurredCover = useActiveBlurredCover();
 
   const initialQuery = props.initialQuery?.trim() ?? "";
   const [query, setQuery] = useState(initialQuery);
@@ -154,10 +141,7 @@ export function SearchScreen(props: {
       clearTimeout(timer);
     };
   }, [trimmed, store]);
-  const activeLyricMatches = lyricMatches.query === trimmed ? lyricMatches.tracks : [];
-
-  const envStateKey = state.environments.map((e) => `${e.id}:${e.status}`).join(",");
-  const themeKey = `${theme.dark ? "d" : "l"}:${theme.primary}:${theme.secondaryContainer}:${envStateKey}`;
+  const activeLyricMatches = lyricMatches.query === trimmed ? lyricMatches.tracks : NO_TRACKS;
 
   const recentTracks = useMemo(() => {
     if (trimmed.length > 0) return [];
@@ -189,7 +173,7 @@ export function SearchScreen(props: {
       searchIndex: state.searchIndex,
       alreadySortedByTitle: true,
     });
-    if (activeLyricMatches.length === 0) return localMatches;
+    if (activeLyricMatches.length === 0) return dedupeTracksById(localMatches);
     const stateTracksById = tracksByIdFor(state.tracks);
     const seen = new Set(localMatches.map((track) => track.id));
     const combined = [...localMatches];
@@ -199,7 +183,7 @@ export function SearchScreen(props: {
       seen.add(track.id);
       combined.push(track);
     }
-    return combined;
+    return dedupeTracksById(combined);
   }, [trimmed, recentTracks, state.tracks, sort, state.searchIndex, activeLyricMatches]);
 
   const matchingAlbums = useMemo(() => {
@@ -218,13 +202,74 @@ export function SearchScreen(props: {
     matchingTracks,
     matchingAlbums,
     bottomSpacerHeight,
-    themeKey,
   });
 
   const matchingTracksRef = useRef(matchingTracks);
   matchingTracksRef.current = matchingTracks;
+  const libraryTracksRef = useRef(state.tracks);
+  libraryTracksRef.current = state.tracks;
   const navigationRef = useRef(props.navigation);
   navigationRef.current = props.navigation;
+
+  const trackActions = useMemo<SearchTrackActions>(
+    () => ({
+      onPress: (track, index) => {
+        dismissKeyboard();
+        const tracks = matchingTracksRef.current;
+        const targetIndex = findSearchTrackActionIndex(tracks, track, index);
+        if (targetIndex >= 0) {
+          void store.playQueue(tracks, targetIndex);
+        } else {
+          const latest = resolveLatestSearchTrack(
+            tracks,
+            tracksByIdFor(libraryTracksRef.current),
+            track,
+          );
+          void store.playQueue([latest], 0);
+        }
+      },
+      onOpenAlbum: (track) => {
+        dismissKeyboard();
+        const latest = resolveLatestSearchTrack(
+          matchingTracksRef.current,
+          tracksByIdFor(libraryTracksRef.current),
+          track,
+        );
+        navigationRef.current.navigate("AlbumDetail", {
+          album: latest.album,
+          artist: latest.artist,
+          seedTrackId: latest.id,
+        });
+      },
+      onOpenArtist: (track) => {
+        dismissKeyboard();
+        const latest = resolveLatestSearchTrack(
+          matchingTracksRef.current,
+          tracksByIdFor(libraryTracksRef.current),
+          track,
+        );
+        openArtistForTrack(navigationRef.current, latest);
+      },
+      onSaveMemory: (track) => {
+        navigationRef.current.navigate("SaveMemory", {
+          trackId: track.id,
+        });
+      },
+      onOpenAudioSource: (track) => {
+        dismissKeyboard();
+        navigationRef.current.navigate("AudioSource", {
+          trackId: track.id,
+        });
+      },
+      onRefetchMetadata: (track) => {
+        dismissKeyboard();
+        navigationRef.current.navigate("RefetchMetadata", {
+          trackId: track.id,
+        });
+      },
+    }),
+    [store],
+  );
 
   const renderers = useMemo<ListRenderers<SearchRowTypes>>(
     () => ({
@@ -304,44 +349,7 @@ export function SearchScreen(props: {
       ),
       track: ({ item }) => {
         const { track, index } = item.data;
-        return (
-          <SearchTrackRow
-            track={track}
-            onPress={() => {
-              dismissKeyboard();
-              void store.playQueue(matchingTracksRef.current, index);
-            }}
-            onOpenAlbum={() => {
-              dismissKeyboard();
-              navigationRef.current.navigate("AlbumDetail", {
-                album: track.album,
-                artist: track.artist,
-                seedTrackId: track.id,
-              });
-            }}
-            onOpenArtist={() => {
-              dismissKeyboard();
-              openArtistForTrack(navigationRef.current, track);
-            }}
-            onSaveMemory={() =>
-              navigationRef.current.navigate("SaveMemory", {
-                trackId: track.id,
-              })
-            }
-            onOpenAudioSource={() => {
-              dismissKeyboard();
-              navigationRef.current.navigate("AudioSource", {
-                trackId: track.id,
-              });
-            }}
-            onRefetchMetadata={() => {
-              dismissKeyboard();
-              navigationRef.current.navigate("RefetchMetadata", {
-                trackId: track.id,
-              });
-            }}
-          />
-        );
+        return <SearchTrackRow key={track.id} track={track} index={index} actions={trackActions} />;
       },
       onDemand: ({ item }) => {
         const { result } = item.data;
@@ -464,20 +472,12 @@ export function SearchScreen(props: {
       ),
       spacer: ({ item }) => <View layout={{ height: item.data.height }} />,
     }),
-    [store, theme],
+    [store, theme, trackActions],
   );
 
   return (
     <View layout={{ flex: 1 }} style={{ background: theme.screen }}>
-      {blurredCover ? (
-        <Image
-          image={blurredCover}
-          resizeMode="cover"
-          isUserInteractionEnabled={false}
-          layout={{ position: "absolute", top: 0, left: 0, right: 0, bottom: 0 }}
-          style={{ opacity: theme.dark ? 0.09 : 0.06 }}
-        />
-      ) : null}
+      <SearchBackdrop />
 
       <View
         layout={{

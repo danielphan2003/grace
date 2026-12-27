@@ -829,7 +829,6 @@ export function selectSearchScreenState(s: GraceClientSnapshot) {
     tracks: s.tracks,
     recentTrackIds: s.recentTrackIds,
     searchIndex: s.searchIndex,
-    environments: s.environments,
     hasCurrentTrack: s.currentTrack !== null,
     canAcquisition: s.effectiveCapabilities.acquisition,
     onDemandQuery: s.onDemandQuery,
@@ -844,29 +843,64 @@ export function selectTrackRowFlags(trackId: TrackId) {
   return (s: GraceClientSnapshot): TrackRowFlags => trackRowFlags(s, trackId);
 }
 
+export function dedupeTracksById(tracks: ReadonlyArray<Track>): ReadonlyArray<Track> {
+  if (tracks.length < 2) return tracks;
+  const seen = new Set<TrackId>();
+  let out: Array<Track> | null = null;
+  for (let i = 0; i < tracks.length; i += 1) {
+    const track = tracks[i]!;
+    if (seen.has(track.id)) {
+      if (out === null) out = tracks.slice(0, i);
+      continue;
+    }
+    seen.add(track.id);
+    if (out !== null) out.push(track);
+  }
+  return out ?? tracks;
+}
+
+export function findSearchTrackActionIndex(
+  tracks: ReadonlyArray<Track>,
+  track: Track,
+  fallbackIndex: number,
+): number {
+  if (tracks[fallbackIndex] === track) return fallbackIndex;
+  const byIdentity = tracks.indexOf(track);
+  if (byIdentity >= 0) return byIdentity;
+  for (let i = 0; i < tracks.length; i += 1) {
+    if (tracks[i]!.id === track.id) return i;
+  }
+  return -1;
+}
+
+export function resolveLatestSearchTrack(
+  tracks: ReadonlyArray<Track>,
+  libraryById: ReadonlyMap<TrackId, Track> | null,
+  track: Track,
+): Track {
+  const direct = libraryById?.get(track.id);
+  if (direct !== undefined) return direct;
+  return tracks.find((candidate) => candidate.id === track.id) ?? track;
+}
+
 export type SearchRowTypes = {
   readonly heading: {
     readonly title: string;
     readonly icon?: "public";
     readonly loading?: boolean;
-    readonly themeKey: string;
   };
   readonly albumsStrip: {
     readonly albums: ReadonlyArray<AlbumSummary>;
-    readonly themeKey: string;
   };
   readonly track: {
     readonly track: Track;
     readonly index: number;
-    readonly themeKey: string;
   };
   readonly onDemand: {
     readonly result: GraceClientSnapshot["onDemandResults"][number];
-    readonly themeKey: string;
   };
   readonly empty: {
     readonly message: string;
-    readonly themeKey: string;
   };
   readonly spacer: {
     readonly height: number;
@@ -882,73 +916,76 @@ export interface SearchListItemsInput {
   readonly onDemandSearching: boolean;
   readonly onDemandResults: GraceClientSnapshot["onDemandResults"];
   readonly bottomSpacerHeight: number;
-  readonly themeKey: string;
 }
 
 export function buildSearchListItems(
   input: SearchListItemsInput,
 ): ReadonlyArray<ListItem<SearchRowTypes>> {
   const rows: Array<ListItem<SearchRowTypes>> = [];
-  const trackRow = (prefix: string, track: Track, index: number): ListItem<SearchRowTypes> => ({
-    key: `${prefix}:${track.id}`,
-    type: "track",
-    data: {
-      track,
-      index,
-      themeKey: input.themeKey,
-    },
-  });
+  const pushTrackRows = (prefix: string, tracks: ReadonlyArray<Track>): void => {
+    const seen = new Set<string>();
+    let index = 0;
+    for (const track of tracks) {
+      if (seen.has(track.id)) continue;
+      seen.add(track.id);
+      rows.push({
+        key: `${prefix}:${track.id}`,
+        type: "track",
+        data: { track, index },
+      });
+      index += 1;
+    }
+  };
 
   if (input.trimmed.length === 0) {
     rows.push({
       key: "hdr-recent",
       type: "heading",
-      data: { title: "Recently played", themeKey: input.themeKey },
+      data: { title: "Recently played" },
     });
     if (input.matchingTracks.length === 0) {
       rows.push({
         key: "empty-recent",
         type: "empty",
-        data: { message: "Recently played songs will appear here.", themeKey: input.themeKey },
+        data: { message: "Recently played songs will appear here." },
       });
     } else {
-      for (const [idx, track] of input.matchingTracks.entries()) {
-        rows.push(trackRow("rec", track, idx));
-      }
+      pushTrackRows("rec", input.matchingTracks);
     }
   } else {
-    if (input.matchingAlbums.length > 0) {
+    const seenAlbumKeys = new Set<string>();
+    const albums = input.matchingAlbums.filter((album) => {
+      if (seenAlbumKeys.has(album.key)) return false;
+      seenAlbumKeys.add(album.key);
+      return true;
+    });
+    if (albums.length > 0) {
       rows.push({
         key: "hdr-albums",
         type: "heading",
-        data: { title: "Albums", themeKey: input.themeKey },
+        data: { title: "Albums" },
       });
       rows.push({
         key: `albums-strip:${input.trimmed}`,
         type: "albumsStrip",
-        data: { albums: input.matchingAlbums, themeKey: input.themeKey },
+        data: { albums },
       });
     }
 
     rows.push({
       key: "hdr-library",
       type: "heading",
-      data: { title: "In Library", themeKey: input.themeKey },
+      data: { title: "In Library" },
     });
 
     if (input.matchingTracks.length === 0) {
       rows.push({
         key: "empty-library",
         type: "empty",
-        data: {
-          message: "No library matches. Try another title, album, or artist.",
-          themeKey: input.themeKey,
-        },
+        data: { message: "No library matches. Try another title, album, or artist." },
       });
     } else {
-      for (const [idx, track] of input.matchingTracks.entries()) {
-        rows.push(trackRow("lib", track, idx));
-      }
+      pushTrackRows("lib", input.matchingTracks);
     }
 
     if (input.trimmed.length >= 2 && input.canAcquisition) {
@@ -963,21 +1000,23 @@ export function buildSearchListItems(
           title: "On Demand",
           icon: "public",
           loading: odLoading,
-          themeKey: input.themeKey,
         },
       });
       if (!odLoading && odResults.length === 0) {
         rows.push({
           key: "empty-ondemand",
           type: "empty",
-          data: { message: "No On Demand matches found.", themeKey: input.themeKey },
+          data: { message: "No On Demand matches found." },
         });
       } else {
+        const seenResultIds = new Set<string>();
         for (const result of odResults) {
+          if (seenResultIds.has(result.id)) continue;
+          seenResultIds.add(result.id);
           rows.push({
             key: `od:${result.id}`,
             type: "onDemand",
-            data: { result, themeKey: input.themeKey },
+            data: { result },
           });
         }
       }

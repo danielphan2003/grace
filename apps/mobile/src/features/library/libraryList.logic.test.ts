@@ -17,16 +17,19 @@ import {
   collectChangedTrackRowIds,
   createLibraryListRowState,
   createMemoryTrackResolver,
+  dedupeTracksById,
   filterAlbumTracks,
   filterAndSortTracks,
   filterMemories,
   filterMemoriesByEnvironment,
+  findSearchTrackActionIndex,
   getFilterableEnvironments,
   groupAlbums,
   type LibraryListRowState,
   type LibraryListTypes,
   type LibrarySuggestedCard,
   reconcileLibraryListRows,
+  resolveLatestSearchTrack,
   sameTrackRowFlags,
   selectDetailTrackState,
   selectSearchScreenState,
@@ -1024,6 +1027,27 @@ describe("libraryList.logic", () => {
     expect(
       shallowEqual(
         searchBase,
+        selectSearchScreenState(
+          makeSnap({
+            environments: [
+              {
+                id: "env-home" as GraceClientSnapshot["environments"][number]["id"],
+                name: "Home",
+                kind: "remote",
+                status: "offline",
+                capabilities: defaultRemoteCapabilities("env-home", "Home"),
+                trackCount: 2,
+                isPrimary: true,
+                error: null,
+              },
+            ],
+          }),
+        ),
+      ),
+    ).toBe(true);
+    expect(
+      shallowEqual(
+        searchBase,
         selectSearchScreenState(makeSnap({ recentTrackIds: ["t2" as TrackId] })),
       ),
     ).toBe(false);
@@ -1128,12 +1152,11 @@ describe("libraryList.logic", () => {
       onDemandSearching: false,
       onDemandResults: [],
       bottomSpacerHeight: 20,
-      themeKey: "theme",
     });
     expect(recent.map((item) => item.key)).toEqual(["hdr-recent", "rec:t1", "rec:t2", "spacer"]);
     for (const item of recent) {
       if (item.type !== "track") continue;
-      expect(Object.keys(item.data).sort()).toEqual(["index", "themeKey", "track"]);
+      expect(Object.keys(item.data).sort()).toEqual(["index", "track"]);
       expect("isActive" in item.data).toBe(false);
       expect("isPlaying" in item.data).toBe(false);
       expect("isFavorite" in item.data).toBe(false);
@@ -1159,7 +1182,6 @@ describe("libraryList.logic", () => {
         },
       ],
       bottomSpacerHeight: 48,
-      themeKey: "theme",
     });
     expect(query.map((item) => item.key)).toEqual([
       "hdr-albums",
@@ -1173,9 +1195,78 @@ describe("libraryList.logic", () => {
     const libraryTrack = query.find((item) => item.key === "lib:t2");
     expect(libraryTrack?.type).toBe("track");
     if (libraryTrack?.type === "track") {
-      expect(Object.keys(libraryTrack.data).sort()).toEqual(["index", "themeKey", "track"]);
+      expect(Object.keys(libraryTrack.data).sort()).toEqual(["index", "track"]);
       expect(libraryTrack.data.track).toBe(t2);
     }
+  });
+
+  it("dedupes search tracks and builds empty result rows", () => {
+    const t1 = makeTrack({ id: "t1", title: "Alpha" });
+    const t2 = makeTrack({ id: "t2", title: "Beta" });
+    const duplicateT1 = makeTrack({ id: "t1", title: "Alpha (duplicate)" });
+    const input = {
+      trimmed: "a",
+      matchingTracks: [t1, duplicateT1, t2],
+      matchingAlbums: [],
+      canAcquisition: false,
+      onDemandQuery: "",
+      onDemandSearching: false,
+      onDemandResults: [],
+      bottomSpacerHeight: 20,
+    } as const;
+    expect(dedupeTracksById([t1, duplicateT1, t2])).toEqual([t1, t2]);
+    const unique = [t1, t2];
+    expect(dedupeTracksById(unique)).toBe(unique);
+    const deduped = dedupeTracksById(input.matchingTracks);
+    expect(deduped).toEqual([t1, t2]);
+    const rows = buildSearchListItems({ ...input, matchingTracks: deduped });
+    expect(rows.map((item) => item.key)).toEqual(["hdr-library", "lib:t1", "lib:t2", "spacer"]);
+    expect(
+      buildSearchListItems({ ...input, matchingTracks: [t1, duplicateT1, t2] }).map(
+        (item) => item.key,
+      ),
+    ).toEqual(["hdr-library", "lib:t1", "lib:t2", "spacer"]);
+    const t2Row = rows.find((item) => item.key === "lib:t2");
+    expect(t2Row?.type).toBe("track");
+    if (t2Row?.type === "track") expect(t2Row.data.index).toBe(1);
+
+    expect(
+      buildSearchListItems({ ...input, trimmed: "", matchingTracks: [] }).map((item) => item.key),
+    ).toEqual(["hdr-recent", "empty-recent", "spacer"]);
+    expect(buildSearchListItems({ ...input, matchingTracks: [] }).map((item) => item.key)).toEqual([
+      "hdr-library",
+      "empty-library",
+      "spacer",
+    ]);
+    expect(
+      buildSearchListItems({
+        ...input,
+        trimmed: "ab",
+        matchingTracks: [],
+        canAcquisition: true,
+        onDemandQuery: "ab",
+      }).map((item) => item.key),
+    ).toEqual(["hdr-library", "empty-library", "hdr-ondemand", "empty-ondemand", "spacer"]);
+  });
+
+  it("resolves latest track and action index after reorder, refresh, or removal", () => {
+    const t1 = makeTrack({ id: "t1", title: "Alpha" });
+    const t2 = makeTrack({ id: "t2", title: "Beta" });
+    const refreshedT2 = makeTrack({ id: "t2", title: "Beta (refreshed)" });
+    const reordered = [t2, t1];
+    expect(findSearchTrackActionIndex(reordered, t1, 0)).toBe(1);
+    expect(findSearchTrackActionIndex(reordered, t2, 0)).toBe(0);
+    expect(findSearchTrackActionIndex([refreshedT2, t1], t2, 0)).toBe(0);
+    expect(findSearchTrackActionIndex([t1], t2, 5)).toBe(-1);
+
+    const libraryById = new Map<TrackId, Track>([
+      [t1.id, t1],
+      [t2.id, refreshedT2],
+    ]);
+    expect(resolveLatestSearchTrack([t2], libraryById, t2)).toBe(refreshedT2);
+    expect(resolveLatestSearchTrack([], new Map(), t1)).toBe(t1);
+    const lyricOnly = makeTrack({ id: "lyric1", title: "Lyric" });
+    expect(resolveLatestSearchTrack([lyricOnly], null, lyricOnly)).toBe(lyricOnly);
   });
 
   it("keeps Songs filter output invariant to favoriteIds and pinnedTrackIds", () => {

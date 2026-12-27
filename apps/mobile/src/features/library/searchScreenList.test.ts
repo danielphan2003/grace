@@ -14,6 +14,9 @@ const nullNode: FakeNode = { children: [], parent: null };
 class FakeRootView {
   layoutNodePtr: number;
   layoutNode: FakeNode;
+  children: FakeRootView[] = [];
+  afterUpdates = 0;
+  hidden = false;
   constructor() {
     this.layoutNodePtr = nextViewPtr++;
     this.layoutNode = { children: [], parent: null };
@@ -24,6 +27,64 @@ class FakeRootView {
   }
   getFrameInWindow() {
     return this.getFrame();
+  }
+  appendChild(child: FakeRootView) {
+    const index = this.children.indexOf(child);
+    if (index >= 0) this.children.splice(index, 1);
+    this.children.push(child);
+  }
+  insertBefore(child: FakeRootView, beforeChild: FakeRootView) {
+    const index = this.children.indexOf(child);
+    if (index >= 0) this.children.splice(index, 1);
+    const beforeIndex = this.children.indexOf(beforeChild);
+    this.children.splice(beforeIndex < 0 ? this.children.length : beforeIndex, 0, child);
+  }
+  removeChild(child: FakeRootView) {
+    const index = this.children.indexOf(child);
+    if (index >= 0) this.children.splice(index, 1);
+  }
+  afterUpdate() {
+    this.afterUpdates += 1;
+  }
+  setHidden(hidden: boolean) {
+    this.hidden = hidden;
+  }
+  setGestureRecognizers() {}
+  setBorderColor() {}
+  setBackgroundColor() {}
+  setBackgroundGradient() {}
+  setBoxShadows() {}
+  setDropShadows() {}
+  setTintColor() {}
+  setTranslation() {}
+  setScale() {}
+  setRotation() {}
+  dispose() {}
+}
+
+const fakeListViews: FakeListView[] = [];
+
+class FakeListView extends FakeRootView {
+  snapshotApplications = 0;
+  snapshotItems: any[] = [];
+  showsVerticalScrollIndicator = true;
+  showsHorizontalScrollIndicator = true;
+  constructor(_queueMicrotask?: (fn: () => void) => void) {
+    super();
+    fakeListViews.push(this);
+  }
+  setHorizontal() {}
+  setOnScroll() {}
+  setRefreshControl() {}
+  clearRefreshControl() {}
+  setEstimatedItemSize() {}
+  setAnchorItemId() {}
+  setContentPadding() {}
+  clearDataSource() {}
+  applySnapshot(items: any[], _animated: boolean, _renderer: any, onApplied: () => void) {
+    this.snapshotApplications += 1;
+    this.snapshotItems = items;
+    onApplied();
   }
 }
 
@@ -64,7 +125,7 @@ const layoutConstants = {
 (globalThis as any).__DEV__ = false;
 (globalThis as any).NitroModulesProxy = {
   version: "1.0.0-alpha.nightly.137.gd4793c40b8b8",
-  getHybridClass: () => FakeRootView,
+  getHybridClass: (name?: string) => (name === "renderer.ListView" ? FakeListView : FakeRootView),
   hasHybridClass: () => true,
   isHybridObject: () => false,
   getAllHybridClassNames: () => [],
@@ -80,7 +141,11 @@ const layoutConstants = {
   },
   NLParent: (n: FakeNode) => n.parent ?? nullNode,
   NLFirstChild: (n: FakeNode) => n.children[0] ?? nullNode,
-  NLNextSibling: () => nullNode,
+  NLNextSibling: (n: FakeNode) => {
+    if (n.parent === null) return nullNode;
+    const index = n.parent.children.indexOf(n);
+    return n.parent.children[index + 1] ?? nullNode;
+  },
   NLChildCount: (n: FakeNode) => n.children.length,
   NLAppendChild(parent: FakeNode, child: FakeNode) {
     parent.children.push(child);
@@ -187,19 +252,19 @@ function makeSnapshot(overrides: Partial<GraceClientSnapshot> = {}): GraceClient
 }
 
 describe("SearchScreen list pipeline", () => {
-  it("keeps item identity and skips replaceData on flag toggles", async () => {
+  it("keeps item identity and skips replaceData and List apply on rapid flag toggles", async () => {
     const React = await import("react");
     const rendererMod: any = await import("nitro-ui-renderer");
-    const { ListDataSource, renderRoot } = rendererMod;
+    const { List, ListDataSource, renderRoot } = rendererMod;
     const { selectSearchScreenState } = await import("./libraryList.logic.ts");
     const { useSearchScreenList } = await import("./searchScreenList.ts");
 
     const base = makeSnapshot();
     const tracks = base.tracks;
     const albums: ReadonlyArray<never> = [];
+    const renderers = {};
     let setSnapshot!: (snapshot: GraceClientSnapshot) => void;
     let latest: ReturnType<typeof useSearchScreenList> | null = null;
-    let initial: ReturnType<typeof useSearchScreenList> | null = null;
 
     function App() {
       const [snapshot, set] = React.useState(base);
@@ -211,14 +276,13 @@ describe("SearchScreen list pipeline", () => {
         matchingTracks: tracks,
         matchingAlbums: albums,
         bottomSpacerHeight: 20,
-        themeKey: "theme",
       });
-      if (initial === null) initial = result;
       latest = result;
-      return null;
+      return React.createElement(List, { dataSource: result.dataSource, renderers });
     }
 
     const replaceSpy = vi.spyOn(ListDataSource.prototype, "replaceData");
+    fakeListViews.length = 0;
     const rootView = new FakeRootView();
     renderRoot(React.createElement(App), {
       view: rootView,
@@ -229,58 +293,88 @@ describe("SearchScreen list pipeline", () => {
     const mounted = latest!;
     const mountedItems = mounted.items;
     const mountedReplaceCalls = replaceSpy.mock.calls.length;
-    expect(mountedReplaceCalls).toBeGreaterThan(0);
+    expect(mountedReplaceCalls).toBe(1);
+    const listView = fakeListViews.find((view) => view.snapshotApplications > 0);
+    expect(listView).toBeDefined();
+    const mountedApplications = listView!.snapshotApplications;
 
-    const flagChanged: GraceClientSnapshot = {
-      ...base,
-      favoriteIds: new Set<TrackId>(["t2" as TrackId]),
-      pinnedTrackIds: new Set<TrackId>(["t2" as TrackId]),
-      pinningTrackIds: new Set<TrackId>(["t2" as TrackId]),
-      unavailableTrackIds: new Set<TrackId>(["t2" as TrackId]),
-      audio: { isPlaying: true } as GraceClientSnapshot["audio"],
-    };
-    setSnapshot(flagChanged);
-    await flushMicrotasks();
-    expect(latest!.items).toBe(mountedItems);
-    expect(latest!.dataSource).toBe(mounted.dataSource);
-    expect(replaceSpy.mock.calls.length).toBe(mountedReplaceCalls);
-
-    setSnapshot({ ...base, currentTrack: tracks[1]! });
-    await flushMicrotasks();
-    expect(latest!.items).toBe(mountedItems);
-    expect(replaceSpy.mock.calls.length).toBe(mountedReplaceCalls);
+    const flagSnapshots: GraceClientSnapshot[] = [
+      {
+        ...base,
+        favoriteIds: new Set<TrackId>(["t2" as TrackId]),
+        pinnedTrackIds: new Set<TrackId>(["t2" as TrackId]),
+        pinningTrackIds: new Set<TrackId>(["t2" as TrackId]),
+        unavailableTrackIds: new Set<TrackId>(["t2" as TrackId]),
+        audio: { isPlaying: true } as GraceClientSnapshot["audio"],
+      },
+      {
+        ...base,
+        favoriteIds: new Set<TrackId>(),
+        pinnedTrackIds: new Set<TrackId>(),
+        pinningTrackIds: new Set<TrackId>(),
+        unavailableTrackIds: new Set<TrackId>(["t1" as TrackId]),
+        currentTrack: null,
+      },
+      {
+        ...base,
+        favoriteIds: new Set<TrackId>(["t1" as TrackId, "t2" as TrackId]),
+        audio: { isPlaying: true } as GraceClientSnapshot["audio"],
+        currentTrack: tracks[1]!,
+      },
+      { ...base, currentTrack: tracks[0]!, pinningTrackIds: new Set<TrackId>(["t2" as TrackId]) },
+      {
+        ...base,
+        favoriteIds: new Set<TrackId>(["t2" as TrackId]),
+        pinnedTrackIds: new Set<TrackId>(["t2" as TrackId]),
+        unavailableTrackIds: new Set<TrackId>(),
+        audio: { isPlaying: false } as GraceClientSnapshot["audio"],
+        currentTrack: tracks[1]!,
+      },
+    ];
+    for (const snapshot of flagSnapshots) {
+      setSnapshot(snapshot);
+      await flushMicrotasks();
+      expect(latest!.items).toBe(mountedItems);
+      expect(latest!.dataSource).toBe(mounted.dataSource);
+      expect(replaceSpy.mock.calls.length).toBe(mountedReplaceCalls);
+      expect(listView!.snapshotApplications).toBe(mountedApplications);
+    }
 
     for (const item of latest!.items) {
       if (item.type !== "track") continue;
-      expect(Object.keys(item.data).sort()).toEqual(["index", "themeKey", "track"]);
+      expect(Object.keys(item.data).sort()).toEqual(["index", "track"]);
     }
     replaceSpy.mockRestore();
   });
 
-  it("replaces items when the query changes", async () => {
+  it("replaces items and List rows when the query changes, including mid-toggle", async () => {
     const React = await import("react");
     const rendererMod: any = await import("nitro-ui-renderer");
-    const { ListDataSource, renderRoot } = rendererMod;
+    const { List, ListDataSource, renderRoot } = rendererMod;
     const { selectSearchScreenState } = await import("./libraryList.logic.ts");
     const { useSearchScreenList } = await import("./searchScreenList.ts");
 
-    const snapshot = makeSnapshot({
+    const base = makeSnapshot({
       effectiveCapabilities: {
         ...defaultRemoteCapabilities("env-home", "Home").features,
         acquisition: false,
       },
     });
-    const [t1, t2] = snapshot.tracks;
+    const [t1, t2] = base.tracks;
     const albums: ReadonlyArray<never> = [];
+    const renderers = {};
+    let setSnapshot!: (snapshot: GraceClientSnapshot) => void;
     let setQuery!: (query: { trimmed: string; matchingTracks: ReadonlyArray<Track> }) => void;
     let latest: ReturnType<typeof useSearchScreenList> | null = null;
 
     function App() {
-      const [query, set] = React.useState({
+      const [snapshot, set] = React.useState(base);
+      const [query, setView] = React.useState({
         trimmed: "alpha",
         matchingTracks: [t1!] as ReadonlyArray<Track>,
       });
-      setQuery = set;
+      setSnapshot = set;
+      setQuery = setView;
       const state = selectSearchScreenState(snapshot);
       latest = useSearchScreenList({
         state,
@@ -288,12 +382,12 @@ describe("SearchScreen list pipeline", () => {
         matchingTracks: query.matchingTracks,
         matchingAlbums: albums,
         bottomSpacerHeight: 20,
-        themeKey: "theme",
       });
-      return null;
+      return React.createElement(List, { dataSource: latest.dataSource, renderers });
     }
 
     const replaceSpy = vi.spyOn(ListDataSource.prototype, "replaceData");
+    fakeListViews.length = 0;
     const rootView = new FakeRootView();
     renderRoot(React.createElement(App), {
       view: rootView,
@@ -303,18 +397,106 @@ describe("SearchScreen list pipeline", () => {
     const initialItems = latest!.items;
     expect(initialItems.map((item) => item.key)).toEqual(["hdr-library", "lib:t1", "spacer"]);
     const callsAfterMount = replaceSpy.mock.calls.length;
+    expect(callsAfterMount).toBe(1);
+    const listView = fakeListViews.find((view) => view.snapshotApplications > 0)!;
+    expect(listView).toBeDefined();
+    const applicationsAfterMount = listView.snapshotApplications;
 
-    setQuery({ trimmed: "beta", matchingTracks: [t2!] });
+    setSnapshot({
+      ...base,
+      favoriteIds: new Set<TrackId>(["t1" as TrackId]),
+      pinnedTrackIds: new Set<TrackId>(["t1" as TrackId]),
+      audio: { isPlaying: true } as GraceClientSnapshot["audio"],
+    });
+    setQuery({ trimmed: "beta", matchingTracks: [t2!, t1!] });
     await flushMicrotasks();
     expect(latest!.items).not.toBe(initialItems);
-    expect(replaceSpy.mock.calls.length).toBeGreaterThan(callsAfterMount);
-    expect(latest!.items.map((item) => item.key)).toEqual(["hdr-library", "lib:t2", "spacer"]);
-    const trackItem = latest!.items.find((item) => item.type === "track");
-    expect(trackItem?.type).toBe("track");
-    if (trackItem?.type === "track") {
-      expect(Object.keys(trackItem.data).sort()).toEqual(["index", "themeKey", "track"]);
-      expect(trackItem.data.track).toBe(t2);
+    expect(replaceSpy.mock.calls.length).toBe(callsAfterMount + 1);
+    expect(listView.snapshotApplications).toBe(applicationsAfterMount + 1);
+    expect(latest!.items.map((item) => item.key)).toEqual([
+      "hdr-library",
+      "lib:t2",
+      "lib:t1",
+      "spacer",
+    ]);
+    const trackItems = latest!.items.filter((item) => item.type === "track");
+    expect(trackItems).toHaveLength(2);
+    if (trackItems[0]?.type === "track" && trackItems[1]?.type === "track") {
+      expect(Object.keys(trackItems[0].data).sort()).toEqual(["index", "track"]);
+      expect(trackItems[0].data.track).toBe(t2);
+      expect(trackItems[0].data.index).toBe(0);
+      expect(trackItems[1].data.track).toBe(t1);
+      expect(trackItems[1].data.index).toBe(1);
     }
+
+    setSnapshot({ ...base, favoriteIds: new Set<TrackId>(["t2" as TrackId]) });
+    await flushMicrotasks();
+    expect(replaceSpy.mock.calls.length).toBe(callsAfterMount + 1);
+    expect(listView.snapshotApplications).toBe(applicationsAfterMount + 1);
+    replaceSpy.mockRestore();
+  });
+
+  it("dedupes matching tracks for ListDataSource and unmounts the list cleanly", async () => {
+    const React = await import("react");
+    const rendererMod: any = await import("nitro-ui-renderer");
+    const { List, ListDataSource, renderRoot } = rendererMod;
+    const { selectSearchScreenState } = await import("./libraryList.logic.ts");
+    const { useSearchScreenList } = await import("./searchScreenList.ts");
+
+    const base = makeSnapshot({
+      effectiveCapabilities: {
+        ...defaultRemoteCapabilities("env-home", "Home").features,
+        acquisition: false,
+      },
+    });
+    const [t1, t2] = base.tracks;
+    const duplicateT1 = makeTrack({ id: "t1", title: "Alpha duplicate" });
+    const albums: ReadonlyArray<never> = [];
+    const renderers = {};
+    let setShow!: (show: boolean) => void;
+    let latest: ReturnType<typeof useSearchScreenList> | null = null;
+
+    function Inner() {
+      const state = selectSearchScreenState(base);
+      latest = useSearchScreenList({
+        state,
+        trimmed: "",
+        matchingTracks: [t1!, duplicateT1, t2!],
+        matchingAlbums: albums,
+        bottomSpacerHeight: 20,
+      });
+      return React.createElement(List, { dataSource: latest.dataSource, renderers });
+    }
+
+    function App() {
+      const [show, set] = React.useState(true);
+      setShow = set;
+      return show ? React.createElement(Inner) : null;
+    }
+
+    const replaceSpy = vi.spyOn(ListDataSource.prototype, "replaceData");
+    fakeListViews.length = 0;
+    const rootView = new FakeRootView();
+    renderRoot(React.createElement(App), {
+      view: rootView,
+      addOnSizeChangedListener() {},
+    });
+    await flushMicrotasks();
+    expect(latest!.items.map((item) => item.key)).toEqual([
+      "hdr-recent",
+      "rec:t1",
+      "rec:t2",
+      "spacer",
+    ]);
+    const duplicateIndex = latest!.items.find((item) => item.key === "rec:t2");
+    expect(duplicateIndex?.type).toBe("track");
+    if (duplicateIndex?.type === "track") expect(duplicateIndex.data.index).toBe(1);
+    const listView = fakeListViews.find((view) => view.snapshotApplications > 0)!;
+    const callsBeforeUnmount = replaceSpy.mock.calls.length;
+    setShow(false);
+    await flushMicrotasks();
+    expect(replaceSpy.mock.calls.length).toBe(callsBeforeUnmount);
+    expect(listView.snapshotItems.length).toBeGreaterThan(0);
     replaceSpy.mockRestore();
   });
 });

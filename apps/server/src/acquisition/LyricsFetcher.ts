@@ -65,6 +65,29 @@ const PARALLEL_PROVIDER_TIMEOUTS = {
   zing: 1_500,
   nhaccuatui: 2_000,
 } as const;
+const DEFAULT_MAX_CONCURRENT_LOOKUPS = 8;
+const DEFAULT_MAX_CONCURRENT_REQUESTS = 24;
+const MAX_CONCURRENT_LOOKUPS_ENV = "GRACE_LYRICS_MAX_CONCURRENT_LOOKUPS";
+const MAX_CONCURRENT_REQUESTS_ENV = "GRACE_LYRICS_MAX_CONCURRENT_REQUESTS";
+const LOOKUP_DISABLED_ENV = "GRACE_LYRICS_LOOKUP_DISABLED";
+
+const readPositiveIntEnv = (name: string, fallback: number): number => {
+  const raw = process.env[name]?.trim();
+  if (raw === undefined || raw.length === 0) return fallback;
+  const parsed = Number.parseInt(raw, 10);
+  return Number.isFinite(parsed) && parsed > 0 ? parsed : fallback;
+};
+
+const readFlagEnv = (name: string): boolean => {
+  const value = process.env[name]?.trim().toLowerCase();
+  return value === "1" || value === "true" || value === "yes" || value === "on";
+};
+
+const lookupLimit = (): number =>
+  readPositiveIntEnv(MAX_CONCURRENT_LOOKUPS_ENV, DEFAULT_MAX_CONCURRENT_LOOKUPS);
+const requestLimit = (): number =>
+  readPositiveIntEnv(MAX_CONCURRENT_REQUESTS_ENV, DEFAULT_MAX_CONCURRENT_REQUESTS);
+const areLyricsProvidersDisabled = (): boolean => readFlagEnv(LOOKUP_DISABLED_ENV);
 
 const VERSIONS = [
   "live",
@@ -441,6 +464,10 @@ const matchingCharRatio = (a: string, b: string, mode: "contained" | "ratio"): n
 };
 
 type ReferenceLyrics = ReadonlyArray<ParsedLine> | string | null;
+type ReferenceSource = ReferenceLyrics | (() => ReferenceLyrics);
+
+const readReference = (source: ReferenceSource): ReferenceLyrics =>
+  typeof source === "function" ? source() : source;
 
 const isTimedReference = (ref: ReferenceLyrics): boolean =>
   Array.isArray(ref) && ref.some((line) => line.start > 0);
@@ -1135,6 +1162,68 @@ export const fixSpaces = (text: string, reference: ReferenceLyrics): string => {
 const repair = (text: string, reference: ReferenceLyrics): string =>
   unwatermark(fixSpaces(uncensor(text, reference), reference));
 
+interface ConcurrencyWaiter {
+  grant: () => void;
+}
+
+const createSemaphore = () => {
+  let active = 0;
+  const waiters: Array<ConcurrencyWaiter> = [];
+  const drain = (getLimit: () => number): void => {
+    while (active < getLimit() && waiters.length > 0) {
+      const waiter = waiters.shift()!;
+      waiter.grant();
+    }
+  };
+  const acquire = (getLimit: () => number, signal?: AbortSignal): Promise<(() => void) | null> => {
+    if (signal?.aborted) return Promise.resolve(null);
+    drain(getLimit);
+    if (active < getLimit()) {
+      active += 1;
+      let released = false;
+      return Promise.resolve(() => {
+        if (released) return;
+        released = true;
+        active -= 1;
+        drain(getLimit);
+      });
+    }
+    return new Promise<(() => void) | null>((resolve) => {
+      let settled = false;
+      const waiter: ConcurrencyWaiter = {
+        grant: () => {},
+      };
+      const onAbort = () => {
+        if (settled) return;
+        settled = true;
+        const index = waiters.indexOf(waiter);
+        if (index >= 0) waiters.splice(index, 1);
+        signal?.removeEventListener("abort", onAbort);
+        resolve(null);
+      };
+      waiter.grant = () => {
+        if (settled) return;
+        settled = true;
+        signal?.removeEventListener("abort", onAbort);
+        active += 1;
+        let released = false;
+        resolve(() => {
+          if (released) return;
+          released = true;
+          active -= 1;
+          drain(getLimit);
+        });
+      };
+      waiters.push(waiter);
+      signal?.addEventListener("abort", onAbort, { once: true });
+    });
+  };
+  return { acquire };
+};
+
+const requestSemaphore = createSemaphore();
+const lookupSemaphore = createSemaphore();
+
 const createFetchSignal = (
   parent: AbortSignal | undefined,
   timeoutMs: number,
@@ -1170,7 +1259,14 @@ const fetchBuffer = async (
   },
 ): Promise<{ readonly status: number; readonly data: Buffer; readonly headers: Headers }> => {
   const timed = createFetchSignal(options?.signal, options?.timeoutMs ?? HTTP_TIMEOUT_MS);
+  let releaseSlot: (() => void) | null = null;
   try {
+    releaseSlot = await requestSemaphore.acquire(requestLimit, timed.signal);
+    if (releaseSlot === null) {
+      throw timed.signal.reason instanceof Error
+        ? timed.signal.reason
+        : new Error("lyrics request aborted");
+    }
     const response = await fetch(url, {
       method: options?.method ?? "GET",
       headers: { "user-agent": UA, ...options?.headers },
@@ -1180,6 +1276,7 @@ const fetchBuffer = async (
     const data = Buffer.from(await response.arrayBuffer());
     return { status: response.status, data, headers: response.headers };
   } finally {
+    releaseSlot?.();
     timed.cleanup();
   }
 };
@@ -1358,7 +1455,7 @@ const fetchUnison = async (
   artist: string,
   title: string,
   seconds: number,
-  reference: ReferenceLyrics,
+  reference: ReferenceSource,
   isrc?: string,
   signal?: AbortSignal,
 ): Promise<string | null> => {
@@ -1391,7 +1488,7 @@ const fetchUnison = async (
       "isrc" in query
         ? 2
         : sameSong(data.song ?? "", [data.artist ?? ""], lengthSec, title, artist, seconds);
-    if (accept(extractTtmlLines(text), match, reference)) {
+    if (accept(extractTtmlLines(text), match, readReference(reference))) {
       return normalizeTtmlClockTimes(text);
     }
   }
@@ -1415,10 +1512,10 @@ const fetchBetterLyrics = async (
   title: string,
   album: string,
   seconds: number,
-  reference: ReferenceLyrics,
+  reference: ReferenceSource,
   options?: { readonly signal?: AbortSignal; readonly throttleMode?: "wait" | "skip" },
 ): Promise<BetterLyricsResult | null> => {
-  if (!isTimedReference(reference) || seconds <= 0) return null;
+  if (!isTimedReference(readReference(reference)) || seconds <= 0) return null;
   const now = Date.now();
   if (options?.throttleMode === "skip") {
     if (now - lastBetterLyricsAtMs < BETTER_LYRICS_THROTTLE_MS) return null;
@@ -1448,7 +1545,7 @@ const fetchBetterLyrics = async (
   const durMatch = /<body\b[^>]*\bdur="([^"]+)"/iu.exec(text);
   const lengthSec = durMatch ? parseTtmlClockMs(durMatch[1]) / 1_000 : null;
   if (lengthSec === null || Math.abs(lengthSec - seconds) > 3) return null;
-  if (accept(parsedLines, 1, reference)) {
+  if (accept(parsedLines, 1, readReference(reference))) {
     return {
       level: isWord ? "word" : "line",
       ttml: normalizeTtmlClockTimes(
@@ -1538,7 +1635,7 @@ const fetchKugou = async (
   artist: string,
   title: string,
   seconds: number,
-  reference: ReferenceLyrics,
+  reference: ReferenceSource,
   signal?: AbortSignal,
 ): Promise<ReadonlyArray<ParsedLine> | null> => {
   const fetchOptions = signal === undefined ? undefined : { signal };
@@ -1619,7 +1716,7 @@ const fetchKugou = async (
       const lines = accept(
         finishLines(parseKrc(decrypted), title),
         Math.min(match, cmatch) as 0 | 1 | 2,
-        reference,
+        readReference(reference),
       );
       if (lines) return lines;
     }
@@ -1938,7 +2035,7 @@ const fetchQq = async (
   artist: string,
   title: string,
   seconds: number,
-  reference: ReferenceLyrics,
+  reference: ReferenceSource,
   signal?: AbortSignal,
 ): Promise<ReadonlyArray<ParsedLine> | null> => {
   const fetchOptions =
@@ -2020,7 +2117,7 @@ const fetchQq = async (
         // Ignore malformed optional QQ romanization payloads.
       }
     }
-    const lines = accept(finishLines(parsed, title), match, reference);
+    const lines = accept(finishLines(parsed, title), match, readReference(reference));
     if (lines) return lines;
   }
   return null;
@@ -2080,7 +2177,7 @@ const fetchZing = async (
   artist: string,
   title: string,
   seconds: number,
-  reference: ReferenceLyrics,
+  reference: ReferenceSource,
   signal?: AbortSignal,
 ): Promise<ReadonlyArray<ParsedLine> | null> => {
   const found = await zingApi<{
@@ -2134,7 +2231,7 @@ const fetchZing = async (
         });
       }
     }
-    const accepted = accept(finishLines(lines, title), match, reference);
+    const accepted = accept(finishLines(lines, title), match, readReference(reference));
     if (accepted) return accepted;
   }
   return null;
@@ -2309,6 +2406,29 @@ const NONE_LOOKUP_RESULT: LyricsLookupResult = {
   source: null,
 };
 
+const lyricsResultRank = (level: LyricsLookupResult["level"]): number => {
+  if (level === "word") return 3;
+  if (level === "line") return 2;
+  if (level === "plain") return 1;
+  return 0;
+};
+
+export const isBetterLyricsResult = (
+  candidate: LyricsLookupResult,
+  current: LyricsLookupResult,
+): boolean => {
+  const candidateRank = lyricsResultRank(candidate.level);
+  const currentRank = lyricsResultRank(current.level);
+  if (candidateRank !== currentRank) return candidateRank > currentRank;
+  if (candidateRank !== 2) return false;
+  if (candidate.extension === ".ttml" && current.extension !== ".ttml") return true;
+  if (current.extension === ".ttml" && candidate.extension !== ".ttml") return false;
+  if (candidate.extension === ".ttml" && current.extension === ".ttml") {
+    return candidate.content !== current.content;
+  }
+  return false;
+};
+
 const resolveLookupMode = (options?: LyricsLookupOptions): "parallel" | "sequential" => {
   if (options?.mode !== undefined) return options.mode;
   return process.env.GRACE_LYRICS_LOOKUP_MODE?.trim().toLowerCase() === "sequential"
@@ -2368,7 +2488,10 @@ const startProviderTask = <T>(
   );
   timer.unref?.();
   Promise.resolve()
-    .then(() => run(controller.signal))
+    .then(() => {
+      if (settled || controller.signal.aborted) return null;
+      return run(controller.signal);
+    })
     .then(
       (value) => settle(value),
       (error) => {
@@ -2383,7 +2506,9 @@ const startProviderTask = <T>(
   return {
     promise,
     cancel: () => {
-      if (!controller.signal.aborted) controller.abort(new Error("lyrics lookup stopped"));
+      if (!settled && !controller.signal.aborted) {
+        controller.abort(new Error("lyrics lookup stopped"));
+      }
       settle(null);
     },
   };
@@ -2406,6 +2531,14 @@ const lookupBestLyricsOnceParallel = async (
   };
   const onUpgrade = options?.onUpgrade;
   const externalSignal = options?.signal;
+  const releaseSession = await lookupSemaphore.acquire(lookupLimit, externalSignal);
+  if (releaseSession === null) return NONE_LOOKUP_RESULT;
+  let sessionReleased = false;
+  const releaseSessionOnce = () => {
+    if (sessionReleased) return;
+    sessionReleased = true;
+    releaseSession();
+  };
   const budgetController = new AbortController();
   const budgetSignal = budgetController.signal;
   const onExternalAbort = () => budgetController.abort(externalSignal?.reason);
@@ -2445,25 +2578,46 @@ const lookupBestLyricsOnceParallel = async (
   let nctLrc: string | null = null;
   let betterLineTtml: string | null = null;
   let reference: ReferenceLyrics = null;
+  let referenceRank = 0;
   let wordTasksStarted = false;
+  let betterLyricsStarted = false;
   let neteaseYrcRegistered = false;
+  let deliveredResult: LyricsLookupResult | null = null;
   const pending = new Set<string>();
   const cancelables: Array<{ cancel: () => void }> = [];
-  let wordCandidates: Array<{
+  interface WordCandidate {
     readonly priority: number;
-    readonly build: () => LyricsLookupResult;
-  }> = [];
+    readonly build: (reference: ReferenceLyrics) => LyricsLookupResult;
+    readonly valid: (reference: ReferenceLyrics) => boolean;
+  }
+  let wordCandidates: Array<WordCandidate> = [];
 
-  const selectReference = (): ReferenceLyrics => {
+  const selectReferenceState = (): {
+    readonly reference: ReferenceLyrics;
+    readonly rank: number;
+  } => {
     const neteaseLrc = netease === null || netease.pureMusic ? "" : (netease.lrc?.lyric ?? "");
-    for (const candidate of [lrclib.synced, neteaseLrc]) {
+    for (const [candidate, rank] of [
+      [lrclib.synced, 5],
+      [neteaseLrc, 4],
+    ] as const) {
       if (candidate && realLines(candidate).length >= 5 && TIMESTAMP_LINE_RE.test(candidate)) {
-        return parseSimpleLrc(realLines(candidate).join("\n"));
+        return { reference: parseSimpleLrc(realLines(candidate).join("\n")), rank };
       }
     }
-    if (nctLrc !== null) return parseSimpleLrc(nctLrc);
-    if (lrclib.plain && realLines(lrclib.plain).length >= 5) return lrclib.plain;
-    return null;
+    if (nctLrc !== null) return { reference: parseSimpleLrc(nctLrc), rank: 3 };
+    if (lrclib.plain && realLines(lrclib.plain).length >= 5) {
+      return { reference: lrclib.plain, rank: 2 };
+    }
+    return { reference: null, rank: 0 };
+  };
+
+  const updateReference = (): boolean => {
+    const next = selectReferenceState();
+    if (next.rank <= referenceRank) return false;
+    reference = next.reference;
+    referenceRank = next.rank;
+    return true;
   };
 
   const computeFallback = (): LyricsLookupResult | null => {
@@ -2536,12 +2690,15 @@ const lookupBestLyricsOnceParallel = async (
 
   const selectBestWord = (): LyricsLookupResult | null => {
     if (wordCandidates.length === 0) return null;
-    let best = wordCandidates[0]!;
-    for (let index = 1; index < wordCandidates.length; index += 1) {
-      const candidate = wordCandidates[index]!;
+    const valid = wordCandidates.filter((candidate) => candidate.valid(reference));
+    if (valid.length !== wordCandidates.length) wordCandidates = valid;
+    if (valid.length === 0) return null;
+    let best = valid[0]!;
+    for (let index = 1; index < valid.length; index += 1) {
+      const candidate = valid[index]!;
       if (candidate.priority < best.priority) best = candidate;
     }
-    return best.build();
+    return best.build(reference);
   };
 
   let wordTieTimer: ReturnType<typeof setTimeout> | undefined;
@@ -2554,14 +2711,19 @@ const lookupBestLyricsOnceParallel = async (
     wordTieTimer.unref?.();
   };
 
-  const addWordCandidate = (priority: number, build: () => LyricsLookupResult) => {
+  const addWordCandidate = (
+    priority: number,
+    build: (reference: ReferenceLyrics) => LyricsLookupResult,
+    valid: (reference: ReferenceLyrics) => boolean = () => true,
+  ) => {
     if (finished) return;
-    wordCandidates.push({ priority, build });
+    wordCandidates.push({ priority, build, valid });
     scheduleWordDecision();
   };
 
   const hasPendingWordSources = (): boolean => {
     for (const name of [
+      "lrclib",
       "amll",
       "unison",
       "betterlyrics",
@@ -2570,6 +2732,7 @@ const lookupBestLyricsOnceParallel = async (
       "qq",
       "kugou",
       "zing",
+      "nhaccuatui",
     ]) {
       if (pending.has(name)) return true;
     }
@@ -2603,91 +2766,120 @@ const lookupBestLyricsOnceParallel = async (
     }
     externalSignal?.removeEventListener("abort", onExternalAbort);
     budgetSignal.removeEventListener("abort", onBudgetAbort);
+    if (changeWaiters.length > 0) notifyChange();
+    releaseSessionOnce();
   };
 
   const registerNeteaseYrc = () => {
     if (neteaseYrcRegistered || netease === null || !wordTasksStarted || finished) return;
     neteaseYrcRegistered = true;
     const yrcLines = parseYrc(netease.yrc?.lyric ?? "");
-    if (yrcLines !== null && agrees(yrcLines, reference) !== false) {
-      const yrcReference = reference;
+    if (yrcLines !== null) {
       attachLineRomanizations(yrcLines, netease.yromalrc?.lyric);
       attachLineRomanizations(yrcLines, netease.romalrc?.lyric);
-      addWordCandidate(3, () =>
-        formatWordTimedResult(yrcLines, "netease", yrcReference, betterLineTtml),
+      addWordCandidate(
+        3,
+        (currentReference) =>
+          formatWordTimedResult(yrcLines, "netease", currentReference, betterLineTtml),
+        (currentReference) => agrees(yrcLines, currentReference) !== false,
       );
     }
   };
 
-  const launchWordTasks = () => {
-    if (wordTasksStarted || finished) return;
-    wordTasksStarted = true;
-    const taskReference = reference;
-    startTracked(
-      "unison",
-      (signal) => fetchUnison(artist, title, seconds, taskReference, isrc, signal),
-      (xml) => {
-        if (xml) {
-          addWordCandidate(1, () => ({
-            level: "word",
-            extension: ".ttml",
-            content: repair(xml, taskReference),
-            source: "unison",
-          }));
-        }
-      },
-    );
+  const maybeStartBetterLyrics = () => {
+    if (betterLyricsStarted || !wordTasksStarted || finished) return;
+    if (!isTimedReference(reference)) return;
+    betterLyricsStarted = true;
     startTracked(
       "betterlyrics",
       (signal) =>
-        fetchBetterLyrics(artist, title, album, seconds, taskReference, {
+        fetchBetterLyrics(artist, title, album, seconds, () => reference, {
           signal,
           throttleMode: "skip",
         }),
       (res) => {
         if (res === null) return;
         if (res.level === "word") {
-          addWordCandidate(2, () => ({
-            level: "word",
-            extension: ".ttml",
-            content: repair(res.ttml, taskReference),
-            source: "betterlyrics",
-          }));
+          const betterLines = extractTtmlLines(res.ttml);
+          addWordCandidate(
+            2,
+            (currentReference) => ({
+              level: "word",
+              extension: ".ttml",
+              content: repair(res.ttml, currentReference),
+              source: "betterlyrics",
+            }),
+            (currentReference) => agrees(betterLines, currentReference) !== false,
+          );
         } else {
           betterLineTtml = res.ttml;
           notifyChange();
         }
       },
     );
+  };
+
+  const launchWordTasks = () => {
+    if (wordTasksStarted || finished) return;
+    wordTasksStarted = true;
+    startTracked(
+      "unison",
+      (signal) => fetchUnison(artist, title, seconds, () => reference, isrc, signal),
+      (xml) => {
+        if (xml) {
+          const unisonLines = extractTtmlLines(xml);
+          addWordCandidate(
+            1,
+            (currentReference) => ({
+              level: "word",
+              extension: ".ttml",
+              content: repair(xml, currentReference),
+              source: "unison",
+            }),
+            (currentReference) => agrees(unisonLines, currentReference) !== false,
+          );
+        }
+      },
+    );
+    maybeStartBetterLyrics();
     startTracked(
       "qq",
-      (signal) => fetchQq(artist, title, seconds, taskReference, signal),
+      (signal) => fetchQq(artist, title, seconds, () => reference, signal),
       (lines) => {
         if (lines) {
-          addWordCandidate(4, () =>
-            formatWordTimedResult(lines, "qq", taskReference, betterLineTtml),
+          addWordCandidate(
+            4,
+            (currentReference) =>
+              formatWordTimedResult(lines, "qq", currentReference, betterLineTtml),
+            (currentReference) => agrees(lines, currentReference) !== false,
           );
         }
       },
     );
     startTracked(
       "kugou",
-      (signal) => fetchKugou(artist, title, seconds, taskReference, signal),
+      (signal) => fetchKugou(artist, title, seconds, () => reference, signal),
       (lines) => {
         if (lines) {
-          addWordCandidate(5, () =>
-            formatWordTimedResult(lines, "kugou", taskReference, betterLineTtml),
+          addWordCandidate(
+            5,
+            (currentReference) =>
+              formatWordTimedResult(lines, "kugou", currentReference, betterLineTtml),
+            (currentReference) => agrees(lines, currentReference) !== false,
           );
         }
       },
     );
     startTracked(
       "zing",
-      (signal) => fetchZing(artist, title, seconds, taskReference, signal),
+      (signal) => fetchZing(artist, title, seconds, () => reference, signal),
       (lines) => {
         if (lines) {
-          addWordCandidate(6, () =>
-            formatWordTimedResult(lines, "zing", taskReference, betterLineTtml),
+          addWordCandidate(
+            6,
+            (currentReference) =>
+              formatWordTimedResult(lines, "zing", currentReference, betterLineTtml),
+            (currentReference) => agrees(lines, currentReference) !== false,
           );
         }
       },
@@ -2695,9 +2887,13 @@ const lookupBestLyricsOnceParallel = async (
     registerNeteaseYrc();
   };
 
+  const refreshReference = () => {
+    if (updateReference()) maybeStartBetterLyrics();
+  };
+
   const maybeStartWordFanout = () => {
     if (wordTasksStarted || finished) return;
-    reference = selectReference();
+    refreshReference();
     if (Array.isArray(reference)) {
       launchWordTasks();
       return;
@@ -2709,7 +2905,7 @@ const lookupBestLyricsOnceParallel = async (
       (found) => {
         if (found && realLines(found).length >= 5) {
           nctLrc = `${realLines(found).join("\n")}\n`;
-          reference = selectReference();
+          refreshReference();
         }
       },
     );
@@ -2724,16 +2920,35 @@ const lookupBestLyricsOnceParallel = async (
     const task = startProviderTask(name, timeoutFor(name), budgetSignal, run);
     cancelables.push(task);
     pending.add(name);
-    void task.promise.then((value) => {
-      if (!finished) onResult?.(value);
-      pending.delete(name);
-      notifyChange();
-    });
+    void task.promise.then(
+      (value) => {
+        const index = cancelables.indexOf(task);
+        if (index >= 0) cancelables.splice(index, 1);
+        try {
+          if (!finished) onResult?.(value);
+        } catch (error) {
+          console.warn(
+            `grace-acquisition: lyrics provider ${name} result failed: ${error instanceof Error ? error.message : "Unknown error"}`,
+          );
+        } finally {
+          pending.delete(name);
+          notifyChange();
+        }
+      },
+      (error) => {
+        const index = cancelables.indexOf(task);
+        if (index >= 0) cancelables.splice(index, 1);
+        pending.delete(name);
+        console.warn(
+          `grace-acquisition: lyrics provider ${name} task failed: ${error instanceof Error ? error.message : "Unknown error"}`,
+        );
+        notifyChange();
+      },
+    );
     return task;
   };
 
   let initialResolved = false;
-  let upgradeDelivered = false;
   let graceTimer: ReturnType<typeof setTimeout> | undefined;
   let graceDeadlineReached = false;
   let resolveInitial: (result: LyricsLookupResult) => void = () => {};
@@ -2748,13 +2963,23 @@ const lookupBestLyricsOnceParallel = async (
     resolveInitial(result);
   };
 
+  const emitUpgrade = (result: LyricsLookupResult) => {
+    try {
+      onUpgrade?.(result);
+    } catch (error) {
+      console.warn(
+        `grace-acquisition: lyrics upgrade callback failed: ${error instanceof Error ? error.message : "Unknown error"}`,
+      );
+    }
+  };
+
   startTracked(
     "lrclib",
     (signal) => fetchLrclib(artist, title, album, seconds, signal),
     (result) => {
       lrclib = result ?? { synced: null, plain: null };
       lrclibDone = true;
-      reference = selectReference();
+      refreshReference();
       maybeStartWordFanout();
     },
   );
@@ -2766,7 +2991,7 @@ const lookupBestLyricsOnceParallel = async (
       if (songId === null) {
         netease = {};
         neteaseDone = true;
-        reference = selectReference();
+        refreshReference();
         maybeStartWordFanout();
         return;
       }
@@ -2780,7 +3005,7 @@ const lookupBestLyricsOnceParallel = async (
         (payload) => {
           netease = payload ?? {};
           neteaseDone = true;
-          reference = selectReference();
+          refreshReference();
           maybeStartWordFanout();
           registerNeteaseYrc();
         },
@@ -2868,6 +3093,7 @@ const lookupBestLyricsOnceParallel = async (
               }
             }
             initialResolved = true;
+            deliveredResult = fallback;
             const keepForUpgrade = onUpgrade !== undefined && pendingWord;
             if (!keepForUpgrade) {
               cancelAllTasks();
@@ -2890,19 +3116,23 @@ const lookupBestLyricsOnceParallel = async (
             await waitForChange();
             continue;
           }
-          if (!upgradeDelivered) {
-            upgradeDelivered = true;
-            try {
-              onUpgrade?.(word);
-            } catch (error) {
-              console.warn(
-                `grace-acquisition: lyrics upgrade callback failed: ${error instanceof Error ? error.message : "Unknown error"}`,
-              );
-            }
+          if (deliveredResult === null || isBetterLyricsResult(word, deliveredResult)) {
+            deliveredResult = word;
+            emitUpgrade(word);
           }
           cancelAllTasks();
           cleanupSession();
           return;
+        }
+        const fallbackUpgrade = computeFallback();
+        if (
+          fallbackUpgrade !== null &&
+          deliveredResult !== null &&
+          isBetterLyricsResult(fallbackUpgrade, deliveredResult)
+        ) {
+          deliveredResult = fallbackUpgrade;
+          emitUpgrade(fallbackUpgrade);
+          continue;
         }
         if (!hasPendingWordSources()) {
           cancelAllTasks();
@@ -3106,14 +3336,24 @@ export const lookupBestLyrics = async (
   isrc?: string,
   options?: LyricsLookupOptions,
 ): Promise<LyricsLookupResult> => {
+  if (areLyricsProvidersDisabled()) return NONE_LOOKUP_RESULT;
   const cleaned = cleanTitle(title);
   const mode = resolveLookupMode(options);
   const parallelDeadline =
     Date.now() + Math.max(1, options?.totalBudgetMs ?? PARALLEL_TOTAL_BUDGET_MS);
+  const lookupSequentialOnce = async (queryTitle: string): Promise<LyricsLookupResult> => {
+    const release = await lookupSemaphore.acquire(lookupLimit, options?.signal);
+    if (release === null) return NONE_LOOKUP_RESULT;
+    try {
+      if (options?.signal?.aborted) return NONE_LOOKUP_RESULT;
+      return await lookupBestLyricsOnceSequential(artist, queryTitle, album, seconds, isrc);
+    } finally {
+      release();
+    }
+  };
   const lookupOnce =
     mode === "sequential"
-      ? (queryTitle: string) =>
-          lookupBestLyricsOnceSequential(artist, queryTitle, album, seconds, isrc)
+      ? lookupSequentialOnce
       : (queryTitle: string) =>
           lookupBestLyricsOnceParallel(artist, queryTitle, album, seconds, isrc, {
             ...options,

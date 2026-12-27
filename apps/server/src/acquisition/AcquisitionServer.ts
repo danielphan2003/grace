@@ -35,6 +35,7 @@ import { isSafePeerUsername } from "./LibraryImporterResolve.ts";
 import {
   type LyricsLookupResult,
   type LyricsSearchCandidate,
+  isBetterLyricsResult,
   lookupBestLyrics,
   searchLyricsCandidates,
 } from "./LyricsFetcher.ts";
@@ -226,8 +227,18 @@ let coverCacheBytes = 0;
 
 const lyricsCache = new Map<
   string,
-  { readonly result: LyricsLookupResult; readonly expiresAt: number }
+  { readonly result: LyricsLookupResult; readonly expiresAt: number; readonly token: symbol }
 >();
+const lyricsInflight = new Map<
+  string,
+  { readonly promise: Promise<LyricsLookupResult>; readonly listeners: Set<() => void> }
+>();
+
+/** @internal */
+export const resetLyricsCacheForTest = (): void => {
+  lyricsCache.clear();
+  lyricsInflight.clear();
+};
 
 const setBoundedTtlEntry = <K, V extends { readonly expiresAt: number }>(
   cache: Map<K, V>,
@@ -2402,40 +2413,101 @@ export const lookupLyrics = async (
     return cached.result;
   }
 
-  const result = await lookupBestLyrics(artist, title, album, durationSec, undefined, {
-    onUpgrade: (upgraded) => {
-      if (upgraded.level !== "word") return;
-      const now = Date.now();
-      const current = lyricsCache.get(cacheKey);
-      if (current === undefined || current.expiresAt <= now) return;
-      if (current.result.level === "word") return;
-      setBoundedTtlEntry(
-        lyricsCache,
-        cacheKey,
-        { result: upgraded, expiresAt: now + LYRICS_CACHE_TTL_MS },
-        now,
-        128,
-      );
-      options?.onUpgradeApplied?.();
-    },
-  }).catch((): LyricsLookupResult => ({
-    level: "none",
-    extension: null,
-    content: null,
-    source: null,
-  }));
+  const existingFlight = lyricsInflight.get(cacheKey);
+  if (existingFlight !== undefined) {
+    if (options?.onUpgradeApplied) existingFlight.listeners.add(options.onUpgradeApplied);
+    return existingFlight.promise;
+  }
 
-  // Keep empty results on a short TTL so transient failures recover quickly.
-  const finishedAt = Date.now();
-  const cacheTtlMs = result.level === "none" ? 60_000 : LYRICS_CACHE_TTL_MS;
-  setBoundedTtlEntry(
-    lyricsCache,
-    cacheKey,
-    { result, expiresAt: finishedAt + cacheTtlMs },
-    finishedAt,
-    128,
-  );
-  return result;
+  const token = Symbol("lyrics-lookup");
+  const listeners = new Set<() => void>();
+  if (options?.onUpgradeApplied) listeners.add(options.onUpgradeApplied);
+  const notifyUpgradeApplied = () => {
+    for (const listener of listeners) {
+      try {
+        listener();
+      } catch (error) {
+        console.warn(
+          `grace-acquisition: lyrics upgrade listener failed: ${error instanceof Error ? error.message : "Unknown error"}`,
+        );
+      }
+    }
+  };
+
+  let initialSettled = false;
+  let pendingUpgrade: LyricsLookupResult | null = null;
+
+  const applyUpgrade = (upgraded: LyricsLookupResult) => {
+    if (!initialSettled) {
+      if (pendingUpgrade === null || isBetterLyricsResult(upgraded, pendingUpgrade)) {
+        pendingUpgrade = upgraded;
+      }
+      return;
+    }
+    const now = Date.now();
+    const current = lyricsCache.get(cacheKey);
+    if (current === undefined || current.expiresAt <= now) return;
+    if (current.token !== token) return;
+    if (!isBetterLyricsResult(upgraded, current.result)) return;
+    setBoundedTtlEntry(
+      lyricsCache,
+      cacheKey,
+      { result: upgraded, expiresAt: now + LYRICS_CACHE_TTL_MS, token },
+      now,
+      128,
+    );
+    notifyUpgradeApplied();
+  };
+
+  let promise!: Promise<LyricsLookupResult>;
+  promise = (async (): Promise<LyricsLookupResult> => {
+    try {
+      const result = await lookupBestLyrics(artist, title, album, durationSec, undefined, {
+        onUpgrade: applyUpgrade,
+      }).catch((): LyricsLookupResult => ({
+        level: "none",
+        extension: null,
+        content: null,
+        source: null,
+      }));
+
+      const finishedAt = Date.now();
+      const existingEntry = lyricsCache.get(cacheKey);
+      const hasNewerEntry =
+        existingEntry !== undefined &&
+        existingEntry.expiresAt > finishedAt &&
+        existingEntry.token !== token;
+      if (!hasNewerEntry) {
+        let toCache = result;
+        let didUpgrade = false;
+        if (pendingUpgrade !== null && isBetterLyricsResult(pendingUpgrade, toCache)) {
+          toCache = pendingUpgrade;
+          didUpgrade = true;
+        }
+        // Keep empty results on a short TTL so transient failures recover quickly.
+        const cacheTtlMs = toCache.level === "none" ? 60_000 : LYRICS_CACHE_TTL_MS;
+        setBoundedTtlEntry(
+          lyricsCache,
+          cacheKey,
+          { result: toCache, expiresAt: finishedAt + cacheTtlMs, token },
+          finishedAt,
+          128,
+        );
+        if (didUpgrade) {
+          pendingUpgrade = null;
+          notifyUpgradeApplied();
+        }
+      }
+      return result;
+    } finally {
+      initialSettled = true;
+      if (lyricsInflight.get(cacheKey)?.promise === promise) {
+        lyricsInflight.delete(cacheKey);
+      }
+    }
+  })();
+  lyricsInflight.set(cacheKey, { promise, listeners });
+  return promise;
 };
 
 const handleAcquisitionRequest = async (

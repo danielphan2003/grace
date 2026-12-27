@@ -58,10 +58,9 @@ describe("Artist and Album metadata aggregation and routes", () => {
         return new Response(JSON.stringify({ artists: [] }), { status: 200 });
       }
       if (url.includes("wikipedia.org")) {
-        return new Response(
-          JSON.stringify({ extract: "June is the sixth month of the year." }),
-          { status: 200 },
-        );
+        return new Response(JSON.stringify({ extract: "June is the sixth month of the year." }), {
+          status: 200,
+        });
       }
       return new Response(JSON.stringify({}), { status: 200 });
     }) as typeof fetch;

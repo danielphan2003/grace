@@ -13,12 +13,7 @@ import { MaterialIcon } from "../../ui/MaterialIcon.tsx";
 import { Pressable } from "../../ui/Pressable.tsx";
 import { RemoteImage, useBlurredCoverLoader } from "../../ui/RemoteImage.tsx";
 import { ScrollPage } from "../../ui/ScrollPage.tsx";
-import {
-  CONTENT_GUTTER,
-  MINI_PLAYER_HEIGHT,
-  useSafeAreaInsets,
-  useTheme,
-} from "../../ui/theme.ts";
+import { CONTENT_GUTTER, MINI_PLAYER_HEIGHT, useSafeAreaInsets, useTheme } from "../../ui/theme.ts";
 import { copyText, triggerHaptic } from "../../ui/uikit.ts";
 import { computeDetailHeroFadeStops } from "../player/playerMotion.logic.ts";
 import { AlbumPairRow } from "./AlbumPairRow.tsx";

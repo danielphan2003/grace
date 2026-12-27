@@ -23,6 +23,7 @@ import * as HttpEffect from "effect/http/HttpEffect";
 import * as HttpRouter from "effect/http/HttpRouter";
 import type * as HttpServerRequest from "effect/http/HttpServerRequest";
 
+import * as HttpConditional from "../http/HttpConditional.ts";
 import {
   base64ToBytes,
   base64UrlToBytes,
@@ -94,18 +95,6 @@ const TUNNEL_GZIP_MIN_BYTES = 512;
 const INITIAL_RECONNECT_DELAY_MS = 1_000;
 const MAX_RECONNECT_DELAY_MS = 30_000;
 const KEEPALIVE_INTERVAL_MS = 25_000;
-
-const isCompressibleContentType = (contentType: string | undefined): boolean => {
-  if (contentType === undefined) return false;
-  const lower = contentType.toLowerCase();
-  return (
-    lower.startsWith("application/json") ||
-    lower.startsWith("text/") ||
-    lower.startsWith("application/javascript") ||
-    lower.startsWith("application/xml") ||
-    lower.startsWith("image/svg+xml")
-  );
-};
 
 const decodeWsClientMessageJson = Schema.decodeUnknownEffect(
   Schema.fromJsonString(WsClientMessage),
@@ -443,7 +432,8 @@ function startRelayNodeClient(options: RelayNodeClientOptions): RelayNodeHandle 
         envelope.method !== "HEAD" &&
         envelope.acceptTunnelEncoding === "gzip" &&
         !alreadyEncoded &&
-        isCompressibleContentType(contentType);
+        contentType !== undefined &&
+        HttpConditional.isCompressibleContentType(contentType);
 
       let bufferedBody: Uint8Array | undefined;
       let tunnelEncoding: "gzip" | undefined;

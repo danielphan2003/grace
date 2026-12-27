@@ -58,6 +58,7 @@ import {
   type TrackOrigin,
 } from "./environmentRegistry.ts";
 import {
+  isRemoteEnvUnavailable,
   LOCAL_ENVIRONMENT_CAPABILITIES,
   LOCAL_ENVIRONMENT_ID,
   mergeEnvironmentCapabilities,
@@ -150,7 +151,6 @@ import {
   indexTracks,
   isAuthError,
   isProvisionalEnvId,
-  isRemoteEnvUnavailable,
   makeVirtualTrack,
   normalizeGraceServerUrl,
   normalizeOnDemandId,

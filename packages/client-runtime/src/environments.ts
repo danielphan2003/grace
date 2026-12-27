@@ -42,6 +42,9 @@ export type EnvironmentConnectionStatus =
   | "auth-required"
   | "error";
 
+export const isRemoteEnvUnavailable = (status: EnvironmentConnectionStatus): boolean =>
+  status === "offline" || status === "auth-required" || status === "error";
+
 export interface LinkedEnvironmentConfig {
   readonly id: EnvironmentId;
   readonly name: string;

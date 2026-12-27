@@ -263,9 +263,6 @@ export const compareTrackTitles = (a: Track, b: Track): number =>
 
 export const EMPTY_TRACK_ID_SET: ReadonlySet<TrackId> = new Set();
 
-export const isRemoteEnvUnavailable = (status: EnvironmentConnectionStatus): boolean =>
-  status === "offline" || status === "auth-required" || status === "error";
-
 export const indexTracks = (
   tracks: ReadonlyArray<Track>,
   prevIndex?: ReadonlyMap<TrackId, string>,

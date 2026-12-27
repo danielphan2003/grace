@@ -74,6 +74,7 @@ export {
   isInt,
   isOnDemandTrackId,
   isSyncCursor,
+  isUnupgradedOnDemandId,
   OFFLINE_POLICIES,
   parseAlbumMetadataResponse,
   parseApplyTrackLyricsResponse,

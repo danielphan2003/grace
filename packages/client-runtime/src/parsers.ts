@@ -85,6 +85,12 @@ export const audioRevisionOf = (track: Track): string =>
 export const isOnDemandTrackId = (id: string): boolean =>
   id.startsWith("od_") || id.startsWith("yt_");
 
+export const isUnupgradedOnDemandId = (id: string): boolean => {
+  const sep = id.indexOf("::");
+  const raw = sep >= 0 ? id.slice(sep + 2) : id;
+  return isOnDemandTrackId(raw);
+};
+
 export type OfflinePolicy = "favorites" | "favorites_recent" | "recent" | "custom";
 
 export const OFFLINE_POLICIES: ReadonlyArray<{

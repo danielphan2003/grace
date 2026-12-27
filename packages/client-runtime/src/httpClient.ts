@@ -1,6 +1,7 @@
 // @effect-diagnostics preferSchemaOverJson:off -- decodes raw error bodies and HTTP response bytes before schema decoding.
 import * as HttpApiClient from "effect/http-api/HttpApiClient";
 import * as HttpApi from "effect/http-api/HttpApi";
+import { isJsWhitespace } from "@grace/contracts";
 import { GraceHttpApi, isGraceHttpCommonError } from "@grace/contracts/httpApi";
 import * as Context from "effect/Context";
 import * as Cookies from "effect/http/Cookies";
@@ -185,26 +186,9 @@ const buildRequestHeaders = (
   return out;
 };
 
-const isTrimStartWhitespace = (code: number): boolean =>
-  code === 0x09 ||
-  code === 0x0a ||
-  code === 0x0b ||
-  code === 0x0c ||
-  code === 0x0d ||
-  code === 0x20 ||
-  code === 0xa0 ||
-  code === 0x1680 ||
-  (code >= 0x2000 && code <= 0x200a) ||
-  code === 0x2028 ||
-  code === 0x2029 ||
-  code === 0x202f ||
-  code === 0x205f ||
-  code === 0x3000 ||
-  code === 0xfeff;
-
 const looksLikeHtml = (body: string): boolean => {
   let index = 0;
-  while (index < body.length && isTrimStartWhitespace(body.charCodeAt(index))) {
+  while (index < body.length && isJsWhitespace(body.charCodeAt(index))) {
     index += 1;
   }
   return index < body.length && body.charCodeAt(index) === 0x3c;

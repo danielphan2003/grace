@@ -16,6 +16,7 @@ import {
   foldSearchText,
   IDLE_OFFLINE_PROGRESS,
   isOnDemandTrackId,
+  isUnupgradedOnDemandId,
   LOCAL_ENVIRONMENT_CAPABILITIES,
   LOCAL_ENVIRONMENT_ID,
   mergeEnvironmentCapabilities,
@@ -357,12 +358,6 @@ const writePersistedPolicyPins = (pins: ReadonlySet<TrackId>): void => {
   } catch {
     // Storage can be disabled in private browsing.
   }
-};
-
-const isUnupgradedOnDemandId = (id: string): boolean => {
-  const sep = id.indexOf("::");
-  const raw = sep >= 0 ? id.slice(sep + 2) : id;
-  return isOnDemandTrackId(raw);
 };
 
 const LYRICS_CACHE_MAX_ENTRIES = 128;

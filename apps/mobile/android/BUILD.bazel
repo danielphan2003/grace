@@ -314,6 +314,11 @@ kt_jvm_library(
 )
 
 kt_jvm_library(
+    name = "recognize_wait_signal_lib",
+    srcs = ["app/src/main/java/me/c137/grace/RecognizeWaitSignal.kt"],
+)
+
+kt_jvm_library(
     name = "recognize_audio_engine_lib",
     srcs = ["app/src/main/java/me/c137/grace/RecognizeAudioEngine.kt"],
 )
@@ -362,12 +367,24 @@ kt_jvm_test(
     ],
 )
 
+kt_jvm_test(
+    name = "recognize_wait_signal_test",
+    size = "small",
+    srcs = ["app/src/test/java/me/c137/grace/RecognizeWaitSignalTest.kt"],
+    test_class = "me.c137.grace.RecognizeWaitSignalTest",
+    deps = [
+        ":recognize_wait_signal_lib",
+        "@maven//:junit_junit",
+    ],
+)
+
 test_suite(
     name = "unit_tests",
     tests = [
         ":artwork_hue_extractor_test",
         ":queue_diff_planner_test",
         ":recognize_audio_engine_test",
+        ":recognize_wait_signal_test",
         ":volume_hold_skip_machine_test",
     ],
 )

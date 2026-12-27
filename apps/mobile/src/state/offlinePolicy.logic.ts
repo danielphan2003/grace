@@ -127,6 +127,55 @@ export function planOfflinePolicyReconcile(input: {
   };
 }
 
+export const POLICY_MANAGED_PINS_FLUSH_BATCH = 512;
+
+/**
+ * Keeps the managed pin set in memory and coalesces persistence writes so
+ * large policies do not re-serialize the full set on every pin completion.
+ */
+export class PolicyManagedPinsPersister {
+  private readonly managedIds: Set<string>;
+  private readonly write: (ids: ReadonlySet<string>) => void;
+  private readonly flushBatch: number;
+  private pendingAdds = 0;
+  private dirty = false;
+
+  constructor(options: {
+    readonly initialIds?: Iterable<string>;
+    readonly write: (ids: ReadonlySet<string>) => void;
+    readonly flushBatch?: number;
+  }) {
+    this.managedIds = new Set(options.initialIds ?? []);
+    this.write = options.write;
+    const batch = options.flushBatch ?? POLICY_MANAGED_PINS_FLUSH_BATCH;
+    this.flushBatch = Math.max(1, Math.floor(batch));
+  }
+
+  get ids(): ReadonlySet<string> {
+    return this.managedIds;
+  }
+
+  add(id: string): void {
+    if (this.managedIds.has(id)) return;
+    this.managedIds.add(id);
+    this.dirty = true;
+    this.pendingAdds += 1;
+    if (this.pendingAdds >= this.flushBatch) this.flush();
+  }
+
+  delete(id: string): void {
+    if (!this.managedIds.delete(id)) return;
+    this.dirty = true;
+  }
+
+  flush(): void {
+    this.pendingAdds = 0;
+    if (!this.dirty) return;
+    this.write(this.managedIds);
+    this.dirty = false;
+  }
+}
+
 export const OFFLINE_DOWNLOAD_CONCURRENCY = 3;
 export const FAILED_PIN_COOLDOWN_MS = 5 * 60_000;
 

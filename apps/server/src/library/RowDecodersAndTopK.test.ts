@@ -85,6 +85,48 @@ const validSyncEventRow = {
   entity_id: "trk_1",
 };
 
+const validFullSyncEventRow = {
+  cursor: 43,
+  event_tag: "HistoryChanged",
+  entity_id: "trk_1",
+  user_id: "usr_1",
+  payload_json: JSON.stringify({
+    trackId: "trk_1",
+    lastPlayedAtMs: 1_700_000_000_000,
+    lastPositionMs: 0,
+    playCount: 1,
+  }),
+};
+
+const validFullSyncEventRowWithNulls = {
+  cursor: 44,
+  event_tag: "TrackUpserted",
+  entity_id: "trk_2",
+  user_id: null,
+  payload_json: null,
+};
+
+const validMemoryRow = {
+  id: "mem_1",
+  user_id: "usr_1",
+  track_id: "trk_1",
+  recognized_title: "Track One",
+  recognized_artist: "Artist A",
+  heard_at_ms: 1_700_000_000_000,
+  place_label: "Home",
+  note: "note",
+  source: "listen" as const,
+};
+
+const validMemoryRowWithNulls = {
+  ...validMemoryRow,
+  id: "mem_2",
+  track_id: null,
+  place_label: null,
+  note: null,
+  source: "playback" as const,
+};
+
 const validPlayStatsScanRow = {
   track_id: "trk_1",
   title: "Track One",
@@ -228,6 +270,12 @@ describe("@grace/server/library/bulkRowDecoders", () => {
       expect(yield* LibraryStore.decodeSyncEventRows([validSyncEventRow])).toEqual([
         validSyncEventRow,
       ]);
+      const fullSyncEventRowsInput = [validFullSyncEventRow, validFullSyncEventRowWithNulls];
+      expect(yield* LibraryStore.decodeFullSyncEventRows(fullSyncEventRowsInput)).toEqual(
+        fullSyncEventRowsInput,
+      );
+      const memoryRowsInput = [validMemoryRow, validMemoryRowWithNulls];
+      expect(yield* LibraryStore.decodeMemoryRows(memoryRowsInput)).toEqual(memoryRowsInput);
       expect(yield* LibraryStore.decodePlayStatsScanRows([validPlayStatsScanRow])).toEqual([
         validPlayStatsScanRow,
       ]);
@@ -316,6 +364,36 @@ describe("@grace/server/library/bulkRowDecoders", () => {
       yield* expectFail(
         LibraryStore.decodeSyncEventRows([{ ...validSyncEventRow, event_tag: null }]),
       );
+
+      const badFullSyncEventRows: Array<unknown> = [
+        null,
+        {},
+        [{ ...validFullSyncEventRow, cursor: 1.5 }],
+        [{ ...validFullSyncEventRow, event_tag: null }],
+        [{ ...validFullSyncEventRow, entity_id: 5 }],
+        [{ ...validFullSyncEventRow, user_id: 5 }],
+        [{ ...validFullSyncEventRow, payload_json: 5 }],
+      ];
+      for (const bad of badFullSyncEventRows) {
+        yield* expectFail(LibraryStore.decodeFullSyncEventRows(bad));
+      }
+
+      const badMemoryRows: Array<unknown> = [
+        null,
+        {},
+        [{ ...validMemoryRow, id: "" }],
+        [{ ...validMemoryRow, user_id: "" }],
+        [{ ...validMemoryRow, track_id: "" }],
+        [{ ...validMemoryRow, recognized_title: "" }],
+        [{ ...validMemoryRow, recognized_artist: "" }],
+        [{ ...validMemoryRow, heard_at_ms: 1.5 }],
+        [{ ...validMemoryRow, place_label: "" }],
+        [{ ...validMemoryRow, note: 5 }],
+        [{ ...validMemoryRow, source: "other" }],
+      ];
+      for (const bad of badMemoryRows) {
+        yield* expectFail(LibraryStore.decodeMemoryRows(bad));
+      }
 
       yield* expectFail(
         LibraryStore.decodePlayStatsScanRows([{ ...validPlayStatsScanRow, duration_ms: 2.5 }]),

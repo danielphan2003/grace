@@ -262,51 +262,43 @@ export function LibraryScreen(props: { readonly navigation: RootNavigationProp }
   const favIdsForFilter = filter === "Favorites" ? state.favoriteIds : EMPTY_STRING_SET;
   const pinnedIdsForFilter = filter === "Offline" ? state.pinnedTrackIds : EMPTY_STRING_SET;
 
+  const envFilteredTracks = useMemo(() => {
+    if (filter === "Memories") return EMPTY_TRACKS;
+    return activeEnvFilter === "all"
+      ? state.tracks
+      : filterTracksByEnvironment(state.tracks, state.trackEnvironments, activeEnvFilter);
+  }, [filter, state.tracks, state.trackEnvironments, activeEnvFilter]);
+
   const visibleTracks = useMemo(
     () =>
       filter === "Albums" || filter === "Memories"
         ? EMPTY_TRACKS
         : filterAndSortTracks({
-            tracks: state.tracks,
+            tracks: envFilteredTracks,
             favoriteIds: favIdsForFilter,
             pinnedTrackIds: pinnedIdsForFilter,
             filter,
             sort,
             query: trimmedSearch,
-            environmentFilter: activeEnvFilter,
-            trackEnvironments: state.trackEnvironments,
+            environmentFilter: "all",
             searchIndex: state.searchIndex,
             alreadySortedByTitle: true,
           }),
     [
-      state.tracks,
+      envFilteredTracks,
       favIdsForFilter,
       pinnedIdsForFilter,
       filter,
       sort,
       trimmedSearch,
-      activeEnvFilter,
-      state.trackEnvironments,
       state.searchIndex,
     ],
   );
 
   const visibleAlbums = useMemo(() => {
     if (filter !== "Albums") return [];
-    const envTracks =
-      activeEnvFilter === "all"
-        ? state.tracks
-        : filterTracksByEnvironment(state.tracks, state.trackEnvironments, activeEnvFilter);
-    return groupAlbums(envTracks, trimmedSearch, sort, state.searchIndex);
-  }, [
-    filter,
-    state.tracks,
-    state.trackEnvironments,
-    activeEnvFilter,
-    trimmedSearch,
-    sort,
-    state.searchIndex,
-  ]);
+    return groupAlbums(envFilteredTracks, trimmedSearch, sort, state.searchIndex);
+  }, [filter, envFilteredTracks, trimmedSearch, sort, state.searchIndex]);
 
   const visibleMemories = useMemo(() => {
     if (filter !== "Memories") return [];

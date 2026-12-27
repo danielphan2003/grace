@@ -2203,7 +2203,11 @@ export class GracePlayerStore {
       return;
     }
 
-    const trackById = new Map(libraryTracks.map((track) => [track.id, track]));
+    const cachedCatalog = this.cachedCatalogMergeState;
+    const trackById =
+      cachedCatalog !== null && cachedCatalog.tracks === libraryTracks
+        ? cachedCatalog.tracksById
+        : new Map(libraryTracks.map((track) => [track.id, track]));
     const resolvedTracks: Array<Track> = [];
     let mappedIndex = -1;
     for (let i = 0; i < remoteQueue.trackIds.length; i += 1) {
@@ -4649,7 +4653,6 @@ export class GracePlayerStore {
   private edit(command: PlaybackCommand, extra?: Track) {
     const next = this.transition(command);
     const byId = new Map<TrackId, Track>();
-    for (const track of this.state.tracks) byId.set(track.id, track);
     for (const track of this.unshuffledQueue ?? []) byId.set(track.id, track);
     for (const track of this.state.queue) byId.set(track.id, track);
     if (extra) byId.set(extra.id, extra);

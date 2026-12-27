@@ -1682,4 +1682,34 @@ describe("@grace/server/library/LibraryStore performance paths", () => {
         ]);
       }).pipe(Effect.provide(testServicesLayer)),
   );
+
+  it.effect(
+    "preserves the original favorite timestamp when an existing favorite is saved again",
+    () =>
+      Effect.gen(function* () {
+        const store = yield* LibraryStore.LibraryStore;
+        const user = yield* store.upsertUser({
+          username: "favorite-timestamp-user",
+          displayName: "Favorite Timestamp User",
+          role: "member",
+        });
+        const track = makeTrack("trk_favorite_timestamp", { title: "Favorite Timestamp" });
+        yield* store.upsertTrack({ track, filePath: "favorite-timestamp.flac" });
+        const t0 = 1_800_000_000_000;
+        yield* TestClock.setTime(t0);
+        yield* store.setFavorite(user.id, track.id, true);
+        yield* TestClock.setTime(t0 + 60_000);
+        yield* store.setFavorite(user.id, track.id, true);
+        const repeated = yield* store.listFavoriteEntries(user.id);
+        expect(repeated.find((entry) => entry.trackId === track.id)?.createdAtMs).toBe(t0);
+
+        yield* store.setFavorite(user.id, track.id, false);
+        yield* TestClock.setTime(t0 + 120_000);
+        yield* store.setFavorite(user.id, track.id, true);
+        const reFavorited = yield* store.listFavoriteEntries(user.id);
+        expect(reFavorited.find((entry) => entry.trackId === track.id)?.createdAtMs).toBe(
+          t0 + 120_000,
+        );
+      }).pipe(Effect.provide(testServicesLayer)),
+  );
 });

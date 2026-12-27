@@ -116,9 +116,26 @@ const UNWANTED_YT_TOKENS = [
   "lyrics",
   "lyric video",
   "eng sub",
+  "english sub",
   "sub espanol",
   "traducida",
   "han rom eng",
+  "piano",
+  "instrumental",
+  "string version",
+  "strings",
+  "acoustic",
+  "orchestral",
+  "remix",
+  "mashup",
+  "tribute",
+  "music box",
+  "lullaby",
+  "chiptune",
+  "8 bit",
+  "lo fi",
+  "lofi",
+  "rearrangement",
   "가사번역",
   "가사",
   "번역",
@@ -128,6 +145,9 @@ const UNWANTED_YT_TOKENS = [
   "歌詞",
   "中字",
 ];
+
+const UNWANTED_YT_PENALTY = 80;
+const MIN_AUTOMATIC_MATCH_SCORE = 20;
 
 type CachedAudio = {
   readonly data: Buffer;
@@ -702,6 +722,16 @@ const normalizeMatchText = (value: string): string =>
     .replace(/[^\p{L}\p{N}]+/gu, " ")
     .trim();
 
+const normalizedTitleVariants = (title: string): ReadonlyArray<string> => {
+  const whole = normalizeMatchText(title);
+  const parts = title
+    .split(/\s+[-–—|/]\s+/u)
+    .flatMap((part) => part.split(/[()[\]{}]/u))
+    .map(normalizeMatchText)
+    .filter((part) => part.length >= 3);
+  return [...new Set([whole, ...parts].filter((part) => part.length > 0))];
+};
+
 const parseYoutubeVideoQuery = (query: string): string | null => {
   const trimmed = query.trim();
   if (YOUTUBE_ID.test(trimmed)) return trimmed;
@@ -1096,7 +1126,8 @@ export const scoreYoutubeCandidate = (
   const normWanted = [normTitle, normArtist].filter(Boolean).join(" ");
 
   if (normTitle.length > 0) {
-    if (normCandTitle.includes(normTitle)) {
+    const titleVariants = normalizedTitleVariants(title);
+    if (titleVariants.some((variant) => normCandTitle.includes(variant))) {
       score += 60;
     } else {
       const titleTokens = normTitle.split(" ").filter((token) => token.length >= 2);
@@ -1119,6 +1150,12 @@ export const scoreYoutubeCandidate = (
   ) {
     score += 25;
   }
+  if (
+    (normArtist.length > 0 && normCandChannel === normArtist) ||
+    (normPrimaryArtist.length > 0 && normCandChannel === normPrimaryArtist)
+  ) {
+    score += 40;
+  }
 
   if (hayChannel.endsWith(" - topic") || hayChannel.endsWith(" topic")) score += 45;
   if (hayTitle.includes("official audio") || hayTitle.includes("(audio)")) score += 25;
@@ -1137,7 +1174,7 @@ export const scoreYoutubeCandidate = (
         hasNormalizedPhrase(normCandChannel, normToken)) &&
       !hasNormalizedPhrase(normWanted, normToken)
     ) {
-      score -= 35;
+      score -= UNWANTED_YT_PENALTY;
     }
   }
 
@@ -1189,14 +1226,20 @@ export const matchYoutubeForSongWithSearch = async (
     if (bestPlausibleScore >= earlyStopThreshold) break;
   }
 
-  const ranked = [...byId.values()].sort(
-    (a, b) =>
-      scoreYoutubeCandidate(b, artist, title, durationMs) -
-      scoreYoutubeCandidate(a, artist, title, durationMs),
-  );
-  const plausible = ranked.filter(
-    (candidate) => !isYoutubeDurationMismatch(candidate.durationMs, durationMs),
-  );
+  const scored = [...byId.values()]
+    .map((candidate) => ({
+      candidate,
+      score: scoreYoutubeCandidate(candidate, artist, title, durationMs),
+    }))
+    .sort((a, b) => b.score - a.score);
+  const ranked = scored.map((entry) => entry.candidate);
+  const plausible = scored
+    .filter(
+      (entry) =>
+        !isYoutubeDurationMismatch(entry.candidate.durationMs, durationMs) &&
+        entry.score >= MIN_AUTOMATIC_MATCH_SCORE,
+    )
+    .map((entry) => entry.candidate);
   return { best: plausible[0] ?? null, candidates: ranked };
 };
 

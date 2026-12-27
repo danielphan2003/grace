@@ -377,6 +377,68 @@ describe("@grace/server/acquisition/AcquisitionServer YouTube disk cache", () =>
     expect(matched.best).toBeNull();
     expect(matched.candidates.map((candidate) => candidate.id)).toEqual([short.id]);
   });
+
+  it("penalizes piano/instrumental derivatives and prefers the official artist channel", async () => {
+    const artist = "Hikaru Utada";
+    const title = "真夏の通り雨 - Manatsu No Tooriame";
+    const durationMs = 339_000;
+    const piano = {
+      id: "zkn9axtNL84",
+      title: "Manatsu no Tooriame 真夏の通り雨 (Piano & String Version) - 宇多田ヒカル Utada Hikaru",
+      channel: "SamYungOfficial",
+      durationMs: 321_000,
+      webpageUrl: "https://www.youtube.com/watch?v=zkn9axtNL84",
+    };
+    const fan = {
+      id: "5Ps7RMg6qjY",
+      title: "[ 真夏の通り雨 ] 宇多田ヒカル Hikaru Utada",
+      channel: "necoicon531",
+      durationMs: 343_000,
+      webpageUrl: "https://www.youtube.com/watch?v=5Ps7RMg6qjY",
+    };
+    const official = {
+      id: "f_M3V4C8nWY",
+      title: "宇多田ヒカル - 真夏の通り雨",
+      channel: "Hikaru Utada",
+      durationMs: 345_000,
+      webpageUrl: "https://www.youtube.com/watch?v=f_M3V4C8nWY",
+    };
+    expect(scoreYoutubeCandidate(official, artist, title, durationMs)).toBeGreaterThan(
+      scoreYoutubeCandidate(piano, artist, title, durationMs),
+    );
+    expect(scoreYoutubeCandidate(official, artist, title, durationMs)).toBeGreaterThan(
+      scoreYoutubeCandidate(fan, artist, title, durationMs),
+    );
+
+    const matched = await matchYoutubeForSongWithSearch(artist, title, durationMs, async () => [
+      piano,
+      official,
+      fan,
+    ]);
+    expect(matched.best?.id).toBe(official.id);
+    expect(matched.candidates.map((candidate) => candidate.id)).toEqual([
+      official.id,
+      fan.id,
+      piano.id,
+    ]);
+  });
+
+  it("does not auto-select derivative-only YouTube results", async () => {
+    const piano = {
+      id: "zkn9axtNL84",
+      title: "Manatsu no Tooriame 真夏の通り雨 (Piano & String Version) - 宇多田ヒカル Utada Hikaru",
+      channel: "SamYungOfficial",
+      durationMs: 321_000,
+      webpageUrl: "https://www.youtube.com/watch?v=zkn9axtNL84",
+    };
+    const matched = await matchYoutubeForSongWithSearch(
+      "Hikaru Utada",
+      "真夏の通り雨 - Manatsu No Tooriame",
+      339_000,
+      async () => [piano],
+    );
+    expect(matched.best).toBeNull();
+  });
 });
 
 describe("@grace/server/acquisition/AcquisitionServer proxyDirectYoutubeStream", () => {

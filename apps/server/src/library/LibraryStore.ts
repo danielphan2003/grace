@@ -2147,7 +2147,7 @@ const make = Effect.gen(function* () {
       yield* writer`
         INSERT INTO favorite_tracks (user_id, track_id, created_at_ms)
         VALUES (${userId}, ${trackId}, ${now})
-        ON CONFLICT(user_id, track_id) DO UPDATE SET created_at_ms = excluded.created_at_ms
+        ON CONFLICT(user_id, track_id) DO NOTHING
       `;
     } else {
       yield* writer`

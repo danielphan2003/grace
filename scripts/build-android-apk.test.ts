@@ -5,7 +5,11 @@ import * as NodePath from "node:path";
 
 import { describe, expect, it } from "@effect/vitest";
 
-import { findMissingDexDescriptors, verifyApkContents } from "./build-android-apk.ts";
+import {
+  findMissingDexDescriptors,
+  resolveAndroidBazelBuildConfig,
+  verifyApkContents,
+} from "./build-android-apk.ts";
 
 const legacyFindMissing = (
   dexBuffers: ReadonlyArray<Buffer>,
@@ -70,6 +74,37 @@ const withTempClassesFile = (classes: ReadonlyArray<string>, run: (path: string)
     NodeFS.rmSync(dir, { recursive: true, force: true });
   }
 };
+
+describe("scripts/build-android-apk Bazel build configuration", () => {
+  it("uses a stable output base and disk cache and raises the default Ninja job cap", () => {
+    const config = resolveAndroidBazelBuildConfig(
+      {},
+      { homedir: "/home/test", cpuCount: 32 },
+    );
+    expect(config.outputBase).toBe("/home/test/.cache/grace/android-bazel");
+    expect(config.diskCache).toBe("/home/test/.cache/grace/bazel-disk-cache");
+    expect(config.ninjaJobs).toBe(16);
+    expect(config.bazelFlags).toEqual([
+      "--output_base=/home/test/.cache/grace/android-bazel",
+      "--disk_cache=/home/test/.cache/grace/bazel-disk-cache",
+    ]);
+  });
+
+  it("honors explicit cache overrides and FACTORY_NINJA_JOBS", () => {
+    const config = resolveAndroidBazelBuildConfig(
+      {
+        GRACE_ANDROID_BAZEL_OUTPUT_BASE: "/cache/out",
+        GRACE_ANDROID_BAZEL_DISK_CACHE: "/cache/disk",
+        FACTORY_NINJA_JOBS: "24",
+      },
+      { homedir: "/home/test", cpuCount: 32 },
+    );
+    expect(config.outputBase).toBe("/cache/out");
+    expect(config.diskCache).toBe("/cache/disk");
+    expect(config.ninjaJobs).toBe(24);
+    expect(config.bazelFlags).toEqual(["--output_base=/cache/out", "--disk_cache=/cache/disk"]);
+  });
+});
 
 describe("scripts/build-android-apk findMissingDexDescriptors", () => {
   it("returns empty array for empty expected list", () => {

@@ -457,7 +457,7 @@ _ANDROID_ABI_TRIPLES = {
 
 def _nitro_default_ninja_jobs_snippet():
     return """cpu_count="$(nproc 2>/dev/null || echo 4)"
-default_jobs=$(( cpu_count > 8 ? 8 : cpu_count ))
+default_jobs=$(( cpu_count > 16 ? 16 : cpu_count ))
 if [ "$default_jobs" -lt 1 ]; then
   default_jobs=1
 fi

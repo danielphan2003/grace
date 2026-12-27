@@ -2,6 +2,7 @@
 import * as NodeChildProcess from "node:child_process";
 import * as NodeCrypto from "node:crypto";
 import * as NodeFS from "node:fs";
+import * as NodeOS from "node:os";
 import * as NodePath from "node:path";
 import * as NodeProcess from "node:process";
 import * as NodeURL from "node:url";
@@ -14,6 +15,42 @@ const mobileDir = NodePath.join(graceDir, "apps/mobile");
 const repositoryDir = NodePath.resolve(graceDir, "../..");
 const variant = "release";
 const abi = NodeProcess.env.GRACE_ANDROID_ABI ?? "arm64-v8a";
+
+const DEFAULT_BAZEL_NINJA_JOBS_CAP = 16;
+
+export interface AndroidBazelBuildConfig {
+  readonly outputBase: string;
+  readonly diskCache: string;
+  readonly ninjaJobs: number;
+  readonly bazelFlags: ReadonlyArray<string>;
+}
+
+export function resolveAndroidBazelBuildConfig(
+  env: NodeJS.ProcessEnv = NodeProcess.env,
+  options: { readonly homedir?: string; readonly cpuCount?: number } = {},
+): AndroidBazelBuildConfig {
+  const homedir = options.homedir ?? NodeOS.homedir();
+  const outputBase =
+    env.GRACE_ANDROID_BAZEL_OUTPUT_BASE?.trim() ||
+    NodePath.join(homedir, ".cache", "grace", "android-bazel");
+  const diskCache =
+    env.GRACE_ANDROID_BAZEL_DISK_CACHE?.trim() ||
+    NodePath.join(homedir, ".cache", "grace", "bazel-disk-cache");
+  const cpuCount = Math.max(
+    1,
+    options.cpuCount ?? NodeOS.availableParallelism?.() ?? NodeOS.cpus().length,
+  );
+  const explicitJobs = env.FACTORY_NINJA_JOBS?.trim() ?? "";
+  const ninjaJobs = /^[1-9]\d*$/u.test(explicitJobs)
+    ? Number.parseInt(explicitJobs, 10)
+    : Math.min(DEFAULT_BAZEL_NINJA_JOBS_CAP, cpuCount);
+  return {
+    outputBase,
+    diskCache,
+    ninjaJobs,
+    bazelFlags: [`--output_base=${outputBase}`, `--disk_cache=${diskCache}`],
+  };
+}
 
 const androidPlatformForAbi = (targetAbi: string): string => {
   switch (targetAbi) {
@@ -181,6 +218,8 @@ const resolveBazelTargetFile = (
   target: string,
   fallbackPath: string,
   androidPlatform: string,
+  bazelConfig: AndroidBazelBuildConfig,
+  bazelEnv: NodeJS.ProcessEnv,
 ): string => {
   if (NodeFS.existsSync(fallbackPath)) return fallbackPath;
   const result = NodeChildProcess.spawnSync(
@@ -196,12 +235,13 @@ const resolveBazelTargetFile = (
       "--output=files",
       "-c",
       "opt",
+      ...bazelConfig.bazelFlags,
       `--android_platforms=${androidPlatform}`,
       target,
     ],
     {
       cwd: repositoryDir,
-      env: NodeProcess.env,
+      env: bazelEnv,
       encoding: "utf8",
     },
   );
@@ -227,6 +267,11 @@ const resolveBazelTargetFile = (
 
 const main = (): void => {
   const androidPlatform = androidPlatformForAbi(abi);
+  const bazelConfig = resolveAndroidBazelBuildConfig();
+  const bazelEnv: NodeJS.ProcessEnv = {
+    ...NodeProcess.env,
+    FACTORY_NINJA_JOBS: String(bazelConfig.ninjaJobs),
+  };
   const apkPath = NodePath.join(
     mobileDir,
     "android/app/build/outputs/apk",
@@ -254,23 +299,28 @@ const main = (): void => {
       "build",
       "-c",
       "opt",
+      ...bazelConfig.bazelFlags,
       `--android_platforms=${androidPlatform}`,
       "//projects/grace/apps/mobile/android:app",
       "//projects/grace/apps/mobile/android:nitro_jni_classes",
     ],
     repositoryDir,
-    NodeProcess.env,
+    bazelEnv,
   );
 
   const resolvedBazelApkPath = resolveBazelTargetFile(
     "//projects/grace/apps/mobile/android:app",
     bazelApkPath,
     androidPlatform,
+    bazelConfig,
+    bazelEnv,
   );
   const resolvedExpectedClassesPath = resolveBazelTargetFile(
     "//projects/grace/apps/mobile/android:nitro_jni_classes",
     expectedClassesPath,
     androidPlatform,
+    bazelConfig,
+    bazelEnv,
   );
 
   NodeFS.mkdirSync(NodePath.dirname(apkPath), { recursive: true });

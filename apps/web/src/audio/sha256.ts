@@ -1,4 +1,4 @@
-// @effect-diagnostics:off -- browser-local SHA-256 helpers: WebCrypto on secure origins, WASM and pure-TS fallbacks on insecure HTTP origins.
+// @effect-diagnostics globalTimers:off -- browser-local SHA-256 helpers: WebCrypto on secure origins, WASM and pure-TS fallbacks on insecure HTTP origins.
 import { SHA256_WASM_BASE64 } from "./sha256FallbackWasm.ts";
 
 const HEX_PAIRS: ReadonlyArray<string> = Array.from({ length: 256 }, (_, byte) =>
@@ -48,6 +48,8 @@ const hexFromWords = (
 
 const WASM_CHUNK_BYTES = 32 * 1024;
 const WASM_OUT_BYTES = 32;
+const WASM_INSTANCE_POOL_MAX = 4;
+const ASYNC_YIELD_BYTES = 2 * 1024 * 1024;
 
 interface Sha256WasmExports {
   readonly memory: WebAssembly.Memory;
@@ -63,7 +65,8 @@ interface LoadedSha256Wasm {
   readonly outPtr: number;
 }
 
-let cachedWasm: LoadedSha256Wasm | null | undefined;
+let cachedWasmModule: WebAssembly.Module | null | undefined;
+const freeWasmInstances: Array<LoadedSha256Wasm> = [];
 
 const decodeBase64 = (base64: string): Uint8Array => {
   const binary = atob(base64);
@@ -74,20 +77,34 @@ const decodeBase64 = (base64: string): Uint8Array => {
   return bytes;
 };
 
+const disableWasm = (): void => {
+  cachedWasmModule = null;
+  freeWasmInstances.length = 0;
+};
+
 const ensureWasmMemory = (memory: WebAssembly.Memory, requiredBytes: number): void => {
   if (memory.buffer.byteLength >= requiredBytes) return;
   const missing = requiredBytes - memory.buffer.byteLength;
   memory.grow(Math.ceil(missing / 65_536));
 };
 
-const loadWasm = (): LoadedSha256Wasm | null => {
-  if (cachedWasm !== undefined) return cachedWasm;
+const loadWasmModule = (): WebAssembly.Module | null => {
+  if (cachedWasmModule !== undefined) return cachedWasmModule;
   try {
     if (typeof WebAssembly === "undefined" || typeof atob !== "function") {
-      cachedWasm = null;
+      cachedWasmModule = null;
       return null;
     }
-    const module = new WebAssembly.Module(decodeBase64(SHA256_WASM_BASE64));
+    cachedWasmModule = new WebAssembly.Module(decodeBase64(SHA256_WASM_BASE64));
+    return cachedWasmModule;
+  } catch {
+    cachedWasmModule = null;
+    return null;
+  }
+};
+
+const createWasmInstance = (module: WebAssembly.Module): LoadedSha256Wasm | null => {
+  try {
     const instance = new WebAssembly.Instance(module, {});
     const exports = instance.exports as unknown as Partial<Sha256WasmExports>;
     const heapBaseValue = exports.__heap_base;
@@ -106,39 +123,116 @@ const loadWasm = (): LoadedSha256Wasm | null => {
       typeof heapBase !== "number" ||
       !Number.isFinite(heapBase)
     ) {
-      cachedWasm = null;
       return null;
     }
     const wasmExports = exports as Sha256WasmExports;
     const inputPtr = (Math.max(0, Math.trunc(heapBase)) + 7) & ~7;
     const outPtr = inputPtr + WASM_CHUNK_BYTES;
     ensureWasmMemory(wasmExports.memory, outPtr + WASM_OUT_BYTES);
-    cachedWasm = { exports: wasmExports, inputPtr, outPtr };
-    return cachedWasm;
+    return { exports: wasmExports, inputPtr, outPtr };
   } catch {
-    cachedWasm = null;
     return null;
   }
 };
 
+const acquireWasmInstance = (): LoadedSha256Wasm | null => {
+  const pooled = freeWasmInstances.pop();
+  if (pooled !== undefined) return pooled;
+  const module = loadWasmModule();
+  if (module === null) return null;
+  const created = createWasmInstance(module);
+  if (created === null) disableWasm();
+  return created;
+};
+
+const releaseWasmInstance = (instance: LoadedSha256Wasm): void => {
+  if (cachedWasmModule === null) return;
+  if (freeWasmInstances.length < WASM_INSTANCE_POOL_MAX) {
+    freeWasmInstances.push(instance);
+  }
+};
+
+const updateWasmInstance = (
+  wasm: LoadedSha256Wasm,
+  bytes: Uint8Array,
+  offset: number,
+  length: number,
+): void => {
+  new Uint8Array(wasm.exports.memory.buffer, wasm.inputPtr, length).set(
+    bytes.subarray(offset, offset + length),
+  );
+  wasm.exports.sha256_update(wasm.inputPtr, length);
+};
+
+const digestFromWasm = (wasm: LoadedSha256Wasm): string => {
+  wasm.exports.sha256_final(wasm.outPtr);
+  return hexFromBytes(new Uint8Array(wasm.exports.memory.buffer, wasm.outPtr, WASM_OUT_BYTES));
+};
+
 const sha256WasmHex = (bytes: Uint8Array): string | null => {
-  const wasm = loadWasm();
+  const wasm = acquireWasmInstance();
   if (wasm === null) return null;
   try {
     wasm.exports.sha256_init();
     let offset = 0;
     while (offset < bytes.length) {
       const length = Math.min(WASM_CHUNK_BYTES, bytes.length - offset);
-      new Uint8Array(wasm.exports.memory.buffer, wasm.inputPtr, length).set(
-        bytes.subarray(offset, offset + length),
-      );
-      wasm.exports.sha256_update(wasm.inputPtr, length);
+      updateWasmInstance(wasm, bytes, offset, length);
       offset += length;
     }
-    wasm.exports.sha256_final(wasm.outPtr);
-    return hexFromBytes(new Uint8Array(wasm.exports.memory.buffer, wasm.outPtr, WASM_OUT_BYTES));
+    const digest = digestFromWasm(wasm);
+    releaseWasmInstance(wasm);
+    return digest;
   } catch {
-    cachedWasm = null;
+    disableWasm();
+    return null;
+  }
+};
+
+const yieldToMainThread = (): Promise<void> => {
+  const scheduler = (
+    globalThis as { readonly scheduler?: { readonly yield?: () => Promise<void> } }
+  ).scheduler;
+  if (typeof scheduler?.yield === "function") return scheduler.yield();
+  if (typeof MessageChannel === "function") {
+    return new Promise((resolve) => {
+      const channel = new MessageChannel();
+      channel.port1.addEventListener(
+        "message",
+        () => {
+          channel.port1.close();
+          resolve();
+        },
+        { once: true },
+      );
+      channel.port2.postMessage(undefined);
+    });
+  }
+  return new Promise((resolve) => {
+    setTimeout(resolve, 0);
+  });
+};
+
+const sha256WasmHexAsync = async (bytes: Uint8Array): Promise<string | null> => {
+  const wasm = acquireWasmInstance();
+  if (wasm === null) return null;
+  try {
+    wasm.exports.sha256_init();
+    let offset = 0;
+    while (offset < bytes.length) {
+      const batchEnd = Math.min(offset + ASYNC_YIELD_BYTES, bytes.length);
+      while (offset < batchEnd) {
+        const length = Math.min(WASM_CHUNK_BYTES, batchEnd - offset);
+        updateWasmInstance(wasm, bytes, offset, length);
+        offset += length;
+      }
+      if (offset < bytes.length) await yieldToMainThread();
+    }
+    const digest = digestFromWasm(wasm);
+    releaseWasmInstance(wasm);
+    return digest;
+  } catch {
+    disableWasm();
     return null;
   }
 };
@@ -198,24 +292,58 @@ const compressWords = (
   h[7] = (h[7]! + x) | 0;
 };
 
-export const sha256PureJsHex = (input: Uint8Array): string => {
-  const len = input.length;
-  const state = new Uint32Array([
+interface Sha256JsState {
+  readonly state: Uint32Array;
+  readonly words: Int32Array;
+  readonly buffer: Uint8Array;
+  bufferLength: number;
+  totalLength: number;
+}
+
+const createJsState = (): Sha256JsState => ({
+  state: new Uint32Array([
     0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19,
-  ]);
-  const words = new Int32Array(16);
-  const fullBlocks = len >>> 6;
+  ]),
+  words: new Int32Array(16),
+  buffer: new Uint8Array(64),
+  bufferLength: 0,
+  totalLength: 0,
+});
+
+const updateJsState = (hasher: Sha256JsState, chunk: Uint8Array): void => {
+  const chunkLength = chunk.length;
+  hasher.totalLength += chunkLength;
   let offset = 0;
-  for (let block = 0; block < fullBlocks; block += 1) {
-    compressWords(words, state, input, offset);
+  if (hasher.bufferLength > 0) {
+    const needed = 64 - hasher.bufferLength;
+    const take = Math.min(needed, chunkLength);
+    hasher.buffer.set(chunk.subarray(0, take), hasher.bufferLength);
+    hasher.bufferLength += take;
+    offset += take;
+    if (hasher.bufferLength === 64) {
+      compressWords(hasher.words, hasher.state, hasher.buffer, 0);
+      hasher.bufferLength = 0;
+    }
+  }
+  while (offset + 64 <= chunkLength) {
+    compressWords(hasher.words, hasher.state, chunk, offset);
     offset += 64;
   }
-  const remainder = len - offset;
+  const remaining = chunkLength - offset;
+  if (remaining > 0) {
+    hasher.buffer.set(chunk.subarray(offset), 0);
+    hasher.bufferLength = remaining;
+  }
+};
+
+const finalizeJsState = (hasher: Sha256JsState): string => {
+  const totalLength = hasher.totalLength;
+  const remainder = hasher.bufferLength;
   const tail = new Uint8Array(remainder < 56 ? 64 : 128);
-  tail.set(input.subarray(offset));
+  tail.set(hasher.buffer.subarray(0, remainder));
   tail[remainder] = 0x80;
-  const bitLenHigh = Math.floor(len / 0x2000_0000);
-  const bitLenLow = (len << 3) >>> 0;
+  const bitLenHigh = Math.floor(totalLength / 0x2000_0000);
+  const bitLenLow = (totalLength << 3) >>> 0;
   const tailLength = tail.length;
   tail[tailLength - 8] = (bitLenHigh >>> 24) & 0xff;
   tail[tailLength - 7] = (bitLenHigh >>> 16) & 0xff;
@@ -226,25 +354,49 @@ export const sha256PureJsHex = (input: Uint8Array): string => {
   tail[tailLength - 2] = (bitLenLow >>> 8) & 0xff;
   tail[tailLength - 1] = bitLenLow & 0xff;
   for (let tailOffset = 0; tailOffset < tailLength; tailOffset += 64) {
-    compressWords(words, state, tail, tailOffset);
+    compressWords(hasher.words, hasher.state, tail, tailOffset);
   }
   return hexFromWords(
-    state[0]!,
-    state[1]!,
-    state[2]!,
-    state[3]!,
-    state[4]!,
-    state[5]!,
-    state[6]!,
-    state[7]!,
+    hasher.state[0]!,
+    hasher.state[1]!,
+    hasher.state[2]!,
+    hasher.state[3]!,
+    hasher.state[4]!,
+    hasher.state[5]!,
+    hasher.state[6]!,
+    hasher.state[7]!,
   );
+};
+
+export const sha256PureJsHex = (input: Uint8Array): string => {
+  const hasher = createJsState();
+  updateJsState(hasher, input);
+  return finalizeJsState(hasher);
+};
+
+const sha256PureJsHexAsync = async (input: Uint8Array): Promise<string> => {
+  const hasher = createJsState();
+  let offset = 0;
+  while (offset < input.length) {
+    const length = Math.min(ASYNC_YIELD_BYTES, input.length - offset);
+    updateJsState(hasher, input.subarray(offset, offset + length));
+    offset += length;
+    if (offset < input.length) await yieldToMainThread();
+  }
+  return finalizeJsState(hasher);
 };
 
 export const sha256FallbackHex = (bytes: Uint8Array): string =>
   sha256WasmHex(bytes) ?? sha256PureJsHex(bytes);
 
+const sha256FallbackHexAsync = async (bytes: Uint8Array): Promise<string> => {
+  const wasmDigest = await sha256WasmHexAsync(bytes);
+  return wasmDigest ?? sha256PureJsHexAsync(bytes);
+};
+
 export const resetSha256FallbackCacheForTests = (): void => {
-  cachedWasm = undefined;
+  cachedWasmModule = undefined;
+  freeWasmInstances.length = 0;
 };
 
 export const sha256Hex = async (bytes: Uint8Array): Promise<string> => {
@@ -256,5 +408,5 @@ export const sha256Hex = async (bytes: Uint8Array): Promise<string> => {
       // Fall through to the local fallback.
     }
   }
-  return sha256FallbackHex(bytes);
+  return sha256FallbackHexAsync(bytes);
 };

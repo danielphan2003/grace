@@ -1,4 +1,4 @@
-// Minimal FIPS 180-4 streaming SHA-256 module compiled with:
+// Source: sha256Fallback.wasm.c; reviewed artifact SHA-256: 21c64edc2eff1c3dd8fb2134601603098b57b70aaa5135acac31169d5c4053a9
 // clang --target=wasm32 -O3 -nostdlib -fno-builtin -Wl,--no-entry -Wl,--strip-all
 //   -Wl,--export=sha256_init -Wl,--export=sha256_update -Wl,--export=sha256_final
 //   -Wl,--export=__heap_base -Wl,--initial-memory=131072 -Wl,--max-memory=134217728

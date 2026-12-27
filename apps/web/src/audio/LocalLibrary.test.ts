@@ -1603,7 +1603,7 @@ describe("LocalLibrary storage and import", () => {
     const cover = new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x55, 0x66, 0x77, 0x88]);
     const largeBytes = concatBytes(
       buildFlacFile({ comments: ["TITLE=Large A"], coverBytes: cover }),
-      new Uint8Array(200_000).fill(7),
+      new Uint8Array(2 * 1024 * 1024 + 123).fill(7),
     );
     const smallBytes = buildFlacFile({ comments: ["TITLE=Small B"], coverBytes: cover });
     const makeFiles = () => [

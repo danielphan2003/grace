@@ -5,6 +5,7 @@ import {
   sha256Hex,
   sha256PureJsHex,
 } from "./sha256.ts";
+import { SHA256_WASM_BASE64 } from "./sha256FallbackWasm.ts";
 
 const utf8 = new TextEncoder();
 
@@ -96,6 +97,66 @@ describe("SHA-256 local fallback", () => {
     }
 
     vi.stubGlobal("crypto", undefined);
+    expect(await sha256Hex(bytes)).toBe(expected);
+  });
+
+  it("matches the reviewed WASM artifact hash and source size", async () => {
+    const binary = atob(SHA256_WASM_BASE64);
+    const wasmBytes = new Uint8Array(binary.length);
+    for (let i = 0; i < binary.length; i += 1) {
+      wasmBytes[i] = binary.charCodeAt(i);
+    }
+    expect(wasmBytes.length).toBe(3043);
+    expect(await secureDigestHex(wasmBytes)).toBe(
+      "21c64edc2eff1c3dd8fb2134601603098b57b70aaa5135acac31169d5c4053a9",
+    );
+  });
+
+  it("matches WebCrypto across async yield boundaries and concurrent fallback hashes", async () => {
+    const size = 2 * 1024 * 1024 + 131;
+    const makeBytes = (seed: number): Uint8Array => {
+      const base = new Uint8Array(size + 3);
+      for (let i = 0; i < size; i += 1) {
+        base[i + 3] = (i * seed + 17) & 0xff;
+      }
+      return base.subarray(3);
+    };
+    const first = makeBytes(31);
+    const second = makeBytes(37);
+    const expectedFirst = await secureDigestHex(first);
+    const expectedSecond = await secureDigestHex(second);
+
+    const realCrypto = globalThis.crypto;
+    vi.stubGlobal("crypto", {
+      getRandomValues: realCrypto.getRandomValues.bind(realCrypto),
+    });
+    expect(await Promise.all([sha256Hex(first), sha256Hex(second)])).toEqual([
+      expectedFirst,
+      expectedSecond,
+    ]);
+
+    resetSha256FallbackCacheForTests();
+    vi.stubGlobal("WebAssembly", undefined);
+    expect(await Promise.all([sha256Hex(first), sha256Hex(second)])).toEqual([
+      expectedFirst,
+      expectedSecond,
+    ]);
+  });
+
+  it("uses async pure-JS fallback when WebAssembly cannot compile on insecure origins", async () => {
+    const bytes = utf8.encode("async-fallback");
+    const expected = await secureDigestHex(bytes);
+    const realCrypto = globalThis.crypto;
+    vi.stubGlobal("crypto", {
+      getRandomValues: realCrypto.getRandomValues.bind(realCrypto),
+    });
+    resetSha256FallbackCacheForTests();
+    vi.stubGlobal("WebAssembly", {
+      Module: function BlockedModule(): never {
+        throw new Error("WebAssembly blocked");
+      },
+      Instance: function EmptyInstance() {},
+    });
     expect(await sha256Hex(bytes)).toBe(expected);
   });
 });

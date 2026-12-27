@@ -13,7 +13,7 @@ import Migration0025 from "./Migrations/025_CoverOptimizeAttemptedAndPartialInde
 import Migration0029 from "./Migrations/029_UpgraderAndCoverIndexes.ts";
 import Migration0030 from "./Migrations/030_NormalizeArtistCredits.ts";
 import Migration0034 from "./Migrations/034_PlayEventUserPlayedAtIndex.ts";
-import Migration0035 from "./Migrations/035_CatalogArtistRevision.ts";
+import Migration0036 from "./Migrations/036_CatalogArtistRevision.ts";
 import * as Sqlite from "./Sqlite.ts";
 
 const bunDriver: Sqlite.SqliteDriver = {
@@ -915,11 +915,11 @@ describe("@grace/server/persistence/Sqlite", () => {
       }).pipe(Effect.provide(baseLayer)),
   );
 
-  it.effect("applies migration 35 idempotently and tracks triggers maintain catalog_revision", () =>
+  it.effect("applies migration 36 idempotently and tracks triggers maintain catalog_revision", () =>
     Effect.gen(function* () {
       const fs = yield* FileSystem.FileSystem;
       const path = yield* Path.Path;
-      const dir = yield* fs.makeTempDirectoryScoped({ prefix: "grace-m35-test-" });
+      const dir = yield* fs.makeTempDirectoryScoped({ prefix: "grace-m36-test-" });
       const dbPath = path.join(dir, "grace.sqlite");
       const sqliteLayer = Sqlite.makeLayer(bunDriver, {
         filename: dbPath,
@@ -931,13 +931,13 @@ describe("@grace/server/persistence/Sqlite", () => {
         const applied = yield* writer<{ readonly migration_id: number; readonly name: string }>`
             SELECT migration_id, name
             FROM effect_sql_migrations
-            WHERE migration_id = 35
+            WHERE migration_id = 36
           `;
         expect(applied.map((row) => [row.migration_id, row.name])).toEqual([
-          [35, "CatalogArtistRevision"],
+          [36, "CatalogArtistRevision"],
         ]);
 
-        yield* Migration0035;
+        yield* Migration0036;
 
         const tables = yield* writer<{ readonly name: string }>`
             SELECT name FROM sqlite_schema
@@ -975,7 +975,7 @@ describe("@grace/server/persistence/Sqlite", () => {
         yield* writer`UPDATE tracks SET artist = 'Renamed' WHERE id = 'trg_track'`;
         expect(yield* readRevision()).toBe(2);
 
-        yield* Migration0035;
+        yield* Migration0036;
         expect(yield* readRevision()).toBe(2);
         yield* writer`DELETE FROM tracks WHERE id = 'trg_track'`;
         expect(yield* readRevision()).toBe(3);

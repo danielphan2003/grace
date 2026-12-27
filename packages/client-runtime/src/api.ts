@@ -533,17 +533,10 @@ export class GraceApiClient {
 
   async getCapabilities(signal?: GraceAbortSignal): Promise<EnvironmentCapabilities> {
     const { system } = this.clients();
-    try {
-      return await this.runWithSignal(system.capabilities(), signal, {
-        label: "Could not load server capabilities",
-        invalidMessage: "Invalid capabilities payload",
-      });
-    } catch (error) {
-      if (error instanceof Error && error.message === "Invalid capabilities payload") {
-        throw new InvalidCapabilitiesError();
-      }
-      throw error;
-    }
+    return this.runWithSignal(system.capabilities(), signal, {
+      label: "Could not load server capabilities",
+      invalidError: () => new InvalidCapabilitiesError(),
+    });
   }
 
   async getStats(): Promise<LibraryStats> {

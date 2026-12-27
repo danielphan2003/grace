@@ -614,6 +614,7 @@ const httpStatusFromTag = (tag: string): number => {
 export interface GraceApiErrorContext {
   readonly label?: string;
   readonly invalidMessage?: string;
+  readonly invalidError?: () => Error;
 }
 
 const readResponseText = async (
@@ -696,13 +697,19 @@ const mapGraceThrownError = async (
       if (valueLooksLikeHtml(cause) || schemaErrorHasHtmlInput(cause)) {
         return new Error(HTML_SIGN_IN_MESSAGE);
       }
-      return new Error(context?.invalidMessage ?? context?.label ?? "Invalid server response");
+      return (
+        context?.invalidError?.() ??
+        new Error(context?.invalidMessage ?? context?.label ?? "Invalid server response")
+      );
     }
     return new Error(context?.label ?? error.message);
   }
   if (Schema.isSchemaError(error)) {
     if (schemaErrorHasHtmlInput(error)) return new Error(HTML_SIGN_IN_MESSAGE);
-    return new Error(context?.invalidMessage ?? context?.label ?? "Invalid server response");
+    return (
+      context?.invalidError?.() ??
+      new Error(context?.invalidMessage ?? context?.label ?? "Invalid server response")
+    );
   }
   if (error instanceof Error) return error;
   return new Error(context?.label ?? String(error));

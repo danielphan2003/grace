@@ -241,6 +241,10 @@ const backgroundScanLayer = Layer.effectDiscard(
   }),
 ).pipe(Layer.provide(Main.services));
 
+const streamTicketMaintenanceLayer = Layer.effectDiscard(
+  Effect.forkScoped(StreamTicketMaintenance.makeStreamTicketCleanupLoop()),
+).pipe(Layer.provide(Main.services));
+
 const serveEnvConfigLayer = Layer.effect(
   ServerConfig.ServerConfig,
   Effect.gen(function* () {
@@ -291,10 +295,6 @@ const storageCompactionLayer = Layer.effectDiscard(
       ),
     );
   }),
-).pipe(Layer.provide(Main.services));
-
-const streamTicketMaintenanceLayer = Layer.effectDiscard(
-  Effect.forkScoped(StreamTicketMaintenance.makeStreamTicketCleanupLoop()),
 ).pipe(Layer.provide(Main.services));
 
 const makeServeAppLayer = <E = never, R = never>(

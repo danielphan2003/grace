@@ -183,6 +183,18 @@ export const applyTrackMetadataToLibrary = Effect.fn(
     }
   }
 
+  const existingCoverMeta =
+    existingTrack.coverHash !== undefined
+      ? yield* store.getCoverMeta(existingTrack.coverHash).pipe(Effect.orElseSucceed(Option.none))
+      : Option.none();
+  const shouldUseFetchedCover =
+    fetchedCover !== null &&
+    (existingTrack.coverHash === undefined ||
+      CoverVariants.shouldReplaceCanonicalCover(
+        Option.getOrUndefined(existingCoverMeta),
+        fetchedCover.data,
+      ));
+
   let formatStatus: RetagFormatStatus = "virtual_track";
   let retaggedOnDisk = false;
   let scannedCoverHash: string | undefined;
@@ -204,7 +216,7 @@ export const applyTrackMetadataToLibrary = Effect.fn(
             ...(nextTrackNumber !== undefined ? { trackNumber: nextTrackNumber } : {}),
             ...(nextDiscNumber !== undefined ? { discNumber: nextDiscNumber } : {}),
             clearCompilation: true,
-            ...(fetchedCover !== null
+            ...(shouldUseFetchedCover && fetchedCover !== null
               ? {
                   cover: {
                     mimeType: fetchedCover.mimeType,
@@ -234,8 +246,10 @@ export const applyTrackMetadataToLibrary = Effect.fn(
     }
   }
 
-  let coverHash: string | undefined = scannedCoverHash ?? existingTrack.coverHash;
-  if (fetchedCover !== null) {
+  let coverHash: string | undefined = shouldUseFetchedCover
+    ? (scannedCoverHash ?? existingTrack.coverHash)
+    : (existingTrack.coverHash ?? scannedCoverHash);
+  if (shouldUseFetchedCover && fetchedCover !== null) {
     const currentMeta =
       coverHash !== undefined
         ? yield* store.getCoverMeta(coverHash).pipe(Effect.orElseSucceed(Option.none))

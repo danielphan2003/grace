@@ -21,6 +21,11 @@ interface TrackRow {
   readonly audio_updated_at_ms: number | null;
 }
 
+interface TrackCluster {
+  readonly target: TrackRow;
+  readonly members: Array<TrackRow>;
+}
+
 const VERSION_TOKEN_SETS: ReadonlyArray<ReadonlyArray<string>> = [
   ["remix", "rmx", "mix"],
   ["remaster", "remastered", "remastering"],
@@ -121,7 +126,10 @@ export default Effect.gen(function* () {
   const rows = rawRows as unknown as ReadonlyArray<TrackRow>;
   if (rows.length === 0) return;
 
-  const clusters: Array<{ readonly target: TrackRow; readonly members: Array<TrackRow> }> = [];
+  const clusters: Array<TrackCluster> = [];
+  const clustersByKey = new Map<string, Array<TrackCluster>>();
+  const clusterKeyOf = (row: TrackRow): string =>
+    `${normalizeText(row.title)}\u0000${primaryArtist(row)}\u0000${versionSignature(row)}`;
   const assigned = new Set<string>();
   const mergeIdMap = new Map<string, string>();
 
@@ -144,7 +152,13 @@ export default Effect.gen(function* () {
       assigned.add(member.id);
       mergeIdMap.set(member.id, target.id);
     }
-    clusters.push({ target, members });
+    const cluster = { target, members };
+    clusters.push(cluster);
+    const key = clusterKeyOf(target);
+    if (key.startsWith("\u0000") || key.includes("\u0000\u0000")) continue;
+    const bucket = clustersByKey.get(key);
+    if (bucket === undefined) clustersByKey.set(key, [cluster]);
+    else bucket.push(cluster);
   }
 
   // Same normalized title/primary artist and compatible duration/version.
@@ -156,11 +170,10 @@ export default Effect.gen(function* () {
     const normalizedTitle = normalizeText(row.title);
     const normalizedArtist = primaryArtist(row);
     if (normalizedTitle.length === 0 || normalizedArtist.length === 0) continue;
-    const key = `${normalizedTitle}\u0000${normalizedArtist}\u0000${versionSignature(row)}`;
-    let matched: { readonly target: TrackRow; readonly members: Array<TrackRow> } | undefined;
-    for (const cluster of clusters) {
-      const clusterKey = `${normalizeText(cluster.target.title)}\u0000${primaryArtist(cluster.target)}\u0000${versionSignature(cluster.target)}`;
-      if (clusterKey === key && durationCompatible(cluster.target, row)) {
+    const key = clusterKeyOf(row);
+    let matched: TrackCluster | undefined;
+    for (const cluster of clustersByKey.get(key) ?? []) {
+      if (durationCompatible(cluster.target, row)) {
         matched = cluster;
         break;
       }
@@ -170,29 +183,33 @@ export default Effect.gen(function* () {
       matched.members.push(row);
       mergeIdMap.set(row.id, matched.target.id);
     } else {
-      clusters.push({ target: row, members: [] });
+      const cluster = { target: row, members: [] };
+      clusters.push(cluster);
+      const bucket = clustersByKey.get(key);
+      if (bucket === undefined) clustersByKey.set(key, [cluster]);
+      else bucket.push(cluster);
     }
   }
 
   const mergedTargets = new Set<string>();
   const removedIds: Array<string> = [];
+  const readCoverMin = Effect.fn("readCoverMin")(function* (hash: string | null) {
+    if (hash === null) return 0;
+    const meta = (yield* sql.unsafe(`SELECT width, height FROM covers WHERE hash = ?`, [
+      hash,
+    ])) as unknown as ReadonlyArray<{
+      readonly width: number | null;
+      readonly height: number | null;
+    }>;
+    const row = meta[0];
+    if (row === undefined || row.width === null || row.height === null) return 0;
+    return Math.min(row.width, row.height);
+  });
 
   for (const cluster of clusters) {
     if (cluster.members.length === 0) continue;
     const target = cluster.target;
     let targetCover = target.cover_hash;
-    const readCoverMin = Effect.fn("readCoverMin")(function* (hash: string | null) {
-      if (hash === null) return 0;
-      const meta = (yield* sql.unsafe(`SELECT width, height FROM covers WHERE hash = ?`, [
-        hash,
-      ])) as unknown as ReadonlyArray<{
-        readonly width: number | null;
-        readonly height: number | null;
-      }>;
-      const row = meta[0];
-      if (row === undefined || row.width === null || row.height === null) return 0;
-      return Math.min(row.width, row.height);
-    });
     let targetCoverPx = yield* readCoverMin(targetCover);
     let hasLyrics = target.has_lyrics;
     let lyricsFormat = target.lyrics_format;

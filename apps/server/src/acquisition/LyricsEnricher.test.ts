@@ -1,6 +1,9 @@
 import { Track, TrackId } from "@grace/contracts";
+import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
+import * as Fiber from "effect/Fiber";
 import * as Option from "effect/Option";
+import * as TestClock from "effect/testing/TestClock";
 
 import * as LibraryStore from "../library/LibraryStore.ts";
 import { hasWordTiming } from "../scanner/LyricsParser.ts";
@@ -24,6 +27,58 @@ const SAMPLE_TTML = `<?xml version="1.0" encoding="utf-8"?>
     </div>
   </body>
 </tt>`;
+
+const FOUND_LYRICS_RESPONSE = {
+  level: "word",
+  format: "ttml",
+  extension: ".ttml",
+  content: SAMPLE_TTML,
+  source: "mock",
+};
+
+const MISS_LYRICS_RESPONSE = {
+  content: "",
+  format: "lrc",
+  extension: ".lrc",
+  source: "mock",
+};
+
+const makeMissingTrack = (id: string, title: string, updatedAtMs: number): Track => {
+  const trackId = TrackId.make(id);
+  return Track.make({
+    id: trackId,
+    title,
+    artist: "Artist",
+    album: "Album",
+    durationMs: 180_000,
+    sizeBytes: 10_000_000,
+    sampleRateHz: 44_100,
+    bitDepth: 16,
+    codec: "flac",
+    hasLyrics: false,
+    updatedAtMs,
+  });
+};
+
+const startMockLyricsServer = (
+  respond: (url: URL) => { readonly status?: number; readonly body?: unknown },
+) =>
+  Effect.acquireRelease(
+    Effect.promise(() =>
+      startLoopbackServer((req, res) => {
+        const url = new URL(req.url ?? "/", "http://127.0.0.1");
+        if (url.pathname !== "/lyrics") {
+          res.writeHead(404);
+          res.end();
+          return;
+        }
+        const response = respond(url);
+        res.writeHead(response.status ?? 200, { "content-type": "application/json" });
+        res.end(response.body === undefined ? "" : JSON.stringify(response.body));
+      }),
+    ),
+    (server) => Effect.promise(() => closeLoopbackServer(server)),
+  );
 
 describe("@grace/server/acquisition/LyricsEnricher", () => {
   it.live(
@@ -134,5 +189,244 @@ describe("@grace/server/acquisition/LyricsEnricher", () => {
           expect(secondSummary).toEqual({ checked: 0, enriched: 0 });
         }).pipe(Effect.provide(layer));
       }),
+  );
+
+  it.live("skips cooled newest tracks so older eligible tracks are not starved", () =>
+    Effect.gen(function* () {
+      const requested: Array<string> = [];
+      const acquisitionServer = yield* startMockLyricsServer((url) => {
+        const title = url.searchParams.get("title") ?? "";
+        requested.push(title);
+        const isMiss = title === "Track 9" || title === "Track 8" || title === "Track 7";
+        return { body: isMiss ? MISS_LYRICS_RESPONSE : FOUND_LYRICS_RESPONSE };
+      });
+      const layer = makeTestServicesLayer({
+        acquisitionUrl: Option.some(serverUrl(acquisitionServer)),
+      });
+
+      yield* Effect.gen(function* () {
+        const store = yield* LibraryStore.LibraryStore;
+        const enricher = yield* LyricsEnricher.LyricsEnricher;
+        for (let index = 0; index < 10; index += 1) {
+          yield* store.upsertTrack({
+            track: makeMissingTrack(`trk_starve_${index}`, `Track ${index}`, 1_000 + index),
+            filePath: `starve-${index}.flac`,
+            mtimeMs: 1_000 + index,
+          });
+        }
+
+        const summaries = [];
+        for (let run = 0; run < 4; run += 1) {
+          summaries.push(yield* enricher.enrichMissingBatch(1));
+        }
+        expect(summaries).toEqual([
+          { checked: 1, enriched: 0 },
+          { checked: 1, enriched: 0 },
+          { checked: 1, enriched: 0 },
+          { checked: 1, enriched: 1 },
+        ]);
+        expect(requested).toEqual(["Track 9", "Track 8", "Track 7", "Track 6"]);
+
+        const nextSummary = yield* enricher.enrichMissingBatch(2);
+        expect(nextSummary).toEqual({ checked: 2, enriched: 2 });
+        expect(requested.slice(4).sort()).toEqual(["Track 4", "Track 5"]);
+      }).pipe(Effect.provide(layer));
+    }),
+  );
+
+  it.effect("honors cooldown and retries once the cooldown expires", () =>
+    Effect.gen(function* () {
+      const t0 = 1_800_000_000_000;
+      let requests = 0;
+      const acquisitionServer = yield* startMockLyricsServer(() => {
+        requests += 1;
+        return { body: requests === 1 ? MISS_LYRICS_RESPONSE : FOUND_LYRICS_RESPONSE };
+      });
+      const layer = makeTestServicesLayer({
+        acquisitionUrl: Option.some(serverUrl(acquisitionServer)),
+      });
+
+      yield* Effect.gen(function* () {
+        yield* TestClock.setTime(t0);
+        const store = yield* LibraryStore.LibraryStore;
+        const enricher = yield* LyricsEnricher.LyricsEnricher;
+        const trackId = TrackId.make("trk_cooldown");
+        yield* store.upsertTrack({
+          track: makeMissingTrack("trk_cooldown", "Cool Track", 1_000),
+          filePath: "cool.flac",
+          mtimeMs: 1_000,
+        });
+
+        expect(yield* enricher.enrichMissingBatch(1)).toEqual({ checked: 1, enriched: 0 });
+        expect(requests).toBe(1);
+        expect(yield* enricher.enrichMissingBatch(1)).toEqual({ checked: 0, enriched: 0 });
+        expect(requests).toBe(1);
+
+        yield* TestClock.setTime(t0 + 6 * 60 * 60_000 + 1);
+        expect(yield* enricher.enrichMissingBatch(1)).toEqual({ checked: 1, enriched: 1 });
+        expect(requests).toBe(2);
+        const updated = Option.getOrThrow(yield* store.getTrackFile(trackId));
+        expect(updated.track.hasLyrics).toBe(true);
+      }).pipe(Effect.provide(layer));
+    }),
+  );
+
+  it.effect("bounds concurrent upstream requests and records every result", () =>
+    Effect.gen(function* () {
+      const totalTracks = 8;
+      const expectedCap = 4;
+      let requests = 0;
+      let inFlight = 0;
+      let maxInFlight = 0;
+      const reachedCap = yield* Deferred.make<void>();
+      let releaseResponses: (() => void) | undefined;
+      const releaseGate = new Promise<void>((resolve) => {
+        releaseResponses = resolve;
+      });
+      const release = () => {
+        releaseResponses?.();
+        releaseResponses = undefined;
+      };
+      const acquisitionServer = yield* Effect.acquireRelease(
+        Effect.promise(() =>
+          startLoopbackServer((req, res) => {
+            const url = new URL(req.url ?? "/", "http://127.0.0.1");
+            if (url.pathname !== "/lyrics") {
+              res.writeHead(404);
+              res.end();
+              return;
+            }
+            requests += 1;
+            inFlight += 1;
+            if (inFlight > maxInFlight) maxInFlight = inFlight;
+            if (requests === expectedCap) Deferred.doneUnsafe(reachedCap, Effect.void);
+            releaseGate.then(() => {
+              inFlight -= 1;
+              res.writeHead(200, { "content-type": "application/json" });
+              res.end(JSON.stringify(FOUND_LYRICS_RESPONSE));
+            });
+          }),
+        ),
+        (server) =>
+          Effect.promise(() => {
+            release();
+            return closeLoopbackServer(server);
+          }),
+      );
+      const layer = makeTestServicesLayer({
+        acquisitionUrl: Option.some(serverUrl(acquisitionServer)),
+      });
+
+      yield* Effect.gen(function* () {
+        const store = yield* LibraryStore.LibraryStore;
+        const enricher = yield* LyricsEnricher.LyricsEnricher;
+        for (let index = 0; index < totalTracks; index += 1) {
+          yield* store.upsertTrack({
+            track: makeMissingTrack(
+              `trk_concurrent_${index}`,
+              `Concurrent ${index}`,
+              1_000 + index,
+            ),
+            filePath: `concurrent-${index}.flac`,
+            mtimeMs: 1_000 + index,
+          });
+        }
+
+        const batchFiber = yield* Effect.forkChild(enricher.enrichMissingBatch(totalTracks));
+        yield* Deferred.await(reachedCap);
+        expect(requests).toBe(expectedCap);
+        expect(maxInFlight).toBeLessThanOrEqual(expectedCap);
+        release();
+        const summary = yield* Fiber.join(batchFiber);
+        expect(summary).toEqual({ checked: totalTracks, enriched: totalTracks });
+        expect(requests).toBe(totalTracks);
+        expect(maxInFlight).toBeLessThanOrEqual(expectedCap);
+      }).pipe(Effect.provide(layer), Effect.ensuring(Effect.sync(release)));
+    }),
+  );
+
+  it.effect("applies error and miss cooldowns with matching totals before retrying", () =>
+    Effect.gen(function* () {
+      const t0 = 1_800_000_000_000;
+      const attempts = new Map<string, number>();
+      const acquisitionServer = yield* startMockLyricsServer((url) => {
+        const title = url.searchParams.get("title") ?? "";
+        const attempt = (attempts.get(title) ?? 0) + 1;
+        attempts.set(title, attempt);
+        if (title === "Track Error" && attempt === 1) {
+          return { status: 500, body: { error: "upstream failed" } };
+        }
+        if (title === "Track Miss" && attempt === 1) {
+          return { body: MISS_LYRICS_RESPONSE };
+        }
+        return { body: FOUND_LYRICS_RESPONSE };
+      });
+      const layer = makeTestServicesLayer({
+        acquisitionUrl: Option.some(serverUrl(acquisitionServer)),
+      });
+
+      yield* Effect.gen(function* () {
+        yield* TestClock.setTime(t0);
+        const store = yield* LibraryStore.LibraryStore;
+        const enricher = yield* LyricsEnricher.LyricsEnricher;
+        yield* store.upsertTrack({
+          track: makeMissingTrack("trk_error", "Track Error", 2_000),
+          filePath: "error.flac",
+          mtimeMs: 2_000,
+        });
+        yield* store.upsertTrack({
+          track: makeMissingTrack("trk_miss", "Track Miss", 1_000),
+          filePath: "miss.flac",
+          mtimeMs: 1_000,
+        });
+
+        expect(yield* enricher.enrichMissingBatch(2)).toEqual({ checked: 2, enriched: 0 });
+        expect(yield* enricher.enrichMissingBatch(2)).toEqual({ checked: 0, enriched: 0 });
+        expect([...attempts.values()]).toEqual([1, 1]);
+
+        yield* TestClock.setTime(t0 + 15 * 60_000 + 1);
+        expect(yield* enricher.enrichMissingBatch(2)).toEqual({ checked: 1, enriched: 1 });
+        expect(yield* enricher.enrichMissingBatch(2)).toEqual({ checked: 0, enriched: 0 });
+
+        yield* TestClock.setTime(t0 + 6 * 60 * 60_000 + 1);
+        expect(yield* enricher.enrichMissingBatch(2)).toEqual({ checked: 1, enriched: 1 });
+        expect(attempts.get("Track Error")).toBe(2);
+        expect(attempts.get("Track Miss")).toBe(2);
+        expect(
+          Option.getOrThrow(yield* store.getTrackFile(TrackId.make("trk_error"))).track.hasLyrics,
+        ).toBe(true);
+        expect(
+          Option.getOrThrow(yield* store.getTrackFile(TrackId.make("trk_miss"))).track.hasLyrics,
+        ).toBe(true);
+      }).pipe(Effect.provide(layer));
+    }),
+  );
+
+  it.effect("returns zero totals for empty candidates and non-positive limits", () =>
+    Effect.gen(function* () {
+      let requests = 0;
+      const acquisitionServer = yield* startMockLyricsServer(() => {
+        requests += 1;
+        return { body: FOUND_LYRICS_RESPONSE };
+      });
+      const layer = makeTestServicesLayer({
+        acquisitionUrl: Option.some(serverUrl(acquisitionServer)),
+      });
+
+      yield* Effect.gen(function* () {
+        const store = yield* LibraryStore.LibraryStore;
+        const enricher = yield* LyricsEnricher.LyricsEnricher;
+        expect(yield* enricher.enrichMissingBatch(5)).toEqual({ checked: 0, enriched: 0 });
+        expect(requests).toBe(0);
+
+        yield* store.upsertTrack({
+          track: makeMissingTrack("trk_limit_zero", "Limit Zero", 1_000),
+          filePath: "limit-zero.flac",
+          mtimeMs: 1_000,
+        });
+        expect(yield* enricher.enrichMissingBatch(0)).toEqual({ checked: 0, enriched: 0 });
+        expect(requests).toBe(0);
+      }).pipe(Effect.provide(layer));
+    }),
   );
 });

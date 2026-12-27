@@ -803,9 +803,35 @@ interface CachedTrackKeys {
   readonly albumRaw: string;
   readonly artistKey: string;
   readonly albumKey: string;
+  readonly artistIndex: number;
+  readonly albumIndex: number;
 }
 
 const normalizedTrackKeysCache = new WeakMap<object, CachedTrackKeys>();
+const artistIndexByKey = new Map<string, number>();
+const albumIndexByKey = new Map<string, number>();
+let nextArtistIndex = 0;
+let nextAlbumIndex = 0;
+
+function internArtistIndex(artistKey: string): number {
+  let index = artistIndexByKey.get(artistKey);
+  if (index === undefined) {
+    index = nextArtistIndex;
+    nextArtistIndex += 1;
+    artistIndexByKey.set(artistKey, index);
+  }
+  return index;
+}
+
+function internAlbumIndex(albumKey: string): number {
+  let index = albumIndexByKey.get(albumKey);
+  if (index === undefined) {
+    index = nextAlbumIndex;
+    nextAlbumIndex += 1;
+    albumIndexByKey.set(albumKey, index);
+  }
+  return index;
+}
 
 function normalizedTrackKeys(track: {
   readonly artist: string;
@@ -819,9 +845,35 @@ function normalizedTrackKeys(track: {
   }
   const artistKey = normalizeKey(artistRaw);
   const albumKey = normalizeKey(`${artistRaw}\0${albumRaw}`);
-  const entry: CachedTrackKeys = { artistRaw, albumRaw, artistKey, albumKey };
+  const entry: CachedTrackKeys = {
+    artistRaw,
+    albumRaw,
+    artistKey,
+    albumKey,
+    artistIndex: internArtistIndex(artistKey),
+    albumIndex: internAlbumIndex(albumKey),
+  };
   normalizedTrackKeysCache.set(track, entry);
   return entry;
+}
+
+interface TrackStatsLookupCache {
+  readonly size: number;
+  readonly lookup: Record<string, TrackStats>;
+}
+
+const trackStatsLookupCache = new WeakMap<Map<string, TrackStats>, TrackStatsLookupCache>();
+
+function getTrackStatsLookup(trackStats: Map<string, TrackStats>): Record<string, TrackStats> {
+  const size = trackStats.size;
+  const cached = trackStatsLookupCache.get(trackStats);
+  if (cached !== undefined && cached.size === size) return cached.lookup;
+  const lookup = Object.create(null) as Record<string, TrackStats>;
+  for (const [key, value] of trackStats) {
+    lookup[key] = value;
+  }
+  trackStatsLookupCache.set(trackStats, { size, lookup });
+  return lookup;
 }
 
 function clampWeight(v: number): number {
@@ -2343,7 +2395,7 @@ interface AlbumScoringTerms {
 }
 
 function computeArtistScoringTerms(
-  model: PlaybackMlSuite,
+  as: EntityStats | undefined,
   artistKey: string,
   globalPrior: number,
   platformPrior: number,
@@ -2354,7 +2406,6 @@ function computeArtistScoringTerms(
   denomPreSilencePlays: number,
   basePreRate: number,
 ): ArtistScoringTerms {
-  const as = model.artistStats.get(artistKey);
   const artistRate = as ? smoothedRate(as.skips, as.plays, globalPrior, 4) : globalPrior;
   const artistPlatCounter = as?.platformStats?.[platform];
   const artistPlatRate = artistPlatCounter
@@ -2386,13 +2437,12 @@ function computeArtistScoringTerms(
 }
 
 function computeAlbumScoringTerms(
-  model: PlaybackMlSuite,
+  als: EntityStats | undefined,
   albumKey: string,
   globalPrior: number,
   globalCompletion: number,
   prevAlbum: string | null,
 ): AlbumScoringTerms {
-  const als = model.albumStats.get(albumKey);
   const albumRate = als ? smoothedRate(als.skips, als.plays, globalPrior, 4) : globalPrior;
   const albumCompletion = als
     ? smoothedMean(als.completionSum, als.plays, globalCompletion, 4)
@@ -2402,6 +2452,49 @@ function computeAlbumScoringTerms(
     albumCompletion,
     sameAlbumNum,
     logitAlbumRate: logit(albumRate),
+  };
+}
+
+interface ScoringTermCaches {
+  readonly artistTermsByIndex: Array<ArtistScoringTerms | undefined>;
+  readonly albumTermsByIndex: Array<AlbumScoringTerms | undefined>;
+  readonly defaultArtistTerms: ArtistScoringTerms;
+  readonly defaultArtistTermsSame: ArtistScoringTerms;
+  readonly defaultAlbumTerms: AlbumScoringTerms;
+  readonly defaultAlbumTermsSame: AlbumScoringTerms;
+  readonly trackStatsLookup: Record<string, TrackStats>;
+  readonly globalCompletionMinusHalf: number;
+  readonly preSilenceActive: boolean;
+}
+
+function createScoringTermCaches(
+  model: PlaybackMlSuite,
+  prep: PreparedBatchContext,
+): ScoringTermCaches {
+  const defaultArtistTerms: ArtistScoringTerms = {
+    artistCompletion: prep.globalCompletion,
+    sameArtistNum: 0,
+    logitArtistRate: prep.logitGlobalPrior,
+    logitArtistPlatRate: prep.logitPlatformPrior,
+    artistPre: 0,
+    artistPreSignal: 0,
+    localArtistPlays: 0,
+  };
+  const defaultAlbumTerms: AlbumScoringTerms = {
+    albumCompletion: prep.globalCompletion,
+    sameAlbumNum: 0,
+    logitAlbumRate: prep.logitGlobalPrior,
+  };
+  return {
+    artistTermsByIndex: [],
+    albumTermsByIndex: [],
+    defaultArtistTerms,
+    defaultArtistTermsSame: { ...defaultArtistTerms, sameArtistNum: 1 },
+    defaultAlbumTerms,
+    defaultAlbumTermsSame: { ...defaultAlbumTerms, sameAlbumNum: 1 },
+    trackStatsLookup: getTrackStatsLookup(model.trackStats),
+    globalCompletionMinusHalf: prep.globalCompletion - 0.5,
+    preSilenceActive: prep.preSilenceProximity > 0.05 && prep.denomPreSilencePlays >= 5,
   };
 }
 
@@ -2443,8 +2536,7 @@ function evaluateTrackSuggestionScore(
   model: PlaybackMlSuite,
   prep: PreparedBatchContext,
   basePreRate: number,
-  artistCache: Map<string, ArtistScoringTerms>,
-  albumCache: Map<string, AlbumScoringTerms>,
+  caches: ScoringTermCaches,
   platform: PlaybackPlatform,
   nowMs: number,
   favoriteIds: ReadonlySet<TrackId> | undefined,
@@ -2455,48 +2547,145 @@ function evaluateTrackSuggestionScore(
   out: SuggestionScoreScratch,
 ): number {
   const { time, globalPrior, logitGlobalPrior, platformPrior, logitPlatformPrior } = prep;
-  const { daypartPrior, logitDaypartPrior, globalCompletion, prevArtist, prevAlbum } = prep;
+  const { daypartPrior, logitDaypartPrior, globalCompletion } = prep;
   const { preSilenceProximity, denomPreSilencePlays } = prep;
   const wSkip = model.weights;
   const wSug = model.suggestionWeights;
   const wShuf = model.shuffleWeights;
 
   const trackKey = String(track.id);
-  const { artistKey, albumKey } = normalizedTrackKeys(track);
+  const { artistKey, albumKey, artistIndex, albumIndex } = normalizedTrackKeys(track);
   const isFavorite = track.isFavorite ?? favoriteIds?.has(track.id) ?? false;
-  const favAddedAt = track.favoriteAddedAtMs ?? favoriteAddedAtMap?.get(track.id);
-  const favoriteComfort = computeFavoriteComfortSignal(isFavorite, favAddedAt, nowMs);
+  let favoriteComfort = 0;
+  if (isFavorite) {
+    const favAddedAt = track.favoriteAddedAtMs ?? favoriteAddedAtMap?.get(track.id);
+    favoriteComfort = computeFavoriteComfortSignal(true, favAddedAt, nowMs);
+  }
   const audioMuseAffinity =
     audioMuseAffinityOverride ?? track.audioMuseAffinity ?? tasteAffinities?.get(trackKey) ?? 0;
 
-  const ts = model.trackStats.get(trackKey);
-  let artistTerms = artistCache.get(artistKey);
+  const ts = caches.trackStatsLookup[trackKey] as TrackStats | undefined;
+  let artistTerms = caches.artistTermsByIndex[artistIndex];
   if (artistTerms === undefined) {
-    artistTerms = computeArtistScoringTerms(
-      model,
-      artistKey,
-      globalPrior,
-      platformPrior,
-      globalCompletion,
-      platform,
-      prevArtist,
-      preSilenceProximity,
-      denomPreSilencePlays,
-      basePreRate,
-    );
-    artistCache.set(artistKey, artistTerms);
+    const as = model.artistStats.get(artistKey);
+    artistTerms =
+      as === undefined
+        ? prep.prevArtist !== null && prep.prevArtist === artistKey
+          ? caches.defaultArtistTermsSame
+          : caches.defaultArtistTerms
+        : computeArtistScoringTerms(
+            as,
+            artistKey,
+            prep.globalPrior,
+            prep.platformPrior,
+            prep.globalCompletion,
+            platform,
+            prep.prevArtist,
+            prep.preSilenceProximity,
+            prep.denomPreSilencePlays,
+            basePreRate,
+          );
+    caches.artistTermsByIndex[artistIndex] = artistTerms;
   }
-  let albumTerms = albumCache.get(albumKey);
+  let albumTerms = caches.albumTermsByIndex[albumIndex];
   if (albumTerms === undefined) {
-    albumTerms = computeAlbumScoringTerms(
-      model,
-      albumKey,
-      globalPrior,
-      globalCompletion,
-      prevAlbum,
-    );
-    albumCache.set(albumKey, albumTerms);
+    const als = model.albumStats.get(albumKey);
+    albumTerms =
+      als === undefined
+        ? prep.prevAlbum !== null && prep.prevAlbum === albumKey
+          ? caches.defaultAlbumTermsSame
+          : caches.defaultAlbumTerms
+        : computeAlbumScoringTerms(
+            als,
+            albumKey,
+            prep.globalPrior,
+            prep.globalCompletion,
+            prep.prevAlbum,
+          );
+    caches.albumTermsByIndex[albumIndex] = albumTerms;
   }
+  const artistCompletion = artistTerms.artistCompletion;
+  const albumCompletion = albumTerms.albumCompletion;
+  const sameArtistNum = artistTerms.sameArtistNum;
+  const sameAlbumNum = albumTerms.sameAlbumNum;
+  const durNorm = Math.min(1, Math.log1p(Math.max(0, track.durationMs) / 60_000) * INV_LOG_12);
+  const clampedAffinity = Math.max(-1, Math.min(1, audioMuseAffinity));
+
+  if (ts === undefined) {
+    const cUnstat = caches.globalCompletionMinusHalf;
+    const c1 = artistCompletion - 0.5;
+    const c2 = albumCompletion - 0.5;
+    const skipDot =
+      prep.baseSkipDot +
+      wSkip[4]! * (artistTerms.logitArtistRate - logitGlobalPrior) +
+      wSkip[5]! * (artistTerms.logitArtistPlatRate - logitPlatformPrior) +
+      wSkip[6]! * (albumTerms.logitAlbumRate - logitGlobalPrior) +
+      wSkip[17]! * sameArtistNum +
+      wSkip[18]! * sameAlbumNum +
+      wSkip[19]! * favoriteComfort +
+      wSkip[20]! * durNorm +
+      wSkip[21]! * clampedAffinity;
+    const baseSkipProbability = sigmoid(skipDot);
+    const skipProbability = Math.min(0.98, baseSkipProbability);
+    const sugDot =
+      prep.baseSuggestDot +
+      wSug[0]! * cUnstat +
+      wSug[1]! * c1 +
+      wSug[2]! * c2 +
+      wSug[3]! * cUnstat +
+      wSug[4]! * cUnstat +
+      wSug[6]! * favoriteComfort +
+      wSug[12]! * sameArtistNum +
+      wSug[13]! * sameAlbumNum +
+      wSug[14]! * durNorm +
+      wSug[15]! * clampedAffinity;
+    const shufDot =
+      prep.baseShuffleDot +
+      wShuf[0]! * cUnstat +
+      wShuf[1]! * c1 +
+      wShuf[2]! * c2 +
+      wShuf[3]! * cUnstat +
+      wShuf[4]! * cUnstat +
+      wShuf[6]! * favoriteComfort +
+      wShuf[12]! * sameArtistNum +
+      wShuf[13]! * sameAlbumNum +
+      wShuf[14]! * durNorm +
+      wShuf[15]! * clampedAffinity;
+    const suggestionScore = sigmoid(sugDot);
+    const shuffleScore = sigmoid(shufDot);
+    const explorationBonus = 0.14;
+    let preSilenceLift = 0;
+    if (caches.preSilenceActive && artistTerms.artistPre > 0) {
+      preSilenceLift = Math.max(0, artistTerms.artistPreSignal * 0.65);
+    }
+    const preSilenceBoost = 0.14 * preSilenceProximity * preSilenceLift;
+    const comfortFloorBoost = 0.07 * favoriteComfort;
+    const combined =
+      suggestionScore * 0.44 +
+      shuffleScore * 0.2 +
+      (1 - skipProbability) * 0.2 +
+      explorationBonus * 0.25 +
+      audioMuseAffinity * 0.14 +
+      comfortFloorBoost +
+      preSilenceBoost;
+    const score = Math.max(0, Math.min(1, combined));
+
+    out.artistKey = artistKey;
+    out.score = score;
+    out.suggestionScore = suggestionScore;
+    out.shuffleScore = shuffleScore;
+    out.skipProbability = skipProbability;
+    out.inactivityDaysRaw = 0;
+    out.isFavorite = isFavorite;
+    out.favoriteComfort = favoriteComfort;
+    out.preSilenceLift = preSilenceLift;
+    out.decayedMomentum = 0;
+    out.audioMuseAffinity = audioMuseAffinity;
+    out.localArtistPlays = artistTerms.localArtistPlays;
+    out.ts = undefined;
+    return score;
+  }
+
   const inactivityGapMs =
     ts && ts.lastPlayedAtMs > 0 && nowMs > ts.lastPlayedAtMs ? nowMs - ts.lastPlayedAtMs : 0;
   const hoursSinceLastPlay =
@@ -2520,10 +2709,6 @@ function evaluateTrackSuggestionScore(
     : ts
       ? smoothedRate(0, 0, daypartPrior, 2)
       : daypartPrior;
-  const artistCompletion = artistTerms.artistCompletion;
-  const albumCompletion = albumTerms.albumCompletion;
-  const sameArtistNum = artistTerms.sameArtistNum;
-  const sameAlbumNum = albumTerms.sameAlbumNum;
 
   const manualRecurrence = ts ? Math.min(1, Math.log1p(ts.manualPlays) * INV_LOG_12) : 0;
   const autoSkipDelta = ts && ts.autoPlays > 0 ? ts.autoSkips / ts.autoPlays - globalPrior : 0;
@@ -2537,8 +2722,6 @@ function evaluateTrackSuggestionScore(
   const volFluct = ts && ts.volSamples > 0 ? ts.volFluctSum / ts.volSamples : 0;
   const clampedVolDelta = Math.max(-1, Math.min(1, volDelta * 2.5));
   const clampedVolClimax = Math.max(-1, Math.min(1, volClimax * 2.5));
-  const durNorm = Math.min(1, Math.log1p(Math.max(0, track.durationMs) / 60_000) * INV_LOG_12);
-  const clampedAffinity = Math.max(-1, Math.min(1, audioMuseAffinity));
   const playsNorm = ts ? Math.min(1, Math.log1p(ts.plays) * INV_LOG_30) : 0;
 
   const skipDot =
@@ -2728,8 +2911,7 @@ export function suggestTracksForContext<T extends SkipTrackFeatureInput>(
   const modelBaseEvidence = model.totalEvents * 0.05 + (model.federatedRound > 0 ? 1.5 : 0);
   const { preSilenceProximity, denomAllPlays, denomPreSilencePlays } = prep;
   const basePreRate = denomPreSilencePlays / denomAllPlays;
-  const artistCache = new Map<string, ArtistScoringTerms>();
-  const albumCache = new Map<string, AlbumScoringTerms>();
+  const caches = createScoringTermCaches(model, prep);
   const scratch = createSuggestionScoreScratch();
 
   // Keep a small sorted candidate pool (with artist-diversity headroom) to avoid
@@ -2760,8 +2942,7 @@ export function suggestTracksForContext<T extends SkipTrackFeatureInput>(
       model,
       prep,
       basePreRate,
-      artistCache,
-      albumCache,
+      caches,
       platform,
       nowMs,
       favoriteIds,
@@ -2901,8 +3082,7 @@ export function rerankRadioCandidates<T extends SkipTrackFeatureInput>(
   };
   const prep = prepareBatchScoringContext(model, radioContext, radioContext.queueLength ?? 0);
   const basePreRate = prep.denomPreSilencePlays / prep.denomAllPlays;
-  const artistCache = new Map<string, ArtistScoringTerms>();
-  const albumCache = new Map<string, AlbumScoringTerms>();
+  const caches = createScoringTermCaches(model, prep);
   const scratch = createSuggestionScoreScratch();
   const denom = Math.max(1, candidates.length);
   const platform = radioContext.platform;
@@ -2918,8 +3098,7 @@ export function rerankRadioCandidates<T extends SkipTrackFeatureInput>(
       model,
       prep,
       basePreRate,
-      artistCache,
-      albumCache,
+      caches,
       platform,
       nowMs,
       favoriteIds,
@@ -2939,22 +3118,25 @@ export function rerankRadioCandidates<T extends SkipTrackFeatureInput>(
 }
 
 /**
+ * Fast score-vector API aligned to the input `tracks` array. Prefer this over
+ * `scoreTracksForSmartShuffle` when feeding shuffle directly to avoid building
+ * three string-keyed Maps over the full catalog.
+ */
+export interface ShuffleScoreVectors {
+  readonly skipScores: Float64Array;
+  readonly shuffleScores: Float64Array;
+  readonly tasteBoosts: Float64Array;
+}
+
+/**
  * Scores tracks for Smart Shuffle using both the Shuffle Ranker (completion/flow +
  * UCB exploration) and Skip Predictor (skip avoidance) models.
  */
-export function scoreTracksForSmartShuffle<T extends SkipTrackFeatureInput>(
+export function scoreTracksForShuffleVectors<T extends SkipTrackFeatureInput>(
   model: PlaybackMlSuite,
   tracks: ReadonlyArray<T>,
   context: SkipModelContext,
-): {
-  readonly skipScoreByTrackId: Map<TrackId, number>;
-  readonly shuffleScoreByTrackId: Map<TrackId, number>;
-  readonly tasteBoostByTrackId: Map<TrackId, number>;
-} {
-  const skipScoreByTrackId = new Map<TrackId, number>();
-  const shuffleScoreByTrackId = new Map<TrackId, number>();
-  const tasteBoostByTrackId = new Map<TrackId, number>();
-
+): ShuffleScoreVectors {
   if (
     model.totalEvents === 0 &&
     model.federatedRound === 0 &&
@@ -2963,16 +3145,24 @@ export function scoreTracksForSmartShuffle<T extends SkipTrackFeatureInput>(
     (!context.tasteAffinities || context.tasteAffinities.size === 0) &&
     (!context.favoriteIds || context.favoriteIds.size === 0)
   ) {
-    return { skipScoreByTrackId, shuffleScoreByTrackId, tasteBoostByTrackId };
+    return {
+      skipScores: new Float64Array(0),
+      shuffleScores: new Float64Array(0),
+      tasteBoosts: new Float64Array(0),
+    };
   }
+
+  const trackCount = tracks.length;
+  const skipScores = new Float64Array(trackCount);
+  const shuffleScores = new Float64Array(trackCount);
+  const tasteBoosts = new Float64Array(trackCount);
 
   const prep = prepareBatchScoringContext(model, context, context.queueLength ?? 0);
   const { time, globalPrior, logitGlobalPrior, platformPrior, logitPlatformPrior } = prep;
-  const { daypartPrior, logitDaypartPrior, globalCompletion, prevArtist, prevAlbum } = prep;
+  const { daypartPrior, logitDaypartPrior, globalCompletion } = prep;
   const { preSilenceProximity, denomAllPlays, denomPreSilencePlays } = prep;
   const basePreRate = denomPreSilencePlays / denomAllPlays;
-  const artistCache = new Map<string, ArtistScoringTerms>();
-  const albumCache = new Map<string, AlbumScoringTerms>();
+  const caches = createScoringTermCaches(model, prep);
   const wSkip = model.weights;
   const wShuf = model.shuffleWeights;
   const favoriteIds = context.favoriteIds;
@@ -2981,43 +3171,109 @@ export function scoreTracksForSmartShuffle<T extends SkipTrackFeatureInput>(
   const platform = context.platform;
   const nowMs = context.nowMs;
   const effectiveQueueLen = context.queueLength ?? tracks.length;
+  const cUnstat = caches.globalCompletionMinusHalf;
 
-  for (let i = 0; i < tracks.length; i += 1) {
+  for (let i = 0; i < trackCount; i += 1) {
     const track = tracks[i]!;
     const trackKey = String(track.id);
-    const { artistKey, albumKey } = normalizedTrackKeys(track);
+    const { artistKey, albumKey, artistIndex, albumIndex } = normalizedTrackKeys(track);
     const isFavorite = track.isFavorite ?? favoriteIds?.has(track.id) ?? false;
-    const favAddedAt = track.favoriteAddedAtMs ?? favoriteAddedAtMap?.get(track.id);
-    const favoriteComfort = computeFavoriteComfortSignal(isFavorite, favAddedAt, nowMs);
+    let favoriteComfort = 0;
+    if (isFavorite) {
+      const favAddedAt = track.favoriteAddedAtMs ?? favoriteAddedAtMap?.get(track.id);
+      favoriteComfort = computeFavoriteComfortSignal(true, favAddedAt, nowMs);
+    }
     const affinity = track.audioMuseAffinity ?? tasteAffinities?.get(trackKey) ?? 0;
-    const ts = model.trackStats.get(trackKey);
-    let artistTerms = artistCache.get(artistKey);
+    const ts = caches.trackStatsLookup[trackKey] as TrackStats | undefined;
+    let artistTerms = caches.artistTermsByIndex[artistIndex];
     if (artistTerms === undefined) {
-      artistTerms = computeArtistScoringTerms(
-        model,
-        artistKey,
-        globalPrior,
-        platformPrior,
-        globalCompletion,
-        platform,
-        prevArtist,
-        preSilenceProximity,
-        denomPreSilencePlays,
-        basePreRate,
-      );
-      artistCache.set(artistKey, artistTerms);
+      const as = model.artistStats.get(artistKey);
+      artistTerms =
+        as === undefined
+          ? prep.prevArtist !== null && prep.prevArtist === artistKey
+            ? caches.defaultArtistTermsSame
+            : caches.defaultArtistTerms
+          : computeArtistScoringTerms(
+              as,
+              artistKey,
+              prep.globalPrior,
+              prep.platformPrior,
+              prep.globalCompletion,
+              platform,
+              prep.prevArtist,
+              prep.preSilenceProximity,
+              prep.denomPreSilencePlays,
+              basePreRate,
+            );
+      caches.artistTermsByIndex[artistIndex] = artistTerms;
     }
-    let albumTerms = albumCache.get(albumKey);
+    let albumTerms = caches.albumTermsByIndex[albumIndex];
     if (albumTerms === undefined) {
-      albumTerms = computeAlbumScoringTerms(
-        model,
-        albumKey,
-        globalPrior,
-        globalCompletion,
-        prevAlbum,
-      );
-      albumCache.set(albumKey, albumTerms);
+      const als = model.albumStats.get(albumKey);
+      albumTerms =
+        als === undefined
+          ? prep.prevAlbum !== null && prep.prevAlbum === albumKey
+            ? caches.defaultAlbumTermsSame
+            : caches.defaultAlbumTerms
+          : computeAlbumScoringTerms(
+              als,
+              albumKey,
+              prep.globalPrior,
+              prep.globalCompletion,
+              prep.prevAlbum,
+            );
+      caches.albumTermsByIndex[albumIndex] = albumTerms;
     }
+    const artistCompletion = artistTerms.artistCompletion;
+    const albumCompletion = albumTerms.albumCompletion;
+    const sameArtistNum = artistTerms.sameArtistNum;
+    const sameAlbumNum = albumTerms.sameAlbumNum;
+    const durNorm = Math.min(1, Math.log1p(Math.max(0, track.durationMs) / 60_000) * INV_LOG_12);
+    const clampedAffinity = Math.max(-1, Math.min(1, affinity));
+
+    if (ts === undefined) {
+      const skipDot =
+        prep.baseSkipDot +
+        wSkip[4]! * (artistTerms.logitArtistRate - logitGlobalPrior) +
+        wSkip[5]! * (artistTerms.logitArtistPlatRate - logitPlatformPrior) +
+        wSkip[6]! * (albumTerms.logitAlbumRate - logitGlobalPrior) +
+        wSkip[17]! * sameArtistNum +
+        wSkip[18]! * sameAlbumNum +
+        wSkip[19]! * favoriteComfort +
+        wSkip[20]! * durNorm +
+        wSkip[21]! * clampedAffinity;
+      const skipProbability = Math.min(0.98, sigmoid(skipDot));
+      skipScores[i] = skipProbability;
+
+      const c1 = artistCompletion - 0.5;
+      const c2 = albumCompletion - 0.5;
+      const shufDot =
+        prep.baseShuffleDot +
+        wShuf[0]! * cUnstat +
+        wShuf[1]! * c1 +
+        wShuf[2]! * c2 +
+        wShuf[3]! * cUnstat +
+        wShuf[4]! * cUnstat +
+        wShuf[6]! * favoriteComfort +
+        wShuf[12]! * sameArtistNum +
+        wShuf[13]! * sameAlbumNum +
+        wShuf[14]! * durNorm +
+        wShuf[15]! * clampedAffinity;
+      const expectedQuality = sigmoid(shufDot);
+
+      let preSilenceLift = 0;
+      if (caches.preSilenceActive && artistTerms.artistPre > 0) {
+        preSilenceLift = Math.max(0, artistTerms.artistPreSignal * 0.65);
+      }
+      const preSilenceBoost = 0.12 * preSilenceProximity * preSilenceLift;
+      shuffleScores[i] = Math.max(
+        0,
+        Math.min(1, expectedQuality + 0.18 + 0.05 * favoriteComfort + preSilenceBoost),
+      );
+      tasteBoosts[i] = Math.min(1, affinity * 0.65 + preSilenceBoost);
+      continue;
+    }
+
     const inactivityGapMs =
       ts && ts.lastPlayedAtMs > 0 && nowMs > ts.lastPlayedAtMs ? nowMs - ts.lastPlayedAtMs : 0;
     const hoursSinceLastPlay =
@@ -3041,10 +3297,6 @@ export function scoreTracksForSmartShuffle<T extends SkipTrackFeatureInput>(
       : ts
         ? smoothedRate(0, 0, daypartPrior, 2)
         : daypartPrior;
-    const artistCompletion = artistTerms.artistCompletion;
-    const albumCompletion = albumTerms.albumCompletion;
-    const sameArtistNum = artistTerms.sameArtistNum;
-    const sameAlbumNum = albumTerms.sameAlbumNum;
 
     const manualRecurrence = ts ? Math.min(1, Math.log1p(ts.manualPlays) * INV_LOG_12) : 0;
     const autoSkipDelta = ts && ts.autoPlays > 0 ? ts.autoSkips / ts.autoPlays - globalPrior : 0;
@@ -3058,8 +3310,6 @@ export function scoreTracksForSmartShuffle<T extends SkipTrackFeatureInput>(
     const volFluct = ts && ts.volSamples > 0 ? ts.volFluctSum / ts.volSamples : 0;
     const clampedVolDelta = Math.max(-1, Math.min(1, volDelta * 2.5));
     const clampedVolClimax = Math.max(-1, Math.min(1, volClimax * 2.5));
-    const durNorm = Math.min(1, Math.log1p(Math.max(0, track.durationMs) / 60_000) * INV_LOG_12);
-    const clampedAffinity = Math.max(-1, Math.min(1, affinity));
     const playsNorm = ts ? Math.min(1, Math.log1p(ts.plays) * INV_LOG_30) : 0;
 
     const skipDot =
@@ -3089,7 +3339,7 @@ export function scoreTracksForSmartShuffle<T extends SkipTrackFeatureInput>(
       0.98,
       baseSkipProbability + (1 - baseSkipProbability) * 0.65 * fatigueCooldown,
     );
-    skipScoreByTrackId.set(track.id, skipProbability);
+    skipScores[i] = skipProbability;
 
     const trackCompletion = ts
       ? smoothedMean(ts.completionSum, ts.plays, globalCompletion, 3)
@@ -3159,21 +3409,18 @@ export function scoreTracksForSmartShuffle<T extends SkipTrackFeatureInput>(
     }
     const preSilenceBoost = 0.12 * preSilenceProximity * preSilenceLift;
 
-    shuffleScoreByTrackId.set(
-      track.id,
-      Math.max(
-        0,
-        Math.min(
-          1,
-          expectedQuality +
-            ucbExploration +
-            momentumBoost +
-            0.05 * effectiveFavComfort +
-            preSilenceBoost -
-            recencyPenalty -
-            exposurePenalty -
-            fatiguePenalty,
-        ),
+    shuffleScores[i] = Math.max(
+      0,
+      Math.min(
+        1,
+        expectedQuality +
+          ucbExploration +
+          momentumBoost +
+          0.05 * effectiveFavComfort +
+          preSilenceBoost -
+          recencyPenalty -
+          exposurePenalty -
+          fatiguePenalty,
       ),
     );
 
@@ -3183,12 +3430,37 @@ export function scoreTracksForSmartShuffle<T extends SkipTrackFeatureInput>(
         ? Math.min(0.25, Math.log1p(inactivityDays) / 16)
         : 0;
     const manualBoost = Math.min(0.25, Math.log1p(ts?.manualPlays ?? 0) / 8);
-    tasteBoostByTrackId.set(
-      track.id,
-      Math.min(1, affinity * 0.65 + dormancyBoost + manualBoost + preSilenceBoost),
-    );
+    tasteBoosts[i] = Math.min(1, affinity * 0.65 + dormancyBoost + manualBoost + preSilenceBoost);
   }
 
+  return { skipScores, shuffleScores, tasteBoosts };
+}
+
+/**
+ * Map-returning adapter for callers/tests that still key scores by track ID.
+ */
+export function scoreTracksForSmartShuffle<T extends SkipTrackFeatureInput>(
+  model: PlaybackMlSuite,
+  tracks: ReadonlyArray<T>,
+  context: SkipModelContext,
+): {
+  readonly skipScoreByTrackId: Map<TrackId, number>;
+  readonly shuffleScoreByTrackId: Map<TrackId, number>;
+  readonly tasteBoostByTrackId: Map<TrackId, number>;
+} {
+  const skipScoreByTrackId = new Map<TrackId, number>();
+  const shuffleScoreByTrackId = new Map<TrackId, number>();
+  const tasteBoostByTrackId = new Map<TrackId, number>();
+  const vectors = scoreTracksForShuffleVectors(model, tracks, context);
+  if (vectors.skipScores.length === 0) {
+    return { skipScoreByTrackId, shuffleScoreByTrackId, tasteBoostByTrackId };
+  }
+  for (let i = 0; i < tracks.length; i += 1) {
+    const track = tracks[i]!;
+    skipScoreByTrackId.set(track.id, vectors.skipScores[i]!);
+    shuffleScoreByTrackId.set(track.id, vectors.shuffleScores[i]!);
+    tasteBoostByTrackId.set(track.id, vectors.tasteBoosts[i]!);
+  }
   return { skipScoreByTrackId, shuffleScoreByTrackId, tasteBoostByTrackId };
 }
 

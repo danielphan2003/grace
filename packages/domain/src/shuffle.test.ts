@@ -425,4 +425,83 @@ describe("shuffle", () => {
     const legacyAllFavorites = legacyApplyTieredShuffle(tracks, allFavoriteOptions);
     expect(allFavorites.map((item) => item.id)).toEqual(legacyAllFavorites.map((item) => item.id));
   });
+
+  it("matches map weighting when consuming aligned score vectors", () => {
+    const nowMs = Date.UTC(2026, 11, 23, 12, 0, 0);
+    const rng = makeRng(9_876_543);
+    const tracks = Array.from({ length: 80 }, (_, i) => ({
+      id: TrackId.make(`v_${String(i).padStart(3, "0")}`),
+      updatedAtMs: nowMs - Math.floor(rng() * 20 * 7 * 86_400_000),
+    }));
+    const favoriteIds = new Set<TrackId>();
+    const favoriteAddedAtMs = new Map<TrackId, number>();
+    const skipScoreByTrackId = new Map<TrackId, number>();
+    const shuffleScoreByTrackId = new Map<TrackId, number>();
+    const tasteBoostByTrackId = new Map<TrackId, number>();
+    for (const item of tracks) {
+      if (rng() < 0.3) favoriteIds.add(item.id);
+      if (rng() < 0.75) {
+        favoriteAddedAtMs.set(item.id, nowMs - Math.floor(rng() * 12 * 7 * 86_400_000));
+      }
+      skipScoreByTrackId.set(item.id, rng());
+      shuffleScoreByTrackId.set(item.id, rng());
+      tasteBoostByTrackId.set(item.id, rng() * 0.6);
+    }
+    const skipScores = Float64Array.from(tracks, (item) => skipScoreByTrackId.get(item.id)!);
+    const shuffleScores = Float64Array.from(tracks, (item) => shuffleScoreByTrackId.get(item.id)!);
+    const tasteBoosts = Float64Array.from(tracks, (item) => tasteBoostByTrackId.get(item.id)!);
+    const configs: ReadonlyArray<ShuffleConfig> = [
+      { mode: "classic", tiers: DEFAULT_SHUFFLE_TIERS },
+      { mode: "tiered", tiers: DEFAULT_SHUFFLE_TIERS },
+      {
+        mode: "tiered",
+        tiers: [
+          { id: "fav_recent_1w", source: "favorites", order: "recent", withinWeeks: 1 },
+          { id: "fav_random_3w", source: "favorites", order: "random", withinWeeks: 3 },
+          { id: "lib_random_all", source: "library", order: "random", withinWeeks: null },
+        ],
+      },
+      {
+        mode: "tiered",
+        tiers: [
+          { id: "lib_random_6w", source: "library", order: "random", withinWeeks: 6 },
+          { id: "fav_random_all", source: "favorites", order: "random", withinWeeks: null },
+        ],
+      },
+    ];
+    for (const config of configs) {
+      for (const seed of [1, 7, 42, 12_345]) {
+        const baseOptions = { config, favoriteIds, favoriteAddedAtMs, seed, nowMs };
+        const mapOrder = applyTieredShuffle(tracks, {
+          ...baseOptions,
+          skipScoreByTrackId,
+          shuffleScoreByTrackId,
+          tasteBoostByTrackId,
+        });
+        const vectorOrder = applyTieredShuffle(tracks, {
+          ...baseOptions,
+          skipScores,
+          shuffleScores,
+          tasteBoosts,
+        });
+        expect(vectorOrder.map((item) => item.id)).toEqual(mapOrder.map((item) => item.id));
+        expect(vectorOrder.every((item, index) => item === mapOrder[index])).toBe(true);
+      }
+    }
+
+    const classic = { mode: "classic" as const, tiers: DEFAULT_SHUFFLE_TIERS };
+    const emptyVectors = applyTieredShuffle(tracks, {
+      config: classic,
+      favoriteIds,
+      favoriteAddedAtMs,
+      seed: 7,
+      nowMs,
+      skipScores: new Float64Array(0),
+      shuffleScores: new Float64Array(0),
+      tasteBoosts: new Float64Array(0),
+    });
+    expect(emptyVectors.map((item) => item.id)).toEqual(
+      deterministicShuffle(tracks, 7).map((item) => item.id),
+    );
+  });
 });

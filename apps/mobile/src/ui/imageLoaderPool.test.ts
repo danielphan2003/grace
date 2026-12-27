@@ -163,9 +163,12 @@ describe("RefCountedLoaderPool", () => {
     expect(remoteLoaderPoolTier(1024)).toBe("cover");
 
     expect(generatedCoverBucket(64)).toBe(160);
-    expect(generatedCoverBucket(102)).toBe(160);
-    expect(generatedCoverBucket(103)).toBe(384);
-    expect(generatedCoverBucket(172)).toBe(384);
+    expect(generatedCoverBucket(66)).toBe(160);
+    expect(generatedCoverBucket(70)).toBe(384);
+    expect(generatedCoverBucket(120)).toBe(384);
+    expect(generatedCoverBucket(180)).toBe(768);
+    expect(generatedCoverBucket(300)).toBe(768);
+    expect(generatedCoverBucket(440)).toBe(1024);
     expect(generatedLoaderPoolTier(160)).toBe("thumbnail");
     expect(generatedLoaderPoolTier(384)).toBe("cover");
   });

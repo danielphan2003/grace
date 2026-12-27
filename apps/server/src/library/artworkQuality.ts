@@ -1,5 +1,5 @@
 export const LOW_RES_COVER_MIN_PX = 600 as const;
-export const LOW_QUALITY_COVER_MAX_BYTES_PER_PIXEL = 0.06 as const;
+export const LOW_QUALITY_COVER_MAX_BYTES_PER_PIXEL = 0.02 as const;
 export const LOW_QUALITY_COVER_MIN_BYTES = 16384;
 
 /**

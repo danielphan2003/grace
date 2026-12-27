@@ -364,6 +364,7 @@ export class LibraryStore extends Context.Service<
       updatedAtMs: number,
     ) => Effect.Effect<Option.Option<SyncCursor>, LibraryStoreError>;
     readonly listTrackIndex: () => Effect.Effect<ReadonlyArray<TrackIndexEntry>, LibraryStoreError>;
+    readonly listIgnoredTrackPaths: () => Effect.Effect<ReadonlyMap<string, string>, LibraryStoreError>;
     readonly getTrackIndexByFilePath: (
       filePath: string,
     ) => Effect.Effect<Option.Option<TrackIndexEntry>, LibraryStoreError>;
@@ -2931,6 +2932,13 @@ const make = Effect.gen(function* () {
       `.pipe(Effect.flatMap(decodeTrackIndexRows));
     return rows.map(rowToTrackIndexEntry);
   }, storeError("LibraryStore.listTrackIndex"));
+
+  const listIgnoredTrackPaths = Effect.fn("LibraryStore.listIgnoredTrackPaths")(function* () {
+    const rows = (yield* reader.unsafe(
+      `SELECT path, target_track_id FROM ignored_track_paths`,
+    )) as unknown as ReadonlyArray<{ readonly path: string; readonly target_track_id: string }>;
+    return new Map(rows.map((row) => [row.path, row.target_track_id]));
+  }, storeError("LibraryStore.listIgnoredTrackPaths"));
 
   const getTrackIndexByFilePath = Effect.fn("LibraryStore.getTrackIndexByFilePath")(function* (
     filePath: string,
@@ -7511,6 +7519,7 @@ const make = Effect.gen(function* () {
     applyTrackMetadataUpdate,
     updateTrackCover,
     listTrackIndex,
+    listIgnoredTrackPaths,
     getTrackIndexByFilePath,
     listTrackIndexByFilePathPrefix,
     removeTrackById,

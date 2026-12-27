@@ -86,6 +86,13 @@ export function SettingsScreen(props: { readonly navigation: RootNavigationProp 
     refreshCoverStatus();
   }, [appVisible, canStreaming, refreshCoverStatus]);
 
+  // oxlint-disable-next-line grace/no-unreasoned-state-sync -- polls cover upgrade status until the running sweep finishes
+  useEffect(() => {
+    if (!appVisible || !canStreaming || !coverStatus?.running) return;
+    const timer = setInterval(refreshCoverStatus, 2_000);
+    return () => clearInterval(timer);
+  }, [appVisible, canStreaming, coverStatus?.running, refreshCoverStatus]);
+
   // oxlint-disable-next-line grace/no-unreasoned-state-sync -- refreshes native PROJECT_MEDIA AppOp status whenever Grace returns to the foreground
   useEffect(() => {
     if (!appVisible) return;
@@ -208,6 +215,7 @@ export function SettingsScreen(props: { readonly navigation: RootNavigationProp 
           onSelect: (actionId) => {
             if (actionId === "upgrade") {
               triggerHaptic("selection");
+              setCoverStatus((prev) => (prev ? { ...prev, running: true } : prev));
               void store
                 .triggerCoverUpgrade()
                 .then((next) => {
@@ -216,6 +224,7 @@ export function SettingsScreen(props: { readonly navigation: RootNavigationProp 
                 })
                 .catch(() => {
                   triggerHaptic("reject");
+                  refreshCoverStatus();
                 });
             } else if (actionId === "refresh") {
               triggerHaptic("selection");

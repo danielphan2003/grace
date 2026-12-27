@@ -841,7 +841,9 @@ const make = Effect.gen(function* () {
     readonly collectTrackIds: boolean;
     readonly existingCoverHashes?: ReadonlyMap<string, string | undefined>;
   }) {
-    const { files, filesByDir, existingByPath, now } = input;
+    const ignoredPaths = yield* store.listIgnoredTrackPaths();
+    const files = input.files.filter((file) => !ignoredPaths.has(file.relPath));
+    const { filesByDir, existingByPath, now } = input;
     const folderCoverStatCache = new Map<string, Option.Option<FolderCoverStat>>();
     const folderCoverHashCache = new Map<string, string | null>();
     const folderFingerprintCache = new Map<string, string>();

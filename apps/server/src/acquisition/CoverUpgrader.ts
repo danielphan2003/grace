@@ -23,7 +23,7 @@ import * as SyncHub from "../sync/SyncHub.ts";
 import { fetchRemoteCover } from "./TrackMetadataService.ts";
 
 const DEFAULT_SWEEP_LIMIT = 10;
-const MANUAL_SWEEP_LIMIT = 25;
+const MANUAL_SWEEP_LIMIT = 100;
 const COVER_HEADER_MAX_BYTES = 16_384;
 const BACKOFF_STEPS_MS = [
   60 * 60_000,
@@ -321,6 +321,30 @@ export const layer = Layer.effect(
         const scanResult = yield* scanner.scanPaths([candidate.file_path]).pipe(Effect.option);
         if (Option.isSome(scanResult)) {
           yield* hub.publishLibrary(scanResult.value.summary.syncCursor);
+        }
+        // Scanner skips unchanged tracks in some cases; explicitly store and apply the
+        // fetched cover so a successful retag always updates the canonical artwork.
+        const trackId = TrackId.make(candidate.id);
+        const currentTrack = yield* store.getTrack(trackId).pipe(Effect.orElseSucceed(Option.none));
+        const currentCoverHash = Option.isSome(currentTrack) ? currentTrack.value.coverHash : undefined;
+        const currentMeta =
+          currentCoverHash !== undefined
+            ? yield* store.getCoverMeta(currentCoverHash).pipe(Effect.orElseSucceed(Option.none))
+            : Option.none();
+        if (currentCoverHash === undefined || CoverVariants.shouldReplaceCanonicalCover(currentMeta, fetched.data)) {
+          const hashOpt = yield* CoverStorage.storeCanonicalCoverFromSource(
+            store,
+            fetched.data,
+            fetched.mimeType,
+          ).pipe(Effect.option);
+          if (Option.isSome(hashOpt)) {
+            const cursorOpt = yield* store
+              .updateTrackCover(trackId, hashOpt.value, now)
+              .pipe(Effect.orElseSucceed(Option.none));
+            if (Option.isSome(cursorOpt)) {
+              yield* hub.publishLibrary(cursorOpt.value);
+            }
+          }
         }
         yield* recordState(candidate.id, "upgraded", now);
         return true;

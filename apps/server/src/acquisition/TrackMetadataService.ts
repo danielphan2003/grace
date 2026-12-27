@@ -13,6 +13,7 @@ import * as Effect from "effect/Effect";
 import * as Option from "effect/Option";
 
 import * as CoverStorage from "../library/CoverStorage.ts";
+import * as CoverVariants from "../library/CoverVariants.ts";
 import type * as LibraryStore from "../library/LibraryStore.ts";
 import type * as LibraryScanner from "../scanner/LibraryScanner.ts";
 import { cleanArtistString, detectCompilation, stripReleaseSuffix } from "./MetadataResolver.ts";
@@ -233,13 +234,19 @@ export const applyTrackMetadataToLibrary = Effect.fn(
     }
   }
 
-  let coverHash: string | undefined = scannedCoverHash;
-  if (fetchedCover !== null && coverHash === undefined) {
-    coverHash = yield* CoverStorage.storeCanonicalCoverFromSource(
-      store,
-      fetchedCover.data,
-      fetchedCover.mimeType,
-    );
+  let coverHash: string | undefined = scannedCoverHash ?? existingTrack.coverHash;
+  if (fetchedCover !== null) {
+    const currentMeta =
+      coverHash !== undefined
+        ? yield* store.getCoverMeta(coverHash).pipe(Effect.orElseSucceed(Option.none))
+        : Option.none();
+    if (coverHash === undefined || CoverVariants.shouldReplaceCanonicalCover(currentMeta, fetchedCover.data)) {
+      coverHash = yield* CoverStorage.storeCanonicalCoverFromSource(
+        store,
+        fetchedCover.data,
+        fetchedCover.mimeType,
+      );
+    }
   }
 
   const updatedOpt = yield* store.applyTrackMetadataUpdate({

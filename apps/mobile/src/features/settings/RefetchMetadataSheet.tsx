@@ -22,6 +22,33 @@ import { useTheme } from "../../ui/theme.ts";
 import { dismissKeyboard, triggerHaptic } from "../../ui/uikit.ts";
 import { useSnapshotTrack } from "./useSnapshotTrack.ts";
 
+const REQUEST_TIMEOUT_MS = 30_000;
+
+function withRequestTimeout<T>(promise: Promise<T>, label: string): Promise<T> {
+  return new Promise<T>((resolve, reject) => {
+    let settled = false;
+    const timer = setTimeout(() => {
+      if (settled) return;
+      settled = true;
+      reject(new Error(`${label} timed out`));
+    }, REQUEST_TIMEOUT_MS);
+    promise.then(
+      (value) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        resolve(value);
+      },
+      (error) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        reject(error);
+      },
+    );
+  });
+}
+
 function formatReleaseType(type: MetadataReleaseType): string {
   switch (type) {
     case "album":
@@ -111,9 +138,9 @@ export function RefetchMetadataSheet(props: {
       setError(null);
       try {
         const trimmed = customQuery?.trim();
-        const res = await store.fetchTrackMetadataCandidates(
-          trackId,
-          trimmed ? { query: trimmed } : undefined,
+        const res = await withRequestTimeout(
+          store.fetchTrackMetadataCandidates(trackId, trimmed ? { query: trimmed } : undefined),
+          "Fetching song info",
         );
         if (requestSeqRef.current !== seq) return;
         setResponse(res);
@@ -150,17 +177,20 @@ export function RefetchMetadataSheet(props: {
     setError(null);
     triggerHaptic("selection");
     try {
-      await store.applyTrackMetadata(trackId, {
-        title: candidate.title,
-        artist: candidate.artist,
-        album: candidate.album,
-        albumArtist: candidate.albumArtist,
-        ...(candidate.releaseYear !== undefined ? { releaseYear: candidate.releaseYear } : {}),
-        ...(candidate.trackNumber !== undefined ? { trackNumber: candidate.trackNumber } : {}),
-        ...(candidate.discNumber !== undefined ? { discNumber: candidate.discNumber } : {}),
-        ...(candidate.artworkUrl ? { artworkUrl: candidate.artworkUrl } : {}),
-        source: `manual:${candidate.source}`,
-      });
+      await withRequestTimeout(
+        store.applyTrackMetadata(trackId, {
+          title: candidate.title,
+          artist: candidate.artist,
+          album: candidate.album,
+          albumArtist: candidate.albumArtist,
+          ...(candidate.releaseYear !== undefined ? { releaseYear: candidate.releaseYear } : {}),
+          ...(candidate.trackNumber !== undefined ? { trackNumber: candidate.trackNumber } : {}),
+          ...(candidate.discNumber !== undefined ? { discNumber: candidate.discNumber } : {}),
+          ...(candidate.artworkUrl ? { artworkUrl: candidate.artworkUrl } : {}),
+          source: `manual:${candidate.source}`,
+        }),
+        "Updating song info",
+      );
       triggerHaptic("confirm");
       props.navigation.goBack();
     } catch (err) {

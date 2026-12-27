@@ -1066,23 +1066,17 @@ export class GraceApiClient {
   ): Promise<TrackMetadataCandidatesResponse> {
     const branded = TrackId.make(trackId);
     const payload: TrackMetadataCandidatesRequest = options ?? {};
-    return this.rpcFirst(
-      (client) => client["metadata.candidates"]({ trackId: branded, ...payload }),
-      async () => {
-        const { library } = this.clients();
-        return this.runWithSignal(
-          library.metadataCandidates({
-            params: { id: branded },
-            payload,
-          }),
-          signal,
-          {
-            label: "Could not fetch song info",
-            invalidMessage: "Invalid track metadata candidates response",
-          },
-        );
+    const { library } = this.clients();
+    return this.runWithSignal(
+      library.metadataCandidates({
+        params: { id: branded },
+        payload,
+      }),
+      signal,
+      {
+        label: "Could not fetch song info",
+        invalidMessage: "Invalid track metadata candidates response",
       },
-      { signal },
     );
   }
 
@@ -1091,16 +1085,11 @@ export class GraceApiClient {
     input: ApplyTrackMetadataRequest,
   ): Promise<ApplyTrackMetadataResponse> {
     const branded = TrackId.make(trackId);
-    return this.rpcFirst(
-      (client) => client["metadata.apply"]({ trackId: branded, ...input }),
-      async () => {
-        const { library } = this.clients();
-        return this.run(library.applyMetadata({ params: { id: branded }, payload: input }), {
-          label: "Could not update song info",
-          invalidMessage: "Invalid apply track metadata response",
-        });
-      },
-    );
+    const { library } = this.clients();
+    return this.run(library.applyMetadata({ params: { id: branded }, payload: input }), {
+      label: "Could not update song info",
+      invalidMessage: "Invalid apply track metadata response",
+    });
   }
 
   async fetchTrackLyricsCandidates(
@@ -1159,30 +1148,19 @@ export class GraceApiClient {
   }
 
   async getCoverUpgradeStatus(): Promise<CoverUpgradeStatus> {
-    return this.rpcFirst(
-      (client) => client["library.coverUpgradeStatus"](),
-      async () => {
-        const { library } = this.clients();
-        return this.run(library.coverUpgradeStatus(), {
-          label: "Could not load cover art status",
-          invalidMessage: "Invalid cover upgrade status response",
-        });
-      },
-    );
+    const { library } = this.clients();
+    return this.run(library.coverUpgradeStatus(), {
+      label: "Could not load cover art status",
+      invalidMessage: "Invalid cover upgrade status response",
+    });
   }
 
   async triggerCoverUpgrade(): Promise<CoverUpgradeStatus> {
-    return this.rpcFirst(
-      (client) => client["library.triggerCoverUpgrade"](),
-      async () => {
-        const { library } = this.clients();
-        return this.run(library.triggerCoverUpgrade(), {
-          label: "Could not start cover art upgrade",
-          invalidMessage: "Invalid cover upgrade status response",
-        });
-      },
-      { allowFallbackOnError: false },
-    );
+    const { library } = this.clients();
+    return this.run(library.triggerCoverUpgrade(), {
+      label: "Could not start cover art upgrade",
+      invalidMessage: "Invalid cover upgrade status response",
+    });
   }
 
   async getFederatedModel(): Promise<FederatedGlobalModelResponse | null> {

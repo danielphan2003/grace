@@ -4,11 +4,12 @@ import java.io.File
 import java.nio.file.Files
 import java.util.Locale
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertNotNull
 import org.junit.Test
 
 class OfflinePinIndexBenchmarkTest {
   @Test
-  fun compareStatLoopWithIndexLookup() {
+  fun compareStatLoopWithIndexLookupAndCompactParse() {
     for (count in intArrayOf(50_000, 100_000)) {
       val dir = Files.createTempDirectory("grace-pin-bench-").toFile()
       try {
@@ -38,11 +39,19 @@ class OfflinePinIndexBenchmarkTest {
         val lookupMs = (System.nanoTime() - lookupStart) / 1_000_000.0
         assertEquals(count, uriCount)
 
+        val compact = OfflinePinIndex.encodeCompactIndex(index)
+        val compactStart = System.nanoTime()
+        val decoded = OfflinePinIndex.decodeCompactIndex(compact)
+        val compactMs = (System.nanoTime() - compactStart) / 1_000_000.0
+        assertNotNull(decoded)
+        assertEquals(count, decoded?.size)
+
         println(
-          "OfflinePinIndex benchmark $count files: stat loop %.2f ms -> lookup %.2f ms".format(
+          "OfflinePinIndex benchmark $count files: stat loop %.2f ms -> lookup %.2f ms, compact parse %.2f ms".format(
             Locale.ROOT,
             statMs,
             lookupMs,
+            compactMs,
           ),
         )
       } finally {

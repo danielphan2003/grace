@@ -42,7 +42,6 @@ exports_files(
         "apps/mobile/Modules/GraceAudio/android/src/main/java/com/margelo/nitro/app/graceaudio/QueueDiffPlanner.kt",
         "apps/mobile/Modules/GraceAudio/android/src/main/java/com/margelo/nitro/app/graceaudio/VolumeHoldSkipMachine.kt",
         "apps/mobile/Modules/GracePlatform/android/src/main/java/com/margelo/nitro/app/graceplatform/ArtworkHueExtractor.kt",
-        "apps/mobile/Modules/GracePlatform/android/src/main/java/com/margelo/nitro/app/graceplatform/OfflinePinIndex.kt",
     ],
     visibility = ["//apps/mobile/android:__pkg__"],
 )
@@ -300,4 +299,11 @@ js_test(
     srcs = [":server_test_srcs"],
     node_modules = ":node_modules",
     test_cmd = "(cd apps/server && bun test src)",
+)
+
+exports_files(
+    [
+        "apps/mobile/Modules/GracePlatform/android/src/main/java/com/margelo/nitro/app/graceplatform/OfflinePinIndex.kt",
+    ],
+    visibility = ["//apps/mobile/android:__pkg__"],
 )

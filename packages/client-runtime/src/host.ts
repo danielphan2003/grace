@@ -104,6 +104,8 @@ export interface GraceOfflineHost {
   readonly isTrackPinned: (trackId: string) => boolean;
   readonly getLocalAudioUri: (trackId: string) => string | null;
   readonly invalidateLocalAudioUri?: (trackId: string) => void;
+  readonly refreshLocalState?: () => void;
+  readonly revalidateLocalTrack?: (trackId: string) => void;
   readonly getLocalCoverUri?: (trackId: string) => string | null;
   readonly pinCover?: (trackId: string, url: string, authHeader: string) => Promise<void>;
   readonly getLocalLyrics?: (trackId: string) => string | null;

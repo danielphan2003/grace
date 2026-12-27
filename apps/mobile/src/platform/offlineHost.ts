@@ -13,10 +13,19 @@ export interface NativeOfflinePlatform {
 }
 
 const MAX_COVER_URI_CACHE_ENTRIES = 2048;
+const COVER_URI_CACHE_TTL_MS = 15_000;
 
-export function createNativeOfflineHost(platform: NativeOfflinePlatform): GraceOfflineHost {
+interface CoverCacheEntry {
+  readonly uri: string | null;
+  readonly expiresAtMs: number;
+}
+
+export function createNativeOfflineHost(
+  platform: NativeOfflinePlatform,
+  now: () => number = Date.now,
+): GraceOfflineHost {
   let pinnedTrackIds: Set<string> | null = null;
-  const coverUriCache = new Map<string, string | null>();
+  const coverUriCache = new Map<string, CoverCacheEntry>();
   const invalidateCoverUri = (trackId: string) => {
     coverUriCache.delete(trackId);
   };
@@ -38,15 +47,33 @@ export function createNativeOfflineHost(platform: NativeOfflinePlatform): GraceO
     },
     invalidateLocalAudioUri: (trackId) => {
       ensurePinnedTrackIds().delete(trackId);
+      invalidateCoverUri(trackId);
+    },
+    refreshLocalState: () => {
+      coverUriCache.clear();
+    },
+    revalidateLocalTrack: (trackId) => {
+      invalidateCoverUri(trackId);
+      const pinned = pinnedTrackIds;
+      if (pinned?.has(trackId)) {
+        const uri = platform.getLocalAudioUri(trackId) ?? null;
+        if (uri === null) pinned.delete(trackId);
+      }
     },
     getLocalCoverUri: (trackId) => {
-      if (coverUriCache.has(trackId)) return coverUriCache.get(trackId) ?? null;
+      const currentTime = now();
+      const cached = coverUriCache.get(trackId);
+      if (cached !== undefined && cached.expiresAtMs > currentTime) return cached.uri;
+      if (cached !== undefined) coverUriCache.delete(trackId);
       const uri = platform.getLocalCoverUri(trackId) ?? null;
       if (coverUriCache.size >= MAX_COVER_URI_CACHE_ENTRIES) {
         const oldest = coverUriCache.keys().next().value;
         if (oldest !== undefined) coverUriCache.delete(oldest);
       }
-      coverUriCache.set(trackId, uri);
+      coverUriCache.set(trackId, {
+        uri,
+        expiresAtMs: currentTime + COVER_URI_CACHE_TTL_MS,
+      });
       return uri;
     },
     pinCover: async (trackId, url, authHeader) => {

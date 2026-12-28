@@ -308,7 +308,9 @@ class RecognizeForegroundService : Service() {
     try {
       while (sessionState != SessionState.IDLE && isCurrentWorker(generation)) {
         if (sessionState == SessionState.PAUSED) {
-          sleepQuietly(80)
+          sessionSignal.awaitWhile(
+            { sessionState == SessionState.PAUSED && isCurrentWorker(generation) },
+          )
           continue
         }
         val iterationOk = runCatching {
@@ -1135,20 +1137,11 @@ class RecognizeForegroundService : Service() {
   }
 
   private fun sleepWhileListening(ms: Long, generation: Long) {
-    var remaining = ms
-    while (remaining > 0L && sessionState == SessionState.LISTENING && isCurrentWorker(generation)) {
-      val step = minOf(remaining, 100L)
-      sleepQuietly(step)
-      remaining -= step
-    }
-  }
-
-  private fun sleepQuietly(ms: Long) {
-    try {
-      Thread.sleep(ms)
-    } catch (_: InterruptedException) {
-      Thread.currentThread().interrupt()
-    }
+    if (ms <= 0L) return
+    sessionSignal.awaitWhile(
+      condition = { sessionState == SessionState.LISTENING && isCurrentWorker(generation) },
+      timeoutMs = ms,
+    )
   }
 
   companion object {
@@ -1157,12 +1150,16 @@ class RecognizeForegroundService : Service() {
     const val ACTION_RESUME = "me.c137.grace.action.RECOGNIZE_RESUME"
     const val ACTION_STOP = "me.c137.grace.action.RECOGNIZE_STOP"
 
+    private val sessionSignal = RecognizeWaitSignal()
+
     @Volatile
     var sessionState: SessionState = SessionState.IDLE
       private set
 
     internal fun setSessionState(next: SessionState) {
-      sessionState = next
+      sessionSignal.updateAndSignal {
+        sessionState = next
+      }
     }
 
     private const val TAG = "GraceRecognize"

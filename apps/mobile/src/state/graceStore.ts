@@ -52,6 +52,7 @@ import {
   OFFLINE_DOWNLOAD_CONCURRENCY,
   type OfflinePolicyId,
   planOfflinePolicyReconcile,
+  PolicyManagedPinsPersister,
   runBoundedPool,
 } from "./offlinePolicy.logic.ts";
 import { selectGraceSnapshot, type GraceSelectorCacheRef } from "./graceSelectorCache.ts";
@@ -373,21 +374,21 @@ export function writeStoredTapArtworkSideToSeek(enabled: boolean): void {
   gracePlatform().setItem(STORAGE_TAP_ARTWORK_SEEK, enabled ? "1" : "0");
 }
 
-function readPolicyManagedPins(): Set<string> {
-  const raw = gracePlatform().getItem(PREF_POLICY_PINS_KEY);
-  if (!raw) return new Set();
-  try {
-    const parsed = JSON.parse(raw) as unknown;
-    return Array.isArray(parsed)
-      ? new Set(parsed.filter((item): item is string => typeof item === "string"))
-      : new Set();
-  } catch {
-    return new Set();
-  }
-}
+let policyManagedPinsPersister: PolicyManagedPinsPersister | null = null;
 
-function writePolicyManagedPins(ids: ReadonlySet<string>): void {
-  gracePlatform().setItem(PREF_POLICY_PINS_KEY, JSON.stringify([...ids]));
+function getPolicyManagedPinsPersister(): PolicyManagedPinsPersister {
+  if (policyManagedPinsPersister === null) {
+    policyManagedPinsPersister = new PolicyManagedPinsPersister({
+      storage: {
+        getItem: (key) => gracePlatform().getItem(key) ?? null,
+        setItem: (key, value) => gracePlatform().setItem(key, value),
+        removeItem: (key) => gracePlatform().removeItem(key),
+      },
+      manifestKey: PREF_POLICY_PINS_KEY,
+      chunkKeyPrefix: `${PREF_POLICY_PINS_KEY}.chunk.`,
+    });
+  }
+  return policyManagedPinsPersister;
 }
 
 export interface OfflineReconcileProgress {
@@ -513,6 +514,8 @@ export async function reconcileOfflinePolicy(
   if (policy !== activeReconcilePolicy) {
     failedPinCooldownUntil.clear();
   }
+  const managedPins = getPolicyManagedPinsPersister();
+  managedPins.flush();
 
   const epoch = ++reconcileEpoch;
   activeReconcilePolicy = policy;
@@ -521,6 +524,7 @@ export async function reconcileOfflinePolicy(
   if (policy === "custom") {
     reconcileInFlight = false;
     failedPinCooldownUntil.clear();
+    managedPins.flush();
     setOfflineProgress({ active: false, completed: 0, total: 0, failed: 0, currentTitle: "" });
     return;
   }
@@ -534,19 +538,18 @@ export async function reconcileOfflinePolicy(
       if (!snap.connected) return;
 
       const desiredIds = computeRemoteDesiredOfflineIds(snap, policy);
-      const managed = readPolicyManagedPins();
       const plan = planOfflinePolicyReconcile({
         desiredIds,
         pinnedTrackIds: snap.pinnedTrackIds,
         pinningTrackIds: snap.pinningTrackIds,
-        managedPins: managed,
+        managedPins: managedPins.ids,
       });
 
       const unpinIdSet = new Set<string>(plan.unpinIds);
       let managedChanged = false;
       for (const staleId of plan.staleManagedIds) {
         if (unpinIdSet.has(staleId)) continue;
-        managed.delete(staleId);
+        managedPins.delete(staleId);
         failedPinCooldownUntil.delete(staleId);
         managedChanged = true;
       }
@@ -556,24 +559,24 @@ export async function reconcileOfflinePolicy(
         const result = await store.unpinTracks(plan.unpinIds, () => epoch === reconcileEpoch);
         unpinFailures = result.failedIds.length;
         for (const id of result.unpinnedIds) {
-          managed.delete(id);
+          managedPins.delete(id);
           failedPinCooldownUntil.delete(id);
           managedChanged = true;
         }
         for (const id of result.skippedIds) {
-          managed.delete(id);
+          managedPins.delete(id);
           failedPinCooldownUntil.delete(id);
           managedChanged = true;
         }
         if (result.cancelled || epoch !== reconcileEpoch) {
           if (managedChanged) {
-            writePolicyManagedPins(managed);
+            managedPins.flush();
           }
           return;
         }
       }
       if (managedChanged) {
-        writePolicyManagedPins(managed);
+        managedPins.flush();
       }
 
       const nowMs = Date.now();
@@ -599,18 +602,11 @@ export async function reconcileOfflinePolicy(
 
       const byId = reconcileTracksByIdFor(snap.tracks);
       const activeDownloads = new Map<TrackId, string>();
-      let managedDirtyCount = 0;
       let lastProgressEmitMs = 0;
       let pendingProgressTimer: ReturnType<typeof setTimeout> | null = null;
       const markManaged = (id: TrackId) => {
         failedPinCooldownUntil.delete(id);
-        if (managed.has(id)) return;
-        managed.add(id);
-        managedDirtyCount += 1;
-        if (managedDirtyCount >= 10) {
-          managedDirtyCount = 0;
-          writePolicyManagedPins(managed);
-        }
+        managedPins.add(id);
       };
       const flushActiveProgress = () => {
         if (pendingProgressTimer !== null) {
@@ -678,16 +674,14 @@ export async function reconcileOfflinePolicy(
           clearTimeout(pendingProgressTimer);
           pendingProgressTimer = null;
         }
-        if (epoch === reconcileEpoch && managedDirtyCount > 0) {
-          managedDirtyCount = 0;
-          writePolicyManagedPins(managed);
-        }
+        managedPins.flush();
       }
 
       if (epoch !== reconcileEpoch) return;
       setOfflineProgress({ active: false, completed, total, failed, currentTitle: "" });
     } while (reconcileRerunRequested);
   } finally {
+    managedPins.flush();
     if (epoch === reconcileEpoch) {
       reconcileInFlight = false;
       activeReconcilePolicy = null;
@@ -869,6 +863,8 @@ export function getGraceStore(): GraceClientStore {
     store.setAppVisible(visible);
     if (visible) {
       syncArtworkHueFromSnapshot();
+    } else {
+      getPolicyManagedPinsPersister().flush();
     }
   });
 

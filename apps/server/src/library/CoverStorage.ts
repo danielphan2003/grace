@@ -21,6 +21,10 @@ export const storeCanonicalCoverFromSource = Effect.fn(
   store: LibraryStore.LibraryStore["Service"],
   sourceBytes: Uint8Array,
   sourceMimeType: string,
+  options?: {
+    readonly deferOptimization?: boolean;
+    readonly optimizationDisabled?: boolean;
+  },
 ) {
   const sourceHash = contentHash(sourceBytes);
   const existing = yield* store.getCoverMeta(sourceHash);
@@ -29,6 +33,41 @@ export const storeCanonicalCoverFromSource = Effect.fn(
   if (Option.isSome(existing) && !needsUpgrade) {
     return sourceHash;
   }
+
+  const optimizationDisabled = options?.optimizationDisabled === true;
+  const deferOptimization = options?.deferOptimization ?? true;
+  if (optimizationDisabled || deferOptimization) {
+    const rawCover = {
+      mimeType: sourceMimeType,
+      data: sourceBytes,
+      sizeBytes: sourceBytes.byteLength,
+      optimizeAttempted: !CoverVariants.isCanonicalCoverOptimizable(
+        sourceMimeType,
+        sourceBytes.byteLength,
+      ),
+    };
+    if (!needsUpgrade) {
+      yield* store.upsertCover({ hash: sourceHash, ...rawCover });
+      return sourceHash;
+    }
+    // Derive a fresh hash from the raw source so clients holding the previous cover URL
+    // fetch the upgraded image immediately; the background optimizer later replaces the
+    // bytes under the same stable hash and bumps the cover content version for ETags.
+    const upgradedHash = contentHash(sourceBytes, ":canonical-upgrade");
+    const existingUpgraded = yield* store.getCoverMeta(upgradedHash);
+    if (Option.isNone(existingUpgraded)) {
+      yield* store.upsertCover({ hash: upgradedHash, ...rawCover });
+    } else if (
+      CoverVariants.shouldReplaceCanonicalCover(
+        Option.getOrUndefined(existingUpgraded),
+        sourceBytes,
+      )
+    ) {
+      yield* store.replaceCover({ hash: upgradedHash, ...rawCover });
+    }
+    return upgradedHash;
+  }
+
   const optimized = yield* Effect.promise(() =>
     CoverVariants.optimizeCanonicalCover(sourceBytes, sourceMimeType),
   );

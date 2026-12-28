@@ -468,8 +468,26 @@ export const selectCoverFormat = (acceptHeader: string | undefined): CoverFormat
   return "jpeg";
 };
 
-export const coverVariantEtag = (hash: string, width?: CoverWidth, format?: CoverFormat): string =>
-  width !== undefined && format !== undefined ? `${hash}-w${width}-${format}` : hash;
+export const isCanonicalCoverOptimizable = (mimeType: string, sizeBytes: number): boolean => {
+  const normalized = mimeType.trim().toLowerCase();
+  return (
+    normalized !== "image/webp" &&
+    normalized !== "image/avif" &&
+    sizeBytes > CANONICAL_COVER_OPTIMIZE_MIN_BYTES
+  );
+};
+
+export const coverVariantEtag = (
+  hash: string,
+  width?: CoverWidth,
+  format?: CoverFormat,
+  version = 0,
+): string => {
+  const versioned = version > 0 ? `${hash}-v${version}` : hash;
+  return width !== undefined && format !== undefined
+    ? `${versioned}-w${width}-${format}`
+    : versioned;
+};
 
 export const coverVariantMimeType = (format: CoverFormat): string =>
   format === "avif" ? "image/avif" : format === "webp" ? "image/webp" : "image/jpeg";

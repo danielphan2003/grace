@@ -272,9 +272,7 @@ export const layer = Layer.effect(
           ok: false as const,
           reason: error instanceof Error ? error.message : String(error),
         }),
-      }).pipe(
-        Effect.catch((err) => Effect.succeed(err)),
-      );
+      }).pipe(Effect.catch((err) => Effect.succeed(err)));
 
       if (!candidatesResult.ok) {
         yield* Effect.logWarning("Cover upgrade candidate lookup failed").pipe(
@@ -415,6 +413,10 @@ export const layer = Layer.effect(
               store,
               fetched.data,
               fetched.mimeType,
+              {
+                deferOptimization: config.deferCoverOptimization !== false,
+                optimizationDisabled: config.coverOptimizationDisabled === true,
+              },
             ).pipe(Effect.option);
             if (Option.isSome(hashOpt)) {
               const cursorOpt = yield* store
@@ -436,6 +438,10 @@ export const layer = Layer.effect(
         store,
         fetched.data,
         fetched.mimeType,
+        {
+          deferOptimization: config.deferCoverOptimization !== false,
+          optimizationDisabled: config.coverOptimizationDisabled === true,
+        },
       ).pipe(
         Effect.tapError((error) =>
           Effect.logWarning("Cover upgrade failed to store canonical cover").pipe(

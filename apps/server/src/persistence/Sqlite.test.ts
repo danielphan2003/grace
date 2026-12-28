@@ -9,6 +9,7 @@ import * as SqlClient from "effect/sql/SqlClient";
 
 import { describe, expect, it } from "../testing/effectTest.ts";
 import * as Migrations from "./Migrations.ts";
+import Migration0035 from "./Migrations/035_CoverOptimizationQueue.ts";
 import Migration0025 from "./Migrations/025_CoverOptimizeAttemptedAndPartialIndexes.ts";
 import Migration0029 from "./Migrations/029_UpgraderAndCoverIndexes.ts";
 import Migration0030 from "./Migrations/030_NormalizeArtistCredits.ts";
@@ -1046,5 +1047,142 @@ describe("@grace/server/persistence/Sqlite", () => {
         expect(indexed[0]?.count).toBe(900);
       }).pipe(Effect.provide(sqliteLayer));
     }).pipe(Effect.provide(baseLayer)),
+  );
+
+  it.effect(
+    "upgrades pre-migration-35 cover tables idempotently with queue defaults and pending index",
+    () =>
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const dir = yield* fs.makeTempDirectoryScoped({ prefix: "grace-m35-test-" });
+        const dbPath = path.join(dir, "grace.sqlite");
+        const rawBytes = new Uint8Array(20_000).fill(0x5a);
+        const openLayer = () =>
+          Sqlite.makeLayer(bunDriver, {
+            filename: dbPath,
+            backgroundMaintenance: false,
+          }).pipe(Layer.provide(baseLayer));
+
+        yield* Effect.gen(function* () {
+          const writer = yield* SqlClient.SqlClient;
+          yield* writer`
+            INSERT INTO covers (hash, mime_type, data, size_bytes, optimize_attempted, width, height)
+            VALUES
+              ('rawcover000000000000001', 'image/png', ${rawBytes}, ${rawBytes.byteLength}, 0, 1024, 1024),
+              ('webpcover00000000000001', 'image/webp', ${rawBytes}, ${rawBytes.byteLength}, 0, 1024, 1024),
+              ('exhaustedcover000000001', 'image/jpeg', ${rawBytes}, ${rawBytes.byteLength}, 1, 1024, 1024)
+          `;
+          yield* writer`DROP INDEX IF EXISTS idx_covers_optimize_pending`;
+          yield* writer`ALTER TABLE covers DROP COLUMN optimize_attempts`;
+          yield* writer`ALTER TABLE covers DROP COLUMN optimize_next_attempt_at`;
+          yield* writer`ALTER TABLE covers DROP COLUMN content_version`;
+          yield* writer`DELETE FROM effect_sql_migrations WHERE migration_id >= 35`;
+          const legacyColumns = yield* writer<{ readonly name: string }>`PRAGMA table_info(covers)`;
+          expect(legacyColumns.some((column) => column.name === "content_version")).toBe(false);
+        }).pipe(Effect.provide(openLayer()));
+
+        yield* Effect.gen(function* () {
+          const writer = yield* SqlClient.SqlClient;
+          const columns = yield* writer<{
+            readonly name: string;
+            readonly notnull: number;
+            readonly dflt_value: string | null;
+          }>`PRAGMA table_info(covers)`;
+          for (const columnName of [
+            "optimize_attempts",
+            "optimize_next_attempt_at",
+            "content_version",
+          ]) {
+            const matching = columns.filter((column) => column.name === columnName);
+            expect(matching).toHaveLength(1);
+            expect(matching[0]?.notnull).toBe(1);
+            expect(matching[0]?.dflt_value).toBe("0");
+          }
+          const queuedRows = yield* writer<{
+            readonly hash: string;
+            readonly optimize_attempts: number;
+            readonly optimize_next_attempt_at: number;
+            readonly content_version: number;
+          }>`
+            SELECT hash, optimize_attempts, optimize_next_attempt_at, content_version
+            FROM covers
+            ORDER BY hash ASC
+          `;
+          expect(queuedRows).toHaveLength(3);
+          for (const row of queuedRows) {
+            expect(row.optimize_attempts).toBe(0);
+            expect(row.optimize_next_attempt_at).toBe(0);
+            expect(row.content_version).toBe(0);
+          }
+          const indexRows = yield* writer<{ readonly name: string }>`
+            SELECT name FROM sqlite_schema
+            WHERE type = 'index' AND name = 'idx_covers_optimize_pending'
+          `;
+          expect(indexRows).toHaveLength(1);
+
+          yield* Migration0035;
+          yield* Migration0035;
+          const columnsAfterRerun = yield* writer<{ readonly name: string }>`
+            PRAGMA table_info(covers)
+          `;
+          for (const columnName of [
+            "optimize_attempts",
+            "optimize_next_attempt_at",
+            "content_version",
+          ]) {
+            expect(columnsAfterRerun.filter((column) => column.name === columnName)).toHaveLength(
+              1,
+            );
+          }
+          const pending = yield* writer<{ readonly hash: string }>`
+            SELECT hash FROM covers
+            WHERE LOWER(TRIM(mime_type)) NOT IN ('image/webp', 'image/avif')
+              AND size_bytes > 1024
+              AND optimize_attempted = 0
+              AND optimize_attempts >= 0
+              AND optimize_attempts < 3
+              AND optimize_next_attempt_at <= 0
+            ORDER BY size_bytes DESC, hash ASC
+            LIMIT 10
+          `;
+          expect(pending.map((row) => row.hash)).toEqual(["rawcover000000000000001"]);
+          const plan = yield* writer<{ readonly detail: string }>`
+            EXPLAIN QUERY PLAN
+            SELECT hash FROM covers
+            WHERE LOWER(TRIM(mime_type)) NOT IN ('image/webp', 'image/avif')
+              AND size_bytes > 1024
+              AND optimize_attempted = 0
+              AND optimize_attempts >= 0
+              AND optimize_attempts < 3
+              AND optimize_next_attempt_at <= 0
+            ORDER BY size_bytes DESC, hash ASC
+            LIMIT 10
+          `;
+          expect(plan.map((row) => row.detail).join("\n")).toContain("idx_covers_optimize_pending");
+        }).pipe(Effect.provide(openLayer()));
+
+        yield* Effect.gen(function* () {
+          const writer = yield* SqlClient.SqlClient;
+          yield* writer`DROP INDEX IF EXISTS idx_covers_optimize_pending`;
+          yield* writer`ALTER TABLE covers DROP COLUMN content_version`;
+          yield* writer`DELETE FROM effect_sql_migrations WHERE migration_id >= 35`;
+        }).pipe(Effect.provide(openLayer()));
+
+        yield* Effect.gen(function* () {
+          const writer = yield* SqlClient.SqlClient;
+          const columns = yield* writer<{ readonly name: string }>`PRAGMA table_info(covers)`;
+          expect(columns.filter((column) => column.name === "content_version")).toHaveLength(1);
+          expect(columns.filter((column) => column.name === "optimize_attempts")).toHaveLength(1);
+          expect(
+            columns.filter((column) => column.name === "optimize_next_attempt_at"),
+          ).toHaveLength(1);
+          const indexRows = yield* writer<{ readonly name: string }>`
+            SELECT name FROM sqlite_schema
+            WHERE type = 'index' AND name = 'idx_covers_optimize_pending'
+          `;
+          expect(indexRows).toHaveLength(1);
+        }).pipe(Effect.provide(openLayer()));
+      }).pipe(Effect.provide(baseLayer)),
   );
 });

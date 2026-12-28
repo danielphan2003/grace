@@ -45,6 +45,8 @@ import {
   type ExternalArtistMetadata,
   fetchAlbumMetadata,
   fetchArtistMetadata,
+  METADATA_BACKGROUND_ENRICHMENT_DEADLINE_MS,
+  parseMetadataEnrichmentDeadlineMs,
 } from "./ArtistAlbumMetadata.ts";
 import {
   inferItunesCountries,
@@ -146,6 +148,9 @@ const respondForAcquisitionError = (response: NodeHttp.ServerResponse, error: un
 };
 
 const MAX_QUERY_LENGTH = 200;
+
+const metadataEnrichmentDeadlineMs = (): number =>
+  parseMetadataEnrichmentDeadlineMs(process.env.GRACE_METADATA_ENRICHMENT_DEADLINE_MS);
 const MAX_OUTPUT_BYTES = 4 * 1024 * 1024;
 const MAX_AUDIO_BYTES = 64 * 1024 * 1024;
 const MAX_AUDIO_CACHE_BYTES = 96 * 1024 * 1024;
@@ -2737,11 +2742,21 @@ const handleAcquisitionRequest = async (
         json(response, { error: "invalid artist name" }, 400);
         return;
       }
-      const metadata = await runSingleFlight(artistMetadataInflight, name, () =>
-        fetchArtistMetadata(name, {
-          youtubeArtist: (artistName) =>
-            getYoutube().then((provider) => provider.getMusicArtistProfile(artistName)),
-        }),
+      const fullEnrichment = url.searchParams.get("enrichment") === "full";
+      const metadata = await runSingleFlight(
+        artistMetadataInflight,
+        fullEnrichment ? `full:${name}` : name,
+        () =>
+          fetchArtistMetadata(name, {
+            youtubeArtist: (artistName) =>
+              getYoutube().then((provider) => provider.getMusicArtistProfile(artistName)),
+            ...(fullEnrichment
+              ? {
+                  enrichmentDeadlineMs: METADATA_BACKGROUND_ENRICHMENT_DEADLINE_MS,
+                  enrichmentProviderTimeoutMs: METADATA_BACKGROUND_ENRICHMENT_DEADLINE_MS,
+                }
+              : { enrichmentDeadlineMs: metadataEnrichmentDeadlineMs() }),
+          }),
       );
       json(response, metadata, 200);
       return;
@@ -2759,9 +2774,16 @@ const handleAcquisitionRequest = async (
         json(response, { error: "invalid artist or album" }, 400);
         return;
       }
-      const key = JSON.stringify([artist, album]);
+      const fullEnrichment = url.searchParams.get("enrichment") === "full";
+      const key = JSON.stringify([artist, album, fullEnrichment]);
+      const enrichmentOptions = fullEnrichment
+        ? {
+            enrichmentDeadlineMs: METADATA_BACKGROUND_ENRICHMENT_DEADLINE_MS,
+            enrichmentProviderTimeoutMs: METADATA_BACKGROUND_ENRICHMENT_DEADLINE_MS,
+          }
+        : { enrichmentDeadlineMs: metadataEnrichmentDeadlineMs() };
       const metadata = await runSingleFlight(albumMetadataInflight, key, () =>
-        fetchAlbumMetadata(artist, album),
+        fetchAlbumMetadata(artist, album, enrichmentOptions),
       );
       json(response, metadata, 200);
       return;

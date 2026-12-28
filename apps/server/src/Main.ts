@@ -4,6 +4,7 @@ import * as CoverUpgrader from "./acquisition/CoverUpgrader.ts";
 import * as LosslessUpgrader from "./acquisition/LosslessUpgrader.ts";
 import * as LyricsEnricher from "./acquisition/LyricsEnricher.ts";
 import * as AuthService from "./auth/AuthService.ts";
+import * as MetadataRefresh from "./http/MetadataRefresh.ts";
 import * as Routes from "./http/Routes.ts";
 import * as SubsonicRoutes from "./http/SubsonicRoutes.ts";
 import * as AudioMuseClient from "./library/AudioMuseClient.ts";
@@ -25,9 +26,11 @@ const enrichmentServices = Layer.mergeAll(LibraryScanner.layer, LyricsEnricher.l
   Layer.provideMerge(coreServices),
 );
 
-export const services = Layer.mergeAll(LosslessUpgrader.layer, CoverUpgrader.layer).pipe(
-  Layer.provideMerge(enrichmentServices),
-);
+export const services = Layer.mergeAll(
+  LosslessUpgrader.layer,
+  CoverUpgrader.layer,
+  MetadataRefresh.layer,
+).pipe(Layer.provideMerge(enrichmentServices));
 
 export const router = Layer.mergeAll(
   Routes.layer,

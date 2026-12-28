@@ -77,6 +77,7 @@ import * as SyncHub from "../sync/SyncHub.ts";
 import * as GraceOperations from "./GraceOperations.ts";
 import { makeRpcRoutes } from "./GraceRpcRoutes.ts";
 import * as HttpConditional from "./HttpConditional.ts";
+import * as MetadataRefresh from "./MetadataRefresh.ts";
 import {
   httpBadGateway,
   httpBadRequest,
@@ -791,6 +792,7 @@ const apiRoutes = Effect.gen(function* () {
     | MediaFiles.MediaFiles
     | SyncHub.SyncHub
     | ServerConfig.ServerConfig
+    | MetadataRefresh.MetadataRefresh
   >();
   const finalizeHandler = <A, E, R>(effect: Effect.Effect<A, E, R>) =>
     withHttpFailureResponse(Effect.provideContext(effect, apiServices));

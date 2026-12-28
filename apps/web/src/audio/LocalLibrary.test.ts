@@ -17,6 +17,7 @@ import {
   readXmlAttr,
   supportsDirectoryPicker,
 } from "./LocalLibrary.ts";
+import { resetSha256FallbackCacheForTests } from "./sha256.ts";
 
 const FIXED_NOW_MS = 1_700_000_000_000;
 
@@ -480,7 +481,15 @@ beforeEach(() => {
 afterEach(() => {
   vi.unstubAllGlobals();
   vi.restoreAllMocks();
+  resetSha256FallbackCacheForTests();
 });
+
+const stubInsecureCrypto = (): void => {
+  const realCrypto = globalThis.crypto;
+  vi.stubGlobal("crypto", {
+    getRandomValues: realCrypto.getRandomValues.bind(realCrypto),
+  });
+};
 
 describe("LocalLibrary metadata parsers", () => {
   it("extracts FLAC STREAMINFO, VORBIS_COMMENT, and PICTURE cover art", () => {
@@ -1477,6 +1486,184 @@ describe("LocalLibrary storage and import", () => {
 
     expect((await lib.loadTracks()).map((track) => track.id)).toEqual([seededTrack.id]);
     expect(idbSpy).toHaveBeenCalledTimes(3);
+  });
+
+  it("hashes local track and cover IDs identically on secure and insecure origins", async () => {
+    vi.stubGlobal("indexedDB", new MemoryIndexedDbFactory());
+    const cover = new Uint8Array([0x89, 0x50, 0x4e, 0x47, 9, 8, 7, 6]);
+    const flacBytes = buildFlacFile({
+      comments: ["TITLE=Origin Parity", "ARTIST=Test"],
+      coverBytes: cover,
+    });
+    const secureLib = new LocalLibrary();
+    const secureTrack = (
+      await secureLib.importFiles(
+        [createFakeFile("parity.flac", flacBytes, "audio/flac")],
+        FIXED_NOW_MS,
+      )
+    ).importedTracks[0]!;
+
+    stubInsecureCrypto();
+    resetSha256FallbackCacheForTests();
+    const insecureLib = new LocalLibrary();
+    const insecureTrack = (
+      await insecureLib.importFiles(
+        [createFakeFile("parity.flac", flacBytes, "audio/flac")],
+        FIXED_NOW_MS,
+      )
+    ).importedTracks[0]!;
+
+    expect(secureTrack.id).toMatch(/^local_[0-9a-f]{24}$/u);
+    expect(secureTrack.coverHash).toMatch(/^local_cov_[0-9a-f]{24}$/u);
+    expect(insecureTrack.id).toBe(secureTrack.id);
+    expect(insecureTrack.coverHash).toBe(secureTrack.coverHash);
+    expect(isLocalTrackId(insecureTrack.id)).toBe(true);
+    expect(isLocalCoverHash(insecureTrack.coverHash!)).toBe(true);
+    const insecureCover = await insecureLib.readCoverBlob(insecureTrack.coverHash!);
+    expect(new Uint8Array(await insecureCover!.arrayBuffer())).toEqual(cover);
+    const reloaded = new LocalLibrary();
+    expect((await reloaded.loadTracks()).map((track) => track.id)).toEqual([secureTrack.id]);
+  });
+
+  it("keeps stable IDs, skip-key reuse, and content dedup under insecure fallback", async () => {
+    vi.stubGlobal("indexedDB", new MemoryIndexedDbFactory());
+    stubInsecureCrypto();
+    resetSha256FallbackCacheForTests();
+    const lib = new LocalLibrary();
+    const cover = new Uint8Array([0x89, 0x50, 0x4e, 0x47, 1, 2, 3, 4]);
+    const bytes = buildFlacFile({ comments: ["TITLE=Dedup"], coverBytes: cover });
+    const original = createFakeFile("original.flac", bytes, "audio/flac");
+    const originalSpy = vi.spyOn(original, "arrayBuffer");
+    const first = await lib.importFiles([original], FIXED_NOW_MS);
+    const firstTrack = first.importedTracks[0]!;
+    expect(originalSpy).toHaveBeenCalledTimes(1);
+
+    const repeated = await lib.importFiles([original], FIXED_NOW_MS + 5_000);
+    expect(repeated.importedTracks[0]?.id).toBe(firstTrack.id);
+    expect(originalSpy).toHaveBeenCalledTimes(1);
+
+    const renamed = createFakeFile("renamed.flac", bytes, "audio/flac", FIXED_NOW_MS + 1_000);
+    const renamedSpy = vi.spyOn(renamed, "arrayBuffer");
+    const byContent = await lib.importFiles([renamed], FIXED_NOW_MS + 10_000);
+    expect(renamedSpy).toHaveBeenCalledTimes(1);
+    expect(byContent.importedTracks[0]?.id).toBe(firstTrack.id);
+    expect(byContent.importedTracks[0]?.coverHash).toBe(firstTrack.coverHash);
+    expect(await lib.loadTracks()).toHaveLength(1);
+    const internals = lib as unknown as { readonly memoryCovers: Map<string, unknown> };
+    expect(internals.memoryCovers.size).toBe(1);
+
+    const duplicateLib = new LocalLibrary();
+    const duplicate = await duplicateLib.importFiles(
+      [
+        createFakeFile("dup-a.flac", bytes, "audio/flac"),
+        createFakeFile("dup-b.flac", bytes, "audio/flac"),
+      ],
+      FIXED_NOW_MS,
+    );
+    expect(duplicate.importedTracks.map((track) => track.id)).toEqual([
+      firstTrack.id,
+      firstTrack.id,
+    ]);
+    expect(await duplicateLib.loadTracks()).toHaveLength(1);
+  });
+
+  it("preserves persisted track IDs and skip-key matches after switching to insecure fallback", async () => {
+    const factory = new MemoryIndexedDbFactory();
+    vi.stubGlobal("indexedDB", factory);
+    const flacBytes = buildFlacFile({ comments: ["TITLE=Migrate"] });
+    const flacFile = createFakeFile("migrate.flac", flacBytes, "audio/flac");
+    const seeded = new LocalLibrary();
+    const first = await seeded.importFiles([flacFile], FIXED_NOW_MS);
+    const trackId = first.importedTracks[0]!.id;
+    expect(first.importedTracks[0]?.hasLyrics).toBe(false);
+
+    stubInsecureCrypto();
+    resetSha256FallbackCacheForTests();
+    const migrated = new LocalLibrary();
+    expect((await migrated.loadTracks()).map((track) => track.id)).toEqual([trackId]);
+    const lrc = createFakeFile("migrate.lrc", "[00:03.00]Migrated\n");
+    const audioReadSpy = vi.spyOn(flacFile, "arrayBuffer");
+    const result = await migrated.importFiles([flacFile, lrc], FIXED_NOW_MS + 10_000);
+    expect(audioReadSpy).not.toHaveBeenCalled();
+    expect(result.importedTracks[0]?.id).toBe(trackId);
+    expect(result.importedTracks[0]?.hasLyrics).toBe(true);
+    expect(result.updatedLyricsCount).toBe(1);
+    expect((await migrated.readLyrics(trackId))?.lines[0]?.text).toBe("Migrated");
+
+    await migrated.setLocalFavorite(trackId, true, FIXED_NOW_MS + 20_000);
+    await migrated.flushMeta();
+    const reloaded = new LocalLibrary();
+    expect((await reloaded.loadTracks()).map((track) => track.id)).toEqual([trackId]);
+    expect((await reloaded.readLyrics(trackId))?.lines[0]?.text).toBe("Migrated");
+    expect((await reloaded.loadLocalFavorites()).trackIds).toEqual([trackId]);
+  });
+
+  it("imports multi-file large inputs and deduplicates covers under insecure fallback", async () => {
+    vi.stubGlobal("indexedDB", new MemoryIndexedDbFactory());
+    const cover = new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x55, 0x66, 0x77, 0x88]);
+    const largeBytes = concatBytes(
+      buildFlacFile({ comments: ["TITLE=Large A"], coverBytes: cover }),
+      new Uint8Array(2 * 1024 * 1024 + 123).fill(7),
+    );
+    const smallBytes = buildFlacFile({ comments: ["TITLE=Small B"], coverBytes: cover });
+    const makeFiles = () => [
+      createFakeFile("large.flac", largeBytes, "audio/flac"),
+      createFakeFile("small.flac", smallBytes, "audio/flac"),
+      createFakeFile("large.lrc", "[00:01.00]Sidecar\n"),
+    ];
+
+    const secureLib = new LocalLibrary();
+    const secure = await secureLib.importFiles(makeFiles(), FIXED_NOW_MS);
+    stubInsecureCrypto();
+    resetSha256FallbackCacheForTests();
+    const insecureLib = new LocalLibrary();
+    const insecure = await insecureLib.importFiles(makeFiles(), FIXED_NOW_MS);
+
+    expect(secure.importedTracks).toHaveLength(2);
+    expect(insecure.importedTracks).toHaveLength(2);
+    expect(insecure.importedTracks.map((track) => track.id)).toEqual(
+      secure.importedTracks.map((track) => track.id),
+    );
+    expect(insecure.importedTracks.map((track) => track.coverHash)).toEqual([
+      secure.importedTracks[0]?.coverHash,
+      secure.importedTracks[0]?.coverHash,
+    ]);
+    expect(insecure.importedTracks[0]?.hasLyrics).toBe(true);
+    const largeTrack = insecure.importedTracks.find(
+      (track) => track.sizeBytes === largeBytes.byteLength,
+    )!;
+    expect(largeTrack.id).toMatch(/^local_[0-9a-f]{24}$/u);
+    const audioBlob = await insecureLib.readAudioBlob(largeTrack.id);
+    expect(audioBlob?.size).toBe(largeBytes.byteLength);
+    const internals = insecureLib as unknown as { readonly memoryCovers: Map<string, unknown> };
+    expect(internals.memoryCovers.size).toBe(1);
+    const reloaded = new LocalLibrary();
+    expect((await reloaded.loadTracks()).map((track) => track.id).sort()).toEqual(
+      secure.importedTracks.map((track) => track.id).sort(),
+    );
+  });
+
+  it("imports with pure-JS hashing when insecure and WebAssembly is unavailable", async () => {
+    vi.stubGlobal("indexedDB", new MemoryIndexedDbFactory());
+    const cover = new Uint8Array([0x89, 0x50, 0x4e, 0x47, 4, 3, 2, 1]);
+    const bytes = buildFlacFile({ comments: ["TITLE=No WASM"], coverBytes: cover });
+    const secureLib = new LocalLibrary();
+    const secureTrack = (
+      await secureLib.importFiles(
+        [createFakeFile("nowasm.flac", bytes, "audio/flac")],
+        FIXED_NOW_MS,
+      )
+    ).importedTracks[0]!;
+
+    stubInsecureCrypto();
+    resetSha256FallbackCacheForTests();
+    vi.stubGlobal("WebAssembly", undefined);
+    const lib = new LocalLibrary();
+    const track = (
+      await lib.importFiles([createFakeFile("nowasm.flac", bytes, "audio/flac")], FIXED_NOW_MS)
+    ).importedTracks[0]!;
+    expect(track.id).toBe(secureTrack.id);
+    expect(track.coverHash).toBe(secureTrack.coverHash);
   });
 });
 

@@ -436,7 +436,6 @@ kt_jvm_test(
 test_suite(
     name = "unit_tests",
     tests = [
-        ":wait_signal_test",
         ":artwork_hue_extractor_test",
         ":local_library_scan_test",
         ":nitro_renderer_list_item_patch_test",
@@ -445,6 +444,7 @@ test_suite(
         ":recognize_audio_engine_test",
         ":track_index_cache_test",
         ":volume_hold_skip_machine_test",
+        ":wait_signal_test",
     ],
 )
 

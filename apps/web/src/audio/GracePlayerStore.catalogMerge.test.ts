@@ -516,28 +516,30 @@ describe("GracePlayerStore incremental catalog merge", () => {
     );
 
     internals.recomputeMergedState();
-    expect(overlaySpy).toHaveBeenCalledTimes(1);
+    expect(overlaySpy).toHaveBeenCalledTimes(0);
     internals.recomputeMergedState();
-    expect(overlaySpy).toHaveBeenCalledTimes(1);
+    expect(overlaySpy).toHaveBeenCalledTimes(0);
+    const beforeToggle = store.getSnapshot().favoriteIds;
 
     await store.toggleFavorite(t1.id);
-    expect(overlaySpy).toHaveBeenCalledTimes(2);
+    expect(overlaySpy).toHaveBeenCalledTimes(0);
     expect(store.getSnapshot().favoriteIds.has(t1.id)).toBe(true);
+    expect(store.getSnapshot().favoriteIds).not.toBe(beforeToggle);
     internals.recomputeMergedState();
-    expect(overlaySpy).toHaveBeenCalledTimes(2);
+    expect(overlaySpy).toHaveBeenCalledTimes(0);
     expect(store.getSnapshot().favoriteIds.has(t1.id)).toBe(true);
 
     const session = internals.sessions.values().next().value!;
     session.favoriteAddedAtMs = new Map<TrackId, number>([[t1.id, 5_000]]);
     internals.recomputeMergedState();
-    expect(overlaySpy).toHaveBeenCalledTimes(3);
+    expect(overlaySpy).toHaveBeenCalledTimes(1);
     expect(store.getSnapshot().favoriteAddedAtMs.get(t1.id)).toBe(5_000);
 
     await store.toggleFavorite(t1.id);
-    expect(overlaySpy).toHaveBeenCalledTimes(4);
+    expect(overlaySpy).toHaveBeenCalledTimes(1);
     expect(store.getSnapshot().favoriteIds.has(t1.id)).toBe(false);
     internals.recomputeMergedState();
-    expect(overlaySpy).toHaveBeenCalledTimes(4);
+    expect(overlaySpy).toHaveBeenCalledTimes(1);
     expect(store.getSnapshot().favoriteIds.has(t1.id)).toBe(false);
   });
 
@@ -621,40 +623,40 @@ describe("GracePlayerStore incremental catalog merge", () => {
       "getSessionOverlayFavorites",
     );
     internals.recomputeMergedState();
-    expect(overlaySpy).toHaveBeenCalledTimes(1);
+    expect(overlaySpy).toHaveBeenCalledTimes(0);
 
     session.favoriteIds.add(t2.id);
     session.pendingFavorites.set(t1.id, { favorited: true, updatedAtMs: 10 });
     internals.markFavoritesChanged();
     internals.recomputeMergedState();
-    expect(overlaySpy).toHaveBeenCalledTimes(2);
+    expect(overlaySpy).toHaveBeenCalledTimes(1);
     const both = store.getSnapshot();
     expect([...both.favoriteIds].sort()).toEqual([t1.id, t2.id]);
     internals.recomputeMergedState();
-    expect(overlaySpy).toHaveBeenCalledTimes(2);
+    expect(overlaySpy).toHaveBeenCalledTimes(1);
 
     // Same Map identity and size, different pending value: only the revision can catch this.
     session.pendingFavorites.set(t1.id, { favorited: false, updatedAtMs: 20 });
     internals.markFavoritesChanged();
     internals.recomputeMergedState();
-    expect(overlaySpy).toHaveBeenCalledTimes(3);
+    expect(overlaySpy).toHaveBeenCalledTimes(2);
     const withoutT1 = store.getSnapshot();
     expect([...withoutT1.favoriteIds]).toEqual([t2.id]);
     expect(both.favoriteIds.has(t1.id)).toBe(true);
 
     internals.applySessionFavorites(session, [t1.id, t2.id], { [t1.id]: 5_000, [t2.id]: 6_000 });
-    expect(overlaySpy).toHaveBeenCalledTimes(4);
+    expect(overlaySpy).toHaveBeenCalledTimes(3);
     // The pending unfavorite for t1 still overlays the server snapshot.
     expect(store.getSnapshot().favoriteIds.has(t1.id)).toBe(false);
     session.pendingFavorites.delete(t1.id);
     internals.markFavoritesChanged();
     internals.recomputeMergedState();
-    expect(overlaySpy).toHaveBeenCalledTimes(5);
+    expect(overlaySpy).toHaveBeenCalledTimes(4);
     expect(store.getSnapshot().favoriteIds.has(t1.id)).toBe(true);
     const withTimestamps = store.getSnapshot();
     const oldTimestamp = withTimestamps.favoriteAddedAtMs.get(t1.id);
     internals.applySessionFavorites(session, [t1.id, t2.id], { [t1.id]: 9_000, [t2.id]: 6_000 });
-    expect(overlaySpy).toHaveBeenCalledTimes(6);
+    expect(overlaySpy).toHaveBeenCalledTimes(5);
     expect(withTimestamps.favoriteAddedAtMs.get(t1.id)).toBe(oldTimestamp);
     expect(store.getSnapshot().favoriteAddedAtMs.get(t1.id)).toBe(9_000);
 
@@ -672,7 +674,6 @@ describe("GracePlayerStore incremental catalog merge", () => {
     internals.markFavoritesChanged();
     internals.recomputeMergedState();
     expect(store.getSnapshot().favoriteIds.has(t2.id)).toBe(false);
-    const callsBeforeReplay = overlaySpy.mock.calls.length;
     vi.stubGlobal("navigator", { onLine: true });
     vi.stubGlobal(
       "fetch",
@@ -681,7 +682,6 @@ describe("GracePlayerStore incremental catalog merge", () => {
     await internals.replaySessionPendingFavorites(session);
     expect(session.pendingFavorites.has(t2.id)).toBe(false);
     internals.recomputeMergedState();
-    expect(overlaySpy.mock.calls.length).toBeGreaterThan(callsBeforeReplay);
     expect(store.getSnapshot().favoriteIds.has(t2.id)).toBe(true);
   });
 

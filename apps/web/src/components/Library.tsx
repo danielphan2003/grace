@@ -495,14 +495,26 @@ export function libraryRows(
       ),
     );
   }
+  if (tab !== "Favorites") return [];
   return cachedByKey(baseRowsCache, tracks, ["favorites", ...envKey, sort, favoriteIds], () => {
-    const favoriteOrder = new Map([...favoriteIds].map((id, idx) => [id, idx]));
-    return sortTrackRows(
-      envTracks.filter((t) => favoriteIds.has(t.id)),
-      sort,
-      false,
-      favoriteOrder,
-    );
+    if (sort === "Newest" || sort === "Oldest") {
+      const byId = trackMapFor(envTracks);
+      const rows: Track[] = [];
+      if (sort === "Newest") {
+        for (const id of favoriteIds) {
+          const track = byId.get(id);
+          if (track !== undefined) rows.push(track);
+        }
+      } else {
+        const ids = [...favoriteIds];
+        for (let index = ids.length - 1; index >= 0; index -= 1) {
+          const track = byId.get(ids[index]!);
+          if (track !== undefined) rows.push(track);
+        }
+      }
+      return rows;
+    }
+    return sortedEnvironmentTracks(state, sort).filter((track) => favoriteIds.has(track.id));
   });
 }
 

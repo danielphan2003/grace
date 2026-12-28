@@ -76,6 +76,194 @@ describe("GraceClientStore playback", () => {
     store.dispose();
   });
 
+  it("invalidates a pinned track's local audio URI after a playback error and falls back to remote streaming", () => {
+    const storage = makeStorage();
+    const audio = makeFakeAudio();
+    const pinnedIds = new Set<string>([sampleTrack.id]);
+    const invalidated: Array<string> = [];
+    const store = new GraceClientStore({
+      storage,
+      audio: audio.host,
+      offline: {
+        isTrackPinned: (id) => pinnedIds.has(id),
+        getLocalAudioUri: (id) => (pinnedIds.has(id) ? `file:///offline/${id}.audio` : null),
+        invalidateLocalAudioUri: (id) => {
+          invalidated.push(id);
+          pinnedIds.delete(id);
+        },
+        pinTrack: async (ref) => {
+          pinnedIds.add(ref.id);
+        },
+        unpinTrack: async (id) => {
+          pinnedIds.delete(id);
+        },
+        listPinnedTrackIds: () => [...pinnedIds],
+      },
+      fetch: async (url) => {
+        if (url.includes("/prewarm")) return jsonResponse({ ok: true });
+        return jsonResponse({});
+      },
+    });
+
+    store.setConnection({ serverUrl: "https://grace.c-137.me", token: "tok_pin" });
+    store.playQueue([sampleTrack], 0, "Library", true);
+    expect(audio.getQueue()[0]?.streamUrl).toBe(`file:///offline/${sampleTrack.id}.audio`);
+
+    audio.emitSnapshot(
+      makeAudioSnapshot({
+        isPlaying: false,
+        currentIndex: 0,
+        activeTrackId: sampleTrack.id,
+        error: "Audio unavailable",
+      }),
+    );
+
+    expect(invalidated).toEqual([sampleTrack.id]);
+    expect(store.buildAudioTrackRef(sampleTrack).streamUrl).toBe(
+      `https://grace.c-137.me/api/tracks/${sampleTrack.id}/stream`,
+    );
+    store.dispose();
+  });
+
+  it("invalidates a newly active pinned track even when the playback error text is unchanged", () => {
+    const storage = makeStorage();
+    const audio = makeFakeAudio();
+    const trackB: Track = { ...sampleTrack, id: "trk_2" as TrackId, title: "Houdini" };
+    const pinnedIds = new Set<string>([sampleTrack.id, trackB.id]);
+    const invalidated: Array<string> = [];
+    const store = new GraceClientStore({
+      storage,
+      audio: audio.host,
+      offline: {
+        isTrackPinned: (id) => pinnedIds.has(id),
+        getLocalAudioUri: (id) => (pinnedIds.has(id) ? `file:///offline/${id}.audio` : null),
+        invalidateLocalAudioUri: (id) => {
+          invalidated.push(id);
+          pinnedIds.delete(id);
+        },
+        pinTrack: async (ref) => {
+          pinnedIds.add(ref.id);
+        },
+        unpinTrack: async (id) => {
+          pinnedIds.delete(id);
+        },
+        listPinnedTrackIds: () => [...pinnedIds],
+      },
+      fetch: async (url) => {
+        if (url.includes("/prewarm")) return jsonResponse({ ok: true });
+        return jsonResponse({});
+      },
+    });
+
+    store.setConnection({ serverUrl: "https://grace.c-137.me", token: "tok_pin" });
+    store.playQueue([sampleTrack, trackB], 0, "Library", true);
+    audio.emitSnapshot(
+      makeAudioSnapshot({
+        isPlaying: false,
+        currentIndex: 0,
+        activeTrackId: sampleTrack.id,
+        error: "Audio unavailable",
+      }),
+    );
+    audio.emitSnapshot(
+      makeAudioSnapshot({
+        isPlaying: false,
+        currentIndex: 1,
+        activeTrackId: trackB.id,
+        durationMs: trackB.durationMs,
+        error: "Audio unavailable",
+      }),
+    );
+
+    expect(invalidated).toEqual([sampleTrack.id, trackB.id]);
+    store.dispose();
+  });
+
+  it("refreshes local offline state and revalidates the active pinned track on app resume", () => {
+    const storage = makeStorage();
+    const audio = makeFakeAudio();
+    const pinnedIds = new Set<string>([sampleTrack.id]);
+    const events: Array<string> = [];
+    const store = new GraceClientStore({
+      storage,
+      audio: audio.host,
+      offline: {
+        isTrackPinned: (id) => pinnedIds.has(id),
+        getLocalAudioUri: (id) => (pinnedIds.has(id) ? `file:///offline/${id}.audio` : null),
+        refreshLocalState: () => {
+          events.push("refresh");
+        },
+        revalidateLocalTrack: (id) => {
+          events.push(`revalidate:${id}`);
+        },
+        pinTrack: async (ref) => {
+          pinnedIds.add(ref.id);
+        },
+        unpinTrack: async (id) => {
+          pinnedIds.delete(id);
+        },
+        listPinnedTrackIds: () => [...pinnedIds],
+      },
+      fetch: async (url) => {
+        if (url.includes("/prewarm")) return jsonResponse({ ok: true });
+        return jsonResponse({});
+      },
+    });
+
+    store.setConnection({ serverUrl: "https://grace.c-137.me", token: "tok_pin" });
+    store.playQueue([sampleTrack], 0, "Library", true);
+    store.setAppVisible(false);
+    events.length = 0;
+    store.setAppVisible(true);
+
+    expect(events).toEqual(["refresh", `revalidate:${sampleTrack.id}`]);
+    store.dispose();
+  });
+
+  it("revalidates a pinned track when playback moves to it", () => {
+    const storage = makeStorage();
+    const audio = makeFakeAudio();
+    const trackB: Track = { ...sampleTrack, id: "trk_2" as TrackId, title: "Houdini" };
+    const pinnedIds = new Set<string>([trackB.id]);
+    const revalidated: Array<string> = [];
+    const store = new GraceClientStore({
+      storage,
+      audio: audio.host,
+      offline: {
+        isTrackPinned: (id) => pinnedIds.has(id),
+        getLocalAudioUri: (id) => (pinnedIds.has(id) ? `file:///offline/${id}.audio` : null),
+        revalidateLocalTrack: (id) => {
+          revalidated.push(id);
+        },
+        pinTrack: async (ref) => {
+          pinnedIds.add(ref.id);
+        },
+        unpinTrack: async (id) => {
+          pinnedIds.delete(id);
+        },
+        listPinnedTrackIds: () => [...pinnedIds],
+      },
+      fetch: async (url) => {
+        if (url.includes("/prewarm")) return jsonResponse({ ok: true });
+        return jsonResponse({});
+      },
+    });
+
+    store.setConnection({ serverUrl: "https://grace.c-137.me", token: "tok_pin" });
+    store.playQueue([sampleTrack, trackB], 0, "Library", true);
+    audio.emitSnapshot(
+      makeAudioSnapshot({
+        isPlaying: true,
+        currentIndex: 1,
+        activeTrackId: trackB.id,
+        durationMs: trackB.durationMs,
+      }),
+    );
+
+    expect(revalidated).toContain(trackB.id);
+    store.dispose();
+  });
+
   it("streams 128k Opus on metered cellular unless cellularLossless is enabled, always pins lossless, and prewarms next track", async () => {
     const storage = makeStorage();
     const audio = makeFakeAudio();

@@ -2543,6 +2543,12 @@ export class GraceClientStore {
       return;
     }
 
+    this.offline?.refreshLocalState?.();
+    const currentTrack = this.state.currentTrack;
+    if (currentTrack && this.state.pinnedTrackIds.has(currentTrack.id)) {
+      this.offline?.revalidateLocalTrack?.(currentTrack.id);
+    }
+
     const liveAudio = this.audio.getSnapshot();
     this.latestAudioPositionMs = liveAudio.positionMs;
     this.latestAudioAnchorNowMs = Date.now();
@@ -2708,6 +2714,15 @@ export class GraceClientStore {
     }
 
     const trackChanged = (nextTrack?.id ?? null) !== prevTrackId;
+    if (
+      snapshot.error !== null &&
+      (snapshot.error !== prevAudio.error || trackChanged) &&
+      nextTrack &&
+      this.state.pinnedTrackIds.has(nextTrack.id)
+    ) {
+      this.offline?.invalidateLocalAudioUri?.(nextTrack.id);
+    }
+
     const playingChanged = snapshot.isPlaying !== prevAudio.isPlaying;
     const discreteAudioChanged =
       hadPendingGuard ||
@@ -2731,6 +2746,9 @@ export class GraceClientStore {
     }
 
     if (trackChanged && nextTrack) {
+      if (this.state.pinnedTrackIds.has(nextTrack.id)) {
+        this.offline?.revalidateLocalTrack?.(nextTrack.id);
+      }
       const navSource = this.pendingSkipSource;
       const navDirection = this.pendingNavDirection;
       this.pendingSkipSource = null;

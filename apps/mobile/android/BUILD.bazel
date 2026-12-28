@@ -424,8 +424,36 @@ test_suite(
         ":local_library_scan_test",
         ":nitro_renderer_list_item_patch_test",
         ":queue_diff_planner_test",
+        ":recheck_offline_pin_index_test",
         ":recognize_audio_engine_test",
         ":track_index_cache_test",
         ":volume_hold_skip_machine_test",
+    ],
+)
+
+kt_jvm_library(
+    name = "offline_pin_index_lib",
+    srcs = ["//:apps/mobile/Modules/GracePlatform/android/src/main/java/com/margelo/nitro/app/graceplatform/OfflinePinIndex.kt"],
+)
+
+kt_jvm_test(
+    name = "recheck_offline_pin_index_test",
+    size = "small",
+    srcs = ["app/src/test/java/com/margelo/nitro/app/graceplatform/OfflinePinIndexTest.kt"],
+    test_class = "com.margelo.nitro.app.graceplatform.OfflinePinIndexTest",
+    deps = [
+        ":offline_pin_index_lib",
+        "@maven//:junit_junit",
+    ],
+)
+
+kt_jvm_test(
+    name = "offline_pin_index_benchmark_test",
+    size = "medium",
+    srcs = ["app/src/test/java/com/margelo/nitro/app/graceplatform/OfflinePinIndexBenchmarkTest.kt"],
+    test_class = "com.margelo.nitro.app.graceplatform.OfflinePinIndexBenchmarkTest",
+    deps = [
+        ":offline_pin_index_lib",
+        "@maven//:junit_junit",
     ],
 )

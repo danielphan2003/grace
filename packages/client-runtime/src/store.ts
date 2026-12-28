@@ -2335,9 +2335,7 @@ export class GraceClientStore {
     return queue.every((track) => {
       const origin = this.getTrackOrigin(track.id);
       if (origin.environmentId !== LOCAL_ENVIRONMENT_ID) return this.hasAnyRemoteConnection();
-      return (
-        this.localTrackUriResolver !== null && this.localTrackUriResolver(track.id) !== null
-      );
+      return this.localTrackUriResolver !== null && this.localTrackUriResolver(track.id) !== null;
     });
   }
 

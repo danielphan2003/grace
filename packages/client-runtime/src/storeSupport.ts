@@ -348,19 +348,3 @@ export const readFavoriteTimestampsByKey = (
   }
   return map;
 };
-
-export const writeFavoriteTimestampsByKey = (
-  storage: GraceStorageHost,
-  key: string,
-  timestamps: ReadonlyMap<TrackId, number>,
-): void => {
-  try {
-    if (timestamps.size === 0) {
-      storage.removeItem(key);
-    } else {
-      storage.setItem(key, JSON.stringify(Object.fromEntries(timestamps)));
-    }
-  } catch {
-    // Ignore storage write failures in private browsing.
-  }
-};

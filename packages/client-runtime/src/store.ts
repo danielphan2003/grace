@@ -104,15 +104,43 @@ import {
 } from "./parsers.ts";
 import {
   clampLyricsOffsetMs,
-  readStoredFavoriteTimestamps,
   readStoredLyricsPrefs,
   readStoredShuffleConfig,
   shuffleTracksWithConfig,
   STORAGE_FAVORITE_TIMESTAMPS,
-  writeStoredFavoriteTimestamps,
   writeStoredLyricsPrefs,
   writeStoredShuffleConfig,
 } from "./prefs.ts";
+import {
+  encodeFavoriteJournalEntry,
+  favoriteJournalStorageKey,
+  favoriteSnapshotStorageKey,
+  FAVORITE_JOURNAL_CHECKPOINT_BYTES,
+  FAVORITE_JOURNAL_CHECKPOINT_ENTRIES,
+  FAVORITE_JOURNAL_COMPACT_BYTES,
+  FAVORITE_JOURNAL_COMPACT_DELAY_MS,
+  FAVORITE_JOURNAL_COMPACT_ENTRIES,
+  pruneFavoriteJournalEntries,
+  readFavoriteJournal,
+  readFavoriteJournalMeta,
+  readFavoriteSnapshot,
+  removeFavoriteJournal,
+  removeStaleFavoriteJournal,
+  replayFavoriteJournal,
+  writeFavoriteJournalEntry,
+  writeFavoriteJournalMeta,
+  writeFavoriteSnapshot,
+  type FavoriteJournalRecord,
+  type FavoriteJournalReplace,
+} from "./favoritePersistence.ts";
+import {
+  MAP_DELETED,
+  mapWithChanges,
+  orderedSetAdd,
+  orderedSetDelete,
+  rawFavoriteIdForSessionScoped,
+  StoreFavoriteSet,
+} from "./favoriteSet.ts";
 import { nextReconnectDelayMs } from "./reconnect.ts";
 import { foldSearchText } from "./search.ts";
 import { collationTrackSortKey } from "./sortKeys.ts";
@@ -160,7 +188,6 @@ import {
   readFavoriteTimestampsByKey,
   readJson,
   sessionStorageKey,
-  writeFavoriteTimestampsByKey,
   youtubeVideoIdForCatalogSong,
   youtubeVideoIdForRawId,
   type GraceClientSnapshot,
@@ -177,7 +204,6 @@ export type {
 } from "./storeSupport.ts";
 
 const CATALOG_PERSIST_DEBOUNCE_MS = 250;
-const FAVORITES_PERSIST_DEBOUNCE_MS = 250;
 const PIN_REVISIONS_FLUSH_DEBOUNCE_MS = 500;
 const TRACK_DELTA_FULL_REBUILD_THRESHOLD = 1024;
 const DEFAULT_OFFLINE_REPLAY_CONCURRENCY = 16;
@@ -350,8 +376,48 @@ interface TrackDeltaHint {
 }
 
 interface MergedFavorites {
-  readonly favoriteIds: Set<TrackId>;
+  readonly favoriteIds: ReadonlySet<TrackId>;
+  readonly favoriteAddedAtMs: ReadonlyMap<TrackId, number>;
+}
+
+interface LoadedFavoriteScope {
+  readonly favoriteIds: ReadonlyArray<TrackId>;
   readonly favoriteAddedAtMs: Map<TrackId, number>;
+  readonly snapshotPresent: boolean;
+  readonly snapshotCorrupt: boolean;
+  readonly legacyPresent: boolean;
+  readonly journalEpoch: number;
+  readonly journalBaseSeq: number;
+  readonly journalEntries: number;
+  readonly journalBytes: number;
+  readonly journalMaxSeq: number;
+  readonly journalCorrupt: boolean;
+  readonly journalBaselineCorrupt: boolean;
+  readonly journalOverflow: boolean;
+  readonly journalStaleEpoch: boolean;
+}
+
+interface FavoritePersistenceState {
+  epoch: number;
+  baseSeq: number;
+  seq: number;
+  totalEntries: number;
+  totalBytes: number;
+  compactionAttempted: boolean;
+  readonly pendingEntries: Array<{ seq: number | null; payload: string }>;
+  dirty: boolean;
+  compactionTimer: unknown;
+  legacyUnmigrated: boolean;
+}
+
+interface FavoritePersistenceScope {
+  envId: EnvironmentId;
+  readonly local: boolean;
+  isPrimary: boolean;
+  favoriteIds: Set<TrackId>;
+  order: ReadonlySet<TrackId>;
+  favoriteAddedAtMs: Map<TrackId, number>;
+  readonly state: FavoritePersistenceState;
 }
 
 export class GraceClientStore {
@@ -408,8 +474,7 @@ export class GraceClientStore {
   private pendingCatalogEnvIds = new Set<EnvironmentId>();
   private catalogPersistences = new Map<EnvironmentId, CatalogPersistence>();
   private catalogFlushTimer: unknown = undefined;
-  private pendingFavoritesPersistEnvIds = new Set<EnvironmentId>();
-  private favoritesFlushTimer: unknown = undefined;
+  private favoriteScopes = new Map<EnvironmentId, FavoritePersistenceScope>();
   private unavailableTracksCache: {
     readonly primaryRemoteEnvId: EnvironmentId | null;
     readonly pinnedTrackIds: ReadonlySet<TrackId>;
@@ -563,21 +628,24 @@ export class GraceClientStore {
 
     this.syncPrimaryConnectionState();
 
-    const savedLocalFavs = readJson<ReadonlyArray<string>>(
-      this.storage,
+    const localLoaded = this.loadFavoriteScope(
+      LOCAL_ENVIRONMENT_ID,
+      false,
       scopedStorageKey(LOCAL_ENVIRONMENT_ID, "favorites.v1"),
-    );
-    if (Array.isArray(savedLocalFavs)) {
-      for (const id of savedLocalFavs) {
-        if (typeof id === "string" && id.length > 0) {
-          this.localFavoriteIds.add(id as TrackId);
-        }
-      }
-    }
-    this.localFavoriteAddedAtMs = readFavoriteTimestampsByKey(
-      this.storage,
       scopedStorageKey(LOCAL_ENVIRONMENT_ID, "favoriteTimestamps.v1"),
     );
+    this.localFavoriteIds = new Set(localLoaded.favoriteIds);
+    this.localFavoriteAddedAtMs = localLoaded.favoriteAddedAtMs;
+    const localScope = this.createFavoriteScope(
+      LOCAL_ENVIRONMENT_ID,
+      false,
+      true,
+      this.localFavoriteIds,
+      this.localFavoriteAddedAtMs,
+      localLoaded,
+    );
+    this.favoriteScopes.set(LOCAL_ENVIRONMENT_ID, localScope);
+    this.initializeFavoritePersistence(localScope, localLoaded);
 
     const savedShuffleConfig = readStoredShuffleConfig(this.storage);
     const savedRecentRaw = readJson<unknown>(this.storage, STORAGE_RECENT);
@@ -949,6 +1017,7 @@ export class GraceClientStore {
     const catalogKey = sessionStorageKey(config.id, isPrimary, "catalog.v1");
     const cursorKey = sessionStorageKey(config.id, isPrimary, "cursor.v1");
     const favoritesKey = sessionStorageKey(config.id, isPrimary, "favorites.v1");
+    const favoriteTimestampsKey = sessionStorageKey(config.id, isPrimary, "favoriteTimestamps.v1");
 
     const restoredCatalog = CatalogPersistence.restore(
       this.storage,
@@ -959,16 +1028,12 @@ export class GraceClientStore {
     const savedTracks = restoredCatalog.tracks;
     const syncCursor = restoredCatalog.cursor;
     this.catalogPersistences.set(config.id, restoredCatalog.persistence);
-    const savedFavsRaw = readJson<unknown>(this.storage, favoritesKey);
-    const savedFavIds: Array<TrackId> = Array.isArray(savedFavsRaw)
-      ? savedFavsRaw.filter((id): id is TrackId => typeof id === "string" && id.length > 0)
-      : [];
-    const savedFavTimestamps = isPrimary
-      ? readStoredFavoriteTimestamps(this.storage)
-      : readFavoriteTimestampsByKey(
-          this.storage,
-          sessionStorageKey(config.id, false, "favoriteTimestamps.v1"),
-        );
+    const loadedFavorites = this.loadFavoriteScope(
+      config.id,
+      isPrimary,
+      favoritesKey,
+      favoriteTimestampsKey,
+    );
     const memoriesKey = sessionStorageKey(config.id, isPrimary, "memories.v1");
     const savedMemoriesRaw = readJson<ReadonlyArray<unknown>>(this.storage, memoriesKey);
     const savedMemories: Array<MusicMemory> = [];
@@ -1006,8 +1071,8 @@ export class GraceClientStore {
       tracks: savedTracks,
       syncCursor,
       playlists: [],
-      favoriteIds: new Set(savedFavIds),
-      favoriteAddedAtMs: savedFavTimestamps,
+      favoriteIds: new Set(loadedFavorites.favoriteIds),
+      favoriteAddedAtMs: loadedFavorites.favoriteAddedAtMs,
       memories: savedMemories,
       stats: null,
       ws: null,
@@ -1018,6 +1083,16 @@ export class GraceClientStore {
       wsReconnectTimer: undefined,
       wsAttempt: 0,
     };
+    const favoriteScope = this.createFavoriteScope(
+      config.id,
+      isPrimary,
+      false,
+      session.favoriteIds,
+      session.favoriteAddedAtMs,
+      loadedFavorites,
+    );
+    this.favoriteScopes.set(config.id, favoriteScope);
+    this.initializeFavoritePersistence(favoriteScope, loadedFavorites);
     return session;
   }
 
@@ -1130,76 +1205,503 @@ export class GraceClientStore {
     for (const persistence of this.catalogPersistences.values()) persistence.clearPending();
   }
 
-  private scheduleSessionFavoritesPersist(envId: EnvironmentId): void {
-    this.pendingFavoritesPersistEnvIds.add(envId);
-    this.scheduleFavoritesFlushTimer();
+  private loadFavoriteScope(
+    envId: EnvironmentId,
+    isPrimary: boolean,
+    legacyFavoritesKey: string,
+    legacyTimestampsKey: string,
+  ): LoadedFavoriteScope {
+    let legacyFavoriteIds: ReadonlyArray<TrackId> | null = null;
+    try {
+      const raw = this.storage.getItem(legacyFavoritesKey);
+      if (raw !== null) {
+        const parsed = JSON.parse(raw) as unknown;
+        if (Array.isArray(parsed)) {
+          const ids: Array<TrackId> = [];
+          for (const id of parsed) {
+            if (typeof id === "string" && id.length > 0) ids.push(id as TrackId);
+          }
+          legacyFavoriteIds = ids;
+        }
+      }
+    } catch {
+      legacyFavoriteIds = null;
+    }
+    const snapshot = readFavoriteSnapshot(
+      this.storage,
+      favoriteSnapshotStorageKey(envId, isPrimary),
+    );
+    const useSnapshot = snapshot.present && !snapshot.corrupt;
+    const baseFavoriteIds: ReadonlyArray<TrackId> = useSnapshot
+      ? snapshot.favoriteIds
+      : (legacyFavoriteIds ?? []);
+    const baseTimestamps = new Map<TrackId, number>();
+    if (useSnapshot && snapshot.hasTimestamps) {
+      for (const [id, ts] of snapshot.favoriteAddedAtMs) baseTimestamps.set(id, ts);
+    } else {
+      const legacyTimestamps = readFavoriteTimestampsByKey(this.storage, legacyTimestampsKey);
+      for (const rawId of baseFavoriteIds) {
+        const ts = legacyTimestamps.get(rawId);
+        if (ts !== undefined && ts > 0) baseTimestamps.set(rawId, ts);
+      }
+    }
+    const journalEpoch = useSnapshot ? snapshot.journalEpoch : 0;
+    const journal = readFavoriteJournal(
+      this.storage,
+      favoriteJournalStorageKey(envId, isPrimary),
+      journalEpoch,
+    );
+    const replayed = replayFavoriteJournal(journal.entries, baseFavoriteIds, baseTimestamps);
+    return {
+      favoriteIds: [...replayed.favoriteIds],
+      favoriteAddedAtMs: replayed.favoriteAddedAtMs,
+      snapshotPresent: snapshot.present,
+      snapshotCorrupt: snapshot.corrupt,
+      legacyPresent: legacyFavoriteIds !== null,
+      journalEpoch,
+      journalBaseSeq: journal.baseSeq,
+      journalEntries: journal.entries.length,
+      journalBytes: journal.bytes,
+      journalMaxSeq: journal.maxSeq,
+      journalCorrupt: journal.corrupt && !journal.overflow,
+      journalBaselineCorrupt: journal.baselineCorrupt && !journal.overflow,
+      journalOverflow: journal.overflow,
+      journalStaleEpoch: journal.staleEpoch,
+    };
   }
 
-  private scheduleFavoritesFlushTimer(): void {
-    if (this.favoritesFlushTimer !== undefined) return;
-    this.favoritesFlushTimer = setTimeout(() => {
-      this.favoritesFlushTimer = undefined;
-      this.flushPendingFavoritesPersistence();
-    }, FAVORITES_PERSIST_DEBOUNCE_MS);
+  private createFavoriteScope(
+    envId: EnvironmentId,
+    isPrimary: boolean,
+    local: boolean,
+    favoriteIds: Set<TrackId>,
+    favoriteAddedAtMs: Map<TrackId, number>,
+    loaded: LoadedFavoriteScope,
+  ): FavoritePersistenceScope {
+    return {
+      envId,
+      local,
+      isPrimary,
+      favoriteIds,
+      order: new Set(favoriteIds),
+      favoriteAddedAtMs,
+      state: {
+        epoch: loaded.journalEpoch,
+        baseSeq: loaded.journalBaseSeq,
+        seq: loaded.journalMaxSeq,
+        totalEntries: loaded.journalEntries,
+        totalBytes: loaded.journalBytes,
+        compactionAttempted: false,
+        pendingEntries: [],
+        dirty: loaded.journalCorrupt || loaded.snapshotCorrupt,
+        compactionTimer: undefined,
+        legacyUnmigrated:
+          loaded.legacyPresent && !(loaded.snapshotPresent && !loaded.snapshotCorrupt),
+      },
+    };
+  }
+
+  private legacyFavoriteStorageKeysFor(
+    envId: EnvironmentId,
+    isPrimary: boolean,
+    local: boolean,
+  ): { readonly favoritesKey: string; readonly timestampsKey: string } {
+    const primary = !local && isPrimary;
+    return {
+      favoritesKey: sessionStorageKey(envId, primary, "favorites.v1"),
+      timestampsKey: sessionStorageKey(envId, primary, "favoriteTimestamps.v1"),
+    };
+  }
+
+  private cleanupLegacyFavoriteKeys(scope: FavoritePersistenceScope): void {
+    const legacy = this.legacyFavoriteStorageKeysFor(scope.envId, scope.isPrimary, scope.local);
+    try {
+      this.storage.removeItem(legacy.favoritesKey);
+    } catch {
+      // Best-effort cleanup after a durable snapshot.
+    }
+    try {
+      this.storage.removeItem(legacy.timestampsKey);
+    } catch {
+      // Best-effort cleanup after a durable snapshot.
+    }
+  }
+
+  private initializeFavoritePersistence(
+    scope: FavoritePersistenceScope,
+    loaded: LoadedFavoriteScope,
+  ): void {
+    if (loaded.journalOverflow || loaded.journalBaselineCorrupt) return;
+    if (loaded.journalStaleEpoch) {
+      removeStaleFavoriteJournal(
+        this.storage,
+        favoriteJournalStorageKey(scope.envId, scope.isPrimary),
+      );
+    }
+    const needsMigration = !loaded.snapshotPresent && loaded.legacyPresent;
+    const needsRepair = loaded.snapshotCorrupt || loaded.journalCorrupt;
+    if (needsMigration || needsRepair) {
+      scope.state.dirty = true;
+      if (!this.compactFavoriteScope(scope)) this.scheduleFavoriteCompaction(scope);
+      return;
+    }
+    if (loaded.snapshotPresent && !loaded.snapshotCorrupt) this.cleanupLegacyFavoriteKeys(scope);
+    if (loaded.journalEntries > 0) this.scheduleFavoriteCompaction(scope);
+  }
+
+  private clearFavoriteCompactionTimer(state: FavoritePersistenceState): void {
+    if (state.compactionTimer === undefined) return;
+    clearTimeout(state.compactionTimer);
+    state.compactionTimer = undefined;
+  }
+
+  private flushPendingFavoriteJournalEntries(scope: FavoritePersistenceScope): boolean {
+    const journalKey = favoriteJournalStorageKey(scope.envId, scope.isPrimary);
+    const state = scope.state;
+    while (state.pendingEntries.length > 0) {
+      const pending = state.pendingEntries[0]!;
+      let seq = pending.seq;
+      if (seq === null) {
+        const nextSeq = state.seq + 1;
+        if (
+          !writeFavoriteJournalMeta(this.storage, journalKey, state.epoch, nextSeq, state.baseSeq)
+        ) {
+          state.dirty = true;
+          return false;
+        }
+        state.seq = nextSeq;
+        seq = nextSeq;
+        pending.seq = nextSeq;
+      }
+      if (!writeFavoriteJournalEntry(this.storage, journalKey, seq, pending.payload)) {
+        state.dirty = true;
+        return false;
+      }
+      state.pendingEntries.shift();
+    }
+    state.dirty = false;
+    return true;
+  }
+
+  private favoriteReplaceRecord(scope: FavoritePersistenceScope): FavoriteJournalReplace {
+    const replaceFavoriteIds: Array<TrackId> = [];
+    for (const id of scope.favoriteIds) replaceFavoriteIds.push(id);
+    const replaceFavoriteAddedAtMs = new Map<TrackId, number>();
+    for (const [id, ts] of scope.favoriteAddedAtMs) {
+      if (Number.isFinite(ts) && ts > 0) replaceFavoriteAddedAtMs.set(id, ts);
+    }
+    return { replaceFavoriteIds, replaceFavoriteAddedAtMs };
+  }
+
+  private checkpointFavoriteJournal(scope: FavoritePersistenceScope): boolean {
+    const journalKey = favoriteJournalStorageKey(scope.envId, scope.isPrimary);
+    const state = scope.state;
+    const previousBaseSeq = state.baseSeq > 0 ? state.baseSeq : 1;
+    state.pendingEntries.push({
+      seq: null,
+      payload: encodeFavoriteJournalEntry(this.favoriteReplaceRecord(scope)),
+    });
+    if (!this.flushPendingFavoriteJournalEntries(scope)) return false;
+    const checkpointSeq = state.seq;
+    if (
+      !writeFavoriteJournalMeta(this.storage, journalKey, state.epoch, state.seq, checkpointSeq)
+    ) {
+      return false;
+    }
+    state.baseSeq = checkpointSeq;
+    state.totalEntries = 0;
+    state.totalBytes = 0;
+    state.compactionAttempted = false;
+    pruneFavoriteJournalEntries(this.storage, journalKey, previousBaseSeq, checkpointSeq);
+    return true;
+  }
+
+  private appendFavoriteJournalEntry(
+    scope: FavoritePersistenceScope,
+    entry: FavoriteJournalRecord,
+  ): void {
+    const state = scope.state;
+    const payload = encodeFavoriteJournalEntry(entry);
+    state.pendingEntries.push({ seq: null, payload });
+    state.totalEntries += 1;
+    state.totalBytes += payload.length;
+    const flushed = this.flushPendingFavoriteJournalEntries(scope);
+    if (!flushed) {
+      if (!state.compactionAttempted) {
+        state.compactionAttempted = true;
+        if (this.compactFavoriteScope(scope)) return;
+        if (this.checkpointFavoriteJournal(scope)) {
+          this.scheduleFavoriteCompaction(scope);
+          return;
+        }
+      }
+      this.scheduleFavoriteCompaction(scope);
+      return;
+    }
+    if (
+      state.totalEntries >= FAVORITE_JOURNAL_CHECKPOINT_ENTRIES ||
+      state.totalBytes >= FAVORITE_JOURNAL_CHECKPOINT_BYTES
+    ) {
+      if (this.compactFavoriteScope(scope)) return;
+      if (this.checkpointFavoriteJournal(scope)) {
+        this.scheduleFavoriteCompaction(scope);
+        return;
+      }
+      this.scheduleFavoriteCompaction(scope);
+      return;
+    }
+    if (
+      (state.totalEntries >= FAVORITE_JOURNAL_COMPACT_ENTRIES ||
+        state.totalBytes >= FAVORITE_JOURNAL_COMPACT_BYTES) &&
+      !state.compactionAttempted
+    ) {
+      if (this.compactFavoriteScope(scope)) return;
+      state.compactionAttempted = true;
+    }
+    this.scheduleFavoriteCompaction(scope);
+  }
+
+  private appendFavoriteToggle(
+    envId: EnvironmentId,
+    rawTrackId: TrackId,
+    favorite: boolean,
+    updatedAtMs: number,
+  ): void {
+    const scope = this.favoriteScopes.get(envId);
+    if (!scope) return;
+    this.appendFavoriteJournalEntry(scope, { trackId: rawTrackId, favorite, updatedAtMs });
+  }
+
+  private replaceSessionFavoriteIds(session: RemoteEnvSession, next: Set<TrackId>): void {
+    session.favoriteIds = next;
+    const scope = this.favoriteScopes.get(session.config.id);
+    if (scope) {
+      scope.favoriteIds = next;
+      scope.order = new Set(next);
+    }
+  }
+
+  private addSessionFavorite(session: RemoteEnvSession, rawId: TrackId): boolean {
+    if (session.favoriteIds.has(rawId)) return false;
+    session.favoriteIds.add(rawId);
+    const scope = this.favoriteScopes.get(session.config.id);
+    if (scope) scope.order = orderedSetAdd(scope.order, rawId);
+    return true;
+  }
+
+  private deleteSessionFavorite(session: RemoteEnvSession, rawId: TrackId): boolean {
+    if (!session.favoriteIds.delete(rawId)) return false;
+    const scope = this.favoriteScopes.get(session.config.id);
+    if (scope) scope.order = orderedSetDelete(scope.order, rawId);
+    return true;
+  }
+
+  private addLocalFavorite(rawId: TrackId): void {
+    this.localFavoriteIds.add(rawId);
+    const scope = this.favoriteScopes.get(LOCAL_ENVIRONMENT_ID);
+    if (scope) scope.order = orderedSetAdd(scope.order, rawId);
+  }
+
+  private deleteLocalFavorite(rawId: TrackId): void {
+    this.localFavoriteIds.delete(rawId);
+    const scope = this.favoriteScopes.get(LOCAL_ENVIRONMENT_ID);
+    if (scope) scope.order = orderedSetDelete(scope.order, rawId);
+  }
+
+  private replaceSessionFavoriteTimestamps(
+    session: RemoteEnvSession,
+    next: Map<TrackId, number>,
+  ): void {
+    session.favoriteAddedAtMs = next;
+    const scope = this.favoriteScopes.get(session.config.id);
+    if (scope) scope.favoriteAddedAtMs = next;
+  }
+
+  private favoriteSetsOrderEqual(left: ReadonlySet<TrackId>, right: ReadonlySet<TrackId>): boolean {
+    if (left === right) return true;
+    if (left.size !== right.size) return false;
+    const leftIter = left.values();
+    const rightIter = right.values();
+    while (true) {
+      const l = leftIter.next();
+      const r = rightIter.next();
+      if (l.done === true || r.done === true) return l.done === r.done;
+      if (l.value !== r.value) return false;
+    }
+  }
+
+  private compactFavoriteScope(scope: FavoritePersistenceScope): boolean {
+    const state = scope.state;
+    const nextEpoch = state.epoch + 1;
+    const replace = this.favoriteReplaceRecord(scope);
+    if (
+      !writeFavoriteSnapshot(
+        this.storage,
+        favoriteSnapshotStorageKey(scope.envId, scope.isPrimary),
+        replace.replaceFavoriteIds,
+        replace.replaceFavoriteAddedAtMs,
+        nextEpoch,
+      )
+    ) {
+      return false;
+    }
+    const oldMaxSeq = state.seq;
+    const oldBaseSeq = state.baseSeq > 0 ? state.baseSeq : 1;
+    state.epoch = nextEpoch;
+    state.baseSeq = 0;
+    state.seq = 0;
+    state.totalEntries = 0;
+    state.totalBytes = 0;
+    state.compactionAttempted = false;
+    state.pendingEntries.length = 0;
+    state.dirty = false;
+    state.legacyUnmigrated = false;
+    this.clearFavoriteCompactionTimer(state);
+    removeFavoriteJournal(
+      this.storage,
+      favoriteJournalStorageKey(scope.envId, scope.isPrimary),
+      oldBaseSeq,
+      oldMaxSeq,
+    );
+    this.cleanupLegacyFavoriteKeys(scope);
+    return true;
+  }
+
+  private writeFavoriteSnapshotForScope(scope: FavoritePersistenceScope): void {
+    if (this.compactFavoriteScope(scope)) return;
+    scope.state.dirty = true;
+    this.appendFavoriteJournalEntry(scope, this.favoriteReplaceRecord(scope));
+  }
+
+  private scheduleFavoriteCompaction(scope: FavoritePersistenceScope): void {
+    const state = scope.state;
+    this.clearFavoriteCompactionTimer(state);
+    if (this.disposed) return;
+    const timer = setTimeout(() => {
+      if (state.compactionTimer !== timer) return;
+      state.compactionTimer = undefined;
+      if (this.disposed) return;
+      if (this.favoriteScopes.get(scope.envId) !== scope) return;
+      if (!scope.local && !this.remoteSessions.has(scope.envId)) return;
+      const journalKey = favoriteJournalStorageKey(scope.envId, scope.isPrimary);
+      const markerMatches = (
+        marker: { readonly epoch: number; readonly baseSeq: number; readonly seq: number } | null,
+      ): boolean => {
+        if (marker === null) return state.seq === 0 || state.dirty;
+        return (
+          marker.epoch === state.epoch &&
+          marker.baseSeq === state.baseSeq &&
+          marker.seq === state.seq
+        );
+      };
+      const markerBefore = readFavoriteJournalMeta(this.storage, journalKey);
+      if (!markerMatches(markerBefore)) return;
+      if (state.pendingEntries.length > 0) {
+        this.flushPendingFavoriteJournalEntries(scope);
+      }
+      const marker = readFavoriteJournalMeta(this.storage, journalKey);
+      if (!markerMatches(marker)) return;
+      if (state.pendingEntries.length > 0 || state.totalEntries > 0 || state.dirty) {
+        if (!this.compactFavoriteScope(scope)) state.compactionAttempted = true;
+      }
+    }, FAVORITE_JOURNAL_COMPACT_DELAY_MS);
+    state.compactionTimer = timer;
+    const unref = (timer as { readonly unref?: () => void }).unref;
+    if (typeof unref === "function") unref.call(timer);
+  }
+
+  private removeFavoriteScope(scope: FavoritePersistenceScope): void {
+    const state = scope.state;
+    this.clearFavoriteCompactionTimer(state);
+    removeFavoriteJournal(
+      this.storage,
+      favoriteJournalStorageKey(scope.envId, scope.isPrimary),
+      state.baseSeq > 0 ? state.baseSeq : 1,
+      state.seq,
+    );
+    try {
+      this.storage.removeItem(favoriteSnapshotStorageKey(scope.envId, scope.isPrimary));
+    } catch {
+      // Best-effort cleanup when unlinking or logging out.
+    }
+    this.cleanupLegacyFavoriteKeys(scope);
+  }
+
+  private retargetFavoriteScope(
+    scope: FavoritePersistenceScope,
+    newEnvId: EnvironmentId,
+    newIsPrimary: boolean,
+  ): boolean {
+    const oldEnvId = scope.envId;
+    const oldIsPrimary = scope.isPrimary;
+    if (oldEnvId === newEnvId && oldIsPrimary === newIsPrimary) return true;
+    const state = scope.state;
+    this.clearFavoriteCompactionTimer(state);
+    const oldSnapshotKey = favoriteSnapshotStorageKey(oldEnvId, oldIsPrimary);
+    const oldJournalKey = favoriteJournalStorageKey(oldEnvId, oldIsPrimary);
+    const oldLegacy = this.legacyFavoriteStorageKeysFor(oldEnvId, oldIsPrimary, scope.local);
+    const oldMaxSeq = state.seq;
+    const oldBaseSeq = state.baseSeq > 0 ? state.baseSeq : 1;
+    const nextEpoch = state.epoch + 1;
+    const replace = this.favoriteReplaceRecord(scope);
+    if (
+      !writeFavoriteSnapshot(
+        this.storage,
+        favoriteSnapshotStorageKey(newEnvId, newIsPrimary),
+        replace.replaceFavoriteIds,
+        replace.replaceFavoriteAddedAtMs,
+        nextEpoch,
+      )
+    ) {
+      state.dirty = true;
+      return false;
+    }
+    scope.envId = newEnvId;
+    scope.isPrimary = newIsPrimary;
+    state.epoch = nextEpoch;
+    state.baseSeq = 0;
+    state.seq = 0;
+    state.totalEntries = 0;
+    state.totalBytes = 0;
+    state.compactionAttempted = false;
+    state.pendingEntries.length = 0;
+    state.dirty = false;
+    state.legacyUnmigrated = false;
+    removeFavoriteJournal(this.storage, oldJournalKey, oldBaseSeq, oldMaxSeq);
+    removeStaleFavoriteJournal(this.storage, favoriteJournalStorageKey(newEnvId, newIsPrimary));
+    try {
+      this.storage.removeItem(oldSnapshotKey);
+    } catch {
+      // Best-effort cleanup after moving the snapshot.
+    }
+    try {
+      this.storage.removeItem(oldLegacy.favoritesKey);
+    } catch {
+      // Best-effort cleanup after moving the snapshot.
+    }
+    try {
+      this.storage.removeItem(oldLegacy.timestampsKey);
+    } catch {
+      // Best-effort cleanup after moving the snapshot.
+    }
+    return true;
   }
 
   private clearPendingFavoritesPersistence(): void {
-    if (this.favoritesFlushTimer !== undefined) {
-      clearTimeout(this.favoritesFlushTimer);
-      this.favoritesFlushTimer = undefined;
+    for (const scope of this.favoriteScopes.values()) {
+      this.clearFavoriteCompactionTimer(scope.state);
     }
-    this.pendingFavoritesPersistEnvIds.clear();
   }
 
   private flushPendingFavoritesPersistence(): void {
-    if (this.favoritesFlushTimer !== undefined) {
-      clearTimeout(this.favoritesFlushTimer);
-      this.favoritesFlushTimer = undefined;
-    }
-    if (this.pendingFavoritesPersistEnvIds.size === 0) return;
-    const envIds = [...this.pendingFavoritesPersistEnvIds];
-    this.pendingFavoritesPersistEnvIds.clear();
-    for (const envId of envIds) {
-      const session = this.remoteSessions.get(envId);
-      if (!session) continue;
-      this.writeSessionFavorites(envId, session);
-    }
-  }
-
-  private writeLocalFavorites(): void {
-    try {
-      this.storage.setItem(
-        scopedStorageKey(LOCAL_ENVIRONMENT_ID, "favorites.v1"),
-        JSON.stringify([...this.localFavoriteIds]),
-      );
-    } catch {
-      // Ignore storage write failures.
-    }
-    writeFavoriteTimestampsByKey(
-      this.storage,
-      scopedStorageKey(LOCAL_ENVIRONMENT_ID, "favoriteTimestamps.v1"),
-      this.localFavoriteAddedAtMs,
-    );
-  }
-
-  private writeSessionFavorites(envId: EnvironmentId, session: RemoteEnvSession): void {
-    const isPrimary = envId === this.primaryRemoteEnvId;
-    try {
-      this.storage.setItem(
-        sessionStorageKey(envId, isPrimary, "favorites.v1"),
-        JSON.stringify([...session.favoriteIds]),
-      );
-    } catch {
-      // Ignore storage write failures.
-    }
-    if (isPrimary) {
-      writeStoredFavoriteTimestamps(this.storage, session.favoriteAddedAtMs);
-    } else {
-      writeFavoriteTimestampsByKey(
-        this.storage,
-        sessionStorageKey(envId, false, "favoriteTimestamps.v1"),
-        session.favoriteAddedAtMs,
-      );
+    for (const scope of this.favoriteScopes.values()) {
+      const state = scope.state;
+      if (state.pendingEntries.length > 0) {
+        this.flushPendingFavoriteJournalEntries(scope);
+      }
+      if (state.pendingEntries.length > 0 || state.dirty || state.legacyUnmigrated) {
+        if (!this.compactFavoriteScope(scope)) state.compactionAttempted = true;
+      }
     }
   }
 
@@ -1211,8 +1713,10 @@ export class GraceClientStore {
     );
   }
 
-  private persistSessionFavorites(envId: EnvironmentId, session: RemoteEnvSession): void {
-    this.writeSessionFavorites(envId, session);
+  private persistSessionFavoritesSnapshot(envId: EnvironmentId): void {
+    const scope = this.favoriteScopes.get(envId);
+    if (!scope) return;
+    this.writeFavoriteSnapshotForScope(scope);
   }
 
   flushPersistence(): void {
@@ -1385,34 +1889,96 @@ export class GraceClientStore {
     return { favoriteIds: mergedFavs, favoriteAddedAtMs };
   }
 
-  private canFastUpdateFavorites(): boolean {
-    if (this.localFavoriteIds.size > 0 || this.localFavoriteAddedAtMs.size > 0) return false;
-    if (this.remoteSessions.size !== 1 || this.primaryRemoteEnvId === null) return false;
-    if (!this.remoteSessions.has(this.primaryRemoteEnvId)) return false;
-    if (Object.keys(this.pendingFavorites).length > 0) return false;
-    return this.cachedFavorites !== null && this.cachedFavoritesKey === this.favoritesCacheKey();
+  private mergedFavoritePresent(scopedId: TrackId): boolean {
+    let present = this.localFavoriteIds.has(scopedId);
+    if (!present) {
+      for (const session of this.remoteSessions.values()) {
+        const rawId = rawFavoriteIdForSessionScoped(
+          scopedId,
+          session.config.id,
+          this.primaryRemoteEnvId,
+        );
+        if (rawId !== null && session.favoriteIds.has(rawId)) {
+          present = true;
+          break;
+        }
+      }
+    }
+    const pending = this.pendingFavorites[scopedId];
+    if (pending === true) return true;
+    if (pending === false) return false;
+    return present;
   }
 
-  private applyFastFavoriteChange(
-    scopedId: TrackId,
-    favorite: boolean,
-    timestamp?: number,
-  ): boolean {
-    if (!this.canFastUpdateFavorites()) return false;
+  private mergedFavoriteTimestamp(scopedId: TrackId): number {
+    let latest = 0;
+    const localTs = this.localFavoriteAddedAtMs.get(scopedId);
+    if (localTs !== undefined && localTs > latest) latest = localTs;
+    for (const session of this.remoteSessions.values()) {
+      const rawId = rawFavoriteIdForSessionScoped(
+        scopedId,
+        session.config.id,
+        this.primaryRemoteEnvId,
+      );
+      if (rawId === null) continue;
+      const ts = session.favoriteAddedAtMs.get(rawId);
+      if (ts !== undefined && ts > latest) latest = ts;
+    }
+    return latest > 0 ? latest : 0;
+  }
+
+  private buildStoreFavoriteSet(size: number): ReadonlySet<TrackId> {
+    const sections: Array<{ readonly id: EnvironmentId; readonly order: ReadonlySet<TrackId> }> =
+      [];
+    for (const [envId, session] of this.remoteSessions) {
+      const scope = this.favoriteScopes.get(envId);
+      sections.push({ id: envId, order: scope?.order ?? new Set(session.favoriteIds) });
+    }
+    const localScope = this.favoriteScopes.get(LOCAL_ENVIRONMENT_ID);
+    const localOrder = localScope?.order ?? new Set(this.localFavoriteIds);
+    return new StoreFavoriteSet({
+      primaryRemoteEnvId: this.primaryRemoteEnvId,
+      localOrder,
+      sections,
+      pendingFavorites: this.pendingFavorites,
+      size,
+    });
+  }
+
+  private applyIncrementalFavoriteChange(scopedId: TrackId, emit = true): boolean {
     const cached = this.cachedFavorites;
-    if (cached === null) return false;
-    if (favorite) {
-      cached.favoriteIds.add(scopedId);
-      if (timestamp !== undefined && timestamp > 0) {
-        cached.favoriteAddedAtMs.set(scopedId, timestamp);
-      }
-    } else {
-      cached.favoriteIds.delete(scopedId);
-      cached.favoriteAddedAtMs.delete(scopedId);
+    if (cached === null || this.cachedFavoritesKey !== this.favoritesCacheKey()) return false;
+    const previousPresent = cached.favoriteIds.has(scopedId);
+    const present = this.mergedFavoritePresent(scopedId);
+    const nextSize = cached.favoriteIds.size + (present ? 1 : 0) - (previousPresent ? 1 : 0);
+    const nextFavoriteIds = this.buildStoreFavoriteSet(nextSize);
+    const nextTimestamp = this.mergedFavoriteTimestamp(scopedId);
+    const previousTimestamp = cached.favoriteAddedAtMs.get(scopedId);
+    let nextFavoriteAddedAtMs = cached.favoriteAddedAtMs;
+    if (nextTimestamp > 0 && previousTimestamp !== nextTimestamp) {
+      nextFavoriteAddedAtMs = mapWithChanges(
+        cached.favoriteAddedAtMs,
+        new Map<TrackId, number>([[scopedId, nextTimestamp]]),
+      );
+    } else if (nextTimestamp <= 0 && cached.favoriteAddedAtMs.has(scopedId)) {
+      nextFavoriteAddedAtMs = mapWithChanges(
+        cached.favoriteAddedAtMs,
+        new Map<TrackId, number | typeof MAP_DELETED>([[scopedId, MAP_DELETED]]),
+      );
     }
     this.favoritesVersion += 1;
+    const next: MergedFavorites = {
+      favoriteIds: nextFavoriteIds,
+      favoriteAddedAtMs: nextFavoriteAddedAtMs,
+    };
+    this.cachedFavorites = next;
     this.cachedFavoritesKey = this.favoritesCacheKey();
-    this.emit({ favoriteIds: cached.favoriteIds, favoriteAddedAtMs: cached.favoriteAddedAtMs });
+    if (emit) {
+      this.emit({
+        favoriteIds: next.favoriteIds,
+        favoriteAddedAtMs: next.favoriteAddedAtMs,
+      });
+    }
     return true;
   }
 
@@ -1865,9 +2431,7 @@ export class GraceClientStore {
     this.remoteSessions = nextSessions;
 
     if (this.pendingCatalogEnvIds.delete(oldId)) this.pendingCatalogEnvIds.add(realId);
-    if (this.pendingFavoritesPersistEnvIds.delete(oldId)) {
-      this.pendingFavoritesPersistEnvIds.add(realId);
-    }
+    const favoriteScope = this.favoriteScopes.get(oldId);
     if (wasPrimary) {
       this.primaryRemoteEnvId = realId;
     } else {
@@ -1879,6 +2443,15 @@ export class GraceClientStore {
           this.storage.removeItem(oldKey);
         }
       }
+    }
+    if (favoriteScope) {
+      if (wasPrimary) {
+        favoriteScope.envId = realId;
+      } else if (this.retargetFavoriteScope(favoriteScope, realId, false)) {
+        this.cleanupLegacyFavoriteKeys(favoriteScope);
+      }
+      this.favoriteScopes.delete(oldId);
+      this.favoriteScopes.set(realId, favoriteScope);
     }
 
     const oldPersistence = this.catalogPersistences.get(oldId);
@@ -2041,6 +2614,7 @@ export class GraceClientStore {
   dispose(): void {
     this.disposed = true;
     this.flushPersistence();
+    this.clearPendingFavoritesPersistence();
     this.flushPinRevisions();
     this.clock.dispose();
     this.unsubAudio?.();
@@ -2755,21 +3329,29 @@ export class GraceClientStore {
     }
     this.disconnectLiveForEnvironment(envId);
     this.remoteSessions.delete(envId);
+    const favoriteScope = this.favoriteScopes.get(envId);
+    if (favoriteScope) {
+      this.removeFavoriteScope(favoriteScope);
+      this.favoriteScopes.delete(envId);
+    }
     const persistence = this.catalogPersistences.get(envId);
     if (persistence) {
       persistence.removePersistedData();
       this.catalogPersistences.delete(envId);
     }
     this.pendingCatalogEnvIds.delete(envId);
-    this.pendingFavoritesPersistEnvIds.delete(envId);
     if (this.pendingCatalogEnvIds.size === 0 && this.catalogFlushTimer !== undefined) {
       clearTimeout(this.catalogFlushTimer);
       this.catalogFlushTimer = undefined;
     }
-    if (this.pendingFavoritesPersistEnvIds.size === 0 && this.favoritesFlushTimer !== undefined) {
-      clearTimeout(this.favoritesFlushTimer);
-      this.favoritesFlushTimer = undefined;
+    let pendingFavoritesChanged = false;
+    for (const key of Object.keys(this.pendingFavorites)) {
+      const origin = this.getTrackOrigin(key as TrackId);
+      if (origin.environmentId !== envId) continue;
+      delete this.pendingFavorites[key];
+      pendingFavoritesChanged = true;
     }
+    if (pendingFavoritesChanged) this.persistPendingFavorites();
 
     const wasPrimary = this.primaryRemoteEnvId === envId;
     if (wasPrimary) {
@@ -2794,7 +3376,10 @@ export class GraceClientStore {
           );
           this.persistSessionCatalogAndCursor(nextPrimary, promoted);
           this.flushPendingCatalogPersistence();
-          this.persistSessionFavorites(nextPrimary, promoted);
+          const promotedScope = this.favoriteScopes.get(nextPrimary);
+          if (promotedScope) {
+            this.retargetFavoriteScope(promotedScope, nextPrimary, true);
+          }
           this.persistSessionMemories(nextPrimary, promoted);
         }
       }
@@ -2980,6 +3565,11 @@ export class GraceClientStore {
       }
       this.disconnectLiveForEnvironment(envId);
       this.catalogPersistences.get(envId)?.removePersistedData();
+      const scope = this.favoriteScopes.get(envId);
+      if (scope) {
+        this.removeFavoriteScope(scope);
+        this.favoriteScopes.delete(envId);
+      }
       for (const suffix of SCOPED_REMOTE_STORAGE_SUFFIXES) {
         this.storage.removeItem(scopedStorageKey(envId, suffix));
       }
@@ -4489,15 +5079,15 @@ export class GraceClientStore {
 
       session.syncCursor = cursor;
       if (favoritesChanged) {
-        session.favoriteIds = nextFavoriteIds;
+        this.replaceSessionFavoriteIds(session, nextFavoriteIds);
       }
       if (timestampsChanged) {
-        session.favoriteAddedAtMs = nextFavTimestamps;
+        this.replaceSessionFavoriteTimestamps(session, nextFavTimestamps);
       }
       if (favoritesChanged || timestampsChanged) {
         this.favoritesVersion += 1;
         this.telemetry.invalidateSuggestionCache();
-        this.persistSessionFavorites(activeEnvId, session);
+        this.persistSessionFavoritesSnapshot(activeEnvId);
       }
       if (serverMemories !== null) {
         const sortedMemories = [...serverMemories].sort((a, b) => b.heardAtMs - a.heardAtMs);
@@ -4687,30 +5277,39 @@ export class GraceClientStore {
       session.playlists = msg.playlists;
       this.emitMergedState();
     } else if (msg._tag === "FavoritesUpdated") {
-      if (msg.favoritedAtMs) {
-        for (const id of msg.trackIds) {
-          const ts = msg.favoritedAtMs[id];
-          if (ts !== undefined) session.favoriteAddedAtMs.set(id, ts);
+      if (msg.favoritedAtMs !== undefined) {
+        const entries = Object.entries(msg.favoritedAtMs);
+        if (entries.length > 0) {
+          const nextTimestamps = new Map<TrackId, number>();
+          for (const [id, ts] of entries) {
+            if (typeof ts === "number" && Number.isFinite(ts) && ts > 0) {
+              nextTimestamps.set(id as TrackId, Math.round(ts));
+            }
+          }
+          this.replaceSessionFavoriteTimestamps(session, nextTimestamps);
         }
       }
-      session.favoriteIds =
+      const nextIds =
         Object.keys(this.pendingFavorites).length === 0
           ? new Set(msg.trackIds)
           : this.mergePendingFavoritesForEnv(session.config.id, msg.trackIds);
-      this.scheduleSessionFavoritesPersist(session.config.id);
+      this.replaceSessionFavoriteIds(session, nextIds);
+      this.persistSessionFavoritesSnapshot(session.config.id);
       this.telemetry.invalidateSuggestionCache();
       this.markFavoritesChangedAndEmitAll();
     } else if (msg._tag === "FavoriteToggled") {
-      if (Object.keys(this.pendingFavorites).length === 0) {
+      const pending = Object.keys(this.pendingFavorites).length > 0;
+      if (!pending) {
         if (msg.favorite) {
-          session.favoriteIds.add(msg.trackId);
+          this.addSessionFavorite(session, msg.trackId);
           if (msg.updatedAtMs > 0) {
             session.favoriteAddedAtMs.set(msg.trackId, msg.updatedAtMs);
           }
         } else {
-          session.favoriteIds.delete(msg.trackId);
+          this.deleteSessionFavorite(session, msg.trackId);
           session.favoriteAddedAtMs.delete(msg.trackId);
         }
+        this.appendFavoriteToggle(session.config.id, msg.trackId, msg.favorite, msg.updatedAtMs);
       } else {
         const nextIds = new Set(session.favoriteIds);
         if (msg.favorite) {
@@ -4722,22 +5321,23 @@ export class GraceClientStore {
           nextIds.delete(msg.trackId);
           session.favoriteAddedAtMs.delete(msg.trackId);
         }
-        session.favoriteIds = this.mergePendingFavoritesForEnv(session.config.id, [...nextIds]);
+        const merged = this.mergePendingFavoritesForEnv(session.config.id, [...nextIds]);
+        this.replaceSessionFavoriteIds(session, merged);
+        this.appendFavoriteToggle(session.config.id, msg.trackId, msg.favorite, msg.updatedAtMs);
+        if (!this.favoriteSetsOrderEqual(merged, nextIds)) {
+          const scope = this.favoriteScopes.get(session.config.id);
+          if (scope) {
+            this.appendFavoriteJournalEntry(scope, this.favoriteReplaceRecord(scope));
+          }
+        }
       }
-      this.scheduleSessionFavoritesPersist(session.config.id);
       const scopedFavoriteId = scopedTrackIdForEnvironment(
         session.config.id,
         msg.trackId,
         this.primaryRemoteEnvId,
       );
       this.telemetry.invalidateSuggestionCache();
-      if (
-        !this.applyFastFavoriteChange(
-          scopedFavoriteId,
-          msg.favorite,
-          msg.updatedAtMs > 0 ? msg.updatedAtMs : undefined,
-        )
-      ) {
+      if (pending || !this.applyIncrementalFavoriteChange(scopedFavoriteId)) {
         this.markFavoritesChangedAndEmitAll();
       }
     } else if (msg._tag === "MemoryRecorded") {
@@ -5989,28 +6589,30 @@ export class GraceClientStore {
 
     if (origin.environmentId === LOCAL_ENVIRONMENT_ID) {
       if (shouldFavorite) {
-        this.localFavoriteIds.add(origin.rawTrackId);
+        this.addLocalFavorite(origin.rawTrackId);
         this.localFavoriteAddedAtMs.set(origin.rawTrackId, now);
       } else {
-        this.localFavoriteIds.delete(origin.rawTrackId);
+        this.deleteLocalFavorite(origin.rawTrackId);
         this.localFavoriteAddedAtMs.delete(origin.rawTrackId);
       }
-      this.writeLocalFavorites();
+      this.appendFavoriteToggle(LOCAL_ENVIRONMENT_ID, origin.rawTrackId, shouldFavorite, now);
       this.telemetry.invalidateSuggestionCache();
-      this.markFavoritesChangedAndEmitAll();
+      if (!this.applyIncrementalFavoriteChange(origin.rawTrackId)) {
+        this.markFavoritesChangedAndEmitAll();
+      }
       return;
     }
 
     const session = this.remoteSessions.get(origin.environmentId);
     if (session) {
       if (shouldFavorite) {
-        session.favoriteIds.add(origin.rawTrackId);
+        this.addSessionFavorite(session, origin.rawTrackId);
         session.favoriteAddedAtMs.set(origin.rawTrackId, now);
       } else {
-        session.favoriteIds.delete(origin.rawTrackId);
+        this.deleteSessionFavorite(session, origin.rawTrackId);
         session.favoriteAddedAtMs.delete(origin.rawTrackId);
       }
-      this.scheduleSessionFavoritesPersist(origin.environmentId);
+      this.appendFavoriteToggle(origin.environmentId, origin.rawTrackId, shouldFavorite, now);
     }
     const scopedFavoriteId = scopedTrackIdForEnvironment(
       origin.environmentId,
@@ -6018,15 +6620,12 @@ export class GraceClientStore {
       this.primaryRemoteEnvId,
     );
     this.telemetry.invalidateSuggestionCache();
-    if (!this.applyFastFavoriteChange(scopedFavoriteId, shouldFavorite, now)) {
+    if (!this.applyIncrementalFavoriteChange(scopedFavoriteId)) {
       this.markFavoritesChangedAndEmitAll();
     }
 
     const api = session?.api;
-    if (!api) {
-      this.flushPendingFavoritesPersistence();
-      return;
-    }
+    if (!api) return;
     try {
       await this.enqueueMutation(`favorite:${trackId}`, this.favoriteMutationChains, async () => {
         await api.setFavorite(origin.rawTrackId, shouldFavorite);
@@ -6040,8 +6639,6 @@ export class GraceClientStore {
       this.pendingFavorites[trackId] = shouldFavorite;
       this.favoritesVersion += 1;
       this.persistPendingFavorites();
-    } finally {
-      this.flushPendingFavoritesPersistence();
     }
   }
 
@@ -6247,25 +6844,30 @@ export class GraceClientStore {
     const revertOptimisticFavorite = () => {
       if (!session) return;
       if (hadFavorite) {
-        session.favoriteIds.add(odId);
+        this.addSessionFavorite(session, odId);
         if (prevAddedAtMs !== undefined) session.favoriteAddedAtMs.set(odId, prevAddedAtMs);
       } else {
-        session.favoriteIds.delete(odId);
+        this.deleteSessionFavorite(session, odId);
         session.favoriteAddedAtMs.delete(odId);
       }
-      this.scheduleSessionFavoritesPersist(cap.envId);
+      this.appendFavoriteToggle(
+        cap.envId,
+        odId,
+        hadFavorite,
+        hadFavorite ? (prevAddedAtMs ?? 0) : 0,
+      );
       this.telemetry.invalidateSuggestionCache();
-      if (!this.applyFastFavoriteChange(odId, hadFavorite, prevAddedAtMs)) {
+      if (!this.applyIncrementalFavoriteChange(odId)) {
         this.markFavoritesChangedAndEmitAll();
       }
     };
     if (session) {
-      session.favoriteIds.add(odId);
+      this.addSessionFavorite(session, odId);
       const nowMs = Date.now();
       session.favoriteAddedAtMs.set(odId, nowMs);
-      this.scheduleSessionFavoritesPersist(cap.envId);
+      this.appendFavoriteToggle(cap.envId, odId, true, nowMs);
       this.telemetry.invalidateSuggestionCache();
-      if (!this.applyFastFavoriteChange(odId, true, nowMs)) {
+      if (!this.applyIncrementalFavoriteChange(odId)) {
         this.markFavoritesChangedAndEmitAll();
       }
     } else {

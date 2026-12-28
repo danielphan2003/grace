@@ -144,14 +144,21 @@ describe("GraceClientStore lifecycle persistence", () => {
           CatalogPersistence.restore(base, "grace.catalog.v1", "grace.cursor.v1", true).tracks,
         ).toHaveLength(2);
         expect(base.getItem("grace.catalog.v1")).toBeNull();
-        expect(JSON.parse(base.getItem("grace.favorites.v1") ?? "[]")).toContain(TRACK_B.id);
-        expect(JSON.parse(base.getItem("grace.favoriteTimestamps.v1") ?? "{}")[TRACK_B.id]).toBe(
-          baseTime + 1_000,
-        );
+        expect(base.getItem("grace.favorites.v1")).toBeNull();
+        expect(base.getItem("grace.favoriteTimestamps.v1")).toBeNull();
+        expect(base.getItem("grace.favoriteJournal.v1")).not.toBeNull();
         expect(JSON.parse(base.getItem("grace.telemetry.local.v1") ?? "[]")).toHaveLength(1);
         const writesAfterFlush = writes.length;
         await vi.advanceTimersByTimeAsync(1_000);
         expect(writes.length).toBe(writesAfterFlush);
+        const reloaded = new GraceClientStore({
+          storage: base,
+          audio: makeFakeAudio().host,
+          fetch: async () => jsonResponse({}, 404),
+        });
+        expect(reloaded.getSnapshot().favoriteIds.has(TRACK_B.id)).toBe(true);
+        expect(reloaded.getSnapshot().favoriteAddedAtMs.get(TRACK_B.id)).toBe(baseTime + 1_000);
+        reloaded.dispose();
         if (mode === "background") store.dispose();
       }
     } finally {
@@ -181,6 +188,11 @@ describe("GraceClientStore lifecycle persistence", () => {
         expect(base.getItem("grace.catalog.v1")).toBeNull();
         expect(base.getItem("grace.favorites.v1")).toBeNull();
         expect(base.getItem("grace.favoriteTimestamps.v1")).toBeNull();
+        expect(base.getItem("grace.favoriteSnapshot.v1")).toBeNull();
+        expect(base.getItem("grace.favoriteJournal.v1")).toBeNull();
+        expect(
+          [...base.data.keys()].some((key) => key.startsWith("grace.favoriteJournal.v1.")),
+        ).toBe(false);
         expect(base.getItem("grace.telemetry.local.v1")).not.toBeNull();
         const writesAfterDisconnect = writes.length;
         await vi.advanceTimersByTimeAsync(1_000);
@@ -188,6 +200,8 @@ describe("GraceClientStore lifecycle persistence", () => {
         expect(base.getItem("grace.catalog.v1")).toBeNull();
         expect(base.getItem("grace.favorites.v1")).toBeNull();
         expect(base.getItem("grace.favoriteTimestamps.v1")).toBeNull();
+        expect(base.getItem("grace.favoriteSnapshot.v1")).toBeNull();
+        expect(base.getItem("grace.favoriteJournal.v1")).toBeNull();
         store.dispose();
       }
       {
@@ -233,10 +247,9 @@ describe("GraceClientStore lifecycle persistence", () => {
       expect(store.getSnapshot().favoriteIds.has(TRACK_B.id)).toBe(true);
       expect(store.getSnapshot().favoriteAddedAtMs.get(TRACK_B.id)).toBe(baseTime + 5_000);
       store.flushPersistence();
-      expect(JSON.parse(base.getItem("grace.favorites.v1") ?? "[]")).toContain(TRACK_B.id);
-      expect(JSON.parse(base.getItem("grace.favoriteTimestamps.v1") ?? "{}")[TRACK_B.id]).toBe(
-        baseTime + 5_000,
-      );
+      expect(base.getItem("grace.favorites.v1")).toBeNull();
+      expect(base.getItem("grace.favoriteTimestamps.v1")).toBeNull();
+      expect(base.getItem("grace.favoriteJournal.v1")).not.toBeNull();
       store.dispose();
 
       const reloaded = new GraceClientStore({

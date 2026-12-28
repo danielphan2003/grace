@@ -455,6 +455,8 @@ export class GraceClientStore {
   private readonly playMutationChains = new Map<string, Promise<void>>();
   private queueRevision = 0;
   private queueMembershipRevision = 0;
+  private lastPersistedPositionMs = 0;
+  private lastPositionPersistAtMs = 0;
   private pushQueueTimer: unknown = undefined;
   private pushQueueStateTimer: unknown = undefined;
   private inFlightQueuePushCount = 0;
@@ -639,6 +641,7 @@ export class GraceClientStore {
       readonly queueIds?: ReadonlyArray<string>;
       readonly queueIndex?: number;
       readonly queueSourceLabel?: string;
+      readonly positionMs?: number;
       readonly shuffle?: boolean;
       readonly repeatMode?: DomainRepeatMode;
       readonly lyricsOffsetMs?: number;
@@ -678,6 +681,20 @@ export class GraceClientStore {
         : restoredQueue.length > 0
           ? 0
           : -1;
+    const rawSavedPositionMs =
+      restoredQueue.length > 0 &&
+      typeof savedPlayback?.queueIndex === "number" &&
+      restoredIndex === savedPlayback.queueIndex &&
+      typeof savedPlayback.positionMs === "number" &&
+      Number.isFinite(savedPlayback.positionMs) &&
+      savedPlayback.positionMs > 0
+        ? Math.round(savedPlayback.positionMs)
+        : 0;
+    const restoredTrackDurationMs = restoredQueue[restoredIndex]?.durationMs ?? 0;
+    const restoredPositionMs =
+      rawSavedPositionMs > 0 && restoredTrackDurationMs > 0
+        ? Math.min(rawSavedPositionMs, restoredTrackDurationMs)
+        : rawSavedPositionMs;
     const restoredRepeat: DomainRepeatMode =
       savedPlayback?.repeatMode === "all" || savedPlayback?.repeatMode === "one"
         ? savedPlayback.repeatMode
@@ -765,6 +782,12 @@ export class GraceClientStore {
         }
       }
     }
+    const coldRestoredPositionMs =
+      !hasLiveNativePlayback && restoredPositionMs > 0 ? restoredPositionMs : 0;
+    const stateInitialAudio =
+      coldRestoredPositionMs > 0
+        ? { ...initialAudio, positionMs: coldRestoredPositionMs }
+        : initialAudio;
     this.unshuffledQueue = initialQueue;
     const initialCurrentTrack = initialIndex >= 0 ? (initialQueue[initialIndex] ?? null) : null;
 
@@ -786,7 +809,7 @@ export class GraceClientStore {
       queueIndex: initialIndex,
       queueSourceLabel: savedPlayback?.queueSourceLabel ?? "",
       currentTrack: initialCurrentTrack,
-      audio: initialAudio,
+      audio: stateInitialAudio,
       shuffle: restoredShuffle,
       shuffleBypassedTiering: false,
       shuffleConfig: savedShuffleConfig,
@@ -813,7 +836,8 @@ export class GraceClientStore {
       localTrackCount: this.localTracks.length,
     };
 
-    this.latestAudioPositionMs = initialAudio.positionMs;
+    this.latestAudioPositionMs = stateInitialAudio.positionMs;
+    this.lastPersistedPositionMs = Math.max(0, Math.round(stateInitialAudio.positionMs));
     this.latestAudioAnchorNowMs = Date.now();
     this.clock = new PlaybackClock(() => ({
       isPlaying: this.state.audio.isPlaying,
@@ -848,7 +872,7 @@ export class GraceClientStore {
       this.audio.setQueue(
         restoredQueue.map((t) => this.buildAudioTrackRef(t)),
         restoredIndex,
-        0,
+        coldRestoredPositionMs,
         false,
       );
       this.nativeQueueLoaded = true;
@@ -1145,6 +1169,12 @@ export class GraceClientStore {
   }
 
   flushPersistence(): void {
+    if (
+      this.state.queue.length > 0 &&
+      Math.max(0, Math.round(this.latestAudioPositionMs)) !== this.lastPersistedPositionMs
+    ) {
+      this.persistPlayback();
+    }
     this.flushPendingCatalogPersistence();
     this.flushPendingFavoritesPersistence();
     this.telemetry.flush();
@@ -2136,8 +2166,18 @@ export class GraceClientStore {
       }
       if (snapshot.isPlaying) {
         this.prewarmAdjacentTracks();
+      } else {
+        this.persistPlayback();
       }
       this.schedulePushQueueState();
+    }
+    if (
+      snapshot.isPlaying &&
+      nextTrack &&
+      Math.abs(Math.round(snapshot.positionMs) - this.lastPersistedPositionMs) >= 1_000 &&
+      Date.now() - this.lastPositionPersistAtMs >= 5_000
+    ) {
+      this.persistPlayback();
     }
     if (
       snapshot.isPlaying &&
@@ -2163,12 +2203,17 @@ export class GraceClientStore {
       const id = this.state.queue[i]!.id;
       if (!isOnDemandTrackId(id)) queueIds.push(id);
     }
+    const positionMs =
+      this.state.queue.length > 0 ? Math.max(0, Math.round(this.latestAudioPositionMs)) : 0;
+    this.lastPersistedPositionMs = positionMs;
+    this.lastPositionPersistAtMs = Date.now();
     this.storage.setItem(
       STORAGE_PLAYBACK,
       JSON.stringify({
         queueIds,
         queueIndex: this.state.queueIndex,
         queueSourceLabel: this.state.queueSourceLabel,
+        positionMs,
         shuffle: this.state.shuffle,
         repeatMode: this.state.repeatMode,
         lyricsOffsetMs: this.state.lyricsOffsetMs,
@@ -3883,6 +3928,8 @@ export class GraceClientStore {
       if (resolved.length === 0) {
         this.unshuffledQueue = [];
         this.nativeQueueLoaded = false;
+        this.latestAudioPositionMs = 0;
+        this.latestAudioAnchorNowMs = Date.now();
         this.audio.setQueue([], 0, 0, false);
         this.emit({
           queue: [],
@@ -5008,6 +5055,8 @@ export class GraceClientStore {
       this.beginTelemetryForTrack(currentTrack, trigger, effectiveQueue.length, effectiveIndex);
     }
     const refs = effectiveQueue.map((t) => this.buildAudioTrackRef(t));
+    this.latestAudioPositionMs = 0;
+    this.latestAudioAnchorNowMs = Date.now();
     this.audio.setQueue(refs, effectiveIndex, 0, autoPlay);
     this.nativeQueueLoaded = true;
     this.persistPlayback();
@@ -5155,6 +5204,8 @@ export class GraceClientStore {
     if (currentTrack) {
       this.beginTelemetryForTrack(currentTrack, "manual_pick", this.state.queue.length, index);
     }
+    this.latestAudioPositionMs = 0;
+    this.latestAudioAnchorNowMs = Date.now();
     if (this.audio.seekToIndex && this.nativeQueueLoaded) {
       this.audio.seekToIndex(index, 0, true);
     } else {
@@ -5449,6 +5500,8 @@ export class GraceClientStore {
     this.unshuffledQueue = [];
     this.prewarmedUrls.clear();
     this.nativeQueueLoaded = false;
+    this.latestAudioPositionMs = 0;
+    this.latestAudioAnchorNowMs = Date.now();
     this.audio.pause();
     this.audio.setQueue([], 0, 0, false);
     this.emit({
@@ -5484,6 +5537,7 @@ export class GraceClientStore {
     this.latestAudioPositionMs = cleanPos;
     this.audio.seek(cleanPos);
     this.clock.refresh();
+    this.persistPlayback();
     this.schedulePushQueueState();
   }
 

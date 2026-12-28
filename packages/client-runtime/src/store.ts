@@ -660,6 +660,7 @@ export class GraceClientStore {
       readonly lyricsOffsetMs?: number;
       readonly queueRevision?: number;
       readonly queueMembershipRevision?: number;
+      readonly currentTrack?: Track;
     }>(this.storage, STORAGE_PLAYBACK);
     const actualSavedPositionMs =
       typeof savedPlayback?.positionMs === "number" &&
@@ -684,6 +685,14 @@ export class GraceClientStore {
 
     const trackById = new Map<string, Track>();
     for (const track of savedTracks) trackById.set(track.id, track);
+    if (
+      savedPlayback?.currentTrack &&
+      typeof savedPlayback.currentTrack.id === "string" &&
+      savedPlayback.currentTrack.id.length > 0 &&
+      !trackById.has(savedPlayback.currentTrack.id)
+    ) {
+      trackById.set(savedPlayback.currentTrack.id, savedPlayback.currentTrack);
+    }
     const savedQueueIds = Array.isArray(savedPlayback?.queueIds) ? savedPlayback.queueIds : [];
     const resolvedSaved = this.resolveSavedPlayback(
       {
@@ -2329,21 +2338,16 @@ export class GraceClientStore {
   }
 
   private persistPlayback(): void {
-    const queueIds: Array<TrackId> = [];
-    let currentTrackId: TrackId | null = null;
-    let persistedQueueIndex = -1;
+    const queueIds = this.state.queue.map((track) => track.id);
+    const persistedQueueIndex =
+      this.state.queueIndex >= 0 && this.state.queueIndex < queueIds.length
+        ? this.state.queueIndex
+        : -1;
+    const currentTrackId =
+      persistedQueueIndex >= 0 ? (queueIds[persistedQueueIndex] ?? null) : null;
     const activeTrack = this.state.currentTrack;
-    for (let i = 0; i < this.state.queue.length && queueIds.length < 200; i += 1) {
-      const id = this.state.queue[i]!.id;
-      if (isOnDemandTrackId(id)) continue;
-      if (i === this.state.queueIndex) {
-        currentTrackId = id;
-        persistedQueueIndex = queueIds.length;
-      }
-      queueIds.push(id);
-    }
     const positionMs =
-      persistedQueueIndex >= 0 && currentTrackId !== null && activeTrack?.id === currentTrackId
+      currentTrackId !== null && activeTrack?.id === currentTrackId
         ? Math.max(0, Math.round(this.latestAudioPositionMs))
         : 0;
     this.lastPersistedPositionMs = positionMs;
@@ -2354,6 +2358,7 @@ export class GraceClientStore {
         queueIds,
         queueIndex: persistedQueueIndex,
         currentTrackId,
+        ...(activeTrack?.id === currentTrackId ? { currentTrack: activeTrack } : {}),
         queueSourceLabel: this.state.queueSourceLabel,
         positionMs,
         shuffle: this.state.shuffle,
@@ -2374,6 +2379,10 @@ export class GraceClientStore {
       this.localTrackUriResolver = localUriResolver;
     }
     this.emitMergedState();
+    this.resolvePendingPlaybackRestore();
+  }
+
+  private resolvePendingPlaybackRestore(): void {
     const pending = this.pendingPlaybackRestore;
     if (!pending || this.disposed) return;
     const liveAudio = this.audio.getSnapshot();
@@ -4574,6 +4583,7 @@ export class GraceClientStore {
       if (remoteQueue) {
         this.applyRemoteQueue(remoteQueue, getRawById());
       }
+      this.resolvePendingPlaybackRestore();
       if (isPrimary) {
         void this.syncPlaybackTelemetry();
       }
@@ -5763,7 +5773,23 @@ export class GraceClientStore {
   togglePlayPause(): void {
     if (this.state.audio.isPlaying) {
       this.audio.pause();
-    } else if (this.state.currentTrack) {
+      return;
+    }
+    if (this.pendingPlaybackRestore !== null) {
+      this.resolvePendingPlaybackRestore();
+      const pending = this.pendingPlaybackRestore;
+      if (pending !== null) {
+        const targetId =
+          pending.currentTrackId ??
+          (pending.queueIndex !== undefined
+            ? pending.queueIds[pending.queueIndex]
+            : undefined);
+        if (!this.state.currentTrack || (targetId !== undefined && this.state.currentTrack.id !== targetId)) {
+          return;
+        }
+      }
+    }
+    if (this.state.currentTrack) {
       this.audio.play();
     } else if (this.state.tracks.length > 0) {
       const visible = filterTracksByEnvironment(

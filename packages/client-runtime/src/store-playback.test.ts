@@ -1212,4 +1212,390 @@ describe("GraceClientStore playback", () => {
       vi.useRealTimers();
     }
   });
+
+  it("remaps filtered queue indices and preserves active track identity on cold restore", () => {
+    const storage = makeStorage();
+    const odTrack: Track = {
+      ...sampleTrack,
+      id: "od_filter_1" as TrackId,
+      title: "OD",
+      codec: "opus",
+      sizeBytes: 0,
+    };
+    const trackA: Track = { ...sampleTrack, id: "trk_filter_a" as TrackId, title: "Alpha" };
+    const trackB: Track = { ...sampleTrack, id: "trk_filter_b" as TrackId, title: "Beta" };
+    storage.setItem(
+      "grace.connection.v1",
+      JSON.stringify({ serverUrl: "https://grace.c-137.me", token: "tok_filter" }),
+    );
+    storage.setItem("grace.catalog.v1", JSON.stringify([trackA, trackB]));
+
+    const fakeAudio = makeFakeAudio();
+    const store = new GraceClientStore({
+      storage,
+      audio: fakeAudio.host,
+      fetch: async () => jsonResponse({}, 404),
+    });
+    store.playQueue([odTrack, trackA, trackB], 1, "Queue", true);
+    fakeAudio.emitSnapshot(
+      makeAudioSnapshot({
+        isPlaying: false,
+        positionMs: 35_000,
+        durationMs: trackA.durationMs,
+        currentIndex: 1,
+        activeTrackId: trackA.id,
+      }),
+    );
+    const saved = JSON.parse(storage.getItem("grace.playback.v1") ?? "{}") as {
+      readonly queueIds?: ReadonlyArray<string>;
+      readonly queueIndex?: number;
+      readonly currentTrackId?: string | null;
+      readonly positionMs?: number;
+    };
+    expect(saved.queueIds).toEqual([trackA.id, trackB.id]);
+    expect(saved.queueIndex).toBe(0);
+    expect(saved.currentTrackId).toBe(trackA.id);
+    expect(saved.positionMs).toBe(35_000);
+    store.dispose();
+
+    const setQueueCalls: Array<{ readonly index: number; readonly positionMs: number }> = [];
+    const coldAudio: GraceAudioHost = {
+      ...makeFakeAudio().host,
+      setQueue: (_tracks, index, positionMs) => {
+        setQueueCalls.push({ index, positionMs });
+      },
+      getSnapshot: () => makeAudioSnapshot({ activeTrackId: null, currentIndex: -1 }),
+    };
+    const restored = new GraceClientStore({
+      storage,
+      audio: coldAudio,
+      fetch: async () => jsonResponse({}, 404),
+    });
+    expect(restored.getSnapshot().currentTrack?.id).toBe(trackA.id);
+    expect(restored.getSnapshot().queueIndex).toBe(0);
+    expect(restored.getSnapshot().audio.positionMs).toBe(35_000);
+    expect(setQueueCalls).toEqual([{ index: 0, positionMs: 35_000 }]);
+    restored.dispose();
+
+    // Legacy payload without currentTrackId where a missing entry precedes the active track.
+    storage.setItem(
+      "grace.playback.v1",
+      JSON.stringify({
+        queueIds: ["trk_missing", trackA.id, trackB.id],
+        queueIndex: 1,
+        positionMs: 35_000,
+      }),
+    );
+    const legacyCalls: Array<{ readonly index: number; readonly positionMs: number }> = [];
+    const legacyAudio: GraceAudioHost = {
+      ...makeFakeAudio().host,
+      setQueue: (_tracks, index, positionMs) => {
+        legacyCalls.push({ index, positionMs });
+      },
+      getSnapshot: () => makeAudioSnapshot({ activeTrackId: null, currentIndex: -1 }),
+    };
+    const legacyStore = new GraceClientStore({
+      storage,
+      audio: legacyAudio,
+      fetch: async () => jsonResponse({}, 404),
+    });
+    expect(legacyStore.getSnapshot().currentTrack?.id).toBe(trackA.id);
+    expect(legacyStore.getSnapshot().queueIndex).toBe(0);
+    expect(legacyCalls).toEqual([{ index: 0, positionMs: 35_000 }]);
+    legacyStore.dispose();
+  });
+
+  it("syncs position before async queue changes, guards stale ticks, and persists live paused seeks", async () => {
+    vi.useFakeTimers();
+    try {
+      vi.setSystemTime(1_767_225_600_000);
+      const storage = makeStorage();
+      const trackA: Track = { ...sampleTrack, id: "trk_async_a" as TrackId, title: "Alpha" };
+      const trackB: Track = { ...sampleTrack, id: "trk_async_b" as TrackId, title: "Beta" };
+      storage.setItem(
+        "grace.connection.v1",
+        JSON.stringify({ serverUrl: "https://grace.c-137.me", token: "tok_async" }),
+      );
+      storage.setItem("grace.catalog.v1", JSON.stringify([trackA, trackB]));
+
+      const fakeAudio = makeFakeAudio();
+      // Simulate Android mainHandler.post: queue operations do not emit snapshots synchronously.
+      const delayedAudio: GraceAudioHost = {
+        ...fakeAudio.host,
+        setQueue: () => {},
+        seekToIndex: () => {},
+      };
+      const store = new GraceClientStore({
+        storage,
+        audio: delayedAudio,
+        fetch: async (url) => {
+          if (url.includes("/api/queue/state")) {
+            return jsonResponse({ revision: 2, membershipRevision: 1 });
+          }
+          return jsonResponse({}, 404);
+        },
+      });
+      const readSaved = () =>
+        JSON.parse(storage.getItem("grace.playback.v1") ?? "{}") as {
+          readonly currentTrackId?: string | null;
+          readonly positionMs?: number;
+          readonly queueRevision?: number;
+        };
+
+      store.playQueue([trackA, trackB], 0, "Songs", true);
+      fakeAudio.emitSnapshot(
+        makeAudioSnapshot({
+          isPlaying: true,
+          positionMs: 42_000,
+          durationMs: trackA.durationMs,
+          currentIndex: 0,
+          activeTrackId: trackA.id,
+        }),
+      );
+
+      // Remove current track while native snapshot is still delayed on trackA at 42s.
+      store.removeFromQueue(0);
+      expect(readSaved().currentTrackId).toBe(trackB.id);
+      expect(readSaved().positionMs).toBe(0);
+
+      // Jump to trackA, receive a stale guarded tick from trackB at 42.5s, and flush.
+      store.playQueue([trackA, trackB], 0, "Songs", true);
+      fakeAudio.emitSnapshot(
+        makeAudioSnapshot({
+          isPlaying: true,
+          positionMs: 42_500,
+          durationMs: trackA.durationMs,
+          currentIndex: 0,
+          activeTrackId: trackA.id,
+        }),
+      );
+      store.jumpToQueueIndex(1);
+      expect(readSaved().currentTrackId).toBe(trackB.id);
+      expect(readSaved().positionMs).toBe(0);
+      fakeAudio.emitSnapshot(
+        makeAudioSnapshot({
+          isPlaying: true,
+          positionMs: 42_500,
+          durationMs: trackA.durationMs,
+          currentIndex: 0,
+          activeTrackId: trackA.id,
+        }),
+      );
+      store.flushPersistence();
+      expect(readSaved().currentTrackId).toBe(trackB.id);
+      expect(readSaved().positionMs).toBe(0);
+
+      // Live paused native position newer than storage is persisted on native seek and dispose.
+      store.dispose();
+      storage.setItem(
+        "grace.playback.v1",
+        JSON.stringify({
+          queueIds: [trackA.id, trackB.id],
+          queueIndex: 0,
+          currentTrackId: trackA.id,
+          positionMs: 42_000,
+          queueRevision: 1,
+          queueMembershipRevision: 1,
+        }),
+      );
+      const liveFake = makeFakeAudio();
+      const liveAudio: GraceAudioHost = {
+        ...liveFake.host,
+        setQueue: () => {},
+        seekToIndex: () => {},
+        getSnapshot: () =>
+          makeAudioSnapshot({
+            isPlaying: false,
+            positionMs: 90_000,
+            durationMs: trackA.durationMs,
+            currentIndex: 0,
+            activeTrackId: trackA.id,
+          }),
+      };
+      const liveStore = new GraceClientStore({
+        storage,
+        audio: liveAudio,
+        fetch: async (url) => {
+          if (url.includes("/api/queue/state")) {
+            return jsonResponse({ revision: 2, membershipRevision: 1 });
+          }
+          return jsonResponse({}, 404);
+        },
+      });
+      liveFake.emitSnapshot(
+        makeAudioSnapshot({
+          isPlaying: false,
+          positionMs: 95_000,
+          durationMs: trackA.durationMs,
+          currentIndex: 0,
+          activeTrackId: trackA.id,
+        }),
+      );
+      expect(
+        (JSON.parse(storage.getItem("grace.playback.v1") ?? "{}") as { positionMs?: number })
+          .positionMs,
+      ).toBe(95_000);
+      liveStore.dispose();
+
+      // Dispose flushes live paused position even with no intervening snapshot.
+      storage.setItem(
+        "grace.playback.v1",
+        JSON.stringify({
+          queueIds: [trackA.id, trackB.id],
+          queueIndex: 0,
+          currentTrackId: trackA.id,
+          positionMs: 42_000,
+          queueRevision: 1,
+          queueMembershipRevision: 1,
+        }),
+      );
+      const disposeStore = new GraceClientStore({
+        storage,
+        audio: liveAudio,
+        fetch: async (url) => {
+          if (url.includes("/api/queue/state")) {
+            return jsonResponse({ revision: 2, membershipRevision: 1 });
+          }
+          return jsonResponse({}, 404);
+        },
+      });
+      disposeStore.dispose();
+      expect(
+        (JSON.parse(storage.getItem("grace.playback.v1") ?? "{}") as { positionMs?: number })
+          .positionMs,
+      ).toBe(90_000);
+
+      // Server ACK persists queueRevision alongside the newer local checkpoint.
+      const revStorage = makeStorage();
+      revStorage.setItem(
+        "grace.connection.v1",
+        JSON.stringify({ serverUrl: "https://grace.c-137.me", token: "tok_rev" }),
+      );
+      revStorage.setItem("grace.catalog.v1", JSON.stringify([trackA, trackB]));
+      revStorage.setItem(
+        "grace.playback.v1",
+        JSON.stringify({
+          queueIds: [trackA.id, trackB.id],
+          queueIndex: 0,
+          currentTrackId: trackA.id,
+          positionMs: 42_000,
+          queueRevision: 1,
+          queueMembershipRevision: 1,
+        }),
+      );
+      const revFake = makeFakeAudio();
+      let resolveRevPatch!: (res: ReturnType<typeof jsonResponse>) => void;
+      const revStore = new GraceClientStore({
+        storage: revStorage,
+        audio: revFake.host,
+        fetch: (url) => {
+          if (url.includes("/api/queue/state")) {
+            return new Promise<ReturnType<typeof jsonResponse>>((resolve) => {
+              resolveRevPatch = resolve;
+            });
+          }
+          return Promise.resolve(jsonResponse({}, 404));
+        },
+      });
+      revStore.seek(42_000);
+      await vi.advanceTimersByTimeAsync(1_000);
+      revFake.emitSnapshot(
+        makeAudioSnapshot({
+          isPlaying: true,
+          positionMs: 44_300,
+          durationMs: trackA.durationMs,
+          currentIndex: 0,
+          activeTrackId: trackA.id,
+        }),
+      );
+      revStore.flushPersistence();
+      resolveRevPatch(
+        jsonResponse({
+          userId: "usr_1",
+          currentIndex: 0,
+          positionMs: 42_000,
+          isPlaying: false,
+          revision: 2,
+          membershipRevision: 1,
+          updatedAtMs: 1_767_225_601_000,
+        }),
+      );
+      await vi.waitFor(() => {
+        const current = JSON.parse(revStorage.getItem("grace.playback.v1") ?? "{}") as {
+          readonly queueRevision?: number;
+        };
+        expect(current.queueRevision).toBe(2);
+      });
+      const revSaved = JSON.parse(revStorage.getItem("grace.playback.v1") ?? "{}") as {
+        readonly positionMs?: number;
+        readonly queueRevision?: number;
+      };
+      expect(revSaved.positionMs).toBe(44_300);
+      expect(revSaved.queueRevision).toBe(2);
+      revStore.dispose();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("defers cold restore for local-only libraries until local tracks and URI resolver are loaded", () => {
+    const storage = makeStorage();
+    const localTrack: Track = {
+      ...sampleTrack,
+      id: "local_1" as TrackId,
+      title: "Local Song",
+      durationMs: 120_000,
+    };
+    storage.setItem(
+      "grace.playback.v1",
+      JSON.stringify({
+        queueIds: [localTrack.id],
+        queueIndex: 0,
+        currentTrackId: localTrack.id,
+        queueSourceLabel: "Songs",
+        positionMs: 35_000,
+        shuffle: false,
+        repeatMode: "off",
+        lyricsOffsetMs: 0,
+      }),
+    );
+
+    const setQueueCalls: Array<{
+      readonly count: number;
+      readonly index: number;
+      readonly positionMs: number;
+      readonly autoPlay: boolean;
+    }> = [];
+    const fakeAudio = makeFakeAudio();
+    const localAudio: GraceAudioHost = {
+      ...fakeAudio.host,
+      setQueue: (refs, index, positionMs, autoPlay) => {
+        setQueueCalls.push({ count: refs.length, index, positionMs, autoPlay });
+        fakeAudio.host.setQueue(refs, index, positionMs, autoPlay);
+      },
+      getSnapshot: () => makeAudioSnapshot({ activeTrackId: null, currentIndex: -1 }),
+    };
+
+    const store = new GraceClientStore({
+      storage,
+      audio: localAudio,
+      fetch: async () => jsonResponse({}, 404),
+    });
+    // Before local tracks load, queue is empty and flushing must not wipe saved local IDs.
+    expect(store.getSnapshot().queue).toHaveLength(0);
+    store.flushPersistence();
+    expect(
+      (JSON.parse(storage.getItem("grace.playback.v1") ?? "{}") as { queueIds?: Array<string> })
+        .queueIds,
+    ).toEqual([localTrack.id]);
+
+    // Once mobile loads local tracks and URI resolver, cold restore completes with saved position.
+    store.setLocalTracks([localTrack], (id) =>
+      id === localTrack.id ? "file:///music/local_1.flac" : null,
+    );
+    expect(store.getSnapshot().currentTrack?.id).toBe(localTrack.id);
+    expect(store.getSnapshot().audio.positionMs).toBe(35_000);
+    expect(setQueueCalls).toEqual([{ count: 1, index: 0, positionMs: 35_000, autoPlay: false }]);
+    store.dispose();
+  });
 });

@@ -1,4 +1,4 @@
-// @effect-diagnostics nodeBuiltinImport:off -- spawns ffmpeg and manages bounded on-disk Opus/AAC transcode LRU cache.
+// @effect-diagnostics nodeBuiltinImport:off globalTimers:off -- spawns ffmpeg and manages bounded on-disk Opus/AAC transcode LRU cache plus its abort-grace timer.
 import * as NodeChildProcess from "node:child_process";
 import * as NodeCrypto from "node:crypto";
 import * as NodeFS from "node:fs";
@@ -84,9 +84,21 @@ const STREAM_FALLBACK_CACHE_CONTROL = "private, max-age=60";
 const TRANSCODE_CACHE_MAX_BYTES = 512 * 1024 * 1024;
 const OPUS_FFMPEG_TIMEOUT_MS = 60_000;
 const DEFAULT_FFMPEG_BIN = "ffmpeg";
+const DEFAULT_LIVE_ABORT_GRACE_MS = 1_500;
+const LIVE_ABORT_GRACE_ENV = "GRACE_TRANSCODE_ABORT_GRACE_MS";
+const SUBSCRIBER_CHUNK_BYTES = 64 * 1024;
+const SUBSCRIBER_QUEUE_HIGH_WATER_MARK = 1;
 const inFlightTranscodes = new Map<string, LiveTranscodeJob>();
 
 const ffmpegBinary = (): string => process.env.GRACE_FFMPEG_BIN ?? DEFAULT_FFMPEG_BIN;
+
+const liveTranscodeAbortGraceMs = (): number => {
+  const raw = process.env[LIVE_ABORT_GRACE_ENV];
+  if (raw === undefined || raw.trim().length === 0) return DEFAULT_LIVE_ABORT_GRACE_MS;
+  const parsed = Number.parseInt(raw.trim(), 10);
+  if (!Number.isFinite(parsed) || parsed < 0) return DEFAULT_LIVE_ABORT_GRACE_MS;
+  return parsed;
+};
 
 export const parseOpusTranscodeOptions = (
   rawFormat: string | null | undefined,
@@ -152,7 +164,7 @@ const parseSingleByteRange = (spec: string, sizeBytes: number): ByteRange | "inv
   return { start, end };
 };
 
-const parseByteRange = (
+export const parseByteRange = (
   header: string | undefined,
   sizeBytes: number,
 ): ByteRange | "invalid" | undefined => {
@@ -248,15 +260,38 @@ const closeSubscriberFd = (subscriber: TranscodeSubscriber): void => {
   }
 };
 
+const closeSubscriberFdIfIdle = (subscriber: TranscodeSubscriber): void => {
+  if (!subscriber.reading) closeSubscriberFd(subscriber);
+};
+
 interface TranscodeSubscriber {
   readonly end: number | undefined;
   offset: number;
   fd: number;
   controller: ReadableStreamDefaultController<Uint8Array> | undefined;
+  readonly waiters: Set<() => void>;
   cancelled: boolean;
   done: boolean;
   pumping: boolean;
+  reading: boolean;
 }
+
+const waitForSubscriberChange = (subscriber: TranscodeSubscriber): Promise<void> =>
+  new Promise((resolve) => {
+    subscriber.waiters.add(resolve);
+  });
+
+const notifySubscriber = (subscriber: TranscodeSubscriber): void => {
+  if (subscriber.waiters.size === 0) return;
+  const pending = [...subscriber.waiters];
+  subscriber.waiters.clear();
+  for (const resolve of pending) resolve();
+};
+
+const subscriberCanAcceptChunk = (subscriber: TranscodeSubscriber): boolean => {
+  const desiredSize = subscriber.controller?.desiredSize;
+  return desiredSize !== undefined && desiredSize !== null && desiredSize > 0;
+};
 
 type TranscodeJobState = "pending" | "running" | "committed" | "failed" | "aborted";
 
@@ -270,6 +305,7 @@ class LiveTranscodeJob {
   readonly cacheFilePath: string;
   readonly options: OpusTranscodeOptions;
   readonly nowMs: number;
+  readonly owner: object;
   readonly dir: string;
   readonly tmpPath: string;
   state: TranscodeJobState = "pending";
@@ -280,6 +316,7 @@ class LiveTranscodeJob {
   private writeFailed = false;
   private writeFd: number | undefined;
   private child: NodeChildProcess.ChildProcess | undefined;
+  private abortTimer: ReturnType<typeof setTimeout> | undefined;
   private readonly subscribers = new Set<TranscodeSubscriber>();
   private readonly waiters = new Set<() => void>();
   private liveWaiters = 0;
@@ -290,12 +327,14 @@ class LiveTranscodeJob {
     options: OpusTranscodeOptions,
     nowMs: number,
     background: boolean,
+    owner: object,
   ) {
     this.sourcePath = sourcePath;
     this.cacheFilePath = cacheFilePath;
     this.options = options;
     this.nowMs = nowMs;
     this.background = background;
+    this.owner = owner;
     this.dir = NodePath.dirname(cacheFilePath);
     this.tmpPath = `${cacheFilePath}.tmp-${NodeCrypto.randomBytes(6).toString("hex")}`;
   }
@@ -318,15 +357,23 @@ class LiveTranscodeJob {
 
   markBackground(): void {
     this.background = true;
+    this.clearAbortTimer();
   }
 
   retainLiveWaiter(): void {
+    this.clearAbortTimer();
     this.liveWaiters += 1;
   }
 
   releaseLiveWaiter(): void {
     this.liveWaiters = Math.max(0, this.liveWaiters - 1);
     this.maybeAbort();
+  }
+
+  private clearAbortTimer(): void {
+    if (this.abortTimer === undefined) return;
+    clearTimeout(this.abortTimer);
+    this.abortTimer = undefined;
   }
 
   waitForChange(): Promise<void> {
@@ -342,19 +389,40 @@ class LiveTranscodeJob {
   }
 
   private notifyAll(): void {
-    if (this.waiters.size === 0) return;
-    const pending = [...this.waiters];
-    this.waiters.clear();
-    for (const resolve of pending) resolve();
+    if (this.waiters.size > 0) {
+      const pending = [...this.waiters];
+      this.waiters.clear();
+      for (const resolve of pending) resolve();
+    }
+    for (const subscriber of this.subscribers) {
+      notifySubscriber(subscriber);
+    }
   }
 
   private maybeAbort(): void {
     if (this.abortRequested || this.background || this.isTerminal()) return;
-    if (this.subscribers.size > 0 || this.liveWaiters > 0) return;
-    this.abort();
+    if (this.subscribers.size > 0 || this.liveWaiters > 0) {
+      this.clearAbortTimer();
+      return;
+    }
+    if (this.abortTimer !== undefined) return;
+    const graceMs = liveTranscodeAbortGraceMs();
+    if (graceMs <= 0) {
+      this.abort();
+      return;
+    }
+    const timer = setTimeout(() => {
+      this.abortTimer = undefined;
+      if (this.abortRequested || this.background || this.isTerminal()) return;
+      if (this.subscribers.size > 0 || this.liveWaiters > 0) return;
+      this.abort();
+    }, graceMs);
+    (timer as { unref?: () => void }).unref?.();
+    this.abortTimer = timer;
   }
 
   abort(): void {
+    this.clearAbortTimer();
     if (this.abortRequested || this.isTerminal()) return;
     this.abortRequested = true;
     if (inFlightTranscodes.get(this.cacheFilePath) === this) {
@@ -372,11 +440,15 @@ class LiveTranscodeJob {
         // Process already exited.
       }
     }
+    for (const subscriber of this.subscribers) {
+      this.failSubscriber(subscriber);
+    }
     this.notifyAll();
   }
 
-  attachSubscriber(end: number | undefined): AttachedSubscriber | undefined {
+  attachSubscriber(start: number, end: number | undefined): AttachedSubscriber | undefined {
     if (this.state !== "running") return undefined;
+    this.clearAbortTimer();
     let fd: number;
     try {
       fd = NodeFS.openSync(this.tmpPath, "r");
@@ -385,21 +457,29 @@ class LiveTranscodeJob {
     }
     const subscriber: TranscodeSubscriber = {
       end,
-      offset: 0,
+      offset: start,
       fd,
       controller: undefined,
+      waiters: new Set(),
       cancelled: false,
       done: false,
       pumping: false,
+      reading: false,
     };
-    const readable = new ReadableStream<Uint8Array>({
-      start: (controller) => {
-        subscriber.controller = controller;
+    const readable = new ReadableStream<Uint8Array>(
+      {
+        start: (controller) => {
+          subscriber.controller = controller;
+        },
+        pull: () => {
+          notifySubscriber(subscriber);
+        },
+        cancel: () => {
+          this.cancelSubscriber(subscriber);
+        },
       },
-      cancel: () => {
-        this.cancelSubscriber(subscriber);
-      },
-    });
+      new CountQueuingStrategy({ highWaterMark: SUBSCRIBER_QUEUE_HIGH_WATER_MARK }),
+    );
     this.subscribers.add(subscriber);
     void this.pumpSubscriber(subscriber);
     return { subscriber, readable };
@@ -410,7 +490,8 @@ class LiveTranscodeJob {
     subscriber.cancelled = true;
     subscriber.done = true;
     this.subscribers.delete(subscriber);
-    closeSubscriberFd(subscriber);
+    closeSubscriberFdIfIdle(subscriber);
+    notifySubscriber(subscriber);
     this.maybeAbort();
   }
 
@@ -418,7 +499,8 @@ class LiveTranscodeJob {
     if (subscriber.done || subscriber.cancelled) return;
     subscriber.done = true;
     this.subscribers.delete(subscriber);
-    closeSubscriberFd(subscriber);
+    closeSubscriberFdIfIdle(subscriber);
+    notifySubscriber(subscriber);
     try {
       subscriber.controller?.close();
     } catch {
@@ -430,7 +512,8 @@ class LiveTranscodeJob {
     if (subscriber.done || subscriber.cancelled) return;
     subscriber.done = true;
     this.subscribers.delete(subscriber);
-    closeSubscriberFd(subscriber);
+    closeSubscriberFdIfIdle(subscriber);
+    notifySubscriber(subscriber);
     try {
       subscriber.controller?.error(new Error("Live transcode stream failed."));
     } catch {
@@ -446,7 +529,8 @@ class LiveTranscodeJob {
     }
     subscriber.done = true;
     this.subscribers.delete(subscriber);
-    closeSubscriberFd(subscriber);
+    closeSubscriberFdIfIdle(subscriber);
+    notifySubscriber(subscriber);
     try {
       subscriber.controller?.error(new Error("Live transcode ended prematurely."));
     } catch {
@@ -461,16 +545,26 @@ class LiveTranscodeJob {
       subscriber.fd >= 0 &&
       subscriber.offset <= upper
     ) {
-      const length = Math.min(64 * 1024, upper - subscriber.offset + 1);
+      if (!subscriberCanAcceptChunk(subscriber)) return;
+      const controller = subscriber.controller;
+      if (controller === undefined) return;
+      const length = Math.min(SUBSCRIBER_CHUNK_BYTES, upper - subscriber.offset + 1);
       const buffer = Buffer.allocUnsafe(length);
-      const bytesRead = await readFd(subscriber.fd, buffer, length, subscriber.offset);
+      let bytesRead = 0;
+      subscriber.reading = true;
+      try {
+        bytesRead = await readFd(subscriber.fd, buffer, length, subscriber.offset);
+      } finally {
+        subscriber.reading = false;
+        if (subscriber.cancelled || subscriber.done) closeSubscriberFd(subscriber);
+      }
       if (subscriber.cancelled || subscriber.done) return;
       if (bytesRead <= 0) return;
       subscriber.offset += bytesRead;
       const chunk = new Uint8Array(bytesRead);
       chunk.set(buffer.subarray(0, bytesRead));
       try {
-        subscriber.controller?.enqueue(chunk);
+        controller.enqueue(chunk);
       } catch {
         this.cancelSubscriber(subscriber);
         return;
@@ -484,28 +578,33 @@ class LiveTranscodeJob {
     subscriber.pumping = true;
     try {
       while (!subscriber.cancelled && !subscriber.done) {
+        if (subscriber.end !== undefined && subscriber.offset > subscriber.end) {
+          this.completeSubscriber(subscriber);
+          break;
+        }
         const availableEnd = this.bytesWritten - 1;
         const upper =
           subscriber.end === undefined ? availableEnd : Math.min(subscriber.end, availableEnd);
         if (subscriber.offset <= upper) {
+          if (!subscriberCanAcceptChunk(subscriber)) {
+            await waitForSubscriberChange(subscriber);
+            continue;
+          }
           await this.drainSubscriber(subscriber, upper);
           if (subscriber.cancelled || subscriber.done) break;
           continue;
-        }
-        if (subscriber.end !== undefined && subscriber.offset > subscriber.end) {
-          this.completeSubscriber(subscriber);
-          break;
         }
         if (this.isTerminal()) {
           this.finishSubscriber(subscriber);
           break;
         }
-        await this.waitForChange();
+        await waitForSubscriberChange(subscriber);
       }
     } catch {
       this.failSubscriber(subscriber);
     } finally {
       subscriber.pumping = false;
+      if (subscriber.cancelled || subscriber.done) closeSubscriberFd(subscriber);
     }
   }
 
@@ -515,6 +614,7 @@ class LiveTranscodeJob {
 
   private async run(): Promise<boolean> {
     if (this.abortRequested) {
+      this.clearAbortTimer();
       this.state = "aborted";
       this.notifyAll();
       return false;
@@ -522,6 +622,7 @@ class LiveTranscodeJob {
     try {
       await NodeFSP.mkdir(this.dir, { recursive: true });
       if (this.abortRequested) {
+        this.clearAbortTimer();
         this.state = "aborted";
         this.notifyAll();
         return false;
@@ -597,6 +698,7 @@ class LiveTranscodeJob {
       }
 
       if (this.abortRequested) {
+        this.clearAbortTimer();
         this.state = "aborted";
         await this.cleanupTmp();
         this.notifyAll();
@@ -620,6 +722,7 @@ class LiveTranscodeJob {
         }
       }
 
+      this.clearAbortTimer();
       if (committed) {
         this.state = "committed";
       } else {
@@ -629,6 +732,7 @@ class LiveTranscodeJob {
       this.notifyAll();
       return committed;
     } catch {
+      this.clearAbortTimer();
       if (this.writeFd !== undefined) {
         try {
           NodeFS.closeSync(this.writeFd);
@@ -660,8 +764,9 @@ const startTranscodeJob = (
   options: OpusTranscodeOptions,
   nowMs: number,
   background: boolean,
+  owner: object,
 ): LiveTranscodeJob => {
-  const job = new LiveTranscodeJob(sourcePath, cacheFilePath, options, nowMs, background);
+  const job = new LiveTranscodeJob(sourcePath, cacheFilePath, options, nowMs, background, owner);
   inFlightTranscodes.set(cacheFilePath, job);
   job.begin();
   return job;
@@ -683,7 +788,10 @@ const openLiveTranscode = async (input: {
   readonly cacheFilePath: string;
   readonly options: OpusTranscodeOptions;
   readonly nowMs: number;
+  readonly start: number;
   readonly end: number | undefined;
+  readonly waitForBytes?: number | undefined;
+  readonly owner: object;
 }): Promise<LiveOpenResult> => {
   let job: LiveTranscodeJob;
   const existing = inFlightTranscodes.get(input.cacheFilePath);
@@ -699,6 +807,7 @@ const openLiveTranscode = async (input: {
       input.options,
       input.nowMs,
       false,
+      input.owner,
     );
   }
 
@@ -723,53 +832,94 @@ const openLiveTranscode = async (input: {
       return { kind: "failed" };
     }
 
-    attached = job.attachSubscriber(input.end);
+    attached = job.attachSubscriber(input.start, input.end);
     if (attached === undefined) {
       releaseWaiter();
       return { kind: "failed" };
     }
     releaseWaiter();
 
-    const needed = input.end === undefined ? 1 : input.end + 1;
+    const needed =
+      input.end === undefined ? Math.max(input.start + 1, input.waitForBytes ?? 0) : input.end + 1;
     await job.waitUntil(() => job.bytesWritten >= needed || job.isTerminal());
-    if (job.isTerminal() && job.bytesWritten === 0) {
+    if (job.isTerminal() && job.bytesWritten <= input.start) {
+      job.cancelSubscriber(attached.subscriber);
+      if (job.isCommitted()) {
+        await checkCachedTranscode(input.cacheFilePath, input.nowMs);
+        return { kind: "cached" };
+      }
+      return { kind: "failed" };
+    }
+    if (
+      job.isTerminal() &&
+      input.waitForBytes !== undefined &&
+      job.bytesWritten < input.waitForBytes
+    ) {
+      job.cancelSubscriber(attached.subscriber);
+      if (job.isCommitted()) {
+        await checkCachedTranscode(input.cacheFilePath, input.nowMs);
+        return { kind: "cached" };
+      }
+      return { kind: "failed" };
+    }
+    if (
+      job.isTerminal() &&
+      !job.isCommitted() &&
+      (input.end !== undefined || input.waitForBytes !== undefined)
+    ) {
+      // Bounded and probed ranges have not sent headers yet; fall back to the
+      // source file instead of advertising a range the failed transcode cannot fill.
       job.cancelSubscriber(attached.subscriber);
       return { kind: "failed" };
     }
 
-    if (input.end === undefined) {
+    if (input.start === 0 && input.end === undefined) {
       return { kind: "stream", readable: attached.readable, status: 200 };
     }
 
     if (job.isTerminal() && job.isCommitted()) {
       const total = job.bytesWritten;
-      const actualEnd = Math.min(input.end, total - 1);
+      const actualEnd = input.end === undefined ? total - 1 : Math.min(input.end, total - 1);
       return {
         kind: "stream",
         readable: attached.readable,
         status: 206,
-        contentRange: `bytes 0-${actualEnd}/${total}`,
-        contentLength: String(actualEnd + 1),
+        contentRange: `bytes ${input.start}-${actualEnd}/${total}`,
+        contentLength: String(actualEnd - input.start + 1),
       };
     }
 
     if (job.isTerminal()) {
-      const availableEnd = Math.min(input.end, job.bytesWritten - 1);
+      const availableEnd =
+        input.end === undefined ? job.bytesWritten - 1 : Math.min(input.end, job.bytesWritten - 1);
       return {
         kind: "stream",
         readable: attached.readable,
         status: 206,
-        contentRange: `bytes 0-${availableEnd}/*`,
-        contentLength: String(availableEnd + 1),
+        contentRange: `bytes ${input.start}-${availableEnd}/*`,
+        contentLength: String(availableEnd - input.start + 1),
       };
     }
 
+    if (input.end === undefined) {
+      // Open-ended live ranges only need the first requested byte; a later
+      // ffmpeg failure ends the stream without a promised Content-Length.
+      return {
+        kind: "stream",
+        readable: attached.readable,
+        status: 206,
+        contentRange: `bytes ${input.start}-/*`,
+      };
+    }
+
+    // Bounded live ranges wait until every requested byte exists or the job
+    // terminates, so headers never advertise bytes the transcode cannot produce.
     return {
       kind: "stream",
       readable: attached.readable,
       status: 206,
-      contentRange: `bytes 0-${input.end}/*`,
-      contentLength: String(input.end + 1),
+      contentRange: `bytes ${input.start}-${input.end}/*`,
+      contentLength: String(input.end - input.start + 1),
     };
   } catch {
     releaseWaiter();
@@ -783,6 +933,7 @@ const ensureTranscode = async (
   cacheFilePath: string,
   options: OpusTranscodeOptions,
   nowMs: number,
+  owner: object,
 ): Promise<boolean> => {
   if (await checkCachedTranscode(cacheFilePath, nowMs)) {
     return true;
@@ -795,23 +946,67 @@ const ensureTranscode = async (
   if (hasCachedTranscodeSync(cacheFilePath)) {
     return checkCachedTranscode(cacheFilePath, nowMs);
   }
-  const job = startTranscodeJob(sourcePath, cacheFilePath, options, nowMs, true);
+  const job = startTranscodeJob(sourcePath, cacheFilePath, options, nowMs, true, owner);
   return job.completion;
 };
 
-type LiveRange = { readonly kind: "full" } | { readonly kind: "bounded"; readonly end: number };
+export type LiveRange = { readonly start: number; readonly end: number | undefined };
 
-const parseLiveRange = (header: string | undefined): LiveRange | undefined => {
-  if (header === undefined) return { kind: "full" };
+export const parseLiveRange = (header: string | undefined): LiveRange | undefined => {
+  if (header === undefined) return { start: 0, end: undefined };
   const trimmed = header.trim();
-  if (trimmed.length === 0) return { kind: "full" };
-  const match = /^bytes=0-(\d*)$/iu.exec(trimmed);
+  if (trimmed.length === 0) return { start: 0, end: undefined };
+  const match = /^bytes=(\d+)-(\d*)$/iu.exec(trimmed);
   if (match === null) return undefined;
-  const rawEnd = match[1] ?? "";
-  if (rawEnd.length === 0) return { kind: "full" };
-  const end = Number.parseInt(rawEnd, 10);
-  if (!Number.isSafeInteger(end) || end < 0) return undefined;
-  return { kind: "bounded", end };
+  const start = Number.parseInt(match[1] ?? "", 10);
+  const rawEnd = match[2] ?? "";
+  const end = rawEnd.length === 0 ? undefined : Number.parseInt(rawEnd, 10);
+  if (!Number.isSafeInteger(start) || start < 0) return undefined;
+  if (end !== undefined && (!Number.isSafeInteger(end) || end < start)) return undefined;
+  return { start, end };
+};
+
+type RangePlan =
+  | { readonly kind: "live"; readonly start: number; readonly end: number | undefined }
+  | { readonly kind: "multi"; readonly waitForBytes: number }
+  | { readonly kind: "fallback" };
+
+const classifyRangeHeader = (header: string | undefined): RangePlan => {
+  const live = parseLiveRange(header);
+  if (live !== undefined) return { kind: "live", start: live.start, end: live.end };
+  if (header === undefined) return { kind: "fallback" };
+  const trimmed = header.trim();
+  if (!/^bytes=/iu.test(trimmed)) return { kind: "fallback" };
+  const parts = trimmed.slice(6).split(",");
+  if (parts.length < 2) return { kind: "fallback" };
+  let guaranteedSatisfiable = false;
+  let minStart: number | undefined;
+  for (const part of parts) {
+    const trimmedPart = part.trim();
+    const match = /^(\d*)-(\d*)$/u.exec(trimmedPart);
+    if (match === null || trimmedPart === "-") return { kind: "fallback" };
+    const rawStart = match[1] ?? "";
+    const rawEnd = match[2] ?? "";
+    if (rawStart.length === 0) {
+      const suffixLength = Number.parseInt(rawEnd, 10);
+      if (Number.isFinite(suffixLength) && suffixLength > 0) guaranteedSatisfiable = true;
+      continue;
+    }
+    const start = Number.parseInt(rawStart, 10);
+    if (!Number.isFinite(start) || start < 0) continue;
+    if (rawEnd.length > 0) {
+      const end = Number.parseInt(rawEnd, 10);
+      if (!Number.isFinite(end) || end < start) continue;
+    }
+    if (start === 0) {
+      guaranteedSatisfiable = true;
+    } else if (minStart === undefined || start < minStart) {
+      minStart = start;
+    }
+  }
+  if (guaranteedSatisfiable) return { kind: "multi", waitForBytes: 1 };
+  if (minStart !== undefined) return { kind: "multi", waitForBytes: minStart + 1 };
+  return { kind: "fallback" };
 };
 
 export class MediaFiles extends Context.Service<
@@ -855,6 +1050,14 @@ const make = Effect.gen(function* () {
   const config = yield* ServerConfig.ServerConfig;
   const fs = yield* FileSystem.FileSystem;
   const path = yield* Path.Path;
+  const jobOwner = {};
+  yield* Effect.addFinalizer(() =>
+    Effect.sync(() => {
+      for (const job of inFlightTranscodes.values()) {
+        if (job.owner === jobOwner) job.abort();
+      }
+    }),
+  );
   const musicRoot = path.resolve(config.musicDir);
   const cacheRoot = CoverVariants.resolveCacheRoot(config.dbPath);
   const transcodeCacheDir = path.join(cacheRoot, "transcode-cache");
@@ -1091,15 +1294,27 @@ const make = Effect.gen(function* () {
         return yield* serveCached();
       }
 
-      const liveRange = parseLiveRange(input.rangeHeader);
-      if (liveRange !== undefined) {
+      const effectiveRangeHeader = HttpConditional.matchesIfRange(
+        input.ifRangeHeader,
+        transcodeEtag,
+      )
+        ? input.rangeHeader
+        : undefined;
+      // Suffix ranges and invalid range headers still need the completed
+      // transcode length for exact offsets or 416 Content-Range totals, so
+      // they stay on the blocking cached path.
+      const rangePlan = classifyRangeHeader(effectiveRangeHeader);
+      if (rangePlan.kind !== "fallback") {
         const live = yield* Effect.promise(() =>
           openLiveTranscode({
             sourcePath: resolved,
             cacheFilePath,
             options: input.transcode!,
             nowMs,
-            end: liveRange.kind === "bounded" ? liveRange.end : undefined,
+            start: rangePlan.kind === "live" ? rangePlan.start : 0,
+            end: rangePlan.kind === "live" ? rangePlan.end : undefined,
+            waitForBytes: rangePlan.kind === "multi" ? rangePlan.waitForBytes : undefined,
+            owner: jobOwner,
           }),
         );
         if (live.kind === "cached") {
@@ -1134,7 +1349,7 @@ const make = Effect.gen(function* () {
         };
       } else {
         const ready = yield* Effect.promise(() =>
-          ensureTranscode(resolved, cacheFilePath, input.transcode!, nowMs),
+          ensureTranscode(resolved, cacheFilePath, input.transcode!, nowMs, jobOwner),
         );
         if (ready) {
           return yield* serveCached();
@@ -1178,7 +1393,7 @@ const make = Effect.gen(function* () {
     );
     const nowMs = yield* Clock.currentTimeMillis;
     return yield* Effect.promise(() =>
-      ensureTranscode(resolved, cacheFilePath, input.transcode!, nowMs),
+      ensureTranscode(resolved, cacheFilePath, input.transcode!, nowMs, jobOwner),
     );
   });
 

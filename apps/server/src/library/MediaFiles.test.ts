@@ -56,20 +56,36 @@ const streamRoute = Effect.gen(function* () {
   const name = typeof params.name === "string" ? params.name : "";
   const url = new URL(request.url, "http://grace.local");
   const media = yield* MediaFiles.MediaFiles;
-  return yield* media.streamTrack({
-    trackId: name,
-    relPath: `${name}.flac`,
-    codec: "flac",
-    rangeHeader: HttpConditional.readHeaderValue(request.headers, "range"),
-    etag: `etag-${name}`,
-    ifNoneMatchHeader: HttpConditional.readHeaderValue(request.headers, "if-none-match"),
-    ifRangeHeader: HttpConditional.readHeaderValue(request.headers, "if-range"),
-    method: request.method,
-    transcode: MediaFiles.parseOpusTranscodeOptions(
-      url.searchParams.get("format"),
-      url.searchParams.get("bitrate"),
-    ),
-  });
+  return yield* media
+    .streamTrack({
+      trackId: name,
+      relPath: `${name}.flac`,
+      codec: "flac",
+      rangeHeader: HttpConditional.readHeaderValue(request.headers, "range"),
+      etag: `etag-${name}`,
+      ifNoneMatchHeader: HttpConditional.readHeaderValue(request.headers, "if-none-match"),
+      ifRangeHeader: HttpConditional.readHeaderValue(request.headers, "if-range"),
+      method: request.method,
+      transcode: MediaFiles.parseOpusTranscodeOptions(
+        url.searchParams.get("format"),
+        url.searchParams.get("bitrate"),
+      ),
+    })
+    .pipe(
+      Effect.catchTags({
+        MediaFileNotFoundError: () => Effect.succeed(HttpServerResponse.empty({ status: 404 })),
+        MediaFilePathViolationError: () =>
+          Effect.succeed(HttpServerResponse.empty({ status: 403 })),
+        MediaFileRangeError: ({ sizeBytes }) =>
+          Effect.succeed(
+            HttpServerResponse.empty({
+              status: 416,
+              headers: { "content-range": `bytes */${sizeBytes}` },
+            }),
+          ),
+        MediaFileReadError: () => Effect.succeed(HttpServerResponse.empty({ status: 500 })),
+      }),
+    );
 });
 
 const prewarmRoute = Effect.gen(function* () {
@@ -165,6 +181,28 @@ const writeExecutableScript = (scriptPath: string, content: string): void => {
 const readAllBytes = async (response: Response): Promise<Uint8Array> =>
   new Uint8Array(await response.arrayBuffer());
 
+const readChunks = async (response: Response): Promise<Array<Uint8Array>> => {
+  const reader = createChunkReader(response);
+  const chunks: Array<Uint8Array> = [];
+  for (;;) {
+    const { value, done } = await reader.read();
+    if (done) break;
+    if (value !== undefined) chunks.push(value);
+  }
+  return chunks;
+};
+
+const concatChunks = (chunks: ReadonlyArray<Uint8Array>): Uint8Array => {
+  const total = chunks.reduce((sum, chunk) => sum + chunk.byteLength, 0);
+  const bytes = new Uint8Array(total);
+  let offset = 0;
+  for (const chunk of chunks) {
+    bytes.set(chunk, offset);
+    offset += chunk.byteLength;
+  }
+  return bytes;
+};
+
 const readFirstChunk = async (
   response: Response,
 ): Promise<{
@@ -240,6 +278,35 @@ const pidsFromLog = (logPath: string): Array<number> => {
 };
 
 describe("@grace/server/library/MediaFiles", () => {
+  it("parses live and full byte range headers with safe fallbacks", () => {
+    expect(MediaFiles.parseLiveRange(undefined)).toEqual({ start: 0, end: undefined });
+    expect(MediaFiles.parseLiveRange("")).toEqual({ start: 0, end: undefined });
+    expect(MediaFiles.parseLiveRange("bytes=0-")).toEqual({ start: 0, end: undefined });
+    expect(MediaFiles.parseLiveRange("bytes=1024-")).toEqual({ start: 1024, end: undefined });
+    expect(MediaFiles.parseLiveRange("bytes=1024-2048")).toEqual({ start: 1024, end: 2048 });
+    expect(MediaFiles.parseLiveRange("bytes=-500")).toBeUndefined();
+    expect(MediaFiles.parseLiveRange("bytes=0-1,4-5")).toBeUndefined();
+    expect(MediaFiles.parseLiveRange("bytes=abc")).toBeUndefined();
+    expect(MediaFiles.parseLiveRange("bytes=10-5")).toBeUndefined();
+    expect(MediaFiles.parseLiveRange("items=0-1")).toBeUndefined();
+    expect(MediaFiles.parseLiveRange("bytes=9007199254740993-")).toBeUndefined();
+    expect(MediaFiles.parseLiveRange("bytes=0-9007199254740993")).toBeUndefined();
+
+    expect(MediaFiles.parseByteRange(undefined, 100)).toBeUndefined();
+    expect(MediaFiles.parseByteRange("bytes=0-9", 100)).toEqual({ start: 0, end: 9 });
+    expect(MediaFiles.parseByteRange("bytes=90-", 100)).toEqual({ start: 90, end: 99 });
+    expect(MediaFiles.parseByteRange("bytes=90-200", 100)).toEqual({ start: 90, end: 99 });
+    expect(MediaFiles.parseByteRange("bytes=-10", 100)).toEqual({ start: 90, end: 99 });
+    expect(MediaFiles.parseByteRange("bytes=-0", 100)).toBe("invalid");
+    expect(MediaFiles.parseByteRange("bytes=-", 100)).toBe("invalid");
+    expect(MediaFiles.parseByteRange("bytes=100-", 100)).toBe("invalid");
+    expect(MediaFiles.parseByteRange("bytes=10-5", 100)).toBe("invalid");
+    expect(MediaFiles.parseByteRange("bytes=abc", 100)).toBe("invalid");
+    expect(MediaFiles.parseByteRange("bytes=0-1,2-3", 100)).toBeUndefined();
+    expect(MediaFiles.parseByteRange("bytes=200-300,400-500", 100)).toBe("invalid");
+    expect(MediaFiles.parseByteRange("bytes=0-1,", 100)).toBe("invalid");
+  });
+
   it.effect(
     "replays a prewarmed live transcode to a late subscriber and commits byte-identical cache",
     () =>
@@ -388,8 +455,10 @@ describe("@grace/server/library/MediaFiles", () => {
 
         const previousBin = process.env.GRACE_FFMPEG_BIN;
         const previousLog = process.env.GRACE_FFMPEG_TEST_LOG;
+        const previousGrace = process.env.GRACE_TRANSCODE_ABORT_GRACE_MS;
         process.env.GRACE_FFMPEG_BIN = wrapperPath;
         process.env.GRACE_FFMPEG_TEST_LOG = logPath;
+        process.env.GRACE_TRANSCODE_ABORT_GRACE_MS = "0";
         yield* withMediaHandler(
           { musicDir, dbPath: NodePath.join(tmpRoot, "grace.sqlite") },
           (webHandler) =>
@@ -435,6 +504,7 @@ describe("@grace/server/library/MediaFiles", () => {
             Effect.sync(() => {
               restoreEnv("GRACE_FFMPEG_BIN", previousBin);
               restoreEnv("GRACE_FFMPEG_TEST_LOG", previousLog);
+              restoreEnv("GRACE_TRANSCODE_ABORT_GRACE_MS", previousGrace);
             }),
           ),
         );
@@ -537,18 +607,24 @@ describe("@grace/server/library/MediaFiles", () => {
                 { headers: { range: "bytes=500000-600000" } },
               );
               expect(midRes.status).toBe(206);
+              expect(midRes.headers.get("content-range")).toMatch(
+                /^bytes 500000-600000\/(\*|\d+)$/u,
+              );
+              expect(midRes.headers.get("content-length")).toBe("100001");
+              const midBytes = yield* Effect.promise(() => readAllBytes(midRes));
+              expect(midBytes.byteLength).toBe(100001);
+
+              yield* Effect.promise(() =>
+                waitForDirectory(cacheDir, (entries) =>
+                  entries.some((entry) => !entry.includes(".tmp-") && entry.startsWith("midfile-")),
+                ),
+              );
               const midEntry = NodeFS.readdirSync(cacheDir).find(
                 (entry) => !entry.includes(".tmp-") && entry.startsWith("midfile-"),
               );
               expect(midEntry).toBeDefined();
               const midCache = NodeFS.readFileSync(NodePath.join(cacheDir, midEntry!));
               expect(midCache.byteLength).toBeGreaterThan(600001);
-              expect(midRes.headers.get("content-range")).toBe(
-                `bytes 500000-600000/${midCache.byteLength}`,
-              );
-              expect(midRes.headers.get("content-length")).toBe("100001");
-              const midBytes = yield* Effect.promise(() => readAllBytes(midRes));
-              expect(midBytes.byteLength).toBe(100001);
               expect(Buffer.compare(Buffer.from(midBytes), midCache.subarray(500000, 600001))).toBe(
                 0,
               );
@@ -557,6 +633,262 @@ describe("@grace/server/library/MediaFiles", () => {
                 false,
               );
             }),
+        );
+      }).pipe(Effect.provide(BunServices.layer)),
+  );
+
+  it.effect(
+    "serves non-zero bounded and open-ended live ranges with byte-exact slices from the cache",
+    () =>
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const tmpRoot = yield* fs.makeTempDirectoryScoped({ prefix: "grace-media-nonzero-" });
+        const musicDir = NodePath.join(tmpRoot, "music");
+        const cacheDir = NodePath.join(tmpRoot, "transcode-cache");
+        NodeFS.mkdirSync(musicDir, { recursive: true });
+        NodeFS.mkdirSync(cacheDir, { recursive: true });
+        yield* Effect.promise(() =>
+          makeFlacFixture(musicDir, ["openrange", "boundedrange", "fullrange"], 30),
+        );
+
+        yield* withMediaHandler(
+          { musicDir, dbPath: NodePath.join(tmpRoot, "grace.sqlite") },
+          (webHandler) =>
+            Effect.gen(function* () {
+              const openRes = yield* webRequest(
+                webHandler,
+                "/stream/openrange?format=opus&bitrate=160",
+                { headers: { range: "bytes=1024-" } },
+              );
+              expect(openRes.status).toBe(206);
+              expect(openRes.headers.get("content-type")).toBe("audio/ogg");
+              expect(openRes.headers.get("accept-ranges")).toBe("bytes");
+              expect(openRes.headers.get("content-range")).toBe("bytes 1024-/*");
+              expect(openRes.headers.get("content-length")).toBeNull();
+              const openBytes = yield* Effect.promise(() => readAllBytes(openRes));
+              expect(openBytes.byteLength).toBeGreaterThan(1024);
+
+              yield* Effect.promise(() =>
+                waitForDirectory(cacheDir, (entries) =>
+                  entries.some(
+                    (entry) => !entry.includes(".tmp-") && entry.startsWith("openrange-"),
+                  ),
+                ),
+              );
+              const openEntry = NodeFS.readdirSync(cacheDir).find(
+                (entry) => !entry.includes(".tmp-") && entry.startsWith("openrange-"),
+              );
+              expect(openEntry).toBeDefined();
+              const openCache = NodeFS.readFileSync(NodePath.join(cacheDir, openEntry!));
+              expect(Buffer.compare(Buffer.from(openBytes), openCache.subarray(1024))).toBe(0);
+
+              const boundedRes = yield* webRequest(
+                webHandler,
+                "/stream/boundedrange?format=opus&bitrate=160",
+                { headers: { range: "bytes=1024-20000" } },
+              );
+              expect(boundedRes.status).toBe(206);
+              expect(boundedRes.headers.get("content-range")).toBe("bytes 1024-20000/*");
+              expect(boundedRes.headers.get("content-length")).toBe("18977");
+              const boundedBytes = yield* Effect.promise(() => readAllBytes(boundedRes));
+              expect(boundedBytes.byteLength).toBe(18977);
+
+              yield* Effect.promise(() =>
+                waitForDirectory(cacheDir, (entries) =>
+                  entries.some(
+                    (entry) => !entry.includes(".tmp-") && entry.startsWith("boundedrange-"),
+                  ),
+                ),
+              );
+              const boundedEntry = NodeFS.readdirSync(cacheDir).find(
+                (entry) => !entry.includes(".tmp-") && entry.startsWith("boundedrange-"),
+              );
+              expect(boundedEntry).toBeDefined();
+              const boundedCache = NodeFS.readFileSync(NodePath.join(cacheDir, boundedEntry!));
+              expect(
+                Buffer.compare(Buffer.from(boundedBytes), boundedCache.subarray(1024, 20001)),
+              ).toBe(0);
+
+              const fullRes = yield* webRequest(
+                webHandler,
+                "/stream/fullrange?format=opus&bitrate=160",
+                { headers: { range: "bytes=0-" } },
+              );
+              expect(fullRes.status).toBe(200);
+              expect(fullRes.headers.get("content-range")).toBeNull();
+              expect(fullRes.headers.get("content-length")).toBeNull();
+              const fullBytes = yield* Effect.promise(() => readAllBytes(fullRes));
+              expect(fullBytes.byteLength).toBeGreaterThan(1024);
+
+              yield* Effect.promise(() =>
+                waitForDirectory(cacheDir, (entries) =>
+                  entries.some(
+                    (entry) => !entry.includes(".tmp-") && entry.startsWith("fullrange-"),
+                  ),
+                ),
+              );
+              const fullEntry = NodeFS.readdirSync(cacheDir).find(
+                (entry) => !entry.includes(".tmp-") && entry.startsWith("fullrange-"),
+              );
+              expect(fullEntry).toBeDefined();
+              const fullCache = NodeFS.readFileSync(NodePath.join(cacheDir, fullEntry!));
+              expect(Buffer.compare(Buffer.from(fullBytes), fullCache)).toBe(0);
+
+              expect(NodeFS.readdirSync(cacheDir).some((entry) => entry.includes(".tmp-"))).toBe(
+                false,
+              );
+            }),
+        );
+      }).pipe(Effect.provide(BunServices.layer)),
+  );
+
+  it.effect(
+    "attaches a non-zero range seek to an in-flight transcode while a slow subscriber is paused",
+    () =>
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const tmpRoot = yield* fs.makeTempDirectoryScoped({ prefix: "grace-media-seek-" });
+        const musicDir = NodePath.join(tmpRoot, "music");
+        const cacheDir = NodePath.join(tmpRoot, "transcode-cache");
+        const wrapperPath = NodePath.join(tmpRoot, "bin", "ffmpeg");
+        const logPath = NodePath.join(tmpRoot, "ffmpeg.log");
+        NodeFS.mkdirSync(musicDir, { recursive: true });
+        NodeFS.mkdirSync(cacheDir, { recursive: true });
+        yield* Effect.promise(() => makeFlacFixture(musicDir, ["seek"], 30));
+        writeExecutableScript(
+          wrapperPath,
+          `#!/bin/sh\nprintf '%s\\n' "$$" >> "$GRACE_FFMPEG_TEST_LOG"\nexec ffmpeg "$@"\n`,
+        );
+
+        const previousBin = process.env.GRACE_FFMPEG_BIN;
+        const previousLog = process.env.GRACE_FFMPEG_TEST_LOG;
+        process.env.GRACE_FFMPEG_BIN = wrapperPath;
+        process.env.GRACE_FFMPEG_TEST_LOG = logPath;
+        yield* withMediaHandler(
+          { musicDir, dbPath: NodePath.join(tmpRoot, "grace.sqlite") },
+          (webHandler) =>
+            Effect.gen(function* () {
+              const firstRes = yield* webRequest(
+                webHandler,
+                "/stream/seek?format=opus&bitrate=160",
+              );
+              expect(firstRes.status).toBe(200);
+              const first = yield* Effect.promise(() => readFirstChunk(firstRes));
+
+              const seekRes = yield* webRequest(
+                webHandler,
+                "/stream/seek?format=opus&bitrate=160",
+                { headers: { range: "bytes=1024-150000" } },
+              );
+              expect(seekRes.status).toBe(206);
+              expect(seekRes.headers.get("content-range")).toBe("bytes 1024-150000/*");
+              expect(seekRes.headers.get("content-length")).toBe("148977");
+              const seekBytes = yield* Effect.promise(() => readAllBytes(seekRes));
+              expect(seekBytes.byteLength).toBe(148977);
+
+              const firstRest = yield* Effect.promise(() => readUntilError(first.reader));
+              expect(firstRest.failed).toBe(false);
+              const firstBytes = new Uint8Array(
+                first.chunk.byteLength + firstRest.bytes.byteLength,
+              );
+              firstBytes.set(first.chunk, 0);
+              firstBytes.set(firstRest.bytes, first.chunk.byteLength);
+              expect(
+                Buffer.compare(
+                  Buffer.from(seekBytes),
+                  Buffer.from(firstBytes.subarray(1024, 150001)),
+                ),
+              ).toBe(0);
+
+              const entries = NodeFS.readdirSync(cacheDir);
+              expect(entries.some((entry) => entry.includes(".tmp-"))).toBe(false);
+              expect(entries).toHaveLength(1);
+              const cached = NodeFS.readFileSync(NodePath.join(cacheDir, entries[0]!));
+              expect(Buffer.compare(Buffer.from(firstBytes), cached)).toBe(0);
+              expect(pidsFromLog(logPath)).toHaveLength(1);
+            }),
+        ).pipe(
+          Effect.ensuring(
+            Effect.sync(() => {
+              restoreEnv("GRACE_FFMPEG_BIN", previousBin);
+              restoreEnv("GRACE_FFMPEG_TEST_LOG", previousLog);
+            }),
+          ),
+        );
+      }).pipe(Effect.provide(BunServices.layer)),
+  );
+
+  it.effect(
+    "serves one reader while several paused subscribers stay attached and cancels them cleanly",
+    () =>
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const tmpRoot = yield* fs.makeTempDirectoryScoped({ prefix: "grace-media-slow-" });
+        const musicDir = NodePath.join(tmpRoot, "music");
+        const cacheDir = NodePath.join(tmpRoot, "transcode-cache");
+        const wrapperPath = NodePath.join(tmpRoot, "bin", "ffmpeg");
+        const logPath = NodePath.join(tmpRoot, "ffmpeg.log");
+        NodeFS.mkdirSync(musicDir, { recursive: true });
+        NodeFS.mkdirSync(cacheDir, { recursive: true });
+        yield* Effect.promise(() => makeFlacFixture(musicDir, ["slow"], 30));
+        writeExecutableScript(
+          wrapperPath,
+          `#!/bin/sh\nprintf '%s\\n' "$$" >> "$GRACE_FFMPEG_TEST_LOG"\nexec ffmpeg "$@"\n`,
+        );
+
+        const previousBin = process.env.GRACE_FFMPEG_BIN;
+        const previousLog = process.env.GRACE_FFMPEG_TEST_LOG;
+        process.env.GRACE_FFMPEG_BIN = wrapperPath;
+        process.env.GRACE_FFMPEG_TEST_LOG = logPath;
+        yield* withMediaHandler(
+          { musicDir, dbPath: NodePath.join(tmpRoot, "grace.sqlite") },
+          (webHandler) =>
+            Effect.gen(function* () {
+              const paused = yield* Effect.promise(() =>
+                Promise.all(
+                  Array.from({ length: 4 }, () =>
+                    handleRequest(
+                      webHandler,
+                      new Request("http://grace.local/stream/slow?format=opus&bitrate=160"),
+                    ),
+                  ),
+                ),
+              );
+              for (const response of paused) {
+                expect(response.status).toBe(200);
+              }
+              const readerRes = yield* webRequest(
+                webHandler,
+                "/stream/slow?format=opus&bitrate=160",
+              );
+              expect(readerRes.status).toBe(200);
+              const readerBytes = yield* Effect.promise(() => readAllBytes(readerRes));
+              expect(readerBytes.byteLength).toBeGreaterThan(1024);
+
+              const entries = NodeFS.readdirSync(cacheDir);
+              expect(entries.some((entry) => entry.includes(".tmp-"))).toBe(false);
+              expect(entries).toHaveLength(1);
+              const cached = NodeFS.readFileSync(NodePath.join(cacheDir, entries[0]!));
+              expect(Buffer.compare(Buffer.from(readerBytes), cached)).toBe(0);
+              expect(pidsFromLog(logPath)).toHaveLength(1);
+
+              yield* Effect.promise(() =>
+                Promise.all(
+                  paused.map(async (response) => {
+                    const reader = createChunkReader(response);
+                    await reader.cancel();
+                  }),
+                ),
+              );
+              expect(NodeFS.readdirSync(cacheDir)).toHaveLength(1);
+            }),
+        ).pipe(
+          Effect.ensuring(
+            Effect.sync(() => {
+              restoreEnv("GRACE_FFMPEG_BIN", previousBin);
+              restoreEnv("GRACE_FFMPEG_TEST_LOG", previousLog);
+            }),
+          ),
         );
       }).pipe(Effect.provide(BunServices.layer)),
   );
@@ -685,5 +1017,1090 @@ describe("@grace/server/library/MediaFiles", () => {
             }),
         ).pipe(Effect.ensuring(Effect.sync(restore)));
       }).pipe(Effect.provide(BunServices.layer)),
+  );
+
+  it.effect(
+    "serves multi-range live and preserves exact suffix, invalid, and out-of-range fallbacks",
+    () =>
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const tmpRoot = yield* fs.makeTempDirectoryScoped({
+          prefix: "grace-media-fallback-ranges-",
+        });
+        const musicDir = NodePath.join(tmpRoot, "music");
+        const cacheDir = NodePath.join(tmpRoot, "transcode-cache");
+        NodeFS.mkdirSync(musicDir, { recursive: true });
+        NodeFS.mkdirSync(cacheDir, { recursive: true });
+        yield* Effect.promise(() =>
+          makeFlacFixture(
+            musicDir,
+            ["suffix", "multi", "multifallback", "invalidrange", "beyond"],
+            20,
+          ),
+        );
+
+        yield* withMediaHandler(
+          { musicDir, dbPath: NodePath.join(tmpRoot, "grace.sqlite") },
+          (webHandler) =>
+            Effect.gen(function* () {
+              const suffixRes = yield* webRequest(
+                webHandler,
+                "/stream/suffix?format=opus&bitrate=160",
+                { headers: { range: "bytes=-64" } },
+              );
+              expect(suffixRes.status).toBe(206);
+              expect(suffixRes.headers.get("content-length")).toBe("64");
+              const suffixBytes = yield* Effect.promise(() => readAllBytes(suffixRes));
+              expect(suffixBytes.byteLength).toBe(64);
+              const suffixEntry = NodeFS.readdirSync(cacheDir).find(
+                (entry) => !entry.includes(".tmp-") && entry.startsWith("suffix-"),
+              );
+              expect(suffixEntry).toBeDefined();
+              const suffixCache = NodeFS.readFileSync(NodePath.join(cacheDir, suffixEntry!));
+              expect(suffixRes.headers.get("content-range")).toBe(
+                `bytes ${suffixCache.byteLength - 64}-${suffixCache.byteLength - 1}/${suffixCache.byteLength}`,
+              );
+              expect(
+                Buffer.compare(
+                  Buffer.from(suffixBytes),
+                  suffixCache.subarray(suffixCache.byteLength - 64),
+                ),
+              ).toBe(0);
+
+              const multiRes = yield* webRequest(
+                webHandler,
+                "/stream/multi?format=opus&bitrate=160",
+                { headers: { range: "bytes=0-1,10-11" } },
+              );
+              expect(multiRes.status).toBe(200);
+              expect(multiRes.headers.get("content-range")).toBeNull();
+              expect(multiRes.headers.get("content-length")).toBeNull();
+              const multiBytes = yield* Effect.promise(() => readAllBytes(multiRes));
+              const multiEntry = NodeFS.readdirSync(cacheDir).find(
+                (entry) => !entry.includes(".tmp-") && entry.startsWith("multi-"),
+              );
+              expect(multiEntry).toBeDefined();
+              const multiCache = NodeFS.readFileSync(NodePath.join(cacheDir, multiEntry!));
+              expect(Buffer.compare(Buffer.from(multiBytes), multiCache)).toBe(0);
+
+              const multiFallbackRes = yield* webRequest(
+                webHandler,
+                "/stream/multifallback?format=opus&bitrate=160",
+                { headers: { range: "bytes=200-300,400-500" } },
+              );
+              expect(multiFallbackRes.status).toBe(200);
+              expect(multiFallbackRes.headers.get("content-range")).toBeNull();
+              expect(multiFallbackRes.headers.get("content-length")).toBeNull();
+              expect(multiFallbackRes.headers.get("x-grace-transcode")).toBeNull();
+              const multiFallbackBytes = yield* Effect.promise(() =>
+                readAllBytes(multiFallbackRes),
+              );
+              const multiFallbackEntry = NodeFS.readdirSync(cacheDir).find(
+                (entry) => !entry.includes(".tmp-") && entry.startsWith("multifallback-"),
+              );
+              expect(multiFallbackEntry).toBeDefined();
+              const multiFallbackCache = NodeFS.readFileSync(
+                NodePath.join(cacheDir, multiFallbackEntry!),
+              );
+              expect(Buffer.compare(Buffer.from(multiFallbackBytes), multiFallbackCache)).toBe(0);
+
+              const invalidRes = yield* webRequest(
+                webHandler,
+                "/stream/invalidrange?format=opus&bitrate=160",
+                { headers: { range: "bytes=abc" } },
+              );
+              expect(invalidRes.status).toBe(416);
+              const invalidEntry = NodeFS.readdirSync(cacheDir).find(
+                (entry) => !entry.includes(".tmp-") && entry.startsWith("invalidrange-"),
+              );
+              expect(invalidEntry).toBeDefined();
+              const invalidCache = NodeFS.readFileSync(NodePath.join(cacheDir, invalidEntry!));
+              expect(invalidRes.headers.get("content-range")).toBe(
+                `bytes */${invalidCache.byteLength}`,
+              );
+
+              const beyondRes = yield* webRequest(
+                webHandler,
+                "/stream/beyond?format=opus&bitrate=160",
+                { headers: { range: "bytes=999999999-" } },
+              );
+              expect(beyondRes.status).toBe(416);
+              const beyondEntry = NodeFS.readdirSync(cacheDir).find(
+                (entry) => !entry.includes(".tmp-") && entry.startsWith("beyond-"),
+              );
+              expect(beyondEntry).toBeDefined();
+              const beyondCache = NodeFS.readFileSync(NodePath.join(cacheDir, beyondEntry!));
+              expect(beyondRes.headers.get("content-range")).toBe(
+                `bytes */${beyondCache.byteLength}`,
+              );
+              expect(NodeFS.readdirSync(cacheDir).some((entry) => entry.includes(".tmp-"))).toBe(
+                false,
+              );
+            }),
+        );
+      }).pipe(Effect.provide(BunServices.layer)),
+  );
+
+  it.effect(
+    "answers HEAD without starting a transcode and serves cached HEAD ranges from the cache",
+    () =>
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const tmpRoot = yield* fs.makeTempDirectoryScoped({ prefix: "grace-media-head-" });
+        const musicDir = NodePath.join(tmpRoot, "music");
+        const cacheDir = NodePath.join(tmpRoot, "transcode-cache");
+        NodeFS.mkdirSync(musicDir, { recursive: true });
+        NodeFS.mkdirSync(cacheDir, { recursive: true });
+        yield* Effect.promise(() => makeFlacFixture(musicDir, ["head"], 20));
+
+        yield* withMediaHandler(
+          { musicDir, dbPath: NodePath.join(tmpRoot, "grace.sqlite") },
+          (webHandler) =>
+            Effect.gen(function* () {
+              const headBefore = yield* webRequest(
+                webHandler,
+                "/stream/head?format=opus&bitrate=160",
+                { method: "HEAD", headers: { range: "bytes=100-199" } },
+              );
+              expect(headBefore.status).toBe(200);
+              expect(headBefore.headers.get("content-type")).toBe("audio/ogg");
+              expect(headBefore.headers.get("content-length")).toBeNull();
+              expect(headBefore.headers.get("content-range")).toBeNull();
+              expect(NodeFS.readdirSync(cacheDir)).toHaveLength(0);
+
+              const getRes = yield* webRequest(webHandler, "/stream/head?format=opus&bitrate=160");
+              expect(getRes.status).toBe(200);
+              const getBytes = yield* Effect.promise(() => readAllBytes(getRes));
+              expect(getBytes.byteLength).toBeGreaterThan(1024);
+              yield* Effect.promise(() =>
+                waitForDirectory(cacheDir, (entries) =>
+                  entries.some((entry) => !entry.includes(".tmp-")),
+                ),
+              );
+              const cacheEntry = NodeFS.readdirSync(cacheDir).find(
+                (entry) => !entry.includes(".tmp-") && entry.startsWith("head-"),
+              );
+              expect(cacheEntry).toBeDefined();
+              const cached = NodeFS.readFileSync(NodePath.join(cacheDir, cacheEntry!));
+
+              const headRange = yield* webRequest(
+                webHandler,
+                "/stream/head?format=opus&bitrate=160",
+                { method: "HEAD", headers: { range: "bytes=10-19" } },
+              );
+              expect(headRange.status).toBe(206);
+              expect(headRange.headers.get("content-range")).toBe(
+                `bytes 10-19/${cached.byteLength}`,
+              );
+              expect(headRange.headers.get("content-length")).toBe("10");
+              expect((yield* Effect.promise(() => readAllBytes(headRange))).byteLength).toBe(0);
+
+              const headFull = yield* webRequest(
+                webHandler,
+                "/stream/head?format=opus&bitrate=160",
+                { method: "HEAD" },
+              );
+              expect(headFull.status).toBe(200);
+              expect(headFull.headers.get("content-range")).toBeNull();
+              expect(headFull.headers.get("content-length")).toBe(String(cached.byteLength));
+            }),
+        );
+      }).pipe(Effect.provide(BunServices.layer)),
+  );
+
+  it.effect("bounds each live subscriber chunk to 64KiB and streams byte-identical output", () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const tmpRoot = yield* fs.makeTempDirectoryScoped({ prefix: "grace-media-chunks-" });
+      const musicDir = NodePath.join(tmpRoot, "music");
+      const cacheDir = NodePath.join(tmpRoot, "transcode-cache");
+      NodeFS.mkdirSync(musicDir, { recursive: true });
+      NodeFS.mkdirSync(cacheDir, { recursive: true });
+      yield* Effect.promise(() => makeFlacFixture(musicDir, ["chunks"], 20));
+
+      yield* withMediaHandler(
+        { musicDir, dbPath: NodePath.join(tmpRoot, "grace.sqlite") },
+        (webHandler) =>
+          Effect.gen(function* () {
+            const res = yield* webRequest(webHandler, "/stream/chunks?format=opus&bitrate=160");
+            expect(res.status).toBe(200);
+            const chunks = yield* Effect.promise(() => readChunks(res));
+            expect(chunks.length).toBeGreaterThan(1);
+            for (const chunk of chunks) {
+              expect(chunk.byteLength).toBeGreaterThan(0);
+              expect(chunk.byteLength).toBeLessThanOrEqual(64 * 1024);
+            }
+            const bytes = concatChunks(chunks);
+            yield* Effect.promise(() =>
+              waitForDirectory(cacheDir, (entries) =>
+                entries.some((entry) => !entry.includes(".tmp-")),
+              ),
+            );
+            const cacheEntry = NodeFS.readdirSync(cacheDir).find(
+              (entry) => !entry.includes(".tmp-") && entry.startsWith("chunks-"),
+            );
+            expect(cacheEntry).toBeDefined();
+            const cached = NodeFS.readFileSync(NodePath.join(cacheDir, cacheEntry!));
+            expect(Buffer.compare(Buffer.from(bytes), cached)).toBe(0);
+          }),
+      );
+    }).pipe(Effect.provide(BunServices.layer)),
+  );
+
+  it.effect(
+    "reuses an in-flight live transcode for an immediate non-zero range reattach during abort grace",
+    () =>
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const tmpRoot = yield* fs.makeTempDirectoryScoped({ prefix: "grace-media-grace-reuse-" });
+        const musicDir = NodePath.join(tmpRoot, "music");
+        const cacheDir = NodePath.join(tmpRoot, "transcode-cache");
+        const wrapperPath = NodePath.join(tmpRoot, "bin", "ffmpeg");
+        const logPath = NodePath.join(tmpRoot, "ffmpeg.log");
+        NodeFS.mkdirSync(musicDir, { recursive: true });
+        NodeFS.mkdirSync(cacheDir, { recursive: true });
+        yield* Effect.promise(() => makeFlacFixture(musicDir, ["gracereuse"], 240));
+        writeExecutableScript(
+          wrapperPath,
+          `#!/bin/sh\nprintf '%s\\n' "$$" >> "$GRACE_FFMPEG_TEST_LOG"\nexec ffmpeg "$@"\n`,
+        );
+
+        const previousBin = process.env.GRACE_FFMPEG_BIN;
+        const previousLog = process.env.GRACE_FFMPEG_TEST_LOG;
+        const previousGrace = process.env.GRACE_TRANSCODE_ABORT_GRACE_MS;
+        process.env.GRACE_FFMPEG_BIN = wrapperPath;
+        process.env.GRACE_FFMPEG_TEST_LOG = logPath;
+        process.env.GRACE_TRANSCODE_ABORT_GRACE_MS = "5000";
+        yield* withMediaHandler(
+          { musicDir, dbPath: NodePath.join(tmpRoot, "grace.sqlite") },
+          (webHandler) =>
+            Effect.gen(function* () {
+              const firstRes = yield* webRequest(
+                webHandler,
+                "/stream/gracereuse?format=opus&bitrate=160",
+              );
+              expect(firstRes.status).toBe(200);
+              const first = yield* Effect.promise(() => readFirstChunk(firstRes));
+              yield* Effect.promise(() => first.reader.cancel());
+
+              const reattachRes = yield* webRequest(
+                webHandler,
+                "/stream/gracereuse?format=opus&bitrate=160",
+                { headers: { range: "bytes=1024-" } },
+              );
+              expect(reattachRes.status).toBe(206);
+              expect(reattachRes.headers.get("content-range")).toBe("bytes 1024-/*");
+              expect(reattachRes.headers.get("content-length")).toBeNull();
+              const bytes = yield* Effect.promise(() => readAllBytes(reattachRes));
+              expect(bytes.byteLength).toBeGreaterThan(1024);
+
+              yield* Effect.promise(() =>
+                waitForDirectory(cacheDir, (entries) =>
+                  entries.some((entry) => !entry.includes(".tmp-")),
+                ),
+              );
+              const entries = NodeFS.readdirSync(cacheDir);
+              expect(entries.some((entry) => entry.includes(".tmp-"))).toBe(false);
+              expect(entries).toHaveLength(1);
+              const cached = NodeFS.readFileSync(NodePath.join(cacheDir, entries[0]!));
+              expect(Buffer.compare(Buffer.from(bytes), cached.subarray(1024))).toBe(0);
+              expect(pidsFromLog(logPath)).toHaveLength(1);
+            }),
+        ).pipe(
+          Effect.ensuring(
+            Effect.sync(() => {
+              restoreEnv("GRACE_FFMPEG_BIN", previousBin);
+              restoreEnv("GRACE_FFMPEG_TEST_LOG", previousLog);
+              restoreEnv("GRACE_TRANSCODE_ABORT_GRACE_MS", previousGrace);
+            }),
+          ),
+        );
+      }).pipe(Effect.provide(BunServices.layer)),
+  );
+
+  it.effect("kills ffmpeg and removes temp output after the abort grace expires when idle", () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const tmpRoot = yield* fs.makeTempDirectoryScoped({ prefix: "grace-media-grace-cleanup-" });
+      const musicDir = NodePath.join(tmpRoot, "music");
+      const cacheDir = NodePath.join(tmpRoot, "transcode-cache");
+      const wrapperPath = NodePath.join(tmpRoot, "bin", "ffmpeg");
+      const logPath = NodePath.join(tmpRoot, "ffmpeg.log");
+      NodeFS.mkdirSync(musicDir, { recursive: true });
+      NodeFS.mkdirSync(cacheDir, { recursive: true });
+      yield* Effect.promise(() => makeFlacFixture(musicDir, ["gracecleanup"], 240));
+      writeExecutableScript(
+        wrapperPath,
+        `#!/bin/sh\nprintf '%s\\n' "$$" >> "$GRACE_FFMPEG_TEST_LOG"\nexec ffmpeg "$@"\n`,
+      );
+
+      const previousBin = process.env.GRACE_FFMPEG_BIN;
+      const previousLog = process.env.GRACE_FFMPEG_TEST_LOG;
+      const previousGrace = process.env.GRACE_TRANSCODE_ABORT_GRACE_MS;
+      process.env.GRACE_FFMPEG_BIN = wrapperPath;
+      process.env.GRACE_FFMPEG_TEST_LOG = logPath;
+      process.env.GRACE_TRANSCODE_ABORT_GRACE_MS = "60";
+      yield* withMediaHandler(
+        { musicDir, dbPath: NodePath.join(tmpRoot, "grace.sqlite") },
+        (webHandler) =>
+          Effect.gen(function* () {
+            const res = yield* webRequest(
+              webHandler,
+              "/stream/gracecleanup?format=opus&bitrate=160",
+            );
+            expect(res.status).toBe(200);
+            const first = yield* Effect.promise(() => readFirstChunk(res));
+            yield* Effect.promise(() => first.reader.cancel());
+
+            yield* Effect.promise(() =>
+              waitForDirectory(cacheDir, (entries) => entries.length === 0),
+            );
+            const pid = pidsFromLog(logPath)[0]!;
+            expect(NodeFS.existsSync(`/proc/${pid}`)).toBe(false);
+            expect(NodeFS.readdirSync(cacheDir)).toHaveLength(0);
+          }),
+      ).pipe(
+        Effect.ensuring(
+          Effect.sync(() => {
+            restoreEnv("GRACE_FFMPEG_BIN", previousBin);
+            restoreEnv("GRACE_FFMPEG_TEST_LOG", previousLog);
+            restoreEnv("GRACE_TRANSCODE_ABORT_GRACE_MS", previousGrace);
+          }),
+        ),
+      );
+    }).pipe(Effect.provide(BunServices.layer)),
+  );
+
+  it.effect("cleans up and clears abort grace when ffmpeg fails during grace", () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const tmpRoot = yield* fs.makeTempDirectoryScoped({ prefix: "grace-media-grace-fail-" });
+      const musicDir = NodePath.join(tmpRoot, "music");
+      const cacheDir = NodePath.join(tmpRoot, "transcode-cache");
+      const scriptPath = NodePath.join(tmpRoot, "bin", "ffmpeg");
+      const releasePath = NodePath.join(tmpRoot, "release");
+      const logPath = NodePath.join(tmpRoot, "ffmpeg.log");
+      NodeFS.mkdirSync(musicDir, { recursive: true });
+      NodeFS.mkdirSync(cacheDir, { recursive: true });
+      yield* Effect.promise(() => makeFlacFixture(musicDir, ["gracefail"], 20));
+      writeExecutableScript(
+        scriptPath,
+        `#!/bin/sh\nprintf '%s\\n' "$$" >> "$GRACE_FFMPEG_TEST_LOG"\nprintf 'partial-bytes'\nwhile [ ! -f "$FAKE_FFMPEG_RELEASE" ]; do sleep 0.01; done\nexit 1\n`,
+      );
+
+      const previousBin = process.env.GRACE_FFMPEG_BIN;
+      const previousLog = process.env.GRACE_FFMPEG_TEST_LOG;
+      const previousRelease = process.env.FAKE_FFMPEG_RELEASE;
+      const previousGrace = process.env.GRACE_TRANSCODE_ABORT_GRACE_MS;
+      process.env.GRACE_FFMPEG_BIN = scriptPath;
+      process.env.GRACE_FFMPEG_TEST_LOG = logPath;
+      process.env.FAKE_FFMPEG_RELEASE = releasePath;
+      process.env.GRACE_TRANSCODE_ABORT_GRACE_MS = "5000";
+      yield* withMediaHandler(
+        { musicDir, dbPath: NodePath.join(tmpRoot, "grace.sqlite") },
+        (webHandler) =>
+          Effect.gen(function* () {
+            const firstRes = yield* webRequest(
+              webHandler,
+              "/stream/gracefail?format=opus&bitrate=160",
+            );
+            expect(firstRes.status).toBe(200);
+            const first = yield* Effect.promise(() => readFirstChunk(firstRes));
+            yield* Effect.promise(() => first.reader.cancel());
+
+            NodeFS.writeFileSync(releasePath, "go");
+            yield* Effect.promise(() =>
+              waitForDirectory(cacheDir, (entries) => entries.length === 0),
+            );
+            expect(pidsFromLog(logPath)).toHaveLength(1);
+            const firstPid = pidsFromLog(logPath)[0]!;
+            expect(NodeFS.existsSync(`/proc/${firstPid}`)).toBe(false);
+
+            NodeFS.unlinkSync(releasePath);
+            const secondRes = yield* webRequest(
+              webHandler,
+              "/stream/gracefail?format=opus&bitrate=160",
+            );
+            expect(secondRes.status).toBe(200);
+            const second = yield* Effect.promise(() => readFirstChunk(secondRes));
+            NodeFS.writeFileSync(releasePath, "go");
+            const secondRest = yield* Effect.promise(() => readUntilError(second.reader));
+            const secondBytes = concatChunks([second.chunk, secondRest.bytes]);
+            expect(secondRest.failed).toBe(true);
+            expect(Buffer.from(secondBytes).toString("utf8")).toContain("partial-bytes");
+            expect(pidsFromLog(logPath)).toHaveLength(2);
+            expect(NodeFS.readdirSync(cacheDir)).toHaveLength(0);
+          }),
+      ).pipe(
+        Effect.ensuring(
+          Effect.sync(() => {
+            restoreEnv("GRACE_FFMPEG_BIN", previousBin);
+            restoreEnv("GRACE_FFMPEG_TEST_LOG", previousLog);
+            restoreEnv("FAKE_FFMPEG_RELEASE", previousRelease);
+            restoreEnv("GRACE_TRANSCODE_ABORT_GRACE_MS", previousGrace);
+          }),
+        ),
+      );
+    }).pipe(Effect.provide(BunServices.layer)),
+  );
+
+  it.effect(
+    "keeps an in-flight transcode alive when one of several offset subscribers cancels",
+    () =>
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const tmpRoot = yield* fs.makeTempDirectoryScoped({ prefix: "grace-media-offsets-" });
+        const musicDir = NodePath.join(tmpRoot, "music");
+        const cacheDir = NodePath.join(tmpRoot, "transcode-cache");
+        const wrapperPath = NodePath.join(tmpRoot, "bin", "ffmpeg");
+        const logPath = NodePath.join(tmpRoot, "ffmpeg.log");
+        NodeFS.mkdirSync(musicDir, { recursive: true });
+        NodeFS.mkdirSync(cacheDir, { recursive: true });
+        yield* Effect.promise(() => makeFlacFixture(musicDir, ["offsets"], 240));
+        writeExecutableScript(
+          wrapperPath,
+          `#!/bin/sh\nprintf '%s\\n' "$$" >> "$GRACE_FFMPEG_TEST_LOG"\nexec ffmpeg "$@"\n`,
+        );
+
+        const previousBin = process.env.GRACE_FFMPEG_BIN;
+        const previousLog = process.env.GRACE_FFMPEG_TEST_LOG;
+        const previousGrace = process.env.GRACE_TRANSCODE_ABORT_GRACE_MS;
+        process.env.GRACE_FFMPEG_BIN = wrapperPath;
+        process.env.GRACE_FFMPEG_TEST_LOG = logPath;
+        process.env.GRACE_TRANSCODE_ABORT_GRACE_MS = "0";
+        yield* withMediaHandler(
+          { musicDir, dbPath: NodePath.join(tmpRoot, "grace.sqlite") },
+          (webHandler) =>
+            Effect.gen(function* () {
+              const fullRes = yield* webRequest(
+                webHandler,
+                "/stream/offsets?format=opus&bitrate=160",
+              );
+              expect(fullRes.status).toBe(200);
+              const full = yield* Effect.promise(() => readFirstChunk(fullRes));
+
+              const rangedRes = yield* webRequest(
+                webHandler,
+                "/stream/offsets?format=opus&bitrate=160",
+                { headers: { range: "bytes=1024-2047" } },
+              );
+              expect(rangedRes.status).toBe(206);
+              expect(rangedRes.headers.get("content-range")).toBe("bytes 1024-2047/*");
+              expect(rangedRes.headers.get("content-length")).toBe("1024");
+
+              const tailRes = yield* webRequest(
+                webHandler,
+                "/stream/offsets?format=opus&bitrate=160",
+              );
+              expect(tailRes.status).toBe(200);
+              yield* Effect.promise(() => full.reader.cancel());
+
+              const rangedBytes = yield* Effect.promise(() => readAllBytes(rangedRes));
+              expect(rangedBytes.byteLength).toBe(1024);
+              const tailBytes = yield* Effect.promise(() => readAllBytes(tailRes));
+              expect(tailBytes.byteLength).toBeGreaterThan(1024);
+
+              yield* Effect.promise(() =>
+                waitForDirectory(cacheDir, (entries) =>
+                  entries.some((entry) => !entry.includes(".tmp-")),
+                ),
+              );
+              const entries = NodeFS.readdirSync(cacheDir);
+              expect(entries.some((entry) => entry.includes(".tmp-"))).toBe(false);
+              expect(entries).toHaveLength(1);
+              const cached = NodeFS.readFileSync(NodePath.join(cacheDir, entries[0]!));
+              expect(Buffer.compare(Buffer.from(tailBytes), cached)).toBe(0);
+              expect(Buffer.compare(Buffer.from(rangedBytes), cached.subarray(1024, 2048))).toBe(0);
+              expect(pidsFromLog(logPath)).toHaveLength(1);
+            }),
+        ).pipe(
+          Effect.ensuring(
+            Effect.sync(() => {
+              restoreEnv("GRACE_FFMPEG_BIN", previousBin);
+              restoreEnv("GRACE_FFMPEG_TEST_LOG", previousLog);
+              restoreEnv("GRACE_TRANSCODE_ABORT_GRACE_MS", previousGrace);
+            }),
+          ),
+        );
+      }).pipe(Effect.provide(BunServices.layer)),
+  );
+
+  it.effect("aborts in-flight live transcodes and removes temp output on handler shutdown", () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const tmpRoot = yield* fs.makeTempDirectoryScoped({ prefix: "grace-media-shutdown-" });
+      const musicDir = NodePath.join(tmpRoot, "music");
+      const cacheDir = NodePath.join(tmpRoot, "transcode-cache");
+      const wrapperPath = NodePath.join(tmpRoot, "bin", "ffmpeg");
+      const logPath = NodePath.join(tmpRoot, "ffmpeg.log");
+      NodeFS.mkdirSync(musicDir, { recursive: true });
+      NodeFS.mkdirSync(cacheDir, { recursive: true });
+      yield* Effect.promise(() => makeFlacFixture(musicDir, ["shutdown"], 240));
+      writeExecutableScript(
+        wrapperPath,
+        `#!/bin/sh\nprintf '%s\\n' "$$" >> "$GRACE_FFMPEG_TEST_LOG"\nexec ffmpeg "$@"\n`,
+      );
+
+      const previousBin = process.env.GRACE_FFMPEG_BIN;
+      const previousLog = process.env.GRACE_FFMPEG_TEST_LOG;
+      const previousGrace = process.env.GRACE_TRANSCODE_ABORT_GRACE_MS;
+      process.env.GRACE_FFMPEG_BIN = wrapperPath;
+      process.env.GRACE_FFMPEG_TEST_LOG = logPath;
+      process.env.GRACE_TRANSCODE_ABORT_GRACE_MS = "5000";
+      let openReader: BodyReader | undefined;
+      yield* withMediaHandler(
+        { musicDir, dbPath: NodePath.join(tmpRoot, "grace.sqlite") },
+        (webHandler) =>
+          Effect.gen(function* () {
+            const res = yield* webRequest(webHandler, "/stream/shutdown?format=opus&bitrate=160");
+            expect(res.status).toBe(200);
+            const first = yield* Effect.promise(() => readFirstChunk(res));
+            openReader = first.reader;
+          }),
+      ).pipe(
+        Effect.ensuring(
+          Effect.sync(() => {
+            restoreEnv("GRACE_FFMPEG_BIN", previousBin);
+            restoreEnv("GRACE_FFMPEG_TEST_LOG", previousLog);
+            restoreEnv("GRACE_TRANSCODE_ABORT_GRACE_MS", previousGrace);
+          }),
+        ),
+      );
+      const reader = openReader;
+      if (reader !== undefined) {
+        yield* Effect.promise(() => reader.cancel().catch(() => undefined));
+      }
+      yield* Effect.promise(() => waitForDirectory(cacheDir, (entries) => entries.length === 0));
+      const pid = pidsFromLog(logPath)[0]!;
+      expect(NodeFS.existsSync(`/proc/${pid}`)).toBe(false);
+      expect(NodeFS.readdirSync(cacheDir)).toHaveLength(0);
+    }).pipe(Effect.provide(BunServices.layer)),
+  );
+
+  it.effect(
+    "falls back to the source when ffmpeg fails before a bounded live range completes",
+    () =>
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const tmpRoot = yield* fs.makeTempDirectoryScoped({ prefix: "grace-media-bounded-fail-" });
+        const musicDir = NodePath.join(tmpRoot, "music");
+        const cacheDir = NodePath.join(tmpRoot, "transcode-cache");
+        const scriptPath = NodePath.join(tmpRoot, "bin", "ffmpeg");
+        const releasePath = NodePath.join(tmpRoot, "release");
+        NodeFS.mkdirSync(musicDir, { recursive: true });
+        NodeFS.mkdirSync(cacheDir, { recursive: true });
+        yield* Effect.promise(() => makeFlacFixture(musicDir, ["boundedfail"], 20));
+        writeExecutableScript(
+          scriptPath,
+          `#!/bin/sh\nprintf '0123456789'\nwhile [ ! -f "$FAKE_FFMPEG_RELEASE" ]; do sleep 0.01; done\nexit 1\n`,
+        );
+
+        const previousBin = process.env.GRACE_FFMPEG_BIN;
+        const previousRelease = process.env.FAKE_FFMPEG_RELEASE;
+        process.env.GRACE_FFMPEG_BIN = scriptPath;
+        process.env.FAKE_FFMPEG_RELEASE = releasePath;
+        yield* withMediaHandler(
+          { musicDir, dbPath: NodePath.join(tmpRoot, "grace.sqlite") },
+          (webHandler) =>
+            Effect.gen(function* () {
+              const responsePromise = handleRequest(
+                webHandler,
+                new Request("http://grace.local/stream/boundedfail?format=opus&bitrate=160", {
+                  headers: { range: "bytes=4-100" },
+                }),
+              );
+              yield* Effect.promise(() =>
+                waitForDirectory(cacheDir, (entries) =>
+                  entries.some(
+                    (entry) => entry.includes(".tmp-") && entry.startsWith("boundedfail-"),
+                  ),
+                ),
+              );
+              NodeFS.writeFileSync(releasePath, "go");
+              const res = yield* Effect.promise(() => responsePromise);
+              expect(res.status).toBe(206);
+              expect(res.headers.get("content-type")).toBe("audio/flac");
+              expect(res.headers.get("x-grace-transcode")).toBe("fallback");
+              const source = NodeFS.readFileSync(NodePath.join(musicDir, "boundedfail.flac"));
+              expect(res.headers.get("content-range")).toBe(`bytes 4-100/${source.byteLength}`);
+              expect(res.headers.get("content-length")).toBe("97");
+              const bytes = yield* Effect.promise(() => readAllBytes(res));
+              expect(Buffer.compare(Buffer.from(bytes), source.subarray(4, 101))).toBe(0);
+              yield* Effect.promise(() =>
+                waitForDirectory(cacheDir, (entries) => entries.length === 0),
+              );
+              expect(NodeFS.readdirSync(cacheDir)).toHaveLength(0);
+            }),
+        ).pipe(
+          Effect.ensuring(
+            Effect.sync(() => {
+              restoreEnv("GRACE_FFMPEG_BIN", previousBin);
+              restoreEnv("FAKE_FFMPEG_RELEASE", previousRelease);
+            }),
+          ),
+        );
+      }).pipe(Effect.provide(BunServices.layer)),
+  );
+
+  it.effect(
+    "completes a bounded live range even if ffmpeg fails after the requested bytes are written",
+    () =>
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const tmpRoot = yield* fs.makeTempDirectoryScoped({
+          prefix: "grace-media-bounded-late-fail-",
+        });
+        const musicDir = NodePath.join(tmpRoot, "music");
+        const cacheDir = NodePath.join(tmpRoot, "transcode-cache");
+        const scriptPath = NodePath.join(tmpRoot, "bin", "ffmpeg");
+        const releasePath = NodePath.join(tmpRoot, "release");
+        NodeFS.mkdirSync(musicDir, { recursive: true });
+        NodeFS.mkdirSync(cacheDir, { recursive: true });
+        yield* Effect.promise(() => makeFlacFixture(musicDir, ["boundedlate"], 20));
+        writeExecutableScript(
+          scriptPath,
+          `#!/bin/sh\ni=0\nwhile [ "$i" -lt 20 ]; do printf '0123456789'; i=$((i + 1)); done\nwhile [ ! -f "$FAKE_FFMPEG_RELEASE" ]; do sleep 0.01; done\nexit 1\n`,
+        );
+
+        const previousBin = process.env.GRACE_FFMPEG_BIN;
+        const previousRelease = process.env.FAKE_FFMPEG_RELEASE;
+        process.env.GRACE_FFMPEG_BIN = scriptPath;
+        process.env.FAKE_FFMPEG_RELEASE = releasePath;
+        yield* withMediaHandler(
+          { musicDir, dbPath: NodePath.join(tmpRoot, "grace.sqlite") },
+          (webHandler) =>
+            Effect.gen(function* () {
+              const res = yield* webRequest(
+                webHandler,
+                "/stream/boundedlate?format=opus&bitrate=160",
+                { headers: { range: "bytes=4-100" } },
+              );
+              expect(res.status).toBe(206);
+              expect(res.headers.get("content-range")).toBe("bytes 4-100/*");
+              expect(res.headers.get("content-length")).toBe("97");
+              const bytes = yield* Effect.promise(() => readAllBytes(res));
+              expect(
+                Buffer.compare(
+                  Buffer.from(bytes),
+                  Buffer.from("0123456789".repeat(20).slice(4, 101)),
+                ),
+              ).toBe(0);
+              NodeFS.writeFileSync(releasePath, "go");
+              yield* Effect.promise(() =>
+                waitForDirectory(cacheDir, (entries) => entries.length === 0),
+              );
+              expect(NodeFS.readdirSync(cacheDir)).toHaveLength(0);
+            }),
+        ).pipe(
+          Effect.ensuring(
+            Effect.sync(() => {
+              restoreEnv("GRACE_FFMPEG_BIN", previousBin);
+              restoreEnv("FAKE_FFMPEG_RELEASE", previousRelease);
+            }),
+          ),
+        );
+      }).pipe(Effect.provide(BunServices.layer)),
+  );
+
+  it.effect("clamps a bounded live range end beyond committed output to the exact cache size", () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const tmpRoot = yield* fs.makeTempDirectoryScoped({ prefix: "grace-media-bounded-clamp-" });
+      const musicDir = NodePath.join(tmpRoot, "music");
+      const cacheDir = NodePath.join(tmpRoot, "transcode-cache");
+      NodeFS.mkdirSync(musicDir, { recursive: true });
+      NodeFS.mkdirSync(cacheDir, { recursive: true });
+      yield* Effect.promise(() => makeFlacFixture(musicDir, ["clamped"], 20));
+
+      yield* withMediaHandler(
+        { musicDir, dbPath: NodePath.join(tmpRoot, "grace.sqlite") },
+        (webHandler) =>
+          Effect.gen(function* () {
+            const res = yield* webRequest(webHandler, "/stream/clamped?format=opus&bitrate=160", {
+              headers: { range: "bytes=1024-999999999" },
+            });
+            expect(res.status).toBe(206);
+            expect(res.headers.get("content-type")).toBe("audio/ogg");
+            const entry = NodeFS.readdirSync(cacheDir).find(
+              (name) => !name.includes(".tmp-") && name.startsWith("clamped-"),
+            );
+            expect(entry).toBeDefined();
+            const cached = NodeFS.readFileSync(NodePath.join(cacheDir, entry!));
+            expect(cached.byteLength).toBeGreaterThan(1024);
+            expect(res.headers.get("content-range")).toBe(
+              `bytes 1024-${cached.byteLength - 1}/${cached.byteLength}`,
+            );
+            expect(res.headers.get("content-length")).toBe(String(cached.byteLength - 1024));
+            const bytes = yield* Effect.promise(() => readAllBytes(res));
+            expect(bytes.byteLength).toBe(cached.byteLength - 1024);
+            expect(Buffer.compare(Buffer.from(bytes), cached.subarray(1024))).toBe(0);
+            expect(NodeFS.readdirSync(cacheDir).some((name) => name.includes(".tmp-"))).toBe(false);
+          }),
+      );
+    }).pipe(Effect.provide(BunServices.layer)),
+  );
+
+  it.effect(
+    "streams satisfiable multi-range requests as a live full 200 response before ffmpeg exits",
+    () =>
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const tmpRoot = yield* fs.makeTempDirectoryScoped({ prefix: "grace-media-multi-live-" });
+        const musicDir = NodePath.join(tmpRoot, "music");
+        const cacheDir = NodePath.join(tmpRoot, "transcode-cache");
+        const scriptPath = NodePath.join(tmpRoot, "bin", "ffmpeg");
+        const releasePath = NodePath.join(tmpRoot, "release");
+        NodeFS.mkdirSync(musicDir, { recursive: true });
+        NodeFS.mkdirSync(cacheDir, { recursive: true });
+        yield* Effect.promise(() => makeFlacFixture(musicDir, ["multilive", "staleifrange"], 20));
+        writeExecutableScript(
+          scriptPath,
+          `#!/bin/sh\nprintf '0123456789'\nwhile [ ! -f "$FAKE_FFMPEG_RELEASE" ]; do sleep 0.01; done\nexit 0\n`,
+        );
+
+        const previousBin = process.env.GRACE_FFMPEG_BIN;
+        const previousRelease = process.env.FAKE_FFMPEG_RELEASE;
+        process.env.GRACE_FFMPEG_BIN = scriptPath;
+        process.env.FAKE_FFMPEG_RELEASE = releasePath;
+        yield* withMediaHandler(
+          { musicDir, dbPath: NodePath.join(tmpRoot, "grace.sqlite") },
+          (webHandler) =>
+            Effect.gen(function* () {
+              const res = yield* webRequest(
+                webHandler,
+                "/stream/multilive?format=opus&bitrate=160",
+                { headers: { range: "bytes=0-1,10-11" } },
+              );
+              expect(res.status).toBe(200);
+              expect(res.headers.get("content-range")).toBeNull();
+              expect(res.headers.get("content-length")).toBeNull();
+              const first = yield* Effect.promise(() => readFirstChunk(res));
+              NodeFS.writeFileSync(releasePath, "go");
+              const rest = yield* Effect.promise(() => readUntilError(first.reader));
+              expect(rest.failed).toBe(false);
+              const bytes = concatChunks([first.chunk, rest.bytes]);
+              yield* Effect.promise(() =>
+                waitForDirectory(cacheDir, (entries) =>
+                  entries.some((entry) => !entry.includes(".tmp-")),
+                ),
+              );
+              const entry = NodeFS.readdirSync(cacheDir).find(
+                (name) => !name.includes(".tmp-") && name.startsWith("multilive-"),
+              );
+              expect(entry).toBeDefined();
+              const cached = NodeFS.readFileSync(NodePath.join(cacheDir, entry!));
+              expect(Buffer.compare(Buffer.from(bytes), cached)).toBe(0);
+              expect(Buffer.from(cached).toString("utf8")).toBe("0123456789");
+
+              NodeFS.unlinkSync(releasePath);
+              const staleRes = yield* webRequest(
+                webHandler,
+                "/stream/staleifrange?format=opus&bitrate=160",
+                { headers: { range: "bytes=1024-", "if-range": '"stale-etag"' } },
+              );
+              expect(staleRes.status).toBe(200);
+              expect(staleRes.headers.get("content-range")).toBeNull();
+              expect(staleRes.headers.get("content-length")).toBeNull();
+              NodeFS.writeFileSync(releasePath, "go");
+              const staleBytes = yield* Effect.promise(() => readAllBytes(staleRes));
+              expect(Buffer.from(staleBytes).toString("utf8")).toBe("0123456789");
+            }),
+        ).pipe(
+          Effect.ensuring(
+            Effect.sync(() => {
+              restoreEnv("GRACE_FFMPEG_BIN", previousBin);
+              restoreEnv("FAKE_FFMPEG_RELEASE", previousRelease);
+            }),
+          ),
+        );
+      }).pipe(Effect.provide(BunServices.layer)),
+  );
+
+  it.effect(
+    "streams uncertain multi-range live after its lowest start and falls back or returns exact 416",
+    () =>
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const tmpRoot = yield* fs.makeTempDirectoryScoped({ prefix: "grace-media-multi-probe-" });
+        const musicDir = NodePath.join(tmpRoot, "music");
+        const cacheDir = NodePath.join(tmpRoot, "transcode-cache");
+        const scriptPath = NodePath.join(tmpRoot, "bin", "ffmpeg");
+        const releasePath = NodePath.join(tmpRoot, "release");
+        NodeFS.mkdirSync(musicDir, { recursive: true });
+        NodeFS.mkdirSync(cacheDir, { recursive: true });
+        yield* Effect.promise(() =>
+          makeFlacFixture(musicDir, ["multilatency", "multiunsat", "multifail"], 20),
+        );
+        writeExecutableScript(
+          scriptPath,
+          `#!/bin/sh\ni=0\nwhile [ "$i" -lt 30 ]; do printf '0123456789'; i=$((i + 1)); done\nwhile [ ! -f "$FAKE_FFMPEG_RELEASE" ]; do sleep 0.01; done\nexit "$(cat "$FAKE_FFMPEG_RELEASE")"\n`,
+        );
+
+        const previousBin = process.env.GRACE_FFMPEG_BIN;
+        const previousRelease = process.env.FAKE_FFMPEG_RELEASE;
+        process.env.GRACE_FFMPEG_BIN = scriptPath;
+        process.env.FAKE_FFMPEG_RELEASE = releasePath;
+        yield* withMediaHandler(
+          { musicDir, dbPath: NodePath.join(tmpRoot, "grace.sqlite") },
+          (webHandler) =>
+            Effect.gen(function* () {
+              const liveRes = yield* webRequest(
+                webHandler,
+                "/stream/multilatency?format=opus&bitrate=160",
+                { headers: { range: "bytes=200-300,400-500" } },
+              );
+              expect(liveRes.status).toBe(200);
+              expect(liveRes.headers.get("content-range")).toBeNull();
+              expect(liveRes.headers.get("content-length")).toBeNull();
+              const first = yield* Effect.promise(() => readFirstChunk(liveRes));
+              NodeFS.writeFileSync(releasePath, "0");
+              const rest = yield* Effect.promise(() => readUntilError(first.reader));
+              expect(rest.failed).toBe(false);
+              const bytes = concatChunks([first.chunk, rest.bytes]);
+              yield* Effect.promise(() =>
+                waitForDirectory(cacheDir, (entries) =>
+                  entries.some(
+                    (entry) => !entry.includes(".tmp-") && entry.startsWith("multilatency-"),
+                  ),
+                ),
+              );
+              const liveEntry = NodeFS.readdirSync(cacheDir).find(
+                (entry) => !entry.includes(".tmp-") && entry.startsWith("multilatency-"),
+              );
+              expect(liveEntry).toBeDefined();
+              const liveCache = NodeFS.readFileSync(NodePath.join(cacheDir, liveEntry!));
+              expect(liveCache.byteLength).toBe(300);
+              expect(Buffer.compare(Buffer.from(bytes), liveCache)).toBe(0);
+
+              NodeFS.unlinkSync(releasePath);
+              const unsatPromise = handleRequest(
+                webHandler,
+                new Request("http://grace.local/stream/multiunsat?format=opus&bitrate=160", {
+                  headers: { range: "bytes=400-500,600-700" },
+                }),
+              );
+              yield* Effect.promise(() =>
+                waitForDirectory(cacheDir, (entries) =>
+                  entries.some(
+                    (entry) => entry.includes(".tmp-") && entry.startsWith("multiunsat-"),
+                  ),
+                ),
+              );
+              NodeFS.writeFileSync(releasePath, "0");
+              const unsatRes = yield* Effect.promise(() => unsatPromise);
+              expect(unsatRes.status).toBe(416);
+              const unsatEntry = NodeFS.readdirSync(cacheDir).find(
+                (entry) => !entry.includes(".tmp-") && entry.startsWith("multiunsat-"),
+              );
+              expect(unsatEntry).toBeDefined();
+              const unsatCache = NodeFS.readFileSync(NodePath.join(cacheDir, unsatEntry!));
+              expect(unsatCache.byteLength).toBe(300);
+              expect(unsatRes.headers.get("content-range")).toBe("bytes */300");
+
+              NodeFS.unlinkSync(releasePath);
+              const failPromise = handleRequest(
+                webHandler,
+                new Request("http://grace.local/stream/multifail?format=opus&bitrate=160", {
+                  headers: { range: "bytes=400-500,600-700" },
+                }),
+              );
+              yield* Effect.promise(() =>
+                waitForDirectory(cacheDir, (entries) =>
+                  entries.some(
+                    (entry) => entry.includes(".tmp-") && entry.startsWith("multifail-"),
+                  ),
+                ),
+              );
+              NodeFS.writeFileSync(releasePath, "1");
+              const failRes = yield* Effect.promise(() => failPromise);
+              expect(failRes.status).toBe(200);
+              expect(failRes.headers.get("content-type")).toBe("audio/flac");
+              expect(failRes.headers.get("x-grace-transcode")).toBe("fallback");
+              const source = NodeFS.readFileSync(NodePath.join(musicDir, "multifail.flac"));
+              expect(failRes.headers.get("content-length")).toBe(String(source.byteLength));
+              const failBytes = yield* Effect.promise(() => readAllBytes(failRes));
+              expect(Buffer.compare(Buffer.from(failBytes), source)).toBe(0);
+              expect(
+                NodeFS.readdirSync(cacheDir).some(
+                  (entry) => entry.includes(".tmp-") || entry.startsWith("multifail-"),
+                ),
+              ).toBe(false);
+            }),
+        ).pipe(
+          Effect.ensuring(
+            Effect.sync(() => {
+              restoreEnv("GRACE_FFMPEG_BIN", previousBin);
+              restoreEnv("FAKE_FFMPEG_RELEASE", previousRelease);
+            }),
+          ),
+        );
+      }).pipe(Effect.provide(BunServices.layer)),
+  );
+
+  it.effect(
+    "falls back to source for suffix and invalid ranges when transcode fails and cleans temp",
+    () =>
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const tmpRoot = yield* fs.makeTempDirectoryScoped({ prefix: "grace-media-suffix-fail-" });
+        const musicDir = NodePath.join(tmpRoot, "music");
+        const cacheDir = NodePath.join(tmpRoot, "transcode-cache");
+        const scriptPath = NodePath.join(tmpRoot, "bin", "ffmpeg");
+        NodeFS.mkdirSync(musicDir, { recursive: true });
+        NodeFS.mkdirSync(cacheDir, { recursive: true });
+        yield* Effect.promise(() => makeFlacFixture(musicDir, ["suffixfail", "invalidfail"], 20));
+        writeExecutableScript(scriptPath, "#!/bin/sh\nexit 1\n");
+
+        const previousBin = process.env.GRACE_FFMPEG_BIN;
+        process.env.GRACE_FFMPEG_BIN = scriptPath;
+        yield* withMediaHandler(
+          { musicDir, dbPath: NodePath.join(tmpRoot, "grace.sqlite") },
+          (webHandler) =>
+            Effect.gen(function* () {
+              const suffixRes = yield* webRequest(
+                webHandler,
+                "/stream/suffixfail?format=opus&bitrate=160",
+                { headers: { range: "bytes=-64" } },
+              );
+              expect(suffixRes.status).toBe(206);
+              expect(suffixRes.headers.get("content-type")).toBe("audio/flac");
+              expect(suffixRes.headers.get("x-grace-transcode")).toBe("fallback");
+              const suffixSource = NodeFS.readFileSync(NodePath.join(musicDir, "suffixfail.flac"));
+              expect(suffixRes.headers.get("content-range")).toBe(
+                `bytes ${suffixSource.byteLength - 64}-${suffixSource.byteLength - 1}/${suffixSource.byteLength}`,
+              );
+              expect(suffixRes.headers.get("content-length")).toBe("64");
+              const suffixBytes = yield* Effect.promise(() => readAllBytes(suffixRes));
+              expect(
+                Buffer.compare(
+                  Buffer.from(suffixBytes),
+                  suffixSource.subarray(suffixSource.byteLength - 64),
+                ),
+              ).toBe(0);
+
+              const invalidRes = yield* webRequest(
+                webHandler,
+                "/stream/invalidfail?format=opus&bitrate=160",
+                { headers: { range: "bytes=abc" } },
+              );
+              expect(invalidRes.status).toBe(416);
+              const invalidSource = NodeFS.readFileSync(
+                NodePath.join(musicDir, "invalidfail.flac"),
+              );
+              expect(invalidRes.headers.get("content-range")).toBe(
+                `bytes */${invalidSource.byteLength}`,
+              );
+              expect(NodeFS.readdirSync(cacheDir)).toHaveLength(0);
+            }),
+        ).pipe(Effect.ensuring(Effect.sync(() => restoreEnv("GRACE_FFMPEG_BIN", previousBin))));
+      }).pipe(Effect.provide(BunServices.layer)),
+  );
+
+  it.effect(
+    "errors a non-zero open-ended live range after partial bytes and cleans temp output",
+    () =>
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const tmpRoot = yield* fs.makeTempDirectoryScoped({ prefix: "grace-media-open-fail-" });
+        const musicDir = NodePath.join(tmpRoot, "music");
+        const cacheDir = NodePath.join(tmpRoot, "transcode-cache");
+        const scriptPath = NodePath.join(tmpRoot, "bin", "ffmpeg");
+        const releasePath = NodePath.join(tmpRoot, "release");
+        NodeFS.mkdirSync(musicDir, { recursive: true });
+        NodeFS.mkdirSync(cacheDir, { recursive: true });
+        yield* Effect.promise(() => makeFlacFixture(musicDir, ["openfail"], 20));
+        writeExecutableScript(
+          scriptPath,
+          `#!/bin/sh\nprintf '0123456789'\nwhile [ ! -f "$FAKE_FFMPEG_RELEASE" ]; do sleep 0.01; done\nexit 1\n`,
+        );
+
+        const previousBin = process.env.GRACE_FFMPEG_BIN;
+        const previousRelease = process.env.FAKE_FFMPEG_RELEASE;
+        process.env.GRACE_FFMPEG_BIN = scriptPath;
+        process.env.FAKE_FFMPEG_RELEASE = releasePath;
+        yield* withMediaHandler(
+          { musicDir, dbPath: NodePath.join(tmpRoot, "grace.sqlite") },
+          (webHandler) =>
+            Effect.gen(function* () {
+              const res = yield* webRequest(
+                webHandler,
+                "/stream/openfail?format=opus&bitrate=160",
+                { headers: { range: "bytes=4-" } },
+              );
+              expect(res.status).toBe(206);
+              expect(res.headers.get("content-range")).toBe("bytes 4-/*");
+              expect(res.headers.get("content-length")).toBeNull();
+              const first = yield* Effect.promise(() => readFirstChunk(res));
+              NodeFS.writeFileSync(releasePath, "go");
+              const rest = yield* Effect.promise(() => readUntilError(first.reader));
+              expect(rest.failed).toBe(true);
+              const bytes = concatChunks([first.chunk, rest.bytes]);
+              expect(Buffer.from(bytes).toString("utf8")).toBe("456789");
+              yield* Effect.promise(() =>
+                waitForDirectory(cacheDir, (entries) => entries.length === 0),
+              );
+              expect(NodeFS.readdirSync(cacheDir)).toHaveLength(0);
+            }),
+        ).pipe(
+          Effect.ensuring(
+            Effect.sync(() => {
+              restoreEnv("GRACE_FFMPEG_BIN", previousBin);
+              restoreEnv("FAKE_FFMPEG_RELEASE", previousRelease);
+            }),
+          ),
+        );
+      }).pipe(Effect.provide(BunServices.layer)),
+  );
+
+  it.effect("cleans up when a paused subscriber cancels before reading any body bytes", () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const tmpRoot = yield* fs.makeTempDirectoryScoped({ prefix: "grace-media-paused-cancel-" });
+      const musicDir = NodePath.join(tmpRoot, "music");
+      const cacheDir = NodePath.join(tmpRoot, "transcode-cache");
+      const wrapperPath = NodePath.join(tmpRoot, "bin", "ffmpeg");
+      const logPath = NodePath.join(tmpRoot, "ffmpeg.log");
+      NodeFS.mkdirSync(musicDir, { recursive: true });
+      NodeFS.mkdirSync(cacheDir, { recursive: true });
+      yield* Effect.promise(() => makeFlacFixture(musicDir, ["pausedcancel"], 20));
+      writeExecutableScript(
+        wrapperPath,
+        `#!/bin/sh\nprintf '%s\\n' "$$" >> "$GRACE_FFMPEG_TEST_LOG"\nexec ffmpeg "$@"\n`,
+      );
+
+      const previousBin = process.env.GRACE_FFMPEG_BIN;
+      const previousLog = process.env.GRACE_FFMPEG_TEST_LOG;
+      const previousGrace = process.env.GRACE_TRANSCODE_ABORT_GRACE_MS;
+      process.env.GRACE_FFMPEG_BIN = wrapperPath;
+      process.env.GRACE_FFMPEG_TEST_LOG = logPath;
+      process.env.GRACE_TRANSCODE_ABORT_GRACE_MS = "0";
+      yield* withMediaHandler(
+        { musicDir, dbPath: NodePath.join(tmpRoot, "grace.sqlite") },
+        (webHandler) =>
+          Effect.gen(function* () {
+            const res = yield* webRequest(
+              webHandler,
+              "/stream/pausedcancel?format=opus&bitrate=160",
+            );
+            expect(res.status).toBe(200);
+            const reader = createChunkReader(res);
+            yield* Effect.promise(() => reader.cancel());
+            yield* Effect.promise(() =>
+              waitForDirectory(cacheDir, (entries) => entries.length === 0),
+            );
+            expect(NodeFS.readdirSync(cacheDir)).toHaveLength(0);
+            const pid = pidsFromLog(logPath)[0]!;
+            expect(NodeFS.existsSync(`/proc/${pid}`)).toBe(false);
+          }),
+      ).pipe(
+        Effect.ensuring(
+          Effect.sync(() => {
+            restoreEnv("GRACE_FFMPEG_BIN", previousBin);
+            restoreEnv("GRACE_FFMPEG_TEST_LOG", previousLog);
+            restoreEnv("GRACE_TRANSCODE_ABORT_GRACE_MS", previousGrace);
+          }),
+        ),
+      );
+    }).pipe(Effect.provide(BunServices.layer)),
   );
 });

@@ -383,6 +383,8 @@ export const parseCoverWidth = (raw: string | null | undefined): CoverWidth | un
 export interface ReplaceCanonicalCoverOptions {
   /** Allow a different image with the same resolution to replace the existing cover. */
   readonly allowEqual?: boolean;
+  /** Allow an explicit manual selection to replace the cover with a smaller image. */
+  readonly allowLower?: boolean;
   /** Replace when existing cover dimensions are unknown or not recorded. */
   readonly replaceUnknown?: boolean;
 }
@@ -397,6 +399,7 @@ export const shouldReplaceCanonicalCover = (
   if (existingMin <= 0) return options?.replaceUnknown === true;
   const source = readCoverDimensions(sourceBytes);
   if (source === undefined) return false;
+  if (options?.allowLower === true) return true;
   const sourceMin = Math.min(source.width, source.height);
   return options?.allowEqual === true ? sourceMin >= existingMin : sourceMin > existingMin;
 };

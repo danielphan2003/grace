@@ -58,6 +58,21 @@ describe("@grace/server/library/CoverResolution", () => {
         pngHeader(1000, 1000),
       ),
     ).toBe(false);
+    // Explicit manual selection may replace a larger wrong cover with a smaller correct cover.
+    expect(
+      CoverVariants.shouldReplaceCanonicalCover(
+        { width: 2600, height: 2560 },
+        pngHeader(621, 620),
+        { allowEqual: true, allowLower: true, replaceUnknown: true },
+      ),
+    ).toBe(true);
+    expect(
+      CoverVariants.shouldReplaceCanonicalCover(
+        { width: 2600, height: 2560 },
+        pngHeader(621, 620),
+        { allowEqual: true, replaceUnknown: true },
+      ),
+    ).toBe(false);
   });
 
   it.effect("upgrades an existing smaller canonical cover to a fresh hash", () =>

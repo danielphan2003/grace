@@ -35,15 +35,22 @@ import {
   BIN_OP_HTTP_REQ,
   decodeRelayBinaryFrame,
   encodeRelayBinaryFrame,
+  RELAY_FEATURE_HTTP_ACK,
+  RELAY_FEATURE_HTTP_ACK_SEQ,
+  RELAY_FEATURE_LARGE_FRAMES,
 } from "./RelayFraming.ts";
 
 const MAX_NODES = 64;
 const MAX_INFLIGHT_HTTP_PER_NODE = 32;
 const MAX_CLIENT_WS_PER_NODE = 32;
 const MAX_TUNNEL_REQUEST_BYTES = 16 * 1024 * 1024;
-// 64 frames at 128 KB each bounds a single slow tunnel to 8 MB while absorbing
-// bursts from legacy nodes that do not implement http_ack flow control.
+// Bound each slow tunnel to 64 frames and 8 MB of queued payload bytes while
+// absorbing bursts from legacy nodes that do not implement http_ack flow control.
 const HTTP_TUNNEL_QUEUE_CAPACITY = 64;
+const HTTP_TUNNEL_QUEUE_BYTE_LIMIT = 8 * 1024 * 1024;
+// 512 KB plaintext chunks plus AEAD nonce/tag and binary frame headers stay far below 1 MB.
+const MAX_TUNNEL_FRAME_BYTES = 1024 * 1024;
+const MAX_RELAY_CONTROL_MESSAGE_BYTES = 2 * 1024 * 1024;
 const HTTP_ACK_BATCH_FRAMES = 4;
 const TUNNEL_DRAIN_CHECK_INTERVAL_MS = 5_000;
 const TUNNEL_DRAIN_TIMEOUT_MS = 30_000;
@@ -64,6 +71,7 @@ const RelayTunnelFailureCode = Schema.Literals([
   "too_many_streams",
   "tunnel_backpressure",
   "invalid_node_frame",
+  "oversized_node_frame",
   "empty_node_response",
   "node_error",
   "relay_request_timeout",
@@ -90,6 +98,7 @@ const relayTunnelErrorStatus = (code: RelayTunnelFailureCode): number => {
     case "tunnel_backpressure":
       return 429;
     case "invalid_node_frame":
+    case "oversized_node_frame":
     case "empty_node_response":
     case "node_error":
       return 502;
@@ -145,6 +154,7 @@ interface InflightHttpEntry {
   failed: boolean;
   closed: boolean;
   endPending: boolean;
+  queuedBytes: number;
   idleTimer: ReturnType<typeof setTimeout> | undefined;
   watchdog: Fiber.Fiber<void> | undefined;
   readonly resetIdleTimer: () => void;
@@ -327,24 +337,37 @@ const makeHub = Effect.sync(() => {
     }
   };
 
-  const notifyNodeAck = (node: RegisteredNode, reqId: string, frames: number): void => {
+  const notifyNodeAck = (
+    node: RegisteredNode,
+    reqId: string,
+    frames: number,
+    seq: number,
+  ): void => {
     if (nodes.get(node.nodeId) === node) {
-      node.sendToNode(JSON.stringify({ type: "http_ack", reqId, frames }));
+      node.sendToNode(JSON.stringify({ type: "http_ack", reqId, frames, seq }));
     }
   };
 
   const deliverHttpFrame = (entry: RegisteredNode, reqId: string, frameBytes: Uint8Array): void => {
     const req = entry.inflightHttp.get(reqId);
     if (req === undefined || req.settled) return;
+    if (frameBytes.byteLength > MAX_TUNNEL_FRAME_BYTES) {
+      req.fail("oversized_node_frame");
+      return;
+    }
     req.resetIdleTimer();
     const framed = encodeLengthPrefixedFrame(frameBytes);
     if (!req.started) {
       req.started = true;
       req.noteQueued();
       Deferred.doneUnsafe(req.firstFrameDeferred, Effect.succeed(framed));
-    } else if (!Queue.offerUnsafe(req.queue, framed)) {
+    } else if (
+      req.queuedBytes + framed.byteLength > HTTP_TUNNEL_QUEUE_BYTE_LIMIT ||
+      !Queue.offerUnsafe(req.queue, framed)
+    ) {
       req.fail("tunnel_backpressure");
     } else {
+      req.queuedBytes += framed.byteLength;
       req.noteQueued();
     }
   };
@@ -356,6 +379,15 @@ const makeHub = Effect.sync(() => {
         deliverHttpFrame(entry, frame.reqId, frame.payload);
         return;
       }
+      if (
+        raw.byteLength > MAX_RELAY_CONTROL_MESSAGE_BYTES ||
+        (raw.byteLength > 0 && raw[0] === BIN_OP_HTTP_FRAME)
+      ) {
+        return;
+      }
+    }
+    if (typeof raw === "string" && raw.length > MAX_RELAY_CONTROL_MESSAGE_BYTES) {
+      return;
     }
     const text = typeof raw === "string" ? raw : textDecoder.decode(raw);
     let msg: unknown;
@@ -375,6 +407,10 @@ const makeHub = Effect.sync(() => {
         if (typeof msg.reqId !== "string" || typeof msg.frameBase64 !== "string") return;
         const req = entry.inflightHttp.get(msg.reqId);
         if (req === undefined || req.settled) return;
+        if (msg.frameBase64.length > Math.ceil(MAX_TUNNEL_FRAME_BYTES / 3) * 4) {
+          req.fail("oversized_node_frame");
+          return;
+        }
         let frameBytes: Uint8Array<ArrayBuffer>;
         try {
           frameBytes = base64ToBytes(msg.frameBase64);
@@ -472,6 +508,7 @@ const makeHub = Effect.sync(() => {
       failed: false,
       closed: false,
       endPending: false,
+      queuedBytes: 0,
       idleTimer: undefined,
       watchdog: undefined,
       resetIdleTimer: () => {
@@ -574,15 +611,18 @@ const makeHub = Effect.sync(() => {
       Effect.onInterrupt(() => Effect.sync(() => entry.cleanup())),
     );
     let unackedConsumed = 0;
+    let consumedFrames = 0;
     const rest = Stream.fromQueue(queue).pipe(
       Stream.takeWhile((item): item is Uint8Array => item !== TUNNEL_END),
-      Stream.tap(() =>
+      Stream.tap((item) =>
         Effect.sync(() => {
+          entry.queuedBytes = Math.max(0, entry.queuedBytes - item.byteLength);
+          consumedFrames += 1;
           entry.noteConsumed();
           if (!entry.settled) {
             unackedConsumed += 1;
             if (unackedConsumed >= HTTP_ACK_BATCH_FRAMES) {
-              notifyNodeAck(node, reqId, unackedConsumed);
+              notifyNodeAck(node, reqId, unackedConsumed, consumedFrames);
               unackedConsumed = 0;
             }
           }
@@ -829,7 +869,12 @@ const relayRoutes = Effect.gen(function* () {
         }),
       );
 
-    registered.sendToNode(JSON.stringify({ type: "relay_capabilities", features: ["http_ack"] }));
+    registered.sendToNode(
+      JSON.stringify({
+        type: "relay_capabilities",
+        features: [RELAY_FEATURE_HTTP_ACK, RELAY_FEATURE_HTTP_ACK_SEQ, RELAY_FEATURE_LARGE_FRAMES],
+      }),
+    );
 
     yield* Effect.scoped(
       Effect.gen(function* () {

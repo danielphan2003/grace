@@ -328,6 +328,29 @@ kt_jvm_library(
     srcs = ["app/src/main/java/me/c137/grace/RecognizeAudioEngine.kt"],
 )
 
+genrule(
+    name = "nitro_renderer_list_item_patch_src",
+    srcs = ["//:node_modules"],
+    outs = ["ListItemPatch.kt"],
+    cmd = "src=$$(find $(execpath //:node_modules) -path '*nitro-ui-renderer*/android/src/main/java/com/margelo/nitro/renderer/ListItemPatch.kt' | LC_ALL=C sort | head -n 1); test -n \"$$src\"; cp \"$$src\" $@",
+)
+
+kt_jvm_library(
+    name = "nitro_renderer_list_item_patch_lib",
+    srcs = [":nitro_renderer_list_item_patch_src"],
+)
+
+kt_jvm_test(
+    name = "nitro_renderer_list_item_patch_test",
+    size = "small",
+    srcs = ["app/src/test/java/com/margelo/nitro/renderer/ListItemPatchTest.kt"],
+    associates = [":nitro_renderer_list_item_patch_lib"],
+    test_class = "com.margelo.nitro.renderer.ListItemPatchTest",
+    deps = [
+        "@maven//:junit_junit",
+    ],
+)
+
 kt_jvm_test(
     name = "artwork_hue_extractor_test",
     size = "small",
@@ -399,6 +422,7 @@ test_suite(
     tests = [
         ":artwork_hue_extractor_test",
         ":local_library_scan_test",
+        ":nitro_renderer_list_item_patch_test",
         ":queue_diff_planner_test",
         ":recognize_audio_engine_test",
         ":track_index_cache_test",

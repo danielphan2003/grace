@@ -581,9 +581,7 @@ export function LibraryScreen(props: { readonly navigation: RootNavigationProp }
       dataSource.replaceData(operation.items, false);
       return;
     }
-    for (const update of operation.updates) {
-      dataSource.updateItem(update.index, update.item);
-    }
+    dataSource.updateItems(operation.updates);
   }, [
     dataSource,
     listItems,

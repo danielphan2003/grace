@@ -41,6 +41,7 @@ import {
 import { LOCAL_AUDIO_ACCEPT, supportsDirectoryPicker } from "../audio/LocalLibrary.ts";
 import { copyToClipboard, createLongPressHandlers } from "../lib/longPress.ts";
 import { pickLocalFiles } from "../lib/fileInput.ts";
+import { createAsciiSortKeys, sortRowsByKey } from "../lib/trackSortKey.ts";
 import type { MenuAnchor } from "./Menu.tsx";
 import { CoverArt } from "./CoverArt.tsx";
 import { WindowedList } from "./WindowedList.tsx";
@@ -104,6 +105,7 @@ export interface Props {
   onMemory: (memory: MusicMemory, linked: Track | undefined, anchor: MenuAnchor) => void;
 }
 const collator = new Intl.Collator(undefined, { numeric: true, sensitivity: "base" });
+const sortKeys = createAsciiSortKeys(collator);
 const albumKey = (track: Track) => track.artist + "\0" + track.album;
 const tie = (a: Track, b: Track) => (a.id === b.id ? 0 : a.id < b.id ? -1 : 1);
 const newest = (a: Track, b: Track) => b.updatedAtMs - a.updatedAtMs || tie(a, b);
@@ -283,7 +285,29 @@ const sortTrackRows = (
   sort: Sort,
   albums: boolean,
   favoriteOrder: ReadonlyMap<TrackId, number> | null,
-) => rows.sort(trackComparator(sort, albums, favoriteOrder));
+) => {
+  const compare = trackComparator(sort, albums, favoriteOrder);
+  if ((sort !== "Title" && sort !== "Artist") || !sortKeys.enabled) return rows.sort(compare);
+  const titleField = albums ? "album" : "title";
+  const keyFor = (track: Track) =>
+    sort === "Artist"
+      ? sortKeys.pair(track.artist, track[titleField])
+      : sortKeys.single(track[titleField]);
+  const sampleCount = Math.min(rows.length, 32);
+  let sampledKeyed = 0;
+  for (let index = 0; index < sampleCount; index += 1) {
+    const track = rows[Math.floor((index * rows.length) / sampleCount)]!;
+    if (keyFor(track) !== null) sampledKeyed += 1;
+  }
+  if (sampledKeyed * 8 < sampleCount) return rows.sort(compare);
+  return sortRowsByKey(rows, compare, keyFor, {
+    keyFor: (track) =>
+      sort === "Artist"
+        ? sortKeys.pairPrefilter(track.artist, track[titleField])
+        : sortKeys.singlePrefilter(track[titleField]),
+    compareKeys: sortKeys.comparePrefilter,
+  });
+};
 function sortedEnvironmentTracks(state: GracePlayerState, sort: Sort): Track[] {
   return cachedByKey(sortedEnvRowsCache, state.tracks, [...environmentCacheKey(state), sort], () =>
     sortTrackRows([...environmentTracks(state)], sort, false, null),

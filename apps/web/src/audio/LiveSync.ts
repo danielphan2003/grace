@@ -12,6 +12,7 @@ import {
   parseWsServerMessage,
   type EnvironmentCapabilities,
   type EnvironmentId,
+  type FavoritesResponse,
   type RelayClientWebSocket,
   type RelayConfig,
   type RelayWebSocketLike,
@@ -121,6 +122,11 @@ export class LiveSync {
   private pendingPublish: QueuePublishPayload | null = null;
   private bootstrapWsFavoritesSeen = false;
   private bootstrapWsHistoryEntries: Array<ListeningHistoryEntry> = [];
+  private favoritesCache: {
+    readonly identity: string;
+    readonly etag: string;
+    readonly favorites: FavoritesResponse;
+  } | null = null;
   private readonly receive: LiveSyncReceivers;
   constructor(receive: LiveSyncReceivers, initialCursor?: number) {
     this.receive = receive;
@@ -176,12 +182,66 @@ export class LiveSync {
     }
     return fetchFn(url, { ...init, headers });
   }
+  private favoritesIdentity(): string {
+    const authHeaders = this.resolveAuthHeaders();
+    const authorization = Object.entries(authHeaders)
+      .map(([name, value]) => `${name.toLowerCase()}=${value}`)
+      .sort()
+      .join("\0");
+    return `${this.receive.envId ?? ""}\0${this.resolveApi("/api/favorites")}\0${authorization}`;
+  }
+  private async fetchFavoritesSnapshot(signal: AbortSignal): Promise<{
+    readonly status: number;
+    readonly favorites: FavoritesResponse | null;
+  }> {
+    const identity = this.favoritesIdentity();
+    if (this.favoritesCache !== null && this.favoritesCache.identity !== identity) {
+      this.favoritesCache = null;
+    }
+    const cached = this.favoritesCache;
+    const request = (ifNoneMatch?: string) =>
+      this.fetchApi(
+        "/api/favorites",
+        ifNoneMatch !== undefined
+          ? { signal, headers: { "If-None-Match": ifNoneMatch } }
+          : { signal },
+      );
+    let response = await request(cached?.etag);
+    if (response.status === 304) {
+      if (cached !== null && this.favoritesIdentity() === identity) {
+        await response.arrayBuffer().catch(() => undefined);
+        return { status: response.status, favorites: cached.favorites };
+      }
+      response = await request(undefined);
+      if (response.status === 304) {
+        throw new Error("Sync unavailable");
+      }
+    }
+    if (response.status === 401) {
+      return { status: response.status, favorites: null };
+    }
+    if (!response.ok) {
+      return { status: response.status, favorites: null };
+    }
+    const etag = response.headers.get("etag");
+    const favorites = parseFavoritesWithTimestamps(await response.json());
+    if (this.favoritesIdentity() === identity) {
+      if (etag !== null && etag.length > 0) {
+        this.favoritesCache = { identity, etag, favorites };
+      } else {
+        this.favoritesCache = null;
+      }
+    }
+    return { status: response.status, favorites };
+  }
   private handleUnauthorized(): void {
+    this.favoritesCache = null;
     this.authenticated = false;
     this.receive.onAuthState?.(this.hasRemoteConn() ? "auth_error" : "unlinked");
     this.closeSocket();
   }
   resetForEnvironmentChange(authenticated = true): void {
+    this.favoritesCache = null;
     this.closeSocket();
     this.cursor = 0;
     this.cursorInitialized = false;
@@ -240,6 +300,7 @@ export class LiveSync {
       window.removeEventListener("online", this.onOnline);
       window.removeEventListener("offline", this.onOffline);
     }
+    this.favoritesCache = null;
     this.closeSocket();
   }
   reconcile = () => {
@@ -685,8 +746,8 @@ export class LiveSync {
       }
     };
 
-    const [favRes, histRes, queueRes, memoriesRes, syncOk] = await Promise.all([
-      this.fetchApi("/api/favorites", { signal }),
+    const [favResult, histRes, queueRes, memoriesRes, syncOk] = await Promise.all([
+      this.fetchFavoritesSnapshot(signal),
       this.fetchApi("/api/history?limit=24", { signal }),
       fetchOptionalQueue(),
       fetchOptionalMemories(),
@@ -695,7 +756,7 @@ export class LiveSync {
     if (!syncOk || signal.aborted) return null;
 
     if (
-      favRes.status === 401 ||
+      favResult.status === 401 ||
       histRes.status === 401 ||
       queueRes?.status === 401 ||
       memoriesRes?.status === 401
@@ -703,12 +764,11 @@ export class LiveSync {
       this.handleUnauthorized();
       return null;
     }
-    if (!favRes.ok || !histRes.ok) {
+    if (favResult.favorites === null || !histRes.ok) {
       throw new Error("Sync unavailable");
     }
 
-    const [favRaw, histRaw, queueRaw, memoriesRaw] = await Promise.all([
-      favRes.json() as Promise<unknown>,
+    const [histRaw, queueRaw, memoriesRaw] = await Promise.all([
       histRes.json() as Promise<unknown>,
       queueRes !== null && queueRes.ok
         ? (queueRes.json() as Promise<unknown>).catch(() => null)
@@ -717,7 +777,7 @@ export class LiveSync {
         ? (memoriesRes.json() as Promise<unknown>).catch(() => null)
         : Promise.resolve(null),
     ]);
-    const favoritesSnapshot = parseFavoritesWithTimestamps(favRaw);
+    const favoritesSnapshot = favResult.favorites;
     const historySnapshot = parseListeningHistoryResponse(histRaw).entries;
     let queueSnapshot: PlaybackQueueState | null = null;
     if (queueRaw !== null) {

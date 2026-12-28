@@ -4518,6 +4518,7 @@ export class GracePlayerStore {
       readonly trigger?: PlaybackTrigger;
       readonly skipSource?: PlaybackSkipSource;
       readonly isNaturalEnd?: boolean;
+      readonly userGesture?: boolean;
     },
   ): Promise<void> {
     const track = this.state.queue[index];
@@ -4569,7 +4570,8 @@ export class GracePlayerStore {
     this.beginTelemetryForTrack(track, trigger, this.state.queue.length, index);
 
     void this.loadLyricsFor(track, false, this.canFetchLyricsRemotely());
-    await this.engine.loadAndPlay(track, nextTrack, positionMs);
+    const userGesture = options?.userGesture ?? options?.isNaturalEnd !== true;
+    await this.engine.loadAndPlay(track, nextTrack, positionMs, { userGesture });
     if (this.state.currentTrack?.id !== track.id || !this.state.audio.isPlaying) return;
     this.prewarmAdjacentMedia(index);
     this.recordPlay(track.id, positionMs);
@@ -4618,7 +4620,11 @@ export class GracePlayerStore {
     sourceLabel = "Library",
     forceShuffle = false,
     positionMs = 0,
-    options?: { readonly ignoreTiering?: boolean; readonly trigger?: PlaybackTrigger },
+    options?: {
+      readonly ignoreTiering?: boolean;
+      readonly trigger?: PlaybackTrigger;
+      readonly userGesture?: boolean;
+    },
   ): Promise<void> {
     if (list.length === 0) return;
     const ignoreTiering = options?.ignoreTiering === true;
@@ -4648,7 +4654,10 @@ export class GracePlayerStore {
         (ignoreTiering || this.state.shuffleConfig.mode !== "tiered"
           ? "auto_shuffle"
           : "auto_tiered_shuffle");
-      await this.playQueueAt(0, positionMs, { trigger });
+      await this.playQueueAt(0, positionMs, {
+        trigger,
+        ...(options?.userGesture !== undefined ? { userGesture: options.userGesture } : {}),
+      });
       return;
     }
 
@@ -4666,7 +4675,10 @@ export class GracePlayerStore {
         : sourceLabel === "On Demand"
           ? "manual_search"
           : "manual_pick");
-    await this.playQueueAt(clampedIndex, positionMs, { trigger });
+    await this.playQueueAt(clampedIndex, positionMs, {
+      trigger,
+      ...(options?.userGesture !== undefined ? { userGesture: options.userGesture } : {}),
+    });
   }
 
   async searchOnDemand(
@@ -5218,7 +5230,7 @@ export class GracePlayerStore {
         Math.max(0, replacement.durationMs - 500),
       );
       if (this.state.audio.isPlaying || this.state.audio.isLoading) {
-        await this.playQueueAt(currentQueueIndex, positionMs);
+        await this.playQueueAt(currentQueueIndex, positionMs, { userGesture: false });
       } else {
         this.remotePosition = positionMs;
         this.engine.reset(replacement, positionMs);
@@ -5533,7 +5545,7 @@ export class GracePlayerStore {
         this.clearSleepTimer();
       }
       if (this.engine.getLoadedTrackId() === this.state.currentTrack.id) {
-        this.engine.resume();
+        this.engine.resume({ userGesture: true });
         this.syncQueueToServer(this.state.queueIndex, true);
       } else {
         void this.playQueueAt(Math.max(0, this.state.queueIndex), this.remotePosition);

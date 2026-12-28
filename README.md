@@ -73,6 +73,17 @@ pnpm build:web
 pnpm build:server
 ```
 
+## Web playback
+
+Cold local and cached tracks start through an HTML media element. Decoded next-track lookahead stays on Web Audio, primed only from explicit play gestures, and media-to-buffer handoff pre-rolls with a 120 ms gain-ramped crossfade. Public same-origin Wi-Fi lookahead uses conservative downlink utilization, high-RTT throttling, effective-type caps, configurable safety margins, and immediate media preload under severe congestion. Pre-roll pauses when the active media buffer is starved, and unadopted pre-roll sources stop after a short grace period. The engine option `mediaHandoffCrossfade: false` disables early pre-roll overlap, and `mediaHandoffPrerollMs` adjusts pre-roll within 0-500 ms.
+
+Automated coverage runs against headless Chromium and deterministic Web Audio mocks. Mocks cover closed and interrupted context states, statechange recovery, prefixed `webkitAudioContext` and `webkitOfflineAudioContext` constructors, missing context constructors, partial Media Session APIs, missing `MediaMetadata`, cached codec MIME types, `canPlayType` decode fallback, and congestion kill switches. The following still need manual device QA before being treated as verified:
+
+- iOS Safari after a real AudioContext suspension, audio-session interruption, backgrounding, or lock-screen transition, including whether resume settles and whether media-to-buffer handoff recovers as mocked.
+- Physical iOS and Android browsers for autoplay policy differences, Media Session controls and artwork, and real codec decoder support beyond `canPlayType`.
+- Severe congestion where actual throughput drops below the conservative downlink estimate can still leave a gap; media preload and pre-roll fallback reduce it but cannot guarantee gapless playback.
+- Natural-end pre-roll starts 120 ms before the end and is an intentional audible crossfade. Auto-skip decisions made after the ended event can briefly overlap the pre-rolled next track before it is cancelled.
+
 Build the container image locally:
 
 ```sh

@@ -57,6 +57,7 @@ export class ServerConfig extends Context.Service<
     readonly importUrl?: Option.Option<string>;
     readonly audioMuseApiToken: Option.Option<string>;
     readonly lyricsEnrichConcurrency?: number;
+    readonly albumUpgradeConcurrency?: number;
     readonly subsonicServiceUser: Option.Option<string>;
     readonly subsonicServicePassword: Option.Option<string>;
     readonly environmentName?: string;
@@ -102,6 +103,9 @@ const make = Effect.gen(function* () {
   const importUrl = yield* Config.String("GRACE_IMPORT_URL").pipe(Config.option);
   const audioMuseApiToken = yield* Config.String("GRACE_AUDIOMUSE_API_TOKEN").pipe(Config.option);
   const lyricsEnrichConcurrency = yield* Config.Int("GRACE_LYRICS_ENRICH_CONCURRENCY").pipe(
+    Config.withDefault(4),
+  );
+  const albumUpgradeConcurrency = yield* Config.Int("GRACE_ALBUM_UPGRADE_CONCURRENCY").pipe(
     Config.withDefault(4),
   );
   const subsonicServiceUser = yield* Config.String("GRACE_SUBSONIC_SERVICE_USER").pipe(
@@ -184,6 +188,7 @@ const make = Effect.gen(function* () {
     importUrl,
     audioMuseApiToken,
     lyricsEnrichConcurrency,
+    albumUpgradeConcurrency,
     subsonicServiceUser,
     subsonicServicePassword,
     environmentName,

@@ -430,6 +430,7 @@ export const layer = Layer.effect(
               ),
             {
               peers: makePeerHistory(sql),
+              albumConcurrency: config.albumUpgradeConcurrency,
               onExistingLibraryMatch: async (existingTrack, virtualTrackId) =>
                 Effect.runPromise(
                   Effect.gen(function* () {
@@ -443,6 +444,9 @@ export const layer = Layer.effect(
             },
           )
         : undefined;
+    if (manager !== undefined) {
+      yield* Effect.addFinalizer(() => Effect.sync(() => manager.shutdown()));
+    }
 
     const upgradeSavedTrack = Effect.fn("LosslessUpgrader.upgradeSavedTrack")(function* (
       track: Track,

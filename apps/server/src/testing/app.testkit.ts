@@ -71,6 +71,7 @@ export interface TestAppOptions {
   readonly subsonicServicePassword?: Option.Option<string> | undefined;
   readonly acquisitionUrl?: Option.Option<string> | undefined;
   readonly importUrl?: Option.Option<string> | undefined;
+  readonly albumUpgradeConcurrency?: number | undefined;
   readonly environmentName?: string | undefined;
   readonly environmentKind?: "remote" | "desktop" | undefined;
   readonly publicOrigin?: Option.Option<string> | undefined;
@@ -103,6 +104,9 @@ export const makeTestConfigLayer = (options: TestAppOptions = {}) =>
     subsonicServicePassword: options.subsonicServicePassword ?? Option.none(),
     acquisitionUrl: options.acquisitionUrl ?? Option.none(),
     importUrl: options.importUrl ?? Option.none(),
+    ...(options.albumUpgradeConcurrency !== undefined && {
+      albumUpgradeConcurrency: options.albumUpgradeConcurrency,
+    }),
     ...(options.environmentName !== undefined && { environmentName: options.environmentName }),
     ...(options.environmentKind !== undefined && { environmentKind: options.environmentKind }),
     ...(options.publicOrigin !== undefined && { publicOrigin: options.publicOrigin }),

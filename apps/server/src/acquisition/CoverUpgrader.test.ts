@@ -824,7 +824,8 @@ describe("@grace/server/acquisition/CoverUpgrader", () => {
                           album: "Album",
                           score: 90,
                           isCompilation: false,
-                          artworkUrl: "https://is1-ssl.mzstatic.com/image/thumb/miss/3000x3000bb.jpg",
+                          artworkUrl:
+                            "https://is1-ssl.mzstatic.com/image/thumb/miss/3000x3000bb.jpg",
                         },
                         {
                           id: "deezer:miss2",
@@ -834,7 +835,8 @@ describe("@grace/server/acquisition/CoverUpgrader", () => {
                           album: "Album",
                           score: 80,
                           isCompilation: false,
-                          artworkUrl: "https://cdn-images.dzcdn.net/images/cover/miss/1000x1000-000000-80-0-0.jpg",
+                          artworkUrl:
+                            "https://cdn-images.dzcdn.net/images/cover/miss/1000x1000-000000-80-0-0.jpg",
                         },
                       ],
                     }),
@@ -863,7 +865,8 @@ describe("@grace/server/acquisition/CoverUpgrader", () => {
                         album: "Album",
                         score: 85,
                         isCompilation: false,
-                        artworkUrl: "https://cdn-images.dzcdn.net/images/cover/ok/1000x1000-000000-80-0-0.jpg",
+                        artworkUrl:
+                          "https://cdn-images.dzcdn.net/images/cover/ok/1000x1000-000000-80-0-0.jpg",
                       },
                     ],
                   }),

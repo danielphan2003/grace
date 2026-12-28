@@ -60,7 +60,7 @@ export interface MetadataFetchDeps {
 const METADATA_USER_AGENT = "GraceMusic/0.3 (https://c-137.me)";
 const DEFAULT_TIMEOUT_MS = 4_500;
 const MAX_TIMER_DELAY_MS = 2_147_483_647;
-export const METADATA_ENRICHMENT_DEADLINE_MS = 1_200;
+const METADATA_ENRICHMENT_DEADLINE_MS = 1_200;
 export const METADATA_BACKGROUND_ENRICHMENT_DEADLINE_MS = 10_000;
 
 export const parseMetadataEnrichmentDeadlineMs = (raw: string | undefined): number => {

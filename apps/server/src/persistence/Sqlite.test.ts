@@ -12,6 +12,8 @@ import * as Migrations from "./Migrations.ts";
 import Migration0025 from "./Migrations/025_CoverOptimizeAttemptedAndPartialIndexes.ts";
 import Migration0029 from "./Migrations/029_UpgraderAndCoverIndexes.ts";
 import Migration0030 from "./Migrations/030_NormalizeArtistCredits.ts";
+import Migration0034 from "./Migrations/034_PlayEventUserPlayedAtIndex.ts";
+import Migration0036 from "./Migrations/036_CatalogArtistRevision.ts";
 import * as Sqlite from "./Sqlite.ts";
 
 const bunDriver: Sqlite.SqliteDriver = {
@@ -47,6 +49,9 @@ describe("@grace/server/persistence/Sqlite", () => {
           expect(status.journalSizeLimitBytes).toBe(Sqlite.WAL_SIZE_LIMIT_BYTES);
           expect(status.databaseBytes).toBeGreaterThan(0);
 
+          const manifestIds = Migrations.migrationManifest.map(([id]) => id);
+          expect(manifestIds).toEqual([...manifestIds].sort((a, b) => a - b));
+          expect(new Set(manifestIds).size).toBe(manifestIds.length);
           const applied = yield* writer<{ readonly migration_id: number; readonly name: string }>`
             SELECT migration_id, name FROM effect_sql_migrations ORDER BY migration_id ASC
           `;
@@ -820,6 +825,164 @@ describe("@grace/server/persistence/Sqlite", () => {
           expect(syncEventsAfterRerun).toEqual(syncEvents);
         }).pipe(Effect.provide(sqliteLayer));
       }).pipe(Effect.provide(baseLayer)),
+  );
+
+  it.effect(
+    "applies migration 34 idempotently and priors queries use idx_play_events_user_played_at_id",
+    () =>
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const dir = yield* fs.makeTempDirectoryScoped({ prefix: "grace-m34-test-" });
+        const dbPath = path.join(dir, "grace.sqlite");
+        const sqliteLayer = Sqlite.makeLayer(bunDriver, {
+          filename: dbPath,
+          backgroundMaintenance: false,
+        }).pipe(Layer.provide(baseLayer));
+
+        yield* Effect.gen(function* () {
+          const writer = yield* SqlClient.SqlClient;
+          const applied = yield* writer<{ readonly migration_id: number; readonly name: string }>`
+            SELECT migration_id, name
+            FROM effect_sql_migrations
+            WHERE migration_id = 34
+          `;
+          expect(applied.map((row) => [row.migration_id, row.name])).toEqual([
+            [34, "PlayEventUserPlayedAtIndex"],
+          ]);
+
+          yield* Migration0034;
+
+          const created = yield* writer<{
+            readonly name: string;
+            readonly sql: string;
+          }>`
+            SELECT name, sql FROM sqlite_schema
+            WHERE type = 'index' AND name = 'idx_play_events_user_played_at_id'
+          `;
+          expect(created.map((row) => row.name)).toEqual(["idx_play_events_user_played_at_id"]);
+          expect(created[0]?.sql).toContain("WHERE played_at_ms > 0");
+
+          yield* writer`
+            INSERT INTO users (id, username, display_name, role, created_at_ms)
+            VALUES ('user_m34', 'm34', 'M34', 'member', 1)
+          `;
+          yield* writer`
+            WITH RECURSIVE seq(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM seq WHERE n < 100)
+            INSERT INTO play_events (
+              user_id, track_id, title, artist, album, duration_ms, played_at_ms, position_ms, source
+            )
+            SELECT 'user_m34', NULL, 'Title', 'Artist', 'Album', 1000, 1000 + n, 0, 'grace'
+            FROM seq
+          `;
+          yield* writer`ANALYZE`;
+
+          const fullPlan = yield* writer<{ readonly detail: string }>`
+            EXPLAIN QUERY PLAN
+            SELECT p.id, p.track_id, p.artist, p.played_at_ms
+            FROM play_events p
+            WHERE p.user_id = ${"user_m34"} AND p.played_at_ms > 0
+            ORDER BY p.played_at_ms ASC, p.id ASC
+          `;
+          const fullDetails = fullPlan.map((row) => row.detail).join("\n");
+          expect(fullDetails).toContain("SEARCH p USING INDEX idx_play_events_user_played_at_id");
+          expect(fullDetails).not.toContain("USE TEMP B-TREE");
+          expect(fullDetails).not.toContain("idx_play_events_user_played_at (");
+
+          const deltaPlan = yield* writer<{ readonly detail: string }>`
+            EXPLAIN QUERY PLAN
+            SELECT p.id, p.track_id, p.artist, p.played_at_ms
+            FROM play_events p NOT INDEXED
+            WHERE p.user_id = ${"user_m34"} AND p.id > ${1} AND p.played_at_ms > 0
+            ORDER BY p.id ASC
+          `;
+          const deltaDetails = deltaPlan.map((row) => row.detail).join("\n");
+          expect(deltaDetails).toContain("INTEGER PRIMARY KEY");
+          expect(deltaDetails).not.toContain("idx_play_events_user_played_at_id");
+          expect(deltaDetails).not.toContain("USE TEMP B-TREE");
+
+          const parameterizedRangePlan = yield* writer<{ readonly detail: string }>`
+            EXPLAIN QUERY PLAN
+            SELECT p.id
+            FROM play_events p
+            WHERE p.user_id = ${"user_m34"} AND p.played_at_ms >= ${0}
+          `;
+          const parameterizedRangeDetails = parameterizedRangePlan
+            .map((row) => row.detail)
+            .join("\n");
+          expect(parameterizedRangeDetails).not.toContain("idx_play_events_user_played_at_id");
+        }).pipe(Effect.provide(sqliteLayer));
+      }).pipe(Effect.provide(baseLayer)),
+  );
+
+  it.effect("applies migration 36 idempotently and tracks triggers maintain catalog_revision", () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const dir = yield* fs.makeTempDirectoryScoped({ prefix: "grace-m36-test-" });
+      const dbPath = path.join(dir, "grace.sqlite");
+      const sqliteLayer = Sqlite.makeLayer(bunDriver, {
+        filename: dbPath,
+        backgroundMaintenance: false,
+      }).pipe(Layer.provide(baseLayer));
+
+      yield* Effect.gen(function* () {
+        const writer = yield* SqlClient.SqlClient;
+        const applied = yield* writer<{ readonly migration_id: number; readonly name: string }>`
+            SELECT migration_id, name
+            FROM effect_sql_migrations
+            WHERE migration_id = 36
+          `;
+        expect(applied.map((row) => [row.migration_id, row.name])).toEqual([
+          [36, "CatalogArtistRevision"],
+        ]);
+
+        yield* Migration0036;
+
+        const tables = yield* writer<{ readonly name: string }>`
+            SELECT name FROM sqlite_schema
+            WHERE type = 'table' AND name = 'catalog_revision'
+          `;
+        expect(tables.map((row) => row.name)).toEqual(["catalog_revision"]);
+        const triggers = yield* writer<{ readonly name: string }>`
+            SELECT name FROM sqlite_schema
+            WHERE type = 'trigger' AND name LIKE 'trg_tracks_catalog_revision_%'
+            ORDER BY name ASC
+          `;
+        expect(triggers.map((row) => row.name)).toEqual([
+          "trg_tracks_catalog_revision_delete",
+          "trg_tracks_catalog_revision_insert",
+          "trg_tracks_catalog_revision_update",
+        ]);
+
+        const readRevision = () =>
+          writer<{ readonly revision: number }>`
+              SELECT revision FROM catalog_revision WHERE id = 1
+            `.pipe(Effect.map((rows) => rows[0]?.revision ?? -1));
+        expect(yield* readRevision()).toBe(0);
+
+        yield* writer`
+            INSERT INTO tracks (
+              id, title, artist, album, duration_ms, size_bytes, codec,
+              has_lyrics, file_path, updated_at_ms
+            ) VALUES ('trg_track', 'Title', 'Artist', 'Album', 1000, 100, 'flac', 0, 'trg.flac', 1)
+          `;
+        expect(yield* readRevision()).toBe(1);
+        yield* writer`UPDATE tracks SET title = 'Title 2' WHERE id = 'trg_track'`;
+        expect(yield* readRevision()).toBe(1);
+        yield* writer`UPDATE tracks SET artist = 'Artist' WHERE id = 'trg_track'`;
+        expect(yield* readRevision()).toBe(1);
+        yield* writer`UPDATE tracks SET artist = 'Renamed' WHERE id = 'trg_track'`;
+        expect(yield* readRevision()).toBe(2);
+        yield* writer`UPDATE tracks SET id = 'trg_track_renamed' WHERE id = 'trg_track'`;
+        expect(yield* readRevision()).toBe(3);
+
+        yield* Migration0036;
+        expect(yield* readRevision()).toBe(3);
+        yield* writer`DELETE FROM tracks WHERE id = 'trg_track_renamed'`;
+        expect(yield* readRevision()).toBe(4);
+      }).pipe(Effect.provide(sqliteLayer));
+    }).pipe(Effect.provide(baseLayer)),
   );
 
   it.effect("migration 30 updates collaboration credits across update chunk boundaries", () =>

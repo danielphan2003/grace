@@ -1128,6 +1128,17 @@ const TrackArtistWithIdRow = Schema.Struct({
 });
 const decodeTrackArtistWithIdRows = Schema.decodeUnknownEffect(Schema.Array(TrackArtistWithIdRow));
 
+const TrackArtistIdRow = Schema.Struct({
+  id: Schema.String,
+  artist: Schema.String,
+});
+const decodeTrackArtistIdRows = Schema.decodeUnknownEffect(Schema.Array(TrackArtistIdRow));
+
+const CatalogRevisionRow = Schema.Struct({
+  revision: Schema.Int,
+});
+const decodeCatalogRevisionRows = Schema.decodeUnknownEffect(Schema.Array(CatalogRevisionRow));
+
 const AlbumSummaryGroupedRow = Schema.Struct({
   artist: Schema.String,
   album: Schema.String,
@@ -1814,8 +1825,172 @@ const chunked = <T>(items: ReadonlyArray<T>, size: number): Array<Array<T>> => {
   return chunks;
 };
 
+interface TrackArtistLookup {
+  get(id: string): string | undefined;
+}
+
+interface CompactTrackArtistMap extends TrackArtistLookup {
+  readonly arena: Uint8Array;
+  readonly offsets: Uint32Array;
+  readonly artistIndexes: Uint32Array;
+  readonly artistNames: ReadonlyArray<string>;
+  readonly artistNameBytes: number;
+  readonly table: Int32Array;
+}
+
+const UTF8_ENCODER = new TextEncoder();
+
+const stringHash = (value: string): number => {
+  let hash = 2166136261;
+  for (let i = 0; i < value.length; i += 1) {
+    hash ^= value.charCodeAt(i);
+    hash = Math.imul(hash, 16777619);
+  }
+  return hash >>> 0;
+};
+
+const utf8ByteLength = (value: string): number => {
+  let bytes = 0;
+  for (let i = 0; i < value.length; i += 1) {
+    const code = value.charCodeAt(i);
+    if (code < 0x80) bytes += 1;
+    else if (code < 0x800) bytes += 2;
+    else if (code >= 0xd800 && code <= 0xdbff && i + 1 < value.length) {
+      const next = value.charCodeAt(i + 1);
+      if (next >= 0xdc00 && next <= 0xdfff) {
+        bytes += 4;
+        i += 1;
+      } else {
+        bytes += 3;
+      }
+    } else {
+      bytes += 3;
+    }
+  }
+  return bytes;
+};
+
+const nextPowerOfTwo = (value: number): number => {
+  let result = 1;
+  while (result < value) result *= 2;
+  return result;
+};
+
+const compactMapHasString = (map: CompactTrackArtistMap, index: number, value: string): boolean => {
+  const start = map.offsets[index]!;
+  const end = map.offsets[index + 1]!;
+  const byteLength = end - start;
+  if (byteLength === value.length) {
+    // UTF-8 byte length equals UTF-16 length only for ASCII ids.
+    for (let i = 0; i < value.length; i += 1) {
+      if (map.arena[start + i] !== value.charCodeAt(i)) return false;
+    }
+    return true;
+  }
+  const encoded = UTF8_ENCODER.encode(value);
+  if (encoded.length !== byteLength) return false;
+  for (let i = 0; i < byteLength; i += 1) {
+    if (map.arena[start + i] !== encoded[i]) return false;
+  }
+  return true;
+};
+
+const lookupCompactTrackArtist = (map: CompactTrackArtistMap, id: string): string | undefined => {
+  const mask = map.table.length - 1;
+  let slot = stringHash(id) & mask;
+  while (true) {
+    const entry = map.table[slot]!;
+    if (entry === 0) return undefined;
+    const index = entry - 1;
+    if (compactMapHasString(map, index, id)) {
+      return map.artistNames[map.artistIndexes[index]!];
+    }
+    slot = (slot + 1) & mask;
+  }
+};
+
+const buildCompactTrackArtistMap = (
+  rows: ReadonlyArray<{ readonly id: string; readonly artist: string }>,
+): CompactTrackArtistMap => {
+  const count = rows.length;
+  const offsets = new Uint32Array(count + 1);
+  const hashes = new Int32Array(count);
+  let totalBytes = 0;
+  for (let i = 0; i < count; i += 1) {
+    const id = rows[i]!.id;
+    offsets[i] = totalBytes;
+    let hash = 2166136261;
+    let bytes = 0;
+    for (let j = 0; j < id.length; j += 1) {
+      const code = id.charCodeAt(j);
+      hash ^= code;
+      hash = Math.imul(hash, 16777619);
+      if (code < 0x80) bytes += 1;
+      else if (code < 0x800) bytes += 2;
+      else if (code >= 0xd800 && code <= 0xdbff && j + 1 < id.length) {
+        const next = id.charCodeAt(j + 1);
+        if (next >= 0xdc00 && next <= 0xdfff) {
+          bytes += 4;
+          j += 1;
+          hash ^= next;
+          hash = Math.imul(hash, 16777619);
+        } else {
+          bytes += 3;
+        }
+      } else {
+        bytes += 3;
+      }
+    }
+    hashes[i] = hash >>> 0;
+    totalBytes += bytes;
+  }
+  offsets[count] = totalBytes;
+  const arena = new Uint8Array(totalBytes);
+  const artistIndexes = new Uint32Array(count);
+  const artistNames: Array<string> = [];
+  const artistByName = new Map<string, number>();
+  const tableSize = nextPowerOfTwo(Math.max(2, count * 2));
+  const table = new Int32Array(tableSize);
+  const mask = tableSize - 1;
+  let artistNameBytes = 0;
+  let used = 0;
+  for (let i = 0; i < count; i += 1) {
+    const row = rows[i]!;
+    const encoded = UTF8_ENCODER.encodeInto(row.id, arena.subarray(used));
+    used += encoded.written;
+    let artistIndex = artistByName.get(row.artist);
+    if (artistIndex === undefined) {
+      artistIndex = artistNames.length;
+      artistNames.push(row.artist);
+      artistByName.set(row.artist, artistIndex);
+      artistNameBytes += utf8ByteLength(row.artist);
+    }
+    artistIndexes[i] = artistIndex;
+    let slot = hashes[i]! & mask;
+    while (table[slot] !== 0) slot = (slot + 1) & mask;
+    table[slot] = i + 1;
+  }
+  const map: CompactTrackArtistMap = {
+    arena,
+    offsets,
+    artistIndexes,
+    artistNames,
+    artistNameBytes,
+    table,
+    get(id) {
+      return lookupCompactTrackArtist(map, id);
+    },
+  };
+  return map;
+};
+
 // Keep every multi-row statement well below SQLite's bind parameter limit.
 const ID_QUERY_CHUNK = 500;
+// Bounded LRU for small artist lookups; larger lookups use a compact catalog map.
+const MAX_CACHED_TRACK_ARTISTS = 4096;
+const MAX_RETAINED_COMPACT_TRACK_ARTISTS = 200_000;
+const MAX_RETAINED_COMPACT_ARTIST_BYTES = 8 * 1024 * 1024;
+const MAX_RETAINED_COMPACT_ARTIST_NAME_BYTES = 2 * 1024 * 1024;
 const TRACK_UPSERT_CHUNK = 128; // 27 columns
 const TRACK_ARTIST_INSERT_CHUNK = 250; // 3 columns
 const LYRICS_UPSERT_CHUNK = 100; // 7 columns
@@ -1922,6 +2097,16 @@ const make = Effect.gen(function* () {
   let cachedKnownArtistNames:
     | { readonly generation: number; readonly names: ReadonlySet<string> }
     | undefined = undefined;
+  // Shared by priors and taste. Small lookups use a bounded LRU; larger lookups use a
+  // compact UTF-8 id arena plus open-addressed hash table to keep retained memory low.
+  // Both clear on catalog generation bumps. Track writes also bump catalog_revision via
+  // SQLite triggers, so direct SQL writes invalidate these caches and priors/taste too.
+  const cachedTrackArtists = new Map<string, string | null>();
+  let cachedTrackArtistsGeneration = -1;
+  let cachedTrackArtistMap:
+    | { readonly generation: number; readonly artists: CompactTrackArtistMap }
+    | undefined = undefined;
+  let observedCatalogRevision: number | undefined = undefined;
   let cachedMemoryCount: number | undefined = undefined;
   let memoryCountGeneration = 0;
   let userMutationEpoch = 0;
@@ -2119,6 +2304,10 @@ const make = Effect.gen(function* () {
     cachedCatalogCounts = undefined;
     cachedSongCatalog = undefined;
     cachedSongCatalogGen = -1;
+    cachedTrackArtists.clear();
+    cachedTrackArtistsGeneration = -1;
+    cachedTrackArtistMap = undefined;
+    observedCatalogRevision = undefined;
     cachedHistoryMlPriors.clear();
     invalidateStats();
   };
@@ -2450,6 +2639,158 @@ const make = Effect.gen(function* () {
       cachedKnownArtistNames = { generation, names };
     }
     return new Set(names);
+  });
+
+  // Untraced helper: internal revision read covered by getHistoryMlPriors/getUserTasteProfile spans.
+  const readCatalogRevision = Effect.fnUntraced(function* () {
+    const rows = yield* reader`SELECT revision FROM catalog_revision WHERE id = 1`.pipe(
+      Effect.flatMap(decodeCatalogRevisionRows),
+    );
+    return rows[0]?.revision ?? 0;
+  });
+
+  const noteCatalogRevision = (revision: number): boolean => {
+    if (observedCatalogRevision === undefined) {
+      observedCatalogRevision = revision;
+      return false;
+    }
+    if (observedCatalogRevision === revision) return false;
+    invalidateCatalogCounts();
+    observedCatalogRevision = revision;
+    return true;
+  };
+
+  // Untraced helper: internal revision sync covered by getHistoryMlPriors/getUserTasteProfile spans.
+  const syncCatalogRevision = Effect.fnUntraced(function* () {
+    const revision = yield* readCatalogRevision();
+    noteCatalogRevision(revision);
+    return revision;
+  });
+
+  const getCachedTrackArtist = (id: string, generation: number): string | null | undefined => {
+    if (cachedTrackArtistsGeneration !== generation) return undefined;
+    const artist = cachedTrackArtists.get(id);
+    if (artist === undefined) return undefined;
+    cachedTrackArtists.delete(id);
+    cachedTrackArtists.set(id, artist);
+    return artist;
+  };
+
+  const putCachedTrackArtist = (id: string, artist: string | null, generation: number): void => {
+    if (catalogCountsGeneration !== generation) return;
+    if (cachedTrackArtistsGeneration !== generation) {
+      cachedTrackArtists.clear();
+      cachedTrackArtistsGeneration = generation;
+    }
+    cachedTrackArtists.delete(id);
+    cachedTrackArtists.set(id, artist);
+    while (cachedTrackArtists.size > MAX_CACHED_TRACK_ARTISTS) {
+      const oldest = cachedTrackArtists.keys().next().value;
+      if (oldest === undefined) break;
+      cachedTrackArtists.delete(oldest);
+    }
+  };
+
+  // Untraced helper: internal artist lookup covered by getHistoryMlPriors/getUserTasteProfile spans.
+  const loadTrackArtistSnapshotForRows = Effect.fnUntraced(function* (
+    rows: ReadonlyArray<{ readonly track_id: string | null }>,
+  ) {
+    const generation = catalogCountsGeneration;
+    const trackIds = new Set<string>();
+    let largeLookup = false;
+    for (const row of rows) {
+      if (row.track_id === null) continue;
+      trackIds.add(row.track_id);
+      if (trackIds.size > MAX_CACHED_TRACK_ARTISTS) {
+        largeLookup = true;
+        break;
+      }
+    }
+    if (largeLookup) {
+      if (cachedTrackArtistMap !== undefined && cachedTrackArtistMap.generation === generation) {
+        return cachedTrackArtistMap;
+      }
+      const artistRows = yield* reader<{ readonly id: string; readonly artist: string }>`
+        SELECT id, artist FROM tracks
+      `;
+      const snapshot = {
+        generation,
+        artists: buildCompactTrackArtistMap(artistRows),
+      };
+      if (
+        catalogCountsGeneration === generation &&
+        artistRows.length <= MAX_RETAINED_COMPACT_TRACK_ARTISTS &&
+        snapshot.artists.arena.byteLength <= MAX_RETAINED_COMPACT_ARTIST_BYTES &&
+        snapshot.artists.artistNameBytes <= MAX_RETAINED_COMPACT_ARTIST_NAME_BYTES
+      ) {
+        cachedTrackArtistMap = snapshot;
+      }
+      return snapshot;
+    }
+
+    if (cachedTrackArtistMap !== undefined && cachedTrackArtistMap.generation === generation) {
+      const artists = new Map<string, string>();
+      for (const id of trackIds) {
+        const artist = cachedTrackArtistMap.artists.get(id);
+        if (artist !== undefined) artists.set(id, artist);
+      }
+      return { generation, artists };
+    }
+    if (cachedTrackArtistsGeneration !== generation) {
+      cachedTrackArtists.clear();
+      cachedTrackArtistsGeneration = generation;
+    }
+    const artists = new Map<string, string>();
+    const missing = new Set<string>();
+    for (const id of trackIds) {
+      const cached = getCachedTrackArtist(id, generation);
+      if (cached !== undefined) {
+        if (cached !== null) artists.set(id, cached);
+      } else {
+        missing.add(id);
+      }
+    }
+    if (missing.size === 0) {
+      return { generation, artists };
+    }
+    const fetched: Array<readonly [string, string]> = [];
+    const absent: string[] = [];
+    for (const chunk of chunked([...missing], ID_QUERY_CHUNK)) {
+      if (chunk.length === 0) continue;
+      const placeholders = chunk.map(() => "?").join(", ");
+      const chunkRows = yield* reader
+        .unsafe(`SELECT id, artist FROM tracks WHERE id IN (${placeholders})`, chunk)
+        .pipe(Effect.flatMap(decodeTrackArtistIdRows));
+      const foundIds = new Set<string>();
+      for (const row of chunkRows) {
+        foundIds.add(row.id);
+        artists.set(row.id, row.artist);
+        fetched.push([row.id, row.artist]);
+      }
+      for (const id of chunk) {
+        if (!foundIds.has(id)) absent.push(id);
+      }
+    }
+    if (catalogCountsGeneration === generation) {
+      for (const [id, artist] of fetched) {
+        putCachedTrackArtist(id, artist, generation);
+      }
+      for (const id of absent) {
+        putCachedTrackArtist(id, null, generation);
+      }
+    }
+    return { generation, artists };
+  });
+
+  // Untraced helper: if a catalog mutation races with the lookup, retry once.
+  const loadConsistentTrackArtistSnapshotForRows = Effect.fnUntraced(function* (
+    rows: ReadonlyArray<{ readonly track_id: string | null }>,
+  ) {
+    const snapshot = yield* loadTrackArtistSnapshotForRows(rows);
+    if (snapshot.generation === catalogCountsGeneration) {
+      return snapshot;
+    }
+    return yield* loadTrackArtistSnapshotForRows(rows);
   });
 
   const resolveTrackArtists = (
@@ -7065,6 +7406,7 @@ const make = Effect.gen(function* () {
     const normalizedWindowMs = Math.max(0, recentWindowMs);
     const recentCutoffMs = now - normalizedWindowMs;
     const cacheKey = `${userId}\0${normalizedWindowMs}`;
+    let revision = yield* syncCatalogRevision();
     const cached = readCacheEntry(cachedTasteProfiles, cacheKey);
     if (
       cached !== undefined &&
@@ -7076,38 +7418,57 @@ const make = Effect.gen(function* () {
     if (cached !== undefined) {
       cachedTasteProfiles.delete(cacheKey);
     }
-    const generation = tasteProfileGeneration;
-
-    const favRows = yield* reader<{ readonly track_id: string }>`
-      SELECT track_id FROM favorite_tracks WHERE user_id = ${userId}
-    `;
-    const histRows = yield* reader<{
-      readonly track_id: string;
-      readonly play_count: number;
-      readonly artist: string | null;
-    }>`
-      SELECT h.track_id, h.play_count, t.artist
-      FROM listening_history h
-      LEFT JOIN tracks t ON t.id = h.track_id
-      WHERE h.user_id = ${userId} AND h.play_count > 0
-    `;
-    const recentRows = yield* reader<{
-      readonly track_id: string;
-      readonly played_at_ms: number;
-    }>`
-      SELECT track_id, played_at_ms
-      FROM play_events INDEXED BY idx_play_events_user_played_at
-      WHERE user_id = ${userId}
-        AND track_id IS NOT NULL
-        AND played_at_ms >= ${recentCutoffMs}
-    `;
+    // Untraced helper: internal snapshot read covered by getUserTasteProfile span.
+    const readTasteInputs = Effect.fnUntraced(function* (expectedRevision: number) {
+      const generation = tasteProfileGeneration;
+      const favRows = yield* reader<{ readonly track_id: string }>`
+        SELECT track_id FROM favorite_tracks WHERE user_id = ${userId}
+      `;
+      const histRows = yield* reader<{
+        readonly track_id: string;
+        readonly play_count: number;
+      }>`
+        SELECT h.track_id, h.play_count
+        FROM listening_history h
+        WHERE h.user_id = ${userId} AND h.play_count > 0
+      `;
+      const recentRows = yield* reader<{
+        readonly track_id: string;
+        readonly played_at_ms: number;
+      }>`
+        SELECT track_id, played_at_ms
+        FROM play_events INDEXED BY idx_play_events_user_played_at
+        WHERE user_id = ${userId}
+          AND track_id IS NOT NULL
+          AND played_at_ms >= ${recentCutoffMs}
+      `;
+      const artistSnapshot =
+        histRows.length > 0 ? yield* loadConsistentTrackArtistSnapshotForRows(histRows) : undefined;
+      const revisionAfter = yield* readCatalogRevision();
+      if (revisionAfter !== expectedRevision) {
+        noteCatalogRevision(revisionAfter);
+      }
+      const consistent =
+        revisionAfter === expectedRevision &&
+        generation === tasteProfileGeneration &&
+        (artistSnapshot === undefined || artistSnapshot.generation === catalogCountsGeneration);
+      return { favRows, histRows, recentRows, artistSnapshot, revisionAfter, consistent };
+    });
+    let inputs = yield* readTasteInputs(revision);
+    if (!inputs.consistent) {
+      revision = inputs.revisionAfter;
+      inputs = yield* readTasteInputs(revision);
+    }
+    const { favRows, histRows, recentRows } = inputs;
+    const artistById = inputs.artistSnapshot?.artists;
 
     const favoriteTrackIds = new Set(favRows.map((row) => row.track_id));
     const trackPlayCounts = new Map<string, number>();
     const artistPlayCounts = new Map<string, number>();
     for (const row of histRows) {
       trackPlayCounts.set(row.track_id, row.play_count);
-      const artistKey = row.artist?.trim().toLowerCase();
+      // Missing tracks have no map entry and add no artist, matching LEFT JOIN tracks.
+      const artistKey = artistById?.get(row.track_id)?.trim().toLowerCase();
       if (artistKey !== undefined && artistKey.length > 0) {
         artistPlayCounts.set(artistKey, (artistPlayCounts.get(artistKey) ?? 0) + row.play_count);
       }
@@ -7127,7 +7488,7 @@ const make = Effect.gen(function* () {
       artistPlayCounts,
       recentlyPlayedTrackIds,
     };
-    if (generation === tasteProfileGeneration) {
+    if (inputs.consistent) {
       writeCacheEntry(
         cachedTasteProfiles,
         cacheKey,
@@ -7202,6 +7563,7 @@ const make = Effect.gen(function* () {
     acc: HistoryMlPriorsCacheEntry,
     row: HistoryMlPlayEventRow,
     clampedTz: number,
+    artistById: TrackArtistLookup | undefined,
   ): void => {
     const ts = row.played_at_ms;
     // Check gap from the prior latest play before mutating recentTail so pre-silence
@@ -7266,7 +7628,12 @@ const make = Effect.gen(function* () {
       entry.daypartPlays[dpIdx] = (entry.daypartPlays[dpIdx] ?? 0) + 1;
     }
 
-    const trimmedArtist = row.artist.trim();
+    // Missing track ids are deleted tracks: fall back to the event snapshot artist, matching
+    // LEFT JOIN COALESCE(t.artist, p.artist). Existing-track ids are always in the map at
+    // the current catalog generation, and racing snapshots are retried before folding.
+    const artist =
+      (row.track_id !== null ? artistById?.get(row.track_id) : undefined) ?? row.artist;
+    const trimmedArtist = artist.trim();
     const artistKey = trimmedArtist.length > 0 ? trimmedArtist.toLowerCase() : null;
     if (artistKey !== null) {
       const existing = acc.artistMap.get(artistKey);
@@ -7409,6 +7776,7 @@ const make = Effect.gen(function* () {
   ) {
     const clampedTz = Math.max(-840, Math.min(840, Math.trunc(tzOffsetMin)));
     const cacheKey = `${userId}\0${clampedTz}`;
+    let revision = yield* syncCatalogRevision();
     const existing = readCacheEntry(cachedHistoryMlPriors, cacheKey);
     if (existing !== undefined && !existing.dirty) {
       return existing.response;
@@ -7421,10 +7789,9 @@ const make = Effect.gen(function* () {
         SELECT
           p.id,
           p.track_id,
-          COALESCE(t.artist, p.artist) AS artist,
+          p.artist,
           p.played_at_ms
         FROM play_events p NOT INDEXED
-        LEFT JOIN tracks t ON t.id = p.track_id
         WHERE p.user_id = ${userId} AND p.id > ${existing.lastPlayEventId} AND p.played_at_ms > 0
         ORDER BY p.id ASC
       `;
@@ -7443,36 +7810,65 @@ const make = Effect.gen(function* () {
           prevTs = row.played_at_ms;
         }
         if (monotonic) {
-          for (const row of deltaRows) {
-            foldHistoryMlEvent(existing, row, clampedTz);
+          const artistSnapshot = yield* loadConsistentTrackArtistSnapshotForRows(deltaRows);
+          const revisionAfter = yield* readCatalogRevision();
+          if (revisionAfter !== revision) {
+            noteCatalogRevision(revisionAfter);
+            revision = revisionAfter;
+          } else if (
+            generation === statsGeneration &&
+            (artistSnapshot === undefined || artistSnapshot.generation === catalogCountsGeneration)
+          ) {
+            for (const row of deltaRows) {
+              foldHistoryMlEvent(existing, row, clampedTz, artistSnapshot?.artists);
+            }
+            existing.response = buildHistoryMlPriorsResponse(existing, clampedTz);
+            existing.dirty = false;
+            return existing.response;
           }
-          existing.response = buildHistoryMlPriorsResponse(existing, clampedTz);
-          existing.dirty = false;
-          return existing.response;
         }
       }
     }
 
-    const generation = statsGeneration;
-    const rows = yield* reader<HistoryMlPlayEventRow>`
-      SELECT
-        p.id,
-        p.track_id,
-        COALESCE(t.artist, p.artist) AS artist,
-        p.played_at_ms
-      FROM play_events p
-      LEFT JOIN tracks t ON t.id = p.track_id
-      WHERE p.user_id = ${userId} AND p.played_at_ms > 0
-      ORDER BY p.played_at_ms ASC, p.id ASC
-    `;
+    // Untraced helper: internal snapshot read covered by getHistoryMlPriors span.
+    const readColdHistoryMlInput = Effect.fnUntraced(function* (expectedRevision: number) {
+      const generation = statsGeneration;
+      const rows = yield* reader<HistoryMlPlayEventRow>`
+        SELECT
+          p.id,
+          p.track_id,
+          p.artist,
+          p.played_at_ms
+        FROM play_events p
+        WHERE p.user_id = ${userId} AND p.played_at_ms > 0
+        ORDER BY p.played_at_ms ASC, p.id ASC
+      `;
+      const artistSnapshot =
+        rows.length > 0 ? yield* loadConsistentTrackArtistSnapshotForRows(rows) : undefined;
+      const revisionAfter = yield* readCatalogRevision();
+      if (revisionAfter !== expectedRevision) {
+        noteCatalogRevision(revisionAfter);
+      }
+      const consistent =
+        revisionAfter === expectedRevision &&
+        generation === statsGeneration &&
+        (artistSnapshot === undefined || artistSnapshot.generation === catalogCountsGeneration);
+      return { rows, artistSnapshot, revisionAfter, consistent };
+    });
+    let cold = yield* readColdHistoryMlInput(revision);
+    if (!cold.consistent) {
+      revision = cold.revisionAfter;
+      cold = yield* readColdHistoryMlInput(revision);
+    }
 
     const acc = createEmptyHistoryMlAcc();
-    for (const row of rows) {
-      foldHistoryMlEvent(acc, row, clampedTz);
+    const artistById = cold.artistSnapshot?.artists;
+    for (const row of cold.rows) {
+      foldHistoryMlEvent(acc, row, clampedTz, artistById);
     }
     const response = buildHistoryMlPriorsResponse(acc, clampedTz);
     acc.response = response;
-    if (generation === statsGeneration) {
+    if (cold.consistent) {
       writeCacheEntry(cachedHistoryMlPriors, cacheKey, acc, MAX_HISTORY_ML_PRIOR_CACHE_ENTRIES);
     }
     return response;

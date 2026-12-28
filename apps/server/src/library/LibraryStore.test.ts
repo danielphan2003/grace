@@ -1,3 +1,11 @@
+import * as BunServices from "@effect/platform-bun/BunServices";
+import * as Context from "effect/Context";
+import * as Layer from "effect/Layer";
+import * as Reactivity from "effect/reactivity/Reactivity";
+
+import * as Sqlite from "../persistence/Sqlite.ts";
+import { bunSqliteDriver, makeTestConfigLayer } from "../testing/app.testkit.ts";
+
 import {
   Track,
   TrackId,
@@ -32,6 +40,81 @@ const makeTrack = (id: string, overrides: Partial<Parameters<typeof Track.make>[
     updatedAtMs: 1_796_880_000_000,
     ...overrides,
   });
+
+type AfterQueryHook = (
+  query: string,
+) => Effect.Effect<void, LibraryStore.LibraryStoreError> | undefined;
+
+const runAfterQueryHook = <A, E, R>(
+  query: string,
+  effect: Effect.Effect<A, E, R>,
+  afterQuery?: AfterQueryHook,
+): Effect.Effect<A, E | LibraryStore.LibraryStoreError, R> => {
+  const hook = afterQuery?.(query);
+  if (hook === undefined) return effect;
+  return Effect.flatMap(effect, (value) => hook.pipe(Effect.as(value)));
+};
+
+const makeSpySqlClient = (
+  base: SqlClient.SqlClient,
+  queries: string[],
+  afterQuery?: AfterQueryHook,
+): SqlClient.SqlClient => {
+  const recordTemplate = (strings: TemplateStringsArray) => {
+    const query = strings.join("?").replace(/\s+/gu, " ").trim();
+    queries.push(query);
+    return query;
+  };
+  return new Proxy(base, {
+    apply(target, thisArg, argArray) {
+      let query: string | undefined;
+      if (Array.isArray(argArray[0]) && "raw" in argArray[0]) {
+        query = recordTemplate(argArray[0] as TemplateStringsArray);
+      }
+      const result = Reflect.apply(target, thisArg, argArray) as Effect.Effect<
+        unknown,
+        never,
+        never
+      >;
+      return query === undefined ? result : runAfterQueryHook(query, result, afterQuery);
+    },
+    get(target, prop, receiver) {
+      if (prop === "unsafe") {
+        return (sql: string, params?: ReadonlyArray<unknown>) => {
+          const query = sql.replace(/\s+/gu, " ").trim();
+          queries.push(query);
+          const result = target.unsafe(sql, params as ReadonlyArray<never>);
+          return runAfterQueryHook(query, result, afterQuery);
+        };
+      }
+      return Reflect.get(target, prop, receiver);
+    },
+  });
+};
+
+const makeSpiedStoreLayer = (queries: string[], afterQuery?: AfterQueryHook) => {
+  const baseSqlite = Sqlite.makeLayer(bunSqliteDriver, {
+    filename: ":memory:",
+    backgroundMaintenance: false,
+  });
+  const spySqlite = Layer.effectContext(
+    Effect.gen(function* () {
+      const baseWriter = yield* SqlClient.SqlClient;
+      const baseReader = yield* Sqlite.ReadOnlySql;
+      return Context.empty().pipe(
+        Context.add(SqlClient.SqlClient, makeSpySqlClient(baseWriter, queries, afterQuery)),
+        Context.add(Sqlite.ReadOnlySql, makeSpySqlClient(baseReader, queries, afterQuery)),
+      );
+    }),
+  ).pipe(Layer.provide(baseSqlite));
+
+  return LibraryStore.layer.pipe(
+    Layer.provideMerge(spySqlite),
+    Layer.provideMerge(Reactivity.layer),
+    Layer.provideMerge(makeTestConfigLayer()),
+    Layer.provideMerge(BunServices.layer),
+  );
+};
 
 describe("@grace/server/library/LibraryStore performance paths", () => {
   it.effect(
@@ -1085,6 +1168,635 @@ describe("@grace/server/library/LibraryStore performance paths", () => {
         expect(details).not.toContain("idx_play_events_user_track");
         expect(details).not.toContain("SCAN play_events");
       }).pipe(Effect.provide(testServicesLayer)),
+  );
+
+  it.effect(
+    "priors and taste queries avoid LEFT JOIN tracks and reuse the catalog artist map",
+    () => {
+      const queries: string[] = [];
+      return Effect.gen(function* () {
+        const store = yield* LibraryStore.LibraryStore;
+        const user = yield* store.upsertUser({
+          username: "artist-spy-user",
+          displayName: "Artist Spy User",
+          role: "member",
+        });
+        const track = makeTrack("trk_spy_a", {
+          title: "Spy A",
+          artist: "Spy Artist",
+        });
+        yield* store.upsertTrack({ track, filePath: "spy-a.flac" });
+        yield* store.recordPlay(user.id, {
+          trackId: track.id,
+          positionMs: 0,
+          playedAtMs: 1_796_880_050_000,
+        });
+
+        queries.length = 0;
+        yield* store.getHistoryMlPriors(user.id, 0);
+        const coldPriorsQueries = queries.filter((query) => query.includes("FROM play_events p"));
+        expect(coldPriorsQueries).toHaveLength(1);
+        expect(coldPriorsQueries[0]).toContain("ORDER BY p.played_at_ms ASC, p.id ASC");
+        expect(coldPriorsQueries[0]).not.toContain("LEFT JOIN tracks");
+        expect(
+          queries.filter((query) => query.includes("SELECT id, artist FROM tracks")),
+        ).toHaveLength(1);
+        expect(queries.some((query) => query.includes("LEFT JOIN tracks"))).toBe(false);
+
+        yield* store.recordPlay(user.id, {
+          trackId: track.id,
+          positionMs: 0,
+          playedAtMs: 1_796_880_060_000,
+        });
+        queries.length = 0;
+        const incremental = yield* store.getHistoryMlPriors(user.id, 0);
+        expect(incremental.totalPlays).toBe(2);
+        const deltaPriorsQueries = queries.filter((query) => query.includes("FROM play_events p"));
+        expect(deltaPriorsQueries).toHaveLength(1);
+        expect(deltaPriorsQueries[0]).toContain("NOT INDEXED");
+        expect(deltaPriorsQueries[0]).not.toContain("LEFT JOIN tracks");
+        expect(queries.some((query) => query.includes("SELECT id, artist FROM tracks"))).toBe(
+          false,
+        );
+
+        queries.length = 0;
+        const taste = yield* store.getUserTasteProfile(user.id);
+        expect(taste.artistPlayCounts.get("spy artist")).toBe(2);
+        const historyQueries = queries.filter((query) =>
+          query.includes("FROM listening_history h"),
+        );
+        expect(historyQueries).toHaveLength(1);
+        expect(historyQueries[0]).not.toContain("LEFT JOIN");
+        expect(historyQueries[0]).not.toContain("tracks");
+        expect(queries.some((query) => query.includes("LEFT JOIN tracks"))).toBe(false);
+        expect(queries.some((query) => query.includes("SELECT id, artist FROM tracks"))).toBe(
+          false,
+        );
+      }).pipe(Effect.provide(makeSpiedStoreLayer(queries)));
+    },
+  );
+
+  it.effect(
+    "artist map cache reloads once after each catalog mutation and keeps missing-track fallbacks",
+    () => {
+      const queries: string[] = [];
+      return Effect.gen(function* () {
+        const store = yield* LibraryStore.LibraryStore;
+        const sql = yield* SqlClient.SqlClient;
+        const user = yield* store.upsertUser({
+          username: "artist-map-refresh",
+          displayName: "Artist Map Refresh",
+          role: "member",
+        });
+        const trackA = makeTrack("trk_map_a", {
+          title: "Map A",
+          artist: "Original Alpha",
+          album: "Map Album",
+        });
+        const trackB = makeTrack("trk_map_b", {
+          title: "Map B",
+          artist: "Original Beta",
+          album: "Map Album",
+        });
+        const virtualTrack = makeTrack("od_yt_map_vid", {
+          title: "Map Virtual",
+          artist: "Virtual Artist",
+          album: "Map Album",
+        });
+        const targetTrack = makeTrack("trk_map_target", {
+          title: "Map Target",
+          artist: "Target Artist",
+          album: "Map Album",
+        });
+        const baseTs = 1_796_880_000_000;
+        for (const [track, filePath, offsetMin] of [
+          [trackA, "map-a.flac", 1],
+          [trackB, "map-b.flac", 2],
+          [virtualTrack, "youtube://mapVid", 3],
+          [targetTrack, "map-target.flac", 4],
+        ] as const) {
+          yield* store.upsertTrack({ track, filePath });
+          yield* store.recordPlay(user.id, {
+            trackId: track.id,
+            positionMs: 0,
+            playedAtMs: baseTs + offsetMin * 60_000,
+          });
+        }
+        const missingId = "trk_map_missing";
+        const missingPlayedAtMs = baseTs + 5 * 60_000;
+        yield* sql`
+          INSERT INTO play_events (
+            user_id, track_id, title, artist, album, duration_ms, played_at_ms, position_ms, source
+          ) VALUES (
+            ${user.id}, ${missingId}, 'Map Missing', 'Snapshot Ghost', 'Map Album',
+            180000, ${missingPlayedAtMs}, 0, 'import'
+          )
+        `;
+        yield* sql`
+          INSERT INTO listening_history (
+            user_id, track_id, last_played_at_ms, last_position_ms, play_count
+          ) VALUES (${user.id}, ${missingId}, ${missingPlayedAtMs}, 0, 1)
+        `;
+
+        const mapQuery = "SELECT id, artist FROM tracks";
+        const countMapLoads = () => queries.filter((query) => query.includes(mapQuery)).length;
+        const artistPlays = (
+          priors: {
+            readonly artists: ReadonlyArray<{ readonly artist: string; readonly plays: number }>;
+          },
+          artist: string,
+        ) => priors.artists.find((entry) => entry.artist === artist)?.plays;
+
+        queries.length = 0;
+        const coldPriors = yield* store.getHistoryMlPriors(user.id, 0);
+        expect(countMapLoads()).toBe(1);
+        expect(artistPlays(coldPriors, "Virtual Artist")).toBe(1);
+        expect(artistPlays(coldPriors, "Snapshot Ghost")).toBe(1);
+        const coldTaste = yield* store.getUserTasteProfile(user.id);
+        expect(countMapLoads()).toBe(1);
+        expect(coldTaste.artistPlayCounts.get("target artist")).toBe(1);
+        expect(coldTaste.artistPlayCounts.has("snapshot ghost")).toBe(false);
+
+        yield* store.applyTrackMetadataUpdate({
+          id: trackA.id,
+          title: trackA.title,
+          artist: "Renamed Alpha",
+          artists: ["Renamed Alpha"],
+          album: trackA.album,
+          verifiedAtMs: null,
+          source: "test",
+          updatedAtMs: baseTs + 10 * 60_000,
+        });
+        queries.length = 0;
+        const renamedPriors = yield* store.getHistoryMlPriors(user.id, 0);
+        expect(countMapLoads()).toBe(1);
+        expect(artistPlays(renamedPriors, "Renamed Alpha")).toBe(1);
+        expect(artistPlays(renamedPriors, "Original Alpha")).toBeUndefined();
+        expect(artistPlays(renamedPriors, "Snapshot Ghost")).toBe(1);
+        const renamedTaste = yield* store.getUserTasteProfile(user.id);
+        expect(countMapLoads()).toBe(1);
+        expect(renamedTaste.artistPlayCounts.get("renamed alpha")).toBe(1);
+        expect(renamedTaste.artistPlayCounts.has("original alpha")).toBe(false);
+        expect(renamedTaste.artistPlayCounts.has("snapshot ghost")).toBe(false);
+
+        yield* store.upsertTrack({
+          track: makeTrack("trk_map_b", {
+            title: trackB.title,
+            artist: "Upserted Beta",
+            album: trackB.album,
+            updatedAtMs: baseTs + 11 * 60_000,
+          }),
+          filePath: "map-b.flac",
+        });
+        queries.length = 0;
+        const upsertedTaste = yield* store.getUserTasteProfile(user.id);
+        expect(countMapLoads()).toBe(1);
+        expect(upsertedTaste.artistPlayCounts.get("upserted beta")).toBe(1);
+        expect(upsertedTaste.artistPlayCounts.has("original beta")).toBe(false);
+        const upsertedPriors = yield* store.getHistoryMlPriors(user.id, 0);
+        expect(countMapLoads()).toBe(1);
+        expect(artistPlays(upsertedPriors, "Upserted Beta")).toBe(1);
+        expect(artistPlays(upsertedPriors, "Snapshot Ghost")).toBe(1);
+
+        yield* store.removeTrackById(trackA.id);
+        queries.length = 0;
+        const deletedPriors = yield* store.getHistoryMlPriors(user.id, 0);
+        expect(countMapLoads()).toBe(1);
+        expect(artistPlays(deletedPriors, "Renamed Alpha")).toBeUndefined();
+        expect(artistPlays(deletedPriors, "Original Alpha")).toBe(1);
+        expect(artistPlays(deletedPriors, "Snapshot Ghost")).toBe(1);
+        const deletedTaste = yield* store.getUserTasteProfile(user.id);
+        expect(countMapLoads()).toBe(1);
+        expect(deletedTaste.artistPlayCounts.has("renamed alpha")).toBe(false);
+        expect(deletedTaste.artistPlayCounts.has("original alpha")).toBe(false);
+
+        yield* store.transferFavoritesAndRemoveTrack(virtualTrack.id, targetTrack.id);
+        queries.length = 0;
+        const mergedTaste = yield* store.getUserTasteProfile(user.id);
+        expect(countMapLoads()).toBe(1);
+        expect(mergedTaste.artistPlayCounts.get("target artist")).toBe(2);
+        expect(mergedTaste.artistPlayCounts.has("virtual artist")).toBe(false);
+        const mergedPriors = yield* store.getHistoryMlPriors(user.id, 0);
+        expect(countMapLoads()).toBe(1);
+        expect(artistPlays(mergedPriors, "Target Artist")).toBe(2);
+        expect(artistPlays(mergedPriors, "Virtual Artist")).toBeUndefined();
+        expect(artistPlays(mergedPriors, "Snapshot Ghost")).toBe(1);
+
+        const ytmExport: YoutubeMusicExport = {
+          schemaVersion: 1,
+          source: "ytmusic-snippet",
+          exportedAt: "2026-12-24T00:00:00Z",
+          likedTracks: [
+            {
+              videoId: "mapVidNew01",
+              title: "Map Imported",
+              artists: ["Imported Map Artist"],
+              album: "Map Album",
+              durationMs: 180_000,
+              orderIndex: 0,
+            },
+          ],
+          playHistory: [
+            {
+              videoId: "mapVidNew01",
+              title: "Map Imported",
+              artists: ["Imported Map Artist"],
+              playedAtMs: baseTs + 55 * 60_000,
+            },
+          ],
+          playlists: [],
+        };
+        const ytmCommit: YoutubeMusicCommit = {
+          payload: ytmExport,
+          importLiked: true,
+          importHistory: true,
+          selectedPlaylists: [],
+          playlistCollisionMode: "merge",
+          queueMissingForAcquisition: true,
+        };
+        const imported = yield* store.importYoutubeMusic(user.id, ytmExport, ytmCommit, {
+          acquisitionAvailable: true,
+        });
+        expect(imported.report.createdTracks).toBe(1);
+        queries.length = 0;
+        const ytmPriors = yield* store.getHistoryMlPriors(user.id, 0);
+        expect(countMapLoads()).toBe(1);
+        expect(artistPlays(ytmPriors, "Imported Map Artist")).toBe(1);
+        expect(artistPlays(ytmPriors, "Snapshot Ghost")).toBe(1);
+        const ytmTaste = yield* store.getUserTasteProfile(user.id);
+        expect(countMapLoads()).toBe(1);
+        expect(ytmTaste.artistPlayCounts.get("imported map artist")).toBe(1);
+        expect(ytmTaste.artistPlayCounts.has("snapshot ghost")).toBe(false);
+        expect(queries.some((query) => query.includes("LEFT JOIN tracks"))).toBe(false);
+      }).pipe(Effect.provide(makeSpiedStoreLayer(queries)));
+    },
+  );
+
+  it.effect(
+    "large artist lookups reuse a compact catalog map while small lookups stay chunked",
+    () => {
+      const queries: string[] = [];
+      return Effect.gen(function* () {
+        const store = yield* LibraryStore.LibraryStore;
+        const sql = yield* SqlClient.SqlClient;
+        const user = yield* store.upsertUser({
+          username: "large-artist-cache",
+          displayName: "Large Artist Cache",
+          role: "member",
+        });
+        yield* sql`
+          WITH RECURSIVE seq(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM seq WHERE n < 5000)
+          INSERT INTO tracks (
+            id, title, artist, album, duration_ms, size_bytes, codec,
+            has_lyrics, file_path, updated_at_ms
+          )
+          SELECT
+            printf('trk_bulk_art_%05d', n),
+            printf('Bulk %d', n),
+            printf('Bulk Artist %d', n % 25),
+            'Bulk Album',
+            1000,
+            100,
+            'flac',
+            0,
+            printf('bulk/%d.flac', n),
+            1
+          FROM seq
+        `;
+        yield* sql`
+          WITH RECURSIVE seq(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM seq WHERE n < 5000)
+          INSERT INTO play_events (
+            user_id, track_id, title, artist, album, duration_ms, played_at_ms, position_ms, source
+          )
+          SELECT
+            ${user.id},
+            printf('trk_bulk_art_%05d', n),
+            printf('Bulk %d', n),
+            printf('Bulk Artist %d', n % 25),
+            'Bulk Album',
+            1000,
+            1000 + n,
+            0,
+            'grace'
+          FROM seq
+        `;
+        yield* sql`
+          WITH RECURSIVE seq(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM seq WHERE n < 5000)
+          INSERT INTO listening_history (
+            user_id, track_id, last_played_at_ms, last_position_ms, play_count
+          )
+          SELECT
+            ${user.id},
+            printf('trk_bulk_art_%05d', n),
+            1000 + n,
+            0,
+            1
+          FROM seq
+        `;
+        const unicodeTracks = [
+          ["trk_unicode_é", "Unicode Artist É", 6000],
+          ["trk_unicode_🎵", "Emoji Artist", 6001],
+        ] as const;
+        for (const [id, artist, playedAtMs] of unicodeTracks) {
+          yield* sql`
+            INSERT INTO tracks (
+              id, title, artist, album, duration_ms, size_bytes, codec,
+              has_lyrics, file_path, updated_at_ms
+            ) VALUES (${id}, 'Unicode', ${artist}, 'Unicode Album', 1000, 100, 'flac', 0, ${id}, 1)
+          `;
+          yield* sql`
+            INSERT INTO play_events (
+              user_id, track_id, title, artist, album, duration_ms, played_at_ms, position_ms, source
+            ) VALUES (${user.id}, ${id}, 'Unicode', ${artist}, 'Unicode Album', 1000, ${playedAtMs}, 0, 'grace')
+          `;
+          yield* sql`
+            INSERT INTO listening_history (
+              user_id, track_id, last_played_at_ms, last_position_ms, play_count
+            ) VALUES (${user.id}, ${id}, ${playedAtMs}, 0, 1)
+          `;
+        }
+        yield* sql`
+          INSERT INTO play_events (
+            user_id, track_id, title, artist, album, duration_ms, played_at_ms, position_ms, source
+          ) VALUES (
+            ${user.id}, 'trk_bulk_missing', 'Missing', 'Bulk Ghost', 'Bulk Album', 1000, 6002, 0, 'grace'
+          )
+        `;
+        yield* sql`
+          INSERT INTO listening_history (
+            user_id, track_id, last_played_at_ms, last_position_ms, play_count
+          ) VALUES (${user.id}, 'trk_bulk_missing', 6002, 0, 1)
+        `;
+
+        const mapQuery = "SELECT id, artist FROM tracks";
+        const countMapLoads = () => queries.filter((query) => query.includes(mapQuery)).length;
+        queries.length = 0;
+        const priors = yield* store.getHistoryMlPriors(user.id, 0);
+        expect(priors.totalPlays).toBe(5003);
+        expect(priors.artists.some((artist) => artist.artist === "Unicode Artist É")).toBe(true);
+        expect(priors.artists.some((artist) => artist.artist === "Emoji Artist")).toBe(true);
+        expect(priors.artists.some((artist) => artist.artist === "Bulk Ghost")).toBe(true);
+        expect(countMapLoads()).toBe(1);
+        expect(queries.some((query) => query.includes(`${mapQuery} WHERE id IN`))).toBe(false);
+
+        queries.length = 0;
+        const taste = yield* store.getUserTasteProfile(user.id);
+        expect(taste.trackPlayCounts.size).toBe(5003);
+        expect(taste.artistPlayCounts.get("unicode artist é")).toBe(1);
+        expect(taste.artistPlayCounts.get("emoji artist")).toBe(1);
+        expect(taste.artistPlayCounts.has("bulk ghost")).toBe(false);
+        expect(countMapLoads()).toBe(0);
+
+        yield* store.recordPlay(user.id, {
+          trackId: TrackId.make("trk_bulk_art_00001"),
+          positionMs: 0,
+          playedAtMs: 1000 + 5000,
+        });
+        queries.length = 0;
+        const afterPlay = yield* store.getUserTasteProfile(user.id);
+        expect(afterPlay.trackPlayCounts.size).toBe(5003);
+        expect(countMapLoads()).toBe(0);
+
+        const previousArtistCount = afterPlay.artistPlayCounts.get("bulk artist 1") ?? 0;
+        yield* sql`UPDATE tracks SET artist = 'Bulk Renamed' WHERE id = ${"trk_bulk_art_00001"}`;
+        queries.length = 0;
+        const renamedTaste = yield* store.getUserTasteProfile(user.id);
+        expect(renamedTaste.artistPlayCounts.get("bulk renamed")).toBe(2);
+        expect(renamedTaste.artistPlayCounts.get("bulk artist 1")).toBe(previousArtistCount - 2);
+        expect(countMapLoads()).toBe(1);
+      }).pipe(Effect.provide(makeSpiedStoreLayer(queries)));
+    },
+  );
+
+  it.effect("compact artist map skips retention when artist name bytes exceed cap", () => {
+    const queries: string[] = [];
+    return Effect.gen(function* () {
+      const store = yield* LibraryStore.LibraryStore;
+      const sql = yield* SqlClient.SqlClient;
+      const user = yield* store.upsertUser({
+        username: "artist-name-cap",
+        displayName: "Artist Name Cap",
+        role: "member",
+      });
+      yield* sql`
+          WITH RECURSIVE seq(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM seq WHERE n < 4100)
+          INSERT INTO tracks (
+            id, title, artist, album, duration_ms, size_bytes, codec,
+            has_lyrics, file_path, updated_at_ms
+          )
+          SELECT
+            printf('trk_cap_%05d', n),
+            printf('Cap %d', n),
+            printf('Cap Artist %05d ', n) || hex(zeroblob(300)),
+            'Cap Album',
+            1000,
+            100,
+            'flac',
+            0,
+            printf('cap/%d.flac', n),
+            1
+          FROM seq
+        `;
+      yield* sql`
+          WITH RECURSIVE seq(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM seq WHERE n < 4100)
+          INSERT INTO play_events (
+            user_id, track_id, title, artist, album, duration_ms, played_at_ms, position_ms, source
+          )
+          SELECT
+            ${user.id},
+            printf('trk_cap_%05d', n),
+            printf('Cap %d', n),
+            printf('Cap Artist %05d ', n) || hex(zeroblob(300)),
+            'Cap Album',
+            1000,
+            1000 + n,
+            0,
+            'grace'
+          FROM seq
+        `;
+      yield* sql`
+          WITH RECURSIVE seq(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM seq WHERE n < 4100)
+          INSERT INTO listening_history (
+            user_id, track_id, last_played_at_ms, last_position_ms, play_count
+          )
+          SELECT ${user.id}, printf('trk_cap_%05d', n), 1000 + n, 0, 1 FROM seq
+        `;
+
+      const mapQuery = "SELECT id, artist FROM tracks";
+      const countMapLoads = () => queries.filter((query) => query.includes(mapQuery)).length;
+      queries.length = 0;
+      const priors = yield* store.getHistoryMlPriors(user.id, 0);
+      expect(priors.totalPlays).toBe(4100);
+      expect(countMapLoads()).toBe(1);
+
+      queries.length = 0;
+      const taste = yield* store.getUserTasteProfile(user.id);
+      expect(taste.trackPlayCounts.size).toBe(4100);
+      expect(taste.artistPlayCounts.size).toBe(4100);
+      expect(countMapLoads()).toBe(1);
+    }).pipe(Effect.provide(makeSpiedStoreLayer(queries)));
+  });
+
+  it.effect("getUserTasteProfile retries when a catalog rename races with history reads", () => {
+    const queries: string[] = [];
+    let rename: (() => Effect.Effect<void, LibraryStore.LibraryStoreError>) | undefined;
+    let triggered = false;
+    const afterQuery: AfterQueryHook = (query) => {
+      if (triggered || !query.includes("FROM listening_history h")) return undefined;
+      triggered = true;
+      return Effect.suspend(() => rename?.() ?? Effect.void);
+    };
+    return Effect.gen(function* () {
+      const store = yield* LibraryStore.LibraryStore;
+      const user = yield* store.upsertUser({
+        username: "race-taste-user",
+        displayName: "Race Taste User",
+        role: "member",
+      });
+      const track = makeTrack("trk_race_taste", {
+        title: "Race Taste",
+        artist: "Before Race",
+        album: "Race Album",
+      });
+      yield* store.upsertTrack({ track, filePath: "race-taste.flac" });
+      yield* store.recordPlay(user.id, {
+        trackId: track.id,
+        positionMs: 0,
+        playedAtMs: 1_796_880_050_000,
+      });
+      rename = () =>
+        store
+          .applyTrackMetadataUpdate({
+            id: track.id,
+            title: track.title,
+            artist: "After Race",
+            artists: ["After Race"],
+            album: track.album,
+            verifiedAtMs: null,
+            source: "test",
+            updatedAtMs: 1_796_880_060_000,
+          })
+          .pipe(Effect.asVoid);
+
+      queries.length = 0;
+      const profile = yield* store.getUserTasteProfile(user.id);
+      expect(triggered).toBe(true);
+      expect(profile.artistPlayCounts.get("after race")).toBe(1);
+      expect(profile.artistPlayCounts.has("before race")).toBe(false);
+      expect(queries.filter((query) => query.includes("FROM listening_history h"))).toHaveLength(2);
+    }).pipe(Effect.provide(makeSpiedStoreLayer(queries, afterQuery)));
+  });
+
+  it.effect("getHistoryMlPriors retries when a catalog rename races with artist lookup", () => {
+    const queries: string[] = [];
+    let rename: (() => Effect.Effect<void, LibraryStore.LibraryStoreError>) | undefined;
+    let triggered = false;
+    const afterQuery: AfterQueryHook = (query) => {
+      if (triggered || !query.includes("SELECT id, artist FROM tracks")) return undefined;
+      triggered = true;
+      return Effect.suspend(() => rename?.() ?? Effect.void);
+    };
+    return Effect.gen(function* () {
+      const store = yield* LibraryStore.LibraryStore;
+      const user = yield* store.upsertUser({
+        username: "race-priors-user",
+        displayName: "Race Priors User",
+        role: "member",
+      });
+      const track = makeTrack("trk_race_priors", {
+        title: "Race Priors",
+        artist: "Before Priors Race",
+        album: "Race Album",
+      });
+      yield* store.upsertTrack({ track, filePath: "race-priors.flac" });
+      yield* store.recordPlay(user.id, {
+        trackId: track.id,
+        positionMs: 0,
+        playedAtMs: 1_796_880_050_000,
+      });
+      rename = () =>
+        store
+          .applyTrackMetadataUpdate({
+            id: track.id,
+            title: track.title,
+            artist: "After Priors Race",
+            artists: ["After Priors Race"],
+            album: track.album,
+            verifiedAtMs: null,
+            source: "test",
+            updatedAtMs: 1_796_880_060_000,
+          })
+          .pipe(Effect.asVoid);
+
+      queries.length = 0;
+      const priors = yield* store.getHistoryMlPriors(user.id, 0);
+      expect(triggered).toBe(true);
+      expect(priors.artists.some((artist) => artist.artist === "After Priors Race")).toBe(true);
+      expect(priors.artists.some((artist) => artist.artist === "Before Priors Race")).toBe(false);
+      expect(
+        queries.filter((query) => query.includes("SELECT id, artist FROM tracks")),
+      ).toHaveLength(2);
+    }).pipe(Effect.provide(makeSpiedStoreLayer(queries, afterQuery)));
+  });
+
+  it.effect(
+    "getHistoryMlPriors falls back to a cold rebuild when a rename races with a dirty delta scan",
+    () => {
+      const queries: string[] = [];
+      let rename: (() => Effect.Effect<void, LibraryStore.LibraryStoreError>) | undefined;
+      let triggered = false;
+      const afterQuery: AfterQueryHook = (query) => {
+        if (triggered || !query.includes("FROM play_events p NOT INDEXED")) return undefined;
+        triggered = true;
+        return Effect.suspend(() => rename?.() ?? Effect.void);
+      };
+      return Effect.gen(function* () {
+        const store = yield* LibraryStore.LibraryStore;
+        const user = yield* store.upsertUser({
+          username: "race-delta-user",
+          displayName: "Race Delta User",
+          role: "member",
+        });
+        const track = makeTrack("trk_race_delta", {
+          title: "Race Delta",
+          artist: "Before Delta Race",
+          album: "Race Album",
+        });
+        yield* store.upsertTrack({ track, filePath: "race-delta.flac" });
+        yield* store.recordPlay(user.id, {
+          trackId: track.id,
+          positionMs: 0,
+          playedAtMs: 1_796_880_050_000,
+        });
+        const cold = yield* store.getHistoryMlPriors(user.id, 0);
+        expect(cold.artists.some((artist) => artist.artist === "Before Delta Race")).toBe(true);
+        yield* store.recordPlay(user.id, {
+          trackId: track.id,
+          positionMs: 0,
+          playedAtMs: 1_796_880_050_000 + 60_000,
+        });
+        rename = () =>
+          store
+            .applyTrackMetadataUpdate({
+              id: track.id,
+              title: track.title,
+              artist: "After Delta Race",
+              artists: ["After Delta Race"],
+              album: track.album,
+              verifiedAtMs: null,
+              source: "test",
+              updatedAtMs: 1_796_880_060_000,
+            })
+            .pipe(Effect.asVoid);
+
+        queries.length = 0;
+        const after = yield* store.getHistoryMlPriors(user.id, 0);
+        expect(triggered).toBe(true);
+        expect(after.totalPlays).toBe(2);
+        expect(after.artists.some((artist) => artist.artist === "After Delta Race")).toBe(true);
+        expect(after.artists.some((artist) => artist.artist === "Before Delta Race")).toBe(false);
+      }).pipe(Effect.provide(makeSpiedStoreLayer(queries, afterQuery)));
+    },
   );
 
   it.effect(

@@ -1,3 +1,4 @@
+// @effect-diagnostics globalTimers:off -- defers first Library suggestion scoring until after paint without blocking the web boot path.
 import {
   createTrackSearchIndex,
   filterTracksByEnvironment,
@@ -10,7 +11,7 @@ import {
   type TrackSearchIndex,
 } from "@grace/client-runtime";
 import type { MusicMemory, Track, TrackId } from "@grace/contracts";
-import { WEB_TRANSIENT_CACHE_DEFAULT_BYTES } from "@grace/domain";
+import { WEB_TRANSIENT_CACHE_DEFAULT_BYTES, type TrackSuggestion } from "@grace/domain";
 import {
   ArrowDownWideNarrow,
   ArrowLeft,
@@ -32,7 +33,15 @@ import {
   Upload,
   X,
 } from "lucide-react";
-import { lazy, Suspense, useRef, useState, type ChangeEvent, type RefObject } from "react";
+import {
+  lazy,
+  Suspense,
+  useEffect,
+  useRef,
+  useState,
+  type ChangeEvent,
+  type RefObject,
+} from "react";
 import {
   gracePlayerStore as player,
   OFFLINE_POLICIES,
@@ -573,6 +582,149 @@ function sortedMemoriesFor(
   return sorted;
 }
 
+export interface SuggestionsSource {
+  readonly tracks: GracePlayerState["tracks"];
+  readonly favoriteIds: GracePlayerState["favoriteIds"];
+  readonly favoriteAddedAtMs: GracePlayerState["favoriteAddedAtMs"];
+  readonly mlSettings: GracePlayerState["mlSettings"];
+  readonly telemetryRevision: number;
+  readonly currentTrackId: TrackId | null;
+}
+export interface SuggestionsResult extends SuggestionsSource {
+  readonly picks: ReadonlyArray<TrackSuggestion<Track>>;
+}
+const SUGGESTION_LIMIT = 6;
+const SUGGESTION_IDLE_TIMEOUT_MS = 200;
+export function sameSuggestionsSource(
+  result: SuggestionsSource | null,
+  source: SuggestionsSource,
+): boolean {
+  return (
+    result !== null &&
+    result.tracks === source.tracks &&
+    result.favoriteIds === source.favoriteIds &&
+    result.favoriteAddedAtMs === source.favoriteAddedAtMs &&
+    result.mlSettings === source.mlSettings &&
+    result.telemetryRevision === source.telemetryRevision &&
+    result.currentTrackId === source.currentTrackId
+  );
+}
+const FAVORITE_SUGGESTION_TAGS = new Set(["Fresh favorite", "Favorite pick"]);
+export function validateStaleSuggestionPicks(
+  picks: ReadonlyArray<TrackSuggestion<Track>>,
+  source: SuggestionsSource,
+): ReadonlyArray<TrackSuggestion<Track>> {
+  if (picks.length === 0 || source.tracks.length === 0) return [];
+  const byId = trackMapFor(source.tracks);
+  const valid: TrackSuggestion<Track>[] = [];
+  const seen = new Set<TrackId>();
+  for (const pick of picks) {
+    if (valid.length >= SUGGESTION_LIMIT) break;
+    const current = byId.get(pick.track.id);
+    if (current === undefined || current.id === source.currentTrackId || seen.has(current.id)) {
+      continue;
+    }
+    if (FAVORITE_SUGGESTION_TAGS.has(pick.tag) && !source.favoriteIds.has(current.id)) {
+      continue;
+    }
+    seen.add(current.id);
+    valid.push(pick.track === current ? pick : { ...pick, track: current });
+  }
+  return valid;
+}
+export function resolveSuggestionPicks(
+  result: SuggestionsResult | null,
+  source: SuggestionsSource,
+  enabled: boolean,
+): ReadonlyArray<TrackSuggestion<Track>> | null {
+  if (!enabled || result === null) return null;
+  if (sameSuggestionsSource(result, source)) {
+    return result.picks.length > 0 ? result.picks : null;
+  }
+  const valid = validateStaleSuggestionPicks(result.picks, source);
+  return valid.length > 0 ? valid : null;
+}
+export function scheduleDeferredSuggestions(
+  enabled: boolean,
+  source: SuggestionsSource,
+  compute: () => ReadonlyArray<TrackSuggestion<Track>>,
+  onResult: (result: SuggestionsResult) => void,
+  onError?: (error: unknown) => void,
+): () => void {
+  if (!enabled) return () => {};
+  let cancelled = false;
+  let settled = false;
+  let cancelPending: (() => void) | null = null;
+  let scheduleGeneration = 0;
+  const isHidden = () => typeof document !== "undefined" && document.hidden === true;
+  const clearPending = () => {
+    scheduleGeneration += 1;
+    const cancel = cancelPending;
+    cancelPending = null;
+    cancel?.();
+  };
+  const removeVisibilityListener = () => {
+    if (typeof document !== "undefined" && typeof document.removeEventListener === "function") {
+      document.removeEventListener("visibilitychange", onVisibilityChange);
+    }
+  };
+  const finish = () => {
+    settled = true;
+    removeVisibilityListener();
+  };
+  const run = () => {
+    if (cancelled || settled) return;
+    cancelPending = null;
+    if (isHidden()) return;
+    let picks: ReadonlyArray<TrackSuggestion<Track>>;
+    try {
+      picks = compute();
+    } catch (error) {
+      if (!cancelled && !settled) {
+        finish();
+        onError?.(error);
+      }
+      return;
+    }
+    if (cancelled || settled) return;
+    finish();
+    onResult({ ...source, picks });
+  };
+  const schedule = () => {
+    if (cancelled || settled || cancelPending !== null || isHidden()) return;
+    const generation = ++scheduleGeneration;
+    const generationRun = () => {
+      if (cancelled || settled || generation !== scheduleGeneration) return;
+      run();
+    };
+    if (typeof requestIdleCallback === "function" && typeof cancelIdleCallback === "function") {
+      const handle = requestIdleCallback(generationRun, { timeout: SUGGESTION_IDLE_TIMEOUT_MS });
+      cancelPending = () => cancelIdleCallback(handle);
+    } else {
+      const handle = setTimeout(generationRun, 0);
+      cancelPending = () => clearTimeout(handle);
+    }
+  };
+  const onVisibilityChange = () => {
+    if (cancelled || settled) return;
+    if (isHidden()) clearPending();
+    else schedule();
+  };
+  if (
+    typeof document !== "undefined" &&
+    typeof document.addEventListener === "function" &&
+    typeof document.removeEventListener === "function"
+  ) {
+    document.addEventListener("visibilitychange", onVisibilityChange);
+  }
+  schedule();
+  return () => {
+    cancelled = true;
+    clearPending();
+    removeVisibilityListener();
+  };
+}
+
 function SearchField({ input, query, onQuery }: Pick<Props, "input" | "query" | "onQuery">) {
   const composing = useRef(false);
   const [draft, setDraft] = useState<string | null>(null);
@@ -755,6 +907,46 @@ export function Library(props: Props) {
   const fileInputRef = useRef<HTMLInputElement>(null);
   const folderInputRef = useRef<HTMLInputElement>(null);
   const [dragActive, setDragActive] = useState(false);
+  const suggestionsEnabled =
+    root &&
+    !hidden &&
+    !selection.length &&
+    tab === "Songs" &&
+    state.mlSettings.smartSuggestions &&
+    list.length >= 3;
+  const suggestionSource: SuggestionsSource = {
+    tracks: state.tracks,
+    favoriteIds: state.favoriteIds,
+    favoriteAddedAtMs: state.favoriteAddedAtMs,
+    mlSettings: state.mlSettings,
+    telemetryRevision: state.telemetryRevision,
+    currentTrackId: state.currentTrack?.id ?? null,
+  };
+  const [suggestionResult, setSuggestionResult] = useState<SuggestionsResult | null>(null);
+  // oxlint-disable-next-line grace/no-unreasoned-state-sync -- schedules ML suggestion scoring from GracePlayerStore after paint and resyncs with its revisioned catalog, favorites, and telemetry
+  useEffect(
+    () =>
+      scheduleDeferredSuggestions(
+        suggestionsEnabled,
+        suggestionSource,
+        () => player.getSuggestions(SUGGESTION_LIMIT),
+        setSuggestionResult,
+      ),
+    [
+      suggestionsEnabled,
+      state.tracks,
+      state.favoriteIds,
+      state.favoriteAddedAtMs,
+      state.mlSettings,
+      state.telemetryRevision,
+      state.currentTrack?.id,
+    ],
+  );
+  const suggestionPicks = resolveSuggestionPicks(
+    suggestionResult,
+    suggestionSource,
+    suggestionsEnabled,
+  );
   const recognition = state.effectiveCapabilities.recognition
     ? player.getRecognitionTarget()
     : null;
@@ -1171,14 +1363,11 @@ export function Library(props: Props) {
                     shuffle={() => shuffle(false)}
                     shuffleIgnoreTiering={() => shuffle(true)}
                   />
-                  {tab === "Songs" &&
-                    state.mlSettings.smartSuggestions &&
-                    list.length >= 3 &&
+                  {suggestionPicks !== null &&
+                    suggestionPicks.length > 0 &&
                     (() => {
-                      const picks = player.getSuggestions(6);
-                      if (picks.length === 0) return null;
-                      const top = picks[0]!;
-                      const second = picks[1]?.track ?? top.track;
+                      const top = suggestionPicks[0]!;
+                      const second = suggestionPicks[1]?.track ?? top.track;
                       return (
                         <button
                           className="shuffle-row"

@@ -44,6 +44,20 @@ describe("@grace/server/library/CoverResolution", () => {
         pngHeader(1500, 1500),
       ),
     ).toBe(false);
+    // Manual metadata selection may replace an equal-resolution different cover.
+    expect(
+      CoverVariants.shouldReplaceCanonicalCover(
+        { width: 1000, height: 1000 },
+        pngHeader(1000, 1000),
+        { allowEqual: true },
+      ),
+    ).toBe(true);
+    expect(
+      CoverVariants.shouldReplaceCanonicalCover(
+        { width: 1000, height: 1000 },
+        pngHeader(1000, 1000),
+      ),
+    ).toBe(false);
   });
 
   it.effect("upgrades an existing smaller canonical cover to a fresh hash", () =>

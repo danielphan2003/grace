@@ -405,6 +405,7 @@ export class LibraryStore extends Context.Service<
           readonly userId: UserId;
           readonly playlists: ReadonlyArray<LibraryPlaylist>;
         }>;
+        readonly updatedQueues: ReadonlyArray<PlaybackQueueState>;
       },
       LibraryStoreError
     >;
@@ -5209,6 +5210,71 @@ const make = Effect.gen(function* () {
             changedPlaylists.push({ userId: playlistUserId, playlists: rewritten });
           }
 
+          // Rewrite playback queues that reference the replaced virtual track so clients
+          // never keep requesting a deleted track id and skipping on 404 responses.
+          const queueRows = yield* writer<typeof QueueRow.Type>`
+            SELECT
+              user_id, track_ids_json, current_index, position_ms, is_playing,
+              revision, membership_revision, updated_at_ms
+            FROM playback_queues
+          `;
+          const updatedQueues: Array<PlaybackQueueState> = [];
+          for (const queueRow of queueRows) {
+            const ids = yield* decodeTrackIdsJson(queueRow.track_ids_json);
+            if (!ids.includes(fromTrackId)) continue;
+            const currentId = ids[queueRow.current_index];
+            const nextTrackIds: TrackId[] = [];
+            const seen = new Set<TrackId>();
+            for (const id of ids) {
+              const mapped = id === fromTrackId ? toTrackId : id;
+              if (seen.has(mapped)) continue;
+              seen.add(mapped);
+              nextTrackIds.push(mapped);
+            }
+            const mappedCurrentId = currentId === fromTrackId ? toTrackId : currentId;
+            const nextCurrentIndex =
+              nextTrackIds.length === 0
+                ? -1
+                : queueRow.current_index < 0
+                  ? -1
+                  : Math.max(0, nextTrackIds.indexOf(mappedCurrentId ?? toTrackId));
+            const encodedIds = yield* encodeTrackIdsJson(nextTrackIds);
+            const nextRevision = queueRow.revision + 1;
+            const nextMembershipRevision = queueRow.membership_revision + 1;
+            const queueUserId = UserId.make(queueRow.user_id);
+            yield* writer`
+              UPDATE playback_queues
+              SET
+                track_ids_json = ${encodedIds},
+                current_index = ${nextCurrentIndex},
+                revision = ${nextRevision},
+                membership_revision = ${nextMembershipRevision},
+                updated_at_ms = ${now}
+              WHERE user_id = ${queueUserId}
+            `;
+            const nextQueue = PlaybackQueueState.make({
+              userId: queueUserId,
+              trackIds: nextTrackIds,
+              currentIndex: nextCurrentIndex,
+              positionMs: queueRow.position_ms,
+              isPlaying: queueRow.is_playing === 1,
+              revision: nextRevision,
+              membershipRevision: nextMembershipRevision,
+              updatedAtMs: now,
+            });
+            const payload = yield* encodeQueueJson(nextQueue);
+            yield* writer`
+              DELETE FROM sync_events
+              WHERE user_id = ${queueUserId}
+                AND event_tag IN ('QueueChanged', 'QueueStateChanged')
+            `;
+            yield* writer`
+              INSERT INTO sync_events (event_tag, entity_id, user_id, payload_json, created_at_ms)
+              VALUES ('QueueChanged', ${queueUserId}, ${queueUserId}, ${payload}, ${now})
+            `;
+            updatedQueues.push(nextQueue);
+          }
+
           const affectedUsers = userRows.map((row) => UserId.make(row.user_id));
           const cursor = yield* removeTrackBatch([fromTrackId]);
           const updatedFavorites: Array<{
@@ -5220,7 +5286,12 @@ const make = Effect.gen(function* () {
             yield* writeFavoritesChangedEvent(userId, list, now);
             updatedFavorites.push({ userId, trackIds: list });
           }
-          return { cursor, updatedFavorites, updatedPlaylists: changedPlaylists };
+          return {
+            cursor,
+            updatedFavorites,
+            updatedPlaylists: changedPlaylists,
+            updatedQueues,
+          };
         }),
       );
       invalidateCatalogCounts();

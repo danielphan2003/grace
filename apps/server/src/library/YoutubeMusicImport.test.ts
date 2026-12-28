@@ -870,7 +870,19 @@ describe("YouTube Music import", () => {
           filePath: "ost/gumeng.flac",
         });
 
+        yield* store.saveQueue(user.id, {
+          trackIds: [odOstId, odRickId],
+          currentIndex: 0,
+          positionMs: 42_000,
+          isPlaying: true,
+        });
         const swapped = yield* store.transferFavoritesAndRemoveTrack(odOstId, upgradedFlacId);
+        expect(swapped.updatedQueues).toHaveLength(1);
+        expect(swapped.updatedQueues[0]?.trackIds).toEqual([upgradedFlacId, odRickId]);
+        expect(swapped.updatedQueues[0]?.currentIndex).toBe(0);
+        const queueAfterUpgrade = yield* store.getQueue(user.id);
+        expect(queueAfterUpgrade.trackIds).toEqual([upgradedFlacId, odRickId]);
+        expect(queueAfterUpgrade.currentIndex).toBe(0);
         expect(swapped.updatedPlaylists).toHaveLength(1);
         expect(swapped.updatedPlaylists[0]?.playlists[0]?.trackIds).toEqual([
           upgradedFlacId,

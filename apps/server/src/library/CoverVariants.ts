@@ -380,16 +380,25 @@ export const parseCoverWidth = (raw: string | null | undefined): CoverWidth | un
   return 3000;
 };
 
+export interface ReplaceCanonicalCoverOptions {
+  /** Allow a different image with the same resolution to replace the existing cover. */
+  readonly allowEqual?: boolean;
+  /** Replace when existing cover dimensions are unknown or not recorded. */
+  readonly replaceUnknown?: boolean;
+}
+
 export const shouldReplaceCanonicalCover = (
   existing: { readonly width?: number; readonly height?: number } | undefined,
   sourceBytes: Uint8Array,
+  options?: ReplaceCanonicalCoverOptions,
 ): boolean => {
   if (existing === undefined) return false;
   const existingMin = Math.min(existing.width ?? 0, existing.height ?? 0);
-  if (existingMin <= 0) return false;
+  if (existingMin <= 0) return options?.replaceUnknown === true;
   const source = readCoverDimensions(sourceBytes);
   if (source === undefined) return false;
-  return Math.min(source.width, source.height) > existingMin;
+  const sourceMin = Math.min(source.width, source.height);
+  return options?.allowEqual === true ? sourceMin >= existingMin : sourceMin > existingMin;
 };
 
 /**

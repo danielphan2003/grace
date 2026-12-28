@@ -200,6 +200,9 @@ export const layer = Layer.effect(
             for (const updated of swapped.updatedPlaylists) {
               yield* hub.publishPlaylists(updated.userId, updated.playlists);
             }
+            for (const updatedQueue of swapped.updatedQueues) {
+              yield* hub.publishQueue(updatedQueue);
+            }
           }
         }
         if (latestCursor !== undefined) {

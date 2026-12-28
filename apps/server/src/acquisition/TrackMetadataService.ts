@@ -227,6 +227,7 @@ export const applyTrackMetadataToLibrary = Effect.fn(
       CoverVariants.shouldReplaceCanonicalCover(
         Option.getOrUndefined(existingCoverMeta),
         fetchedCover.data,
+        { allowEqual: true, replaceUnknown: true },
       ));
 
   let formatStatus: RetagFormatStatus = "virtual_track";
@@ -293,6 +294,7 @@ export const applyTrackMetadataToLibrary = Effect.fn(
       CoverVariants.shouldReplaceCanonicalCover(
         Option.getOrUndefined(currentMeta),
         fetchedCover.data,
+        { allowEqual: true, replaceUnknown: true },
       )
     ) {
       coverHash = yield* CoverStorage.storeCanonicalCoverFromSource(

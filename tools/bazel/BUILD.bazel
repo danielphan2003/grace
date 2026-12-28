@@ -2,6 +2,7 @@
 exports_files([
     "js_deps.bzl",
     "js_rules.bzl",
+    "js_rules_android.bzl",
     "nitro_android.bzl",
     "tools.bzl",
 ])

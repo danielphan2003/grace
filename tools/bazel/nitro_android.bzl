@@ -2,6 +2,7 @@
 
 load("@factory_tools//:ndk.bzl", "ANDROID_NDK_HOME")
 load("//tools/bazel:js_rules.bzl", "stage_node_modules_function_snippet", "stage_node_modules_snippet")
+load("//tools/bazel:js_rules_android.bzl", "ANDROID_PLATFORMS_FLAG")
 
 _COMMON_STAGE_SCRIPT = """set -euo pipefail
 tools_dir="$(cd "$1" && pwd)"
@@ -286,19 +287,27 @@ PY
     ]
 
 def _nitro_prepare_host_transition_impl(settings, _attr):
+    # Nitro preparation is configuration-independent too. Reset the same
+    # platform options as js_node_modules_tree_android so prepare consumers in
+    # the target and Android split configurations share one action.
     return {
         "//command_line_option:cpu": settings["//command_line_option:host_cpu"],
         "//command_line_option:dynamic_mode": "default",
         "//command_line_option:platforms": [Label("@bazel_tools//tools:host_platform")],
+        ANDROID_PLATFORMS_FLAG: [],
     }
 
 _nitro_prepare_host_transition = transition(
     implementation = _nitro_prepare_host_transition_impl,
-    inputs = ["//command_line_option:host_cpu"],
+    inputs = [
+        "//command_line_option:host_cpu",
+        ANDROID_PLATFORMS_FLAG,
+    ],
     outputs = [
         "//command_line_option:cpu",
         "//command_line_option:dynamic_mode",
         "//command_line_option:platforms",
+        ANDROID_PLATFORMS_FLAG,
     ],
 )
 

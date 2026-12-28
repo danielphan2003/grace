@@ -50,7 +50,7 @@ def stage_node_modules_snippet():
     return stage_node_modules_function_snippet() + """stage_node_modules "$nm_input" "$workdir"
 """
 
-def _js_node_modules_tree_impl(ctx):
+def js_node_modules_tree_impl(ctx):
     out_dir = ctx.actions.declare_directory(ctx.attr.name)
     tools = ctx.files._tools
     tools_dir = tools[0].dirname
@@ -163,8 +163,32 @@ PY
 
     return [DefaultInfo(files = depset([out_dir]))]
 
+def _js_node_modules_tree_transition_impl(settings, _attr):
+    # node_modules unpacking is configuration-independent. Pin the core options
+    # split/platform transitions vary so consumers share one TreeArtifact.
+    # Android targets add the rules_android flag reset via
+    # //tools/bazel:js_rules_android.bzl so this generic rule stays usable
+    # without rules_android.
+    return {
+        "//command_line_option:platforms": [Label("@bazel_tools//tools:host_platform")],
+        "//command_line_option:dynamic_mode": "default",
+    }
+
+_js_node_modules_tree_transition = transition(
+    implementation = _js_node_modules_tree_transition_impl,
+    inputs = [
+        "//command_line_option:platforms",
+        "//command_line_option:dynamic_mode",
+    ],
+    outputs = [
+        "//command_line_option:platforms",
+        "//command_line_option:dynamic_mode",
+    ],
+)
+
 js_node_modules_tree = rule(
-    implementation = _js_node_modules_tree_impl,
+    implementation = js_node_modules_tree_impl,
+    cfg = _js_node_modules_tree_transition,
     attrs = {
         "src": attr.label(allow_single_file = True, mandatory = True),
         "_tools": attr.label(default = Label("@factory_tools//:all_tools")),

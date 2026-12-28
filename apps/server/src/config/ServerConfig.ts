@@ -67,6 +67,7 @@ export class ServerConfig extends Context.Service<
     readonly relayUrl?: Option.Option<string>;
     readonly relayDataDir?: Option.Option<string>;
     readonly relayNodeId?: Option.Option<string>;
+    readonly streamTicketCleanupIntervalSec?: number;
   }
 >()("@grace/server/config/ServerConfig") {}
 
@@ -127,6 +128,9 @@ const make = Effect.gen(function* () {
   const relayUrl = yield* Config.String("GRACE_RELAY_URL").pipe(Config.option);
   const relayDataDir = yield* Config.String("GRACE_RELAY_DATA_DIR").pipe(Config.option);
   const relayNodeId = yield* Config.String("GRACE_RELAY_NODE_ID").pipe(Config.option);
+  const streamTicketCleanupIntervalSec = yield* Config.Int(
+    "GRACE_STREAM_TICKET_CLEANUP_INTERVAL_SEC",
+  ).pipe(Config.withDefault(60));
 
   const audd = yield* Config.Redacted("GRACE_AUDD_TOKEN").pipe(Config.option);
   const acoustId = yield* Config.Redacted("GRACE_ACOUSTID_TOKEN").pipe(Config.option);
@@ -198,6 +202,7 @@ const make = Effect.gen(function* () {
     relayUrl,
     relayDataDir,
     relayNodeId,
+    streamTicketCleanupIntervalSec,
   });
 });
 

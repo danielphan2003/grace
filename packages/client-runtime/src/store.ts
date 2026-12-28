@@ -2332,15 +2332,16 @@ export class GraceClientStore {
 
   private canLoadRestoredQueue(queue: ReadonlyArray<Track>): boolean {
     if (queue.length === 0) return false;
+    const localUris = this.localTrackUriResolver;
     if (this.hasAnyRemoteConnection()) {
       return queue.every((track) => {
         const origin = this.getTrackOrigin(track.id);
         if (origin.environmentId !== LOCAL_ENVIRONMENT_ID) return true;
-        return this.localTrackUriResolver?.(track.id) !== null;
+        return localUris !== undefined && localUris(track.id) !== null;
       });
     }
-    if (!this.localTrackUriResolver) return false;
-    return queue.every((t) => this.localTrackUriResolver?.(t.id) !== null);
+    if (localUris === undefined) return false;
+    return queue.every((track) => localUris(track.id) !== null);
   }
 
   private persistPlayback(): void {

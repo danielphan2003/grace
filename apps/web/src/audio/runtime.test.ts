@@ -11961,7 +11961,7 @@ describe("GracePlayerStore batched offline reconciliation", () => {
     }
   });
 
-  it("flushes partial batches on error and respects cancellation via setOfflinePolicy('custom')", async () => {
+  it("isolates one failed pin and respects cancellation via setOfflinePolicy('custom')", async () => {
     const { localMap, restore } = setupLocalStorage();
     try {
       const tracks = makeBatchTracks(50);
@@ -11977,11 +11977,9 @@ describe("GracePlayerStore batched offline reconciliation", () => {
         reconcileOfflinePolicyBody: (epoch: number) => Promise<void>;
       };
       internals.initialized = true;
-      let callCount = 0;
       internals.cache = {
-        setPinned: vi.fn(async () => {
-          callCount += 1;
-          if (callCount === 11) throw new Error("network down");
+        setPinned: vi.fn(async (t: Track) => {
+          if (t.id === tracks[10]!.id) throw new Error("network down");
         }),
       };
       internals.state = {
@@ -11996,18 +11994,18 @@ describe("GracePlayerStore batched offline reconciliation", () => {
       internals.policyManagedPinIds = new Set();
 
       await internals.reconcileOfflinePolicyBody(internals.policyReconcileEpoch);
-      expect(store.getSnapshot().pinned.size).toBe(10);
+      expect(store.getSnapshot().pinned.size).toBe(49);
       expect(store.getSnapshot().pinning.size).toBe(0);
       expect(store.getSnapshot().offlineProgress.active).toBe(false);
-      expect(store.getSnapshot().offlineProgress.completed).toBe(10);
+      expect(store.getSnapshot().offlineProgress.completed).toBe(49);
       expect(store.getSnapshot().offlineProgress.failed).toBe(1);
       const persistedAfterError = JSON.parse(
         localMap.get("grace.policyPins.v1") ?? "[]",
       ) as Array<string>;
-      expect(persistedAfterError).toHaveLength(10);
+      expect(persistedAfterError).toHaveLength(49);
 
       // Switching to "custom" mid-reconcile clears policyPins and does not resurrect them.
-      callCount = 0;
+      let callCount = 0;
       internals.state = {
         ...internals.state,
         pinned: new Set(),
@@ -12015,15 +12013,17 @@ describe("GracePlayerStore batched offline reconciliation", () => {
       };
       internals.policyManagedPinIds = new Set();
       internals.cache = {
-        setPinned: vi.fn(async () => {
+        setPinned: vi.fn(async (t: Track) => {
           callCount += 1;
-          if (callCount === 5) {
+          if (t.id === tracks[4]!.id) {
             store.setOfflinePolicy("custom");
           }
         }),
       };
       await internals.reconcileOfflinePolicyBody(internals.policyReconcileEpoch);
-      expect(store.getSnapshot().pinned.size).toBe(5);
+      expect(callCount).toBe(5);
+      expect(store.getSnapshot().pinned.size).toBe(0);
+      expect(internals.policyManagedPinIds.size).toBe(0);
       expect(localMap.has("grace.policyPins.v1")).toBe(false);
     } finally {
       restore();

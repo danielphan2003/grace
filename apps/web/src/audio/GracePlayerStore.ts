@@ -195,6 +195,51 @@ const SYNC_STATE_STORAGE_KEY = "grace.syncState.v1";
 const PENDING_FAVORITES_STORAGE_KEY = "grace.pendingFavorites.v1";
 const PENDING_REPINS_STORAGE_KEY = "grace.pendingRepins.v1";
 
+export const WEB_OFFLINE_PIN_CONCURRENCY = 6;
+const MAX_WEB_OFFLINE_PIN_CONCURRENCY = 16;
+
+const normalizeOfflinePinConcurrency = (value: number | undefined): number => {
+  if (value === undefined || Number.isNaN(value)) return WEB_OFFLINE_PIN_CONCURRENCY;
+  if (!Number.isFinite(value)) return value > 0 ? MAX_WEB_OFFLINE_PIN_CONCURRENCY : 1;
+  return Math.max(1, Math.min(MAX_WEB_OFFLINE_PIN_CONCURRENCY, Math.floor(value)));
+};
+
+const runBoundedOfflinePinPool = async <T>(
+  items: ReadonlyArray<T>,
+  concurrency: number,
+  shouldContinue: () => boolean,
+  worker: (item: T, index: number) => Promise<void>,
+): Promise<void> => {
+  if (items.length === 0) return;
+  const workerCount = Math.min(Math.max(1, Math.floor(concurrency)), items.length);
+  let nextIndex = 0;
+  const runWorker = async (): Promise<void> => {
+    while (shouldContinue()) {
+      const index = nextIndex;
+      nextIndex += 1;
+      if (index >= items.length) return;
+      try {
+        await worker(items[index]!, index);
+      } catch {
+        // Each worker handles its own track error; keep sibling workers running.
+      }
+    }
+  };
+  await Promise.all(Array.from({ length: workerCount }, () => runWorker()));
+};
+
+export interface GracePlayerStoreOptions {
+  readonly offlinePinConcurrency?: number;
+}
+
+interface InFlightPinOperation {
+  readonly controller: AbortController;
+  readonly done: Promise<void>;
+  readonly resolveDone: () => void;
+  readonly detach: () => void;
+  succeeded: boolean;
+}
+
 interface PendingFavoriteMutation {
   readonly favorited: boolean;
   readonly updatedAtMs: number;
@@ -880,6 +925,7 @@ export interface GracePlayerState {
 
 export class GracePlayerStore {
   private readonly listeners = new Set<() => void>();
+  private readonly offlinePinConcurrency: number;
   private readonly cache = new OpfsAudioCache(WEB_TRANSIENT_CACHE_DEFAULT_BYTES);
   private readonly engine: WebAudioEngine;
   private readonly telemetry: PlaybackTelemetryEngine;
@@ -984,7 +1030,8 @@ export class GracePlayerStore {
   } | null = null;
   private state: GracePlayerState;
 
-  constructor() {
+  constructor(options: GracePlayerStoreOptions = {}) {
+    this.offlinePinConcurrency = normalizeOfflinePinConcurrency(options.offlinePinConcurrency);
     this.engine = new WebAudioEngine(
       this.cache,
       (audio) => this.updateAudioSnapshot(audio),
@@ -1788,6 +1835,43 @@ export class GracePlayerStore {
   private readonly policyManagedPinIds = readPersistedPolicyPins();
   private policyReconcileEpoch = 0;
   private policyReconcileChain: Promise<void> = Promise.resolve();
+  private policyReconcileAbort: AbortController | null = null;
+
+  private beginInFlightPin(trackId: TrackId, parentSignal?: AbortSignal): InFlightPinOperation {
+    const controller = new AbortController();
+    let detach = () => {};
+    if (parentSignal !== undefined) {
+      const abortFromParent = () => controller.abort(parentSignal.reason);
+      if (parentSignal.aborted) controller.abort(parentSignal.reason);
+      else {
+        parentSignal.addEventListener("abort", abortFromParent, { once: true });
+        detach = () => parentSignal.removeEventListener("abort", abortFromParent);
+      }
+    }
+    let resolveDone!: () => void;
+    const done = new Promise<void>((resolve) => {
+      resolveDone = resolve;
+    });
+    const operation: InFlightPinOperation = {
+      controller,
+      done,
+      resolveDone,
+      detach,
+      succeeded: false,
+    };
+    this.inFlightPinIds.add(trackId);
+    this.inFlightPinOps.set(trackId, operation);
+    return operation;
+  }
+
+  private endInFlightPin(trackId: TrackId, operation: InFlightPinOperation): void {
+    operation.detach();
+    if (this.inFlightPinOps.get(trackId) === operation) {
+      this.inFlightPinOps.delete(trackId);
+    }
+    this.inFlightPinIds.delete(trackId);
+    operation.resolveDone();
+  }
 
   setCellularLossless(enabled: boolean): void {
     writePersistedCellularLossless(enabled);
@@ -1803,6 +1887,8 @@ export class GracePlayerStore {
     writePersistedOfflinePolicy(policy);
     if (policy === "custom") {
       this.policyReconcileEpoch += 1;
+      this.policyReconcileAbort?.abort();
+      this.policyReconcileAbort = null;
       this.policyManagedPinIds.clear();
       writePersistedPolicyPins(this.policyManagedPinIds);
       this.setState({ offlinePolicy: policy, offlineProgress: IDLE_OFFLINE_PROGRESS });
@@ -1815,14 +1901,28 @@ export class GracePlayerStore {
   private reconcileOfflinePolicy(): Promise<void> {
     if (this.state.offlinePolicy === "custom") return Promise.resolve();
     const epoch = ++this.policyReconcileEpoch;
-    const job = this.policyReconcileChain.then(() => this.reconcileOfflinePolicyBody(epoch));
+    this.policyReconcileAbort?.abort();
+    const controller = new AbortController();
+    this.policyReconcileAbort = controller;
+    const job = this.policyReconcileChain.then(() => {
+      if (epoch !== this.policyReconcileEpoch || controller.signal.aborted) return;
+      return this.reconcileOfflinePolicyBody(epoch, controller);
+    });
     this.policyReconcileChain = job.catch(() => undefined);
     return job;
   }
 
-  private async reconcileOfflinePolicyBody(epoch: number): Promise<void> {
+  private async reconcileOfflinePolicyBody(
+    epoch: number,
+    abortController?: AbortController,
+  ): Promise<void> {
     const policy = this.state.offlinePolicy;
     if (policy === "custom" || epoch !== this.policyReconcileEpoch) return;
+    const controller = abortController ?? new AbortController();
+    if (abortController === undefined) this.policyReconcileAbort = controller;
+    const signal = controller.signal;
+    const isCanceled = (): boolean =>
+      epoch !== this.policyReconcileEpoch || this.state.offlinePolicy !== policy || signal.aborted;
     const byId = tracksByIdFor(this.state.tracks);
     const desired = computeDesiredPolicyPins(
       policy,
@@ -1848,7 +1948,7 @@ export class GracePlayerStore {
       }
     };
     for (const id of this.policyManagedPinIds) {
-      if (epoch !== this.policyReconcileEpoch || this.state.offlinePolicy !== policy) {
+      if (isCanceled()) {
         flushUnpins(true);
         return;
       }
@@ -1915,19 +2015,34 @@ export class GracePlayerStore {
         failed: 0,
       },
     });
-    const pendingPinIds: Array<TrackId> = [];
-    const pendingPinSet = new Set<TrackId>();
+    const results = new Array<"pinned" | "alreadyPinned" | "failed" | undefined>(
+      pending.length,
+    ).fill(undefined);
+    const unflushedSuccesses = new Set<number>();
     let managedDirty = false;
-    const flushPins = (progress?: OfflineProgress, allowPersist = true): void => {
+    let lastFlushedTitle = pending[0]!.title;
+    const flushPins = (
+      progress?: (lastTitle: string) => OfflineProgress,
+      allowPersist = true,
+    ): void => {
       const patch: {
         pinned?: ReadonlySet<TrackId>;
         offlineProgress?: OfflineProgress;
       } = {};
-      if (pendingPinIds.length > 0) {
+      if (unflushedSuccesses.size > 0) {
         const nextPinned = new Set(this.state.pinned);
-        for (const pinId of pendingPinIds) nextPinned.add(pinId);
-        pendingPinIds.length = 0;
-        pendingPinSet.clear();
+        const indices = [...unflushedSuccesses].sort((a, b) => a - b);
+        for (const index of indices) {
+          if (results[index] !== "pinned") continue;
+          const track = pending[index]!;
+          nextPinned.add(track.id);
+          if (this.state.offlinePolicy !== "custom") {
+            this.policyManagedPinIds.add(track.id);
+            managedDirty = true;
+          }
+          lastFlushedTitle = track.title;
+        }
+        unflushedSuccesses.clear();
         patch.pinned = nextPinned;
       }
       if (allowPersist && managedDirty && this.state.offlinePolicy !== "custom") {
@@ -1935,66 +2050,72 @@ export class GracePlayerStore {
         managedDirty = false;
       }
       if (progress !== undefined) {
-        patch.offlineProgress = progress;
+        patch.offlineProgress = progress(lastFlushedTitle);
       }
       if (patch.pinned !== undefined || patch.offlineProgress !== undefined) {
         this.setState(patch);
       }
     };
-    for (const track of pending) {
-      if (epoch !== this.policyReconcileEpoch || this.state.offlinePolicy !== policy) {
-        flushPins(undefined, true);
-        return;
-      }
-      if (
-        this.state.pinned.has(track.id) ||
-        this.state.pinning.has(track.id) ||
-        this.inFlightPinIds.has(track.id) ||
-        pendingPinSet.has(track.id)
-      ) {
-        continue;
-      }
-      this.inFlightPinIds.add(track.id);
-      try {
-        const origin = this.getTrackOrigin(track.id);
-        await this.cache.setPinned(track, true, {
-          environmentId: origin.environmentId,
-          rawTrackId: origin.rawTrackId,
-        });
-        pendingPinIds.push(track.id);
-        pendingPinSet.add(track.id);
-        if (epoch !== this.policyReconcileEpoch || this.state.offlinePolicy !== policy) {
-          flushPins(undefined, true);
-          return;
-        }
-        this.policyManagedPinIds.add(track.id);
-        managedDirty = true;
-        completed += 1;
-        if (pendingPinIds.length >= OFFLINE_RECONCILE_BATCH_SIZE && completed + failed < total) {
-          flushPins({
-            active: true,
-            completed,
-            total,
-            currentTitle: track.title,
-            failed,
-          });
-        }
-      } catch {
-        failed += 1;
-        flushPins({
-          active: false,
+    const recordSuccess = (index: number, managed: boolean): void => {
+      if (results[index] !== undefined) return;
+      results[index] = managed ? "pinned" : "alreadyPinned";
+      completed += 1;
+      if (!managed) return;
+      unflushedSuccesses.add(index);
+      if (unflushedSuccesses.size >= OFFLINE_RECONCILE_BATCH_SIZE && completed + failed < total) {
+        flushPins((title) => ({
+          active: true,
           completed,
           total,
-          currentTitle: track.title,
+          currentTitle: title,
           failed,
-        });
-        break;
-      } finally {
-        this.inFlightPinIds.delete(track.id);
+        }));
       }
-    }
-    if (epoch === this.policyReconcileEpoch && this.state.offlinePolicy === policy) {
-      flushPins({ active: false, completed, total, currentTitle: "", failed });
+    };
+    const recordFailure = (index: number): void => {
+      if (results[index] !== undefined) return;
+      results[index] = "failed";
+      failed += 1;
+    };
+
+    await runBoundedOfflinePinPool(
+      pending,
+      this.offlinePinConcurrency,
+      () => !isCanceled(),
+      async (track, index) => {
+        if (isCanceled()) return;
+        if (this.state.pinned.has(track.id)) {
+          recordSuccess(index, false);
+          return;
+        }
+        if (this.state.pinning.has(track.id) || this.inFlightPinIds.has(track.id)) {
+          return;
+        }
+        const operation = this.beginInFlightPin(track.id, signal);
+        try {
+          const origin = this.getTrackOrigin(track.id);
+          await this.cache.setPinned(
+            track,
+            true,
+            {
+              environmentId: origin.environmentId,
+              rawTrackId: origin.rawTrackId,
+            },
+            { signal: operation.controller.signal },
+          );
+          if (isCanceled() || operation.controller.signal.aborted) return;
+          operation.succeeded = true;
+          recordSuccess(index, true);
+        } catch {
+          if (isCanceled() || operation.controller.signal.aborted) return;
+          recordFailure(index);
+        } finally {
+          this.endInFlightPin(track.id, operation);
+        }
+      },
+    );
+    if (!isCanceled()) {
+      flushPins(() => ({ active: false, completed, total, currentTitle: "", failed }));
     } else {
       flushPins(undefined, true);
     }
@@ -2221,13 +2342,20 @@ export class GracePlayerStore {
         if (!stillOnline || this.isMeteredOrSaveData()) break;
         if (this.state.pinning.has(track.id) || this.inFlightPinIds.has(track.id)) continue;
 
-        this.inFlightPinIds.add(track.id);
+        const operation = this.beginInFlightPin(track.id);
         try {
           const origin = this.getTrackOrigin(track.id);
-          await this.cache.setPinned(track, true, {
-            environmentId: origin.environmentId,
-            rawTrackId: origin.rawTrackId,
-          });
+          await this.cache.setPinned(
+            track,
+            true,
+            {
+              environmentId: origin.environmentId,
+              rawTrackId: origin.rawTrackId,
+            },
+            { signal: operation.controller.signal },
+          );
+          if (operation.controller.signal.aborted) continue;
+          operation.succeeded = true;
           this.reconciledPinSignatures.delete(track.id);
           this.pendingRepinIds.delete(track.id);
           pendingChanged = true;
@@ -2246,7 +2374,7 @@ export class GracePlayerStore {
         } catch {
           // Offline or stream unavailable; retain pending repin intent.
         } finally {
-          this.inFlightPinIds.delete(track.id);
+          this.endInFlightPin(track.id, operation);
         }
       }
     } finally {
@@ -2256,6 +2384,7 @@ export class GracePlayerStore {
 
   private readonly reconciledPinSignatures = new Map<TrackId, string>();
   private readonly inFlightPinIds = new Set<TrackId>();
+  private readonly inFlightPinOps = new Map<TrackId, InFlightPinOperation>();
 
   private pinRevisionSignature(track: Track, online: boolean): string {
     return `${online ? 1 : 0}:${track.updatedAtMs}:${track.audioUpdatedAtMs ?? ""}:${track.coverHash ?? ""}:${track.hasLyrics ? 1 : 0}`;
@@ -2367,12 +2496,26 @@ export class GracePlayerStore {
   }
 
   private async setTrackPinned(track: Track, shouldPin: boolean): Promise<void> {
-    if (this.state.pinning.has(track.id) || this.inFlightPinIds.has(track.id)) return;
+    if (this.state.pinning.has(track.id)) return;
+    let forceCacheUnpin = false;
+    const inFlight = this.inFlightPinOps.get(track.id);
+    if (inFlight !== undefined) {
+      if (shouldPin) {
+        await inFlight.done;
+        if (inFlight.succeeded || this.state.pinned.has(track.id)) return;
+        if (this.state.pinning.has(track.id) || this.inFlightPinIds.has(track.id)) return;
+      } else {
+        inFlight.controller.abort();
+        await inFlight.done;
+        if (this.state.pinning.has(track.id)) return;
+        forceCacheUnpin = true;
+      }
+    }
     if (this.pendingRepinIds.delete(track.id)) {
       writePersistedPendingRepins(this.pendingRepinIds);
     }
     const alreadyPinned = this.state.pinned.has(track.id);
-    if (shouldPin === alreadyPinned) return;
+    if (shouldPin === alreadyPinned && !forceCacheUnpin) return;
     const remove = !shouldPin;
     this.setState({ pinning: new Set(this.state.pinning).add(track.id) });
     try {
@@ -2392,7 +2535,7 @@ export class GracePlayerStore {
         pinned.add(track.id);
       }
       this.setState({ pinned });
-      this.recomputeMergedState();
+      if (alreadyPinned || shouldPin) this.recomputeMergedState();
       if (
         shouldPin &&
         this.state.currentTrack?.id === track.id &&

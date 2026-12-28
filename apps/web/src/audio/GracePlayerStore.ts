@@ -5432,7 +5432,7 @@ export class GracePlayerStore {
       this.state.mlSettings.smartShuffle &&
       this.state.shuffleConfig.smartSkipAvoidance !== false;
     const scores = useSmartShuffle
-      ? this.telemetry.scoreTracksForShuffle(tracks, {
+      ? this.telemetry.scoreShuffleVectors(tracks, {
           favoriteIds: this.state.favoriteIds,
           favoriteAddedAtMs: this.state.favoriteAddedAtMs,
         })
@@ -5444,13 +5444,7 @@ export class GracePlayerStore {
       seed,
       nowMs: Date.now(),
       ignoreTiering,
-      ...(scores
-        ? {
-            skipScoreByTrackId: scores.skipScoreByTrackId,
-            shuffleScoreByTrackId: scores.shuffleScoreByTrackId,
-            tasteBoostByTrackId: scores.tasteBoostByTrackId,
-          }
-        : {}),
+      ...(scores ? { scoreVectors: scores } : {}),
     });
   }
 
@@ -6325,7 +6319,7 @@ export class GracePlayerStore {
       const rest = base.filter((t) => t.id !== current.id);
       const scores =
         sanitized.smartSkipAvoidance !== false && this.state.mlSettings.smartShuffle
-          ? this.telemetry.scoreTracksForShuffle(rest, {
+          ? this.telemetry.scoreShuffleVectors(rest, {
               favoriteIds: this.state.favoriteIds,
               favoriteAddedAtMs: this.state.favoriteAddedAtMs,
             })
@@ -6338,13 +6332,7 @@ export class GracePlayerStore {
           favoriteAddedAtMs: this.state.favoriteAddedAtMs,
           seed: this.shuffleSalt,
           nowMs: Date.now(),
-          ...(scores
-            ? {
-                skipScoreByTrackId: scores.skipScoreByTrackId,
-                shuffleScoreByTrackId: scores.shuffleScoreByTrackId,
-                tasteBoostByTrackId: scores.tasteBoostByTrackId,
-              }
-            : {}),
+          ...(scores ? { scoreVectors: scores } : {}),
         }),
       ];
       this.setState({

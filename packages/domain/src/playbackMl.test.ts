@@ -21,10 +21,13 @@ import {
   observePlaybackTelemetry,
   predictTrackSkip,
   rerankRadioCandidates,
+  scoreTracksForShuffleVectors,
   scoreTracksForSmartShuffle,
   suggestTracksForContext,
   summarizeVolumeTrace,
 } from "./playbackMl.ts";
+import { applyTieredShuffle, DEFAULT_SHUFFLE_CONFIG } from "./shuffle.ts";
+import { referenceScoreTracksForSmartShuffle } from "./playbackMlReference.testkit.ts";
 
 let nextTestEventSeq = 1;
 
@@ -1240,5 +1243,552 @@ describe("Playback ML Suite (Skip, Shuffle, Suggest) and Federated Learning", ()
     );
     expect(rerankRadioCandidates(model, seed, [], context)).toEqual([]);
     expect(rerankRadioCandidates(model, seed, [candidates[0]!], context)).toEqual([candidates[0]!]);
+  });
+
+  it("matches map-returning shuffle scores with vector scoring across feature scenarios", () => {
+    const nowMs = Date.UTC(2026, 6, 15, 18, 0, 0);
+    const model = createPlaybackMlSuite();
+    for (let i = 0; i < 6; i += 1) {
+      const completed = i % 2 === 0;
+      const endedAtMs = nowMs - (6 - i) * 600_000;
+      observePlaybackTelemetry(
+        model,
+        makeEvent({
+          eventId: `vec_seed_${i}`,
+          trackId: "trk_statted" as TrackId,
+          title: "Statted",
+          artist: "Artist A",
+          album: "Album A",
+          durationMs: 200_000,
+          startedAtMs: endedAtMs - 210_000,
+          endedAtMs,
+          endedPositionMs: completed ? 195_000 : 20_000,
+          playedMs: completed ? 195_000 : 20_000,
+          completionRatio: completed ? 0.975 : 0.1,
+          outcome: completed ? "completed" : "skipped",
+          skipSource: completed ? "none" : "in_app",
+          playTrigger: completed ? "manual_pick" : "auto_shuffle",
+        }),
+      );
+    }
+    model.silenceOnsetByHour.fill(1.5);
+    model.silenceGapWeight = 8;
+    model.totalPreSilencePlays = 4;
+    const stattedTs = model.trackStats.get("trk_statted");
+    if (stattedTs) stattedTs.preSilencePlays = 3;
+    const artistStats = model.artistStats.get("artist a");
+    if (artistStats) artistStats.preSilencePlays = 3;
+
+    const tracks = [
+      {
+        id: "trk_statted" as TrackId,
+        title: "Statted",
+        artist: "Artist A",
+        album: "Album A",
+        durationMs: 200_000,
+      },
+      {
+        id: "trk_unstatted" as TrackId,
+        title: "Unstatted",
+        artist: "Artist B",
+        album: "Album B",
+        durationMs: 180_000,
+        audioMuseAffinity: 0.8,
+      },
+      {
+        id: "trk_artist_only" as TrackId,
+        title: "Artist Only",
+        artist: "Artist A",
+        album: "Album C",
+        durationMs: 210_000,
+      },
+      {
+        id: "trk_context" as TrackId,
+        title: "Context",
+        artist: "Artist Prev",
+        album: "Album Prev",
+        durationMs: 190_000,
+      },
+      {
+        id: "trk_fav" as TrackId,
+        title: "Fav",
+        artist: "Artist C",
+        album: "Album D",
+        durationMs: 220_000,
+        isFavorite: true,
+      },
+    ];
+    const context = {
+      nowMs,
+      tzOffsetMin: 0,
+      platform: "mobile" as const,
+      queueLength: 30,
+      previousArtist: "Artist Prev",
+      previousAlbum: "Artist Prev\0Album Prev",
+      favoriteIds: new Set<TrackId>(["trk_fav" as TrackId]),
+      favoriteAddedAtMs: new Map<TrackId, number>([["trk_fav" as TrackId, nowMs - 2 * 86_400_000]]),
+      tasteAffinities: new Map<string, number>([["trk_artist_only", 0.6]]),
+    };
+
+    const maps = scoreTracksForSmartShuffle(model, tracks, context);
+    const vectors = scoreTracksForShuffleVectors(model, tracks, context);
+    expect(vectors.skipScores).toHaveLength(tracks.length);
+    expect(vectors.shuffleScores).toHaveLength(tracks.length);
+    expect(vectors.tasteBoosts).toHaveLength(tracks.length);
+    for (let i = 0; i < tracks.length; i += 1) {
+      const trackId = tracks[i]!.id;
+      expect(vectors.skipScores[i]!).toBeCloseTo(maps.skipScoreByTrackId.get(trackId)!, 12);
+      expect(vectors.shuffleScores[i]!).toBeCloseTo(maps.shuffleScoreByTrackId.get(trackId)!, 12);
+      expect(vectors.tasteBoosts[i]!).toBeCloseTo(maps.tasteBoostByTrackId.get(trackId)!, 12);
+    }
+
+    const emptyContext = { nowMs, tzOffsetMin: 0, platform: "mobile" as const };
+    const emptyModel = createPlaybackMlSuite();
+    expect(scoreTracksForShuffleVectors(emptyModel, tracks, emptyContext).skipScores).toHaveLength(
+      0,
+    );
+    expect(
+      scoreTracksForSmartShuffle(emptyModel, tracks, emptyContext).skipScoreByTrackId.size,
+    ).toBe(0);
+  });
+
+  it("invalidates cached track stats when an unstatted track gains stats or the model refits", () => {
+    const nowMs = Date.UTC(2026, 6, 15, 18, 0, 0);
+    const context = {
+      nowMs,
+      tzOffsetMin: 0,
+      platform: "mobile" as const,
+      queueLength: 10,
+    };
+    const tracks = [
+      {
+        id: "trk_cache_a" as TrackId,
+        title: "Cache A",
+        artist: "Artist Cache A",
+        album: "Album Cache A",
+        durationMs: 200_000,
+      },
+      {
+        id: "trk_cache_b" as TrackId,
+        title: "Cache B",
+        artist: "Artist Cache B",
+        album: "Album Cache B",
+        durationMs: 200_000,
+      },
+    ];
+    const model = createPlaybackMlSuite();
+    observePlaybackTelemetry(
+      model,
+      makeEvent({
+        eventId: "cache_seed_a",
+        trackId: tracks[0]!.id,
+        title: tracks[0]!.title,
+        artist: tracks[0]!.artist,
+        album: tracks[0]!.album,
+        outcome: "completed",
+      }),
+    );
+    const before = scoreTracksForShuffleVectors(model, tracks, context);
+    expect(before.skipScores[1]!).toBeCloseTo(
+      predictTrackSkip(model, tracks[1]!, context).skipProbability,
+      12,
+    );
+
+    for (let i = 0; i < 4; i += 1) {
+      observePlaybackTelemetry(
+        model,
+        makeEvent({
+          eventId: `cache_b_${i}`,
+          trackId: tracks[1]!.id,
+          title: tracks[1]!.title,
+          artist: tracks[1]!.artist,
+          album: tracks[1]!.album,
+          outcome: "skipped",
+          skipSource: "in_app",
+          endedPositionMs: 15_000,
+          playedMs: 15_000,
+          completionRatio: 0.075,
+        }),
+      );
+    }
+    const after = scoreTracksForShuffleVectors(model, tracks, context);
+    expect(after.skipScores[1]!).toBeCloseTo(
+      predictTrackSkip(model, tracks[1]!, context).skipProbability,
+      12,
+    );
+    expect(Math.abs(after.skipScores[1]! - before.skipScores[1]!)).toBeGreaterThan(1e-3);
+
+    const refitTracks = [
+      {
+        id: "trk_refit_a" as TrackId,
+        title: "Refit A",
+        artist: "Artist Refit A",
+        album: "Album Refit A",
+        durationMs: 200_000,
+      },
+      {
+        id: "trk_refit_b" as TrackId,
+        title: "Refit B",
+        artist: "Artist Refit B",
+        album: "Album Refit B",
+        durationMs: 200_000,
+      },
+    ];
+    const modelA = createPlaybackMlSuite();
+    observePlaybackTelemetry(
+      modelA,
+      makeEvent({
+        eventId: "refit_a",
+        trackId: refitTracks[0]!.id,
+        title: refitTracks[0]!.title,
+        artist: refitTracks[0]!.artist,
+        album: refitTracks[0]!.album,
+        outcome: "completed",
+      }),
+    );
+    const modelB = fitPlaybackMlSuite([
+      makeEvent({
+        eventId: "refit_b",
+        trackId: refitTracks[1]!.id,
+        title: refitTracks[1]!.title,
+        artist: refitTracks[1]!.artist,
+        album: refitTracks[1]!.album,
+        outcome: "skipped",
+        skipSource: "in_app",
+        endedPositionMs: 15_000,
+        playedMs: 15_000,
+        completionRatio: 0.075,
+      }),
+    ]);
+    expect(modelA.trackStats.size).toBe(modelB.trackStats.size);
+    const scoresA = scoreTracksForShuffleVectors(modelA, refitTracks, context);
+    const scoresB = scoreTracksForShuffleVectors(modelB, refitTracks, context);
+    for (let i = 0; i < refitTracks.length; i += 1) {
+      expect(scoresA.skipScores[i]!).toBeCloseTo(
+        predictTrackSkip(modelA, refitTracks[i]!, context).skipProbability,
+        12,
+      );
+      expect(scoresB.skipScores[i]!).toBeCloseTo(
+        predictTrackSkip(modelB, refitTracks[i]!, context).skipProbability,
+        12,
+      );
+    }
+    expect(Math.abs(scoresA.skipScores[0]! - scoresB.skipScores[0]!)).toBeGreaterThan(1e-3);
+  });
+
+  it("refreshes cached track stats after same-size replacement, key swap, clear, and plain Map fallback", () => {
+    const nowMs = Date.UTC(2026, 6, 15, 18, 0, 0);
+    const context = {
+      nowMs,
+      tzOffsetMin: 0,
+      platform: "mobile" as const,
+      queueLength: 10,
+    };
+    const tracks = [
+      {
+        id: "trk_replace_a" as TrackId,
+        title: "Replace A",
+        artist: "Artist Replace A",
+        album: "Album Replace A",
+        durationMs: 200_000,
+      },
+      {
+        id: "trk_replace_b" as TrackId,
+        title: "Replace B",
+        artist: "Artist Replace B",
+        album: "Album Replace B",
+        durationMs: 200_000,
+      },
+    ];
+    const model = createPlaybackMlSuite();
+    for (let i = 0; i < 4; i += 1) {
+      const trackA = tracks[0]!;
+      const trackB = tracks[1]!;
+      observePlaybackTelemetry(
+        model,
+        makeEvent({
+          eventId: `replace_a_${i}`,
+          trackId: trackA.id,
+          title: trackA.title,
+          artist: trackA.artist,
+          album: trackA.album,
+          outcome: "completed",
+          endedAtMs: nowMs - (8 - i) * 60_000,
+          endedPositionMs: 195_000,
+          playedMs: 195_000,
+          completionRatio: 0.975,
+        }),
+      );
+      observePlaybackTelemetry(
+        model,
+        makeEvent({
+          eventId: `replace_b_${i}`,
+          trackId: trackB.id,
+          title: trackB.title,
+          artist: trackB.artist,
+          album: trackB.album,
+          outcome: "skipped",
+          skipSource: "in_app",
+          endedAtMs: nowMs - (8 - i) * 60_000 + 30_000,
+          endedPositionMs: 15_000,
+          playedMs: 15_000,
+          completionRatio: 0.075,
+        }),
+      );
+    }
+    expect(model.trackStats.size).toBe(2);
+    const goodStats = { ...model.trackStats.get(String(tracks[0]!.id))! };
+    const badStats = { ...model.trackStats.get(String(tracks[1]!.id))! };
+    const before = scoreTracksForShuffleVectors(model, tracks, context);
+    const beforeMaps = scoreTracksForSmartShuffle(model, tracks, context);
+    expect(before.skipScores[0]!).toBe(beforeMaps.skipScoreByTrackId.get(tracks[0]!.id)!);
+    expect(Math.abs(before.skipScores[0]! - before.skipScores[1]!)).toBeGreaterThan(0.05);
+
+    // Same Map identity and same size: replace A's TrackStats object with a clone of B's.
+    model.trackStats.set(String(tracks[0]!.id), { ...badStats });
+    expect(model.trackStats.size).toBe(2);
+    const afterReplace = scoreTracksForShuffleVectors(model, tracks, context);
+    const referenceAfterReplace = referenceScoreTracksForSmartShuffle(model, tracks, context);
+    expect(afterReplace.skipScores[0]!).toBe(
+      referenceAfterReplace.skipScoreByTrackId.get(tracks[0]!.id),
+    );
+    expect(afterReplace.shuffleScores[0]!).toBe(
+      referenceAfterReplace.shuffleScoreByTrackId.get(tracks[0]!.id),
+    );
+    expect(afterReplace.tasteBoosts[0]!).toBe(
+      referenceAfterReplace.tasteBoostByTrackId.get(tracks[0]!.id),
+    );
+    expect(afterReplace.skipScores[0]!).toBeCloseTo(
+      predictTrackSkip(model, tracks[0]!, context).skipProbability,
+      12,
+    );
+    expect(afterReplace.skipScores[0]!).not.toBe(before.skipScores[0]!);
+
+    // Same-size key swap: delete A and insert a new key carrying stats.
+    model.trackStats.delete(String(tracks[0]!.id));
+    model.trackStats.set("trk_replace_c", { ...badStats });
+    expect(model.trackStats.size).toBe(2);
+    const swappedTracks = [tracks[0]!, { ...tracks[1]!, id: "trk_replace_c" as TrackId }];
+    const afterSwap = scoreTracksForShuffleVectors(model, swappedTracks, context);
+    const referenceAfterSwap = referenceScoreTracksForSmartShuffle(model, swappedTracks, context);
+    expect(afterSwap.skipScores[0]!).toBe(
+      referenceAfterSwap.skipScoreByTrackId.get(swappedTracks[0]!.id),
+    );
+    expect(afterSwap.skipScores[1]!).toBe(
+      referenceAfterSwap.skipScoreByTrackId.get(swappedTracks[1]!.id),
+    );
+    expect(afterSwap.skipScores[0]!).toBeCloseTo(
+      predictTrackSkip(model, swappedTracks[0]!, context).skipProbability,
+      12,
+    );
+
+    // Clear and repopulate to the same size as the original cache entry.
+    model.trackStats.clear();
+    model.trackStats.set(String(tracks[0]!.id), { ...goodStats });
+    model.trackStats.set(String(tracks[1]!.id), { ...badStats });
+    expect(model.trackStats.size).toBe(2);
+    const afterClear = scoreTracksForShuffleVectors(model, tracks, context);
+    const referenceAfterClear = referenceScoreTracksForSmartShuffle(model, tracks, context);
+    for (let i = 0; i < tracks.length; i += 1) {
+      const trackId = tracks[i]!.id;
+      expect(afterClear.skipScores[i]!).toBe(referenceAfterClear.skipScoreByTrackId.get(trackId));
+      expect(afterClear.shuffleScores[i]!).toBe(
+        referenceAfterClear.shuffleScoreByTrackId.get(trackId),
+      );
+      expect(afterClear.tasteBoosts[i]!).toBe(referenceAfterClear.tasteBoostByTrackId.get(trackId));
+    }
+    expect(afterClear.skipScores[0]!).not.toBe(afterReplace.skipScores[0]!);
+
+    // A caller-supplied plain Map has no version, so it must rebuild each batch.
+    const plainModel = { ...model, trackStats: new Map(model.trackStats) };
+    const plainBefore = scoreTracksForShuffleVectors(plainModel, tracks, context);
+    plainModel.trackStats.set(String(tracks[0]!.id), { ...badStats });
+    expect(plainModel.trackStats.size).toBe(2);
+    const plainAfter = scoreTracksForShuffleVectors(plainModel, tracks, context);
+    const plainReference = referenceScoreTracksForSmartShuffle(plainModel, tracks, context);
+    expect(plainAfter.skipScores[0]!).toBe(plainReference.skipScoreByTrackId.get(tracks[0]!.id));
+    expect(plainAfter.skipScores[0]!).toBeCloseTo(
+      predictTrackSkip(plainModel, tracks[0]!, context).skipProbability,
+      12,
+    );
+    expect(plainAfter.skipScores[0]!).not.toBe(plainBefore.skipScores[0]!);
+  });
+
+  it("bounds interned entity indexes and rebuilds scoring terms after a cardinality reset", () => {
+    const nowMs = Date.UTC(2026, 6, 15, 18, 0, 0);
+    const context = {
+      nowMs,
+      tzOffsetMin: 0,
+      platform: "mobile" as const,
+      queueLength: 30,
+    };
+    const model = createPlaybackMlSuite();
+    const trackA = {
+      id: "trk_cap_a" as TrackId,
+      title: "Cap A",
+      artist: "Cap Artist A",
+      album: "Cap Album A",
+      durationMs: 200_000,
+    };
+    for (let i = 0; i < 4; i += 1) {
+      observePlaybackTelemetry(
+        model,
+        makeEvent({
+          eventId: `cap_a_${i}`,
+          trackId: trackA.id,
+          title: trackA.title,
+          artist: trackA.artist,
+          album: trackA.album,
+          outcome: "skipped",
+          skipSource: "in_app",
+          endedAtMs: nowMs - (8 - i) * 60_000,
+          endedPositionMs: 15_000,
+          playedMs: 15_000,
+          completionRatio: 0.075,
+        }),
+      );
+    }
+
+    const uniqueCount = 65_536;
+    const totalTracks = uniqueCount + 2;
+    const tracks = new Array<typeof trackA>(totalTracks);
+    tracks[0] = trackA;
+    for (let i = 0; i < uniqueCount; i += 1) {
+      tracks[i + 1] = {
+        id: `trk_cap_unique_${i}` as TrackId,
+        title: `Unique ${i}`,
+        artist: `Cap Unique Artist ${i}`,
+        album: `Cap Unique Album ${i}`,
+        durationMs: 200_000,
+      };
+    }
+    tracks[totalTracks - 1] = trackA;
+
+    const vectors = scoreTracksForShuffleVectors(model, tracks, context);
+    const checkTrack = (index: number) => {
+      const track = tracks[index]!;
+      const single = scoreTracksForShuffleVectors(model, [track], context);
+      const reference = referenceScoreTracksForSmartShuffle(model, [track], context);
+      expect(vectors.skipScores[index]).toBe(reference.skipScoreByTrackId.get(track.id));
+      expect(vectors.shuffleScores[index]).toBe(reference.shuffleScoreByTrackId.get(track.id));
+      expect(vectors.tasteBoosts[index]).toBe(reference.tasteBoostByTrackId.get(track.id));
+      expect(vectors.skipScores[index]).toBe(single.skipScores[0]);
+      expect(vectors.skipScores[index]).toBeCloseTo(
+        predictTrackSkip(model, track, context).skipProbability,
+        12,
+      );
+    };
+
+    checkTrack(0);
+    checkTrack(totalTracks - 2);
+    checkTrack(totalTracks - 1);
+    expect(vectors.skipScores[0]).toBe(vectors.skipScores[totalTracks - 1]);
+  });
+
+  it("keeps deterministic shuffle order identical between vector and map scores for fixed seeds", () => {
+    const nowMs = Date.UTC(2026, 6, 15, 18, 0, 0);
+    const model = createPlaybackMlSuite();
+    const tracks = Array.from({ length: 60 }, (_, i) => ({
+      id: `trk_order_${i}` as TrackId,
+      title: `Song ${i}`,
+      artist: `Artist ${i % 8}`,
+      album: `Album ${i % 13}`,
+      durationMs: 170_000 + (i % 9) * 5_000,
+      updatedAtMs: nowMs - (i % 17) * 86_400_000,
+    }));
+    for (let i = 0; i < 24; i += 1) {
+      const track = tracks[i]!;
+      const completed = i % 3 !== 0;
+      observePlaybackTelemetry(
+        model,
+        makeEvent({
+          eventId: `order_${i}`,
+          trackId: track.id,
+          title: track.title,
+          artist: track.artist,
+          album: track.album,
+          durationMs: track.durationMs,
+          outcome: completed ? "completed" : "skipped",
+          skipSource: completed ? "none" : "in_app",
+          endedPositionMs: completed ? 165_000 : 15_000,
+          playedMs: completed ? 165_000 : 15_000,
+          completionRatio: completed ? 0.97 : 0.08,
+        }),
+      );
+    }
+    const favoriteIds = new Set<TrackId>(
+      tracks.filter((_, i) => i % 5 === 0).map((track) => track.id),
+    );
+    const favoriteAddedAtMs = new Map<TrackId, number>(
+      tracks
+        .filter((track) => favoriteIds.has(track.id))
+        .map((track) => [track.id, nowMs - 2 * 86_400_000]),
+    );
+    const context = {
+      nowMs,
+      tzOffsetMin: 0,
+      platform: "mobile" as const,
+      queueLength: tracks.length,
+      favoriteIds,
+      favoriteAddedAtMs,
+      tasteAffinities: new Map<string, number>([
+        ["trk_order_2", 0.9],
+        ["trk_order_11", 0.4],
+      ]),
+    };
+    const maps = scoreTracksForSmartShuffle(model, tracks, context);
+    const vectors = scoreTracksForShuffleVectors(model, tracks, context);
+    const configs = [
+      { ...DEFAULT_SHUFFLE_CONFIG, mode: "classic" as const },
+      { ...DEFAULT_SHUFFLE_CONFIG, mode: "tiered" as const },
+      {
+        mode: "tiered" as const,
+        tiers: [
+          {
+            id: "fav_recent",
+            source: "favorites" as const,
+            order: "recent" as const,
+            withinWeeks: 2,
+          },
+          {
+            id: "fav_rand",
+            source: "favorites" as const,
+            order: "random" as const,
+            withinWeeks: 4,
+          },
+          {
+            id: "lib_rand",
+            source: "library" as const,
+            order: "random" as const,
+            withinWeeks: null,
+          },
+        ],
+      },
+    ];
+    for (const config of configs) {
+      for (const seed of [1, 7, 42]) {
+        const baseOptions = {
+          config,
+          favoriteIds,
+          favoriteAddedAtMs,
+          seed,
+          nowMs,
+        };
+        const mapOrder = applyTieredShuffle(tracks, {
+          ...baseOptions,
+          skipScoreByTrackId: maps.skipScoreByTrackId,
+          shuffleScoreByTrackId: maps.shuffleScoreByTrackId,
+          tasteBoostByTrackId: maps.tasteBoostByTrackId,
+        });
+        const vectorOrder = applyTieredShuffle(tracks, {
+          ...baseOptions,
+          skipScores: vectors.skipScores,
+          shuffleScores: vectors.shuffleScores,
+          tasteBoosts: vectors.tasteBoosts,
+        });
+        expect(vectorOrder.map((track) => track.id)).toEqual(mapOrder.map((track) => track.id));
+        expect(vectorOrder.every((track, index) => track === mapOrder[index])).toBe(true);
+      }
+    }
   });
 });

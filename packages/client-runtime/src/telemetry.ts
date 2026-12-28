@@ -31,11 +31,13 @@ import {
   observePlaybackTelemetry,
   predictTrackSkip,
   rerankRadioCandidates,
+  scoreTracksForShuffleVectors,
   scoreTracksForSmartShuffle,
   suggestTracksForContext,
   summarizeVolumeTrace,
   type AutoSkipDecision,
   type PlaybackMlSuite,
+  type ShuffleScoreVectors,
   type SkipFrequencyReport,
   type SkipModelContext,
   type SkipTrackFeatureInput,
@@ -586,6 +588,22 @@ export class PlaybackTelemetryEngine {
     readonly tasteBoostByTrackId: Map<TrackId, number>;
   } {
     return scoreTracksForSmartShuffle(
+      this.model,
+      tracks,
+      this.buildContext({
+        nowMs: options?.nowMs,
+        queueLength: tracks.length,
+        favoriteIds: options?.favoriteIds,
+        favoriteAddedAtMs: options?.favoriteAddedAtMs,
+      }),
+    );
+  }
+
+  scoreShuffleVectors<T extends SkipTrackFeatureInput>(
+    tracks: ReadonlyArray<T>,
+    options?: MlContextOptions,
+  ): ShuffleScoreVectors {
+    return scoreTracksForShuffleVectors(
       this.model,
       tracks,
       this.buildContext({

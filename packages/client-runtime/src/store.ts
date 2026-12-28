@@ -5781,10 +5781,12 @@ export class GraceClientStore {
       if (pending !== null) {
         const targetId =
           pending.currentTrackId ??
-          (pending.queueIndex !== undefined
-            ? pending.queueIds[pending.queueIndex]
-            : undefined);
-        if (!this.state.currentTrack || (targetId !== undefined && this.state.currentTrack.id !== targetId)) {
+          (pending.queueIndex !== undefined ? pending.queueIds[pending.queueIndex] : undefined);
+        if (
+          (pending.needsNativeLoad && !this.nativeQueueLoaded) ||
+          !this.state.currentTrack ||
+          (targetId !== undefined && this.state.currentTrack.id !== targetId)
+        ) {
           return;
         }
       }

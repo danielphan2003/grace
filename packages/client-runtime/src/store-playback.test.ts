@@ -1069,7 +1069,11 @@ describe("GraceClientStore playback", () => {
     );
     store.dispose();
 
-    const restoreCalls: Array<{ readonly index: number; readonly positionMs: number; readonly length: number }> = [];
+    const restoreCalls: Array<{
+      readonly index: number;
+      readonly positionMs: number;
+      readonly length: number;
+    }> = [];
     const playCalls: Array<string> = [];
     const coldAudio: GraceAudioHost = {
       ...makeFakeAudio().host,
@@ -1128,21 +1132,31 @@ describe("GraceClientStore playback", () => {
     );
 
     const fakeAudio = makeFakeAudio();
+    const realPlay = fakeAudio.host.play.bind(fakeAudio.host);
+    const playCalls: Array<string> = [];
     const store = new GraceClientStore({
       storage,
-      audio: fakeAudio.host,
+      audio: {
+        ...fakeAudio.host,
+        play: () => {
+          playCalls.push("play");
+          realPlay();
+        },
+      },
       fetch: async () => jsonResponse({}, 404),
     });
-    expect(store.getSnapshot().currentTrack).toBeNull();
+    // The saved track snapshot resolves the metadata, but its local URI resolver is not loaded yet.
+    expect(store.getSnapshot().currentTrack?.id).toBe(localTrack.id);
     store.togglePlayPause();
     expect(fakeAudio.getQueue()).toEqual([]);
-    expect(store.getSnapshot().currentTrack).toBeNull();
+    expect(playCalls).toEqual([]);
 
     store.setLocalTracks([localTrack], () => "file:///local-pending.flac");
     expect(store.getSnapshot().currentTrack?.id).toBe(localTrack.id);
     expect(store.getSnapshot().queueIndex).toBe(0);
     store.togglePlayPause();
     expect(fakeAudio.getQueue().map((track) => track.id)).toEqual([localTrack.id]);
+    expect(playCalls).toEqual(["play"]);
     store.dispose();
   });
 

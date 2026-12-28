@@ -1112,7 +1112,7 @@ describe("GraceClientStore playback", () => {
     };
     const localTrack: Track = {
       ...sampleTrack,
-      id: "trk_local_pending" as TrackId,
+      id: "local_pending_1" as TrackId,
       title: "Local Pending",
     };
     storage.setItem(

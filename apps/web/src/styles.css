@@ -940,9 +940,10 @@ svg {
   pointer-events: none;
 }
 .haze:before {
-  background-size: 128% auto;
-  background-position: 31% 90%;
-  filter: blur(23px) saturate(0.91);
+  inset: -40px;
+  background-size: cover;
+  background-position: center;
+  filter: blur(40px) saturate(0.95);
   opacity: 0.235;
 }
 .dark .haze:before {
@@ -1083,7 +1084,7 @@ svg {
 .main-part {
   display: flex;
   flex-direction: column;
-  justify-content: space-evenly;
+  justify-content: center;
   align-items: center;
   gap: var(--gap);
   padding-top: 2px;

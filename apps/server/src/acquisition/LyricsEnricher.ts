@@ -74,12 +74,17 @@ export const createCooldownTracker = (maxEntries = 4_096) => {
   };
 };
 
+interface EnrichTrackOptions {
+  readonly force?: boolean;
+  readonly foundFile?: Option.Option<LibraryStore.TrackFileRecord>;
+}
+
 export class LyricsEnricher extends Context.Service<
   LyricsEnricher,
   {
     readonly enrichTrack: (
       trackId: TrackId,
-      options?: { readonly force?: boolean },
+      options?: EnrichTrackOptions,
     ) => Effect.Effect<Option.Option<LyricsDocument>>;
     readonly enqueueTrack: (trackId: TrackId) => Effect.Effect<boolean>;
     readonly enrichMissingBatch: (
@@ -160,7 +165,7 @@ export const layer = Layer.effect(
 
     const enrichTrack = Effect.fn("LyricsEnricher.enrichTrack")(function* (
       trackId: TrackId,
-      options?: { readonly force?: boolean },
+      options?: EnrichTrackOptions,
     ) {
       if (acquisitionBaseUrl === undefined) return Option.none<LyricsDocument>();
       const now = yield* Clock.currentTimeMillis;
@@ -171,7 +176,9 @@ export const layer = Layer.effect(
         }
       }
 
-      const foundFile = yield* store.getTrackFile(trackId).pipe(Effect.orElseSucceed(Option.none));
+      const foundFile =
+        options?.foundFile ??
+        (yield* store.getTrackFile(trackId).pipe(Effect.orElseSucceed(Option.none)));
       if (Option.isNone(foundFile)) return Option.none<LyricsDocument>();
 
       const entry = yield* store.getLyricsEntry(trackId).pipe(Effect.orElseSucceed(Option.none));

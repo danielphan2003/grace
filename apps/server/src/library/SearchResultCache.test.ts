@@ -8,6 +8,7 @@ import * as SqlClient from "effect/sql/SqlClient";
 import * as Sqlite from "../persistence/Sqlite.ts";
 import { bunSqliteDriver, makeTestConfigLayer } from "../testing/app.testkit.ts";
 import { describe, expect, it } from "../testing/effectTest.ts";
+import * as AudioMuseClient from "./AudioMuseClient.ts";
 import * as LibraryStore from "./LibraryStore.ts";
 
 const makeTrack = (
@@ -99,6 +100,38 @@ const countQueries = (queries: readonly string[], needle: string) =>
   queries.filter((query) => query.includes(needle)).length;
 
 describe("@grace/server/library/SearchResultCache", () => {
+  it.effect("shares one library page across radio seeds with different artist counts", () => {
+    const queries: string[] = [];
+    return Effect.gen(function* () {
+      const store = yield* LibraryStore.LibraryStore;
+      const radio = yield* AudioMuseClient.AudioMuseClient;
+      const tracks = [
+        makeTrack("a1", "One", "Alpha", "Record", 1),
+        makeTrack("a2", "Two", "Alpha", "Record", 2),
+        makeTrack("a3", "Three", "Alpha", "Record", 3),
+        makeTrack("b1", "Four", "Beta", "Record", 1),
+        makeTrack("b2", "Five", "Beta", "Record", 2),
+        makeTrack("c1", "Six", "Gamma", "Record"),
+      ] as const;
+      const rows = tracks.map((track) => ({ input: { track, filePath: `${track.id}.flac` } }));
+      const ids = (seed: Track) =>
+        radio
+          .similarTracks(seed, 3)
+          .pipe(Effect.map((result) => result.tracks.map((t) => String(t.id))));
+
+      yield* store.upsertTrackBatch(rows.slice(0, 3));
+      expect(yield* ids(tracks[0])).toEqual(["a3", "a2"]);
+      yield* store.upsertTrackBatch(rows.slice(3));
+      queries.length = 0;
+      expect(yield* ids(tracks[0])).toEqual(["a3", "a2", "b1"]);
+      expect(yield* ids(tracks[3])).toEqual(["b2", "a1", "a2"]);
+      expect(yield* ids(tracks[5])).toEqual(["a1", "a2", "a3"]);
+      expect(countQueries(queries, "FROM tracks ORDER BY artist")).toBe(1);
+    }).pipe(
+      Effect.provide(AudioMuseClient.layer.pipe(Layer.provideMerge(makeSpiedStoreLayer(queries)))),
+    );
+  });
+
   it.effect(
     "caches repeated searchTracks calls by normalized query, limit, offset, and generation",
     () => {

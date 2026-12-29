@@ -102,7 +102,8 @@ const make = Effect.gen(function* () {
       if (out.length >= clampedLimit) break;
     }
     if (out.length < clampedLimit) {
-      const librarySlice = yield* store.searchTracks("", clampedLimit + out.length + 10);
+      // Each artist match skipped here already fills a slot. Only the seed needs an extra row.
+      const librarySlice = yield* store.searchTracks("", clampedLimit + 1);
       for (const candidate of librarySlice) {
         if (seen.has(candidate.id)) continue;
         seen.add(candidate.id);

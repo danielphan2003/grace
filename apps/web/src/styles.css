@@ -466,6 +466,21 @@ svg {
 .tabs::-webkit-scrollbar {
   display: none;
 }
+.tabs[data-overflow-start="true"] {
+  mask-image: linear-gradient(90deg, transparent 0, #000 28px);
+}
+.tabs[data-overflow-end="true"] {
+  mask-image: linear-gradient(90deg, #000 calc(100% - 28px), transparent 100%);
+}
+.tabs[data-overflow-start="true"][data-overflow-end="true"] {
+  mask-image: linear-gradient(
+    90deg,
+    transparent 0,
+    #000 28px,
+    #000 calc(100% - 28px),
+    transparent 100%
+  );
+}
 .tabs button {
   flex: 0 0 auto;
   min-height: 44px;
@@ -1058,13 +1073,23 @@ svg {
 .mini-progress > span {
   display: block;
   height: 100%;
-  background-color: color-mix(in srgb, var(--tone) 26%, transparent);
-  opacity: 0.45;
+  background: linear-gradient(
+    90deg,
+    color-mix(in srgb, var(--tone) 26%, transparent) 0%,
+    color-mix(in srgb, var(--tone) 26%, transparent) 82%,
+    transparent 100%
+  );
+  opacity: 0.38;
   transform-origin: left center;
 }
 .dark .mini-progress > span {
-  background-color: color-mix(in srgb, var(--tone) 22%, #fff 8%);
-  opacity: 0.55;
+  background: linear-gradient(
+    90deg,
+    color-mix(in srgb, var(--tone) 22%, #fff 8%) 0%,
+    color-mix(in srgb, var(--tone) 22%, #fff 8%) 82%,
+    transparent 100%
+  );
+  opacity: 0.42;
 }
 .mini .entry {
   gap: 12px;
@@ -1117,8 +1142,19 @@ svg {
   --end: max(12px, var(--bottom));
   max-width: calc(clamp(240px, var(--spare), 520px) + 2 * var(--pad));
 }
+.mobile .main-part {
+  justify-content: space-evenly;
+}
 .desktop .expanded {
   --end: max(26px, var(--bottom));
+  --title-buffer: 10px;
+  --spare: calc(
+    100cqh - var(--head-top) - var(--gap) - var(--title) - var(--title-buffer) - var(--timeline) -
+      var(--keys) - var(--key-space) - clamp(16px, 5cqw, 30px) - 48px - var(--end) - 2px
+  );
+}
+.desktop .title-row {
+  margin-bottom: var(--title-buffer);
 }
 .expanded[inert],
 .mini[inert] {
@@ -1845,17 +1881,23 @@ svg {
     display: none;
   }
 }
+@container player (max-width:390px) {
+  .track-head button[aria-label="Previous"] {
+    display: none;
+  }
+}
 @container player (max-height:450px) and (min-width:554px) {
   .player .expanded {
     display: grid;
     grid-template-columns: min(43%, calc(100cqh - 60px)) minmax(0, 1fr);
     grid-template-rows: 1fr auto auto auto;
     column-gap: 4%;
+    row-gap: 10px;
     max-width: 100%;
     padding-inline: max(4%, env(safe-area-inset-left)) max(4%, env(safe-area-inset-right));
     padding-block: max(12px, var(--safe-top)) max(12px, env(safe-area-inset-bottom));
     --title: max(76px, 4.75rem);
-    --timeline: calc(var(--hit) + 1.25rem);
+    --timeline: auto;
   }
   .player .main-part {
     display: contents;
@@ -1865,11 +1907,14 @@ svg {
     width: 100%;
     align-self: center;
   }
-  .title-row {
+  .player .title-row {
     align-self: center;
+    margin-bottom: 0;
   }
   .timeline {
     width: 100%;
+    height: auto;
+    min-height: var(--timeline);
   }
   .timeline,
   .transport,
@@ -2227,8 +2272,8 @@ dialog::backdrop {
 }
 .overlay {
   position: fixed;
-  inset: calc(var(--safe-top) + 14px) calc(env(safe-area-inset-right) + 14px)
-    calc(var(--bottom) + 12px) calc(env(safe-area-inset-left) + 14px);
+  inset: calc(var(--safe-top) + 8px) calc(env(safe-area-inset-right) + 8px)
+    calc(var(--bottom) + 8px) calc(env(safe-area-inset-left) + 8px);
   width: auto;
   height: auto;
   max-width: none;
@@ -2241,7 +2286,10 @@ dialog::backdrop {
   color: var(--ink);
 }
 .overlay::backdrop {
-  background: #06152145;
+  background: rgb(6 21 33 / 0.34);
+}
+.dark .overlay::backdrop {
+  background: rgb(4 12 10 / 0.56);
 }
 .menu {
   position: absolute;
@@ -2292,16 +2340,48 @@ dialog::backdrop {
   --fill: color-mix(in srgb, var(--tint) 94%, transparent);
 }
 .pop {
+  display: flex;
+  flex-direction: column;
   width: 100%;
   pointer-events: auto;
   min-height: 0;
   border-radius: 24px;
   color: var(--ink);
-  padding: 6px 10px 8px;
-  overscroll-behavior: contain;
+  padding: 0;
+  overflow: hidden;
   box-shadow:
     var(--rim),
     0 12px 33px -13px #040b124f;
+}
+.pop-scroll {
+  flex: 1 1 auto;
+  min-height: 0;
+  overscroll-behavior: contain;
+  padding: 6px 10px 8px;
+}
+.menu > .pop .pop-scroll {
+  padding-bottom: 12px;
+}
+.pop-scroll[data-overflow-top="true"] {
+  mask-image: linear-gradient(to bottom, transparent 0, #000 22px);
+}
+.pop-scroll[data-overflow-bottom="true"] {
+  mask-image: linear-gradient(to bottom, #000 calc(100% - 22px), transparent 100%);
+}
+.pop-scroll[data-overflow-top="true"][data-overflow-bottom="true"] {
+  mask-image: linear-gradient(
+    to bottom,
+    transparent 0,
+    #000 22px,
+    #000 calc(100% - 22px),
+    transparent 100%
+  );
+}
+.menu-loading {
+  min-height: 160px;
+  display: grid;
+  place-items: center;
+  color: var(--quiet);
 }
 @media (max-width: 560px) {
   .overlay:has(.menu:not(.compact)) {
@@ -2316,11 +2396,12 @@ dialog::backdrop {
     top: auto;
     bottom: 0;
     width: 100%;
-    max-height: min(88dvh, calc(100% - var(--safe-top) - 12px));
+    max-height: min(95dvh, calc(100% - var(--safe-top) - 12px));
     transform: none;
     transform-origin: bottom center;
     flex-direction: column-reverse;
     align-items: stretch;
+    gap: 6px;
   }
   @starting-style {
     .menu:not(.compact) {
@@ -2335,7 +2416,9 @@ dialog::backdrop {
   }
   .menu:not(.compact) > .pop {
     border-radius: 26px 26px 0 0;
-    padding: 10px max(10px, env(safe-area-inset-right)) max(18px, env(safe-area-inset-bottom))
+  }
+  .menu:not(.compact) > .pop > .pop-scroll {
+    padding: 10px max(10px, env(safe-area-inset-right)) max(22px, env(safe-area-inset-bottom))
       max(10px, env(safe-area-inset-left));
   }
 }
@@ -2345,7 +2428,7 @@ dialog::backdrop {
   color: var(--quiet);
   padding: 9px 10px 4px;
 }
-.compact .pop > div + div h2 {
+.compact .pop-scroll > div + div h2 {
   border-top: 1px solid var(--faint);
   margin-top: 5px;
 }
@@ -3600,9 +3683,14 @@ dialog::backdrop {
   color: var(--ink);
   font-family: inherit;
   font-size: 0.9375rem;
-  padding: 8px 12px;
+  padding: 8px 10px 8px 12px;
   user-select: text;
   -webkit-user-select: text;
+}
+.metadata-search input[type="search"]::-webkit-search-cancel-button {
+  margin-left: 8px;
+  opacity: 0.72;
+  cursor: pointer;
 }
 .metadata-search input:focus-visible {
   outline: 2px solid var(--tone);

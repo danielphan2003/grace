@@ -1,6 +1,6 @@
 // @effect-diagnostics globalTimers:off -- debounces server lyric-search requests in the web UI.
 import type { MusicMemory, Track, TrackId } from "@grace/contracts";
-import { Check, X } from "lucide-react";
+import { Check, LoaderCircle, X } from "lucide-react";
 import { lazy, Suspense, useEffect, useRef, useState, useSyncExternalStore } from "react";
 import { gracePlayerStore as player } from "./audio/GracePlayerStore.ts";
 import { completePairHashIfPresent } from "./audio/webAuth.ts";
@@ -378,6 +378,11 @@ export function App() {
           close={close}
           compact={panel.kind === "sort"}
           center={panel.kind === "pair" || panel.kind === "metadata"}
+          align={
+            panel.kind === "settings" || panel.kind === "offline" || panel.kind === "stats"
+              ? "end"
+              : undefined
+          }
           title={
             panel.kind === "song"
               ? "Track actions"
@@ -398,7 +403,13 @@ export function App() {
                             : "Settings"
           }
         >
-          <Suspense fallback={null}>
+          <Suspense
+            fallback={
+              <div className="menu-loading" role="status" aria-label="Loading">
+                <LoaderCircle className="spin" />
+              </div>
+            }
+          >
             {panel.kind === "settings" ? (
               <Settings
                 state={state}

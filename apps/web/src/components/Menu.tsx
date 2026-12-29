@@ -19,6 +19,7 @@ interface MenuPanel {
 }
 
 const MENU_GAP_PX = 22;
+const MENU_MIN_HEIGHT_PX = 120;
 
 const placePanel = (params: {
   readonly x: number;
@@ -33,20 +34,63 @@ const placePanel = (params: {
     0,
     Math.min(area.width - panel.width, left ? x - MENU_GAP_PX : x + MENU_GAP_PX - panel.width),
   );
-  const panelY = Math.max(
-    0,
-    Math.min(area.height - panel.height, below ? y - MENU_GAP_PX : y + MENU_GAP_PX - panel.height),
-  );
-  return { panelX, panelY, below, left, originX: x - panelX, originY: y - panelY };
+  const top = Math.max(0, y - MENU_GAP_PX);
+  const bottomEdge = Math.min(area.height, y + MENU_GAP_PX);
+  const panelY = below ? top : Math.max(0, bottomEdge - panel.height);
+  const originY = below ? y - top : panel.height - (bottomEdge - y);
+  return { panelX, panelY, below, left, originX: x - panelX, originY };
 };
 
-function applyMenuPlacement(panel: HTMLElement, placed: ReturnType<typeof placePanel>) {
+const setStyleProperty = (element: HTMLElement, property: string, value: string) => {
+  if (value === "") {
+    if (element.style.getPropertyValue(property) !== "") element.style.removeProperty(property);
+    return;
+  }
+  if (element.style.getPropertyValue(property) !== value) {
+    element.style.setProperty(property, value);
+  }
+};
+
+function applyMenuPlacement(
+  panel: HTMLElement,
+  placed: ReturnType<typeof placePanel>,
+  position: { readonly area: MenuArea; readonly y: number },
+) {
+  const { area, y } = position;
   panel.classList.toggle("below", placed.below);
   panel.classList.toggle("left", placed.left);
-  panel.style.left = placed.panelX + "px";
-  panel.style.top = placed.panelY + "px";
-  panel.style.setProperty("--origin", placed.originX + "px " + placed.originY + "px");
+  setStyleProperty(panel, "left", placed.panelX + "px");
+  const bottomEdge = Math.min(area.height, y + MENU_GAP_PX);
+  if (placed.below) {
+    const top = Math.max(0, y - MENU_GAP_PX);
+    setStyleProperty(panel, "top", top + "px");
+    setStyleProperty(panel, "bottom", "");
+    setStyleProperty(panel, "max-height", Math.max(MENU_MIN_HEIGHT_PX, area.height - top) + "px");
+  } else {
+    setStyleProperty(panel, "top", "");
+    setStyleProperty(panel, "bottom", area.height - bottomEdge + "px");
+    setStyleProperty(panel, "max-height", Math.max(MENU_MIN_HEIGHT_PX, bottomEdge) + "px");
+  }
+  const originY = placed.below
+    ? y - Math.max(0, y - MENU_GAP_PX)
+    : panel.offsetHeight - (bottomEdge - y);
+  setStyleProperty(panel, "--origin", placed.originX + "px " + originY + "px");
 }
+
+const naturalPanelHeight = (panel: HTMLElement) => {
+  const pop = panel.querySelector<HTMLElement>(":scope > .pop");
+  const scroll = pop?.querySelector<HTMLElement>(":scope > .pop-scroll");
+  const close = panel.querySelector<HTMLElement>(":scope > .icon");
+  if (!pop || !scroll || !close) return panel.offsetHeight;
+  const gap = Number.parseFloat(getComputedStyle(panel).rowGap) || 0;
+  const popStyle = getComputedStyle(pop);
+  const frame =
+    (Number.parseFloat(popStyle.paddingTop) || 0) +
+    (Number.parseFloat(popStyle.paddingBottom) || 0) +
+    (Number.parseFloat(popStyle.borderTopWidth) || 0) +
+    (Number.parseFloat(popStyle.borderBottomWidth) || 0);
+  return scroll.scrollHeight + frame + close.offsetHeight + gap;
+};
 
 export function computePointMenuPlacement(params: {
   readonly point: { readonly x: number; readonly y: number };
@@ -72,6 +116,7 @@ export function Menu({
   children,
   compact = false,
   center = false,
+  align,
 }: {
   title: string;
   anchor: MenuAnchor;
@@ -79,33 +124,55 @@ export function Menu({
   children: ReactNode;
   compact?: boolean;
   center?: boolean;
+  align?: "start" | "end" | undefined;
 }) {
   const ref = useRef<HTMLDialogElement>(null);
   // oxlint-disable-next-line grace/no-unreasoned-state-sync -- use native modal focus and keep the floating controls inside the browser's safe visual viewport
   useLayoutEffect(() => {
     const dialog = ref.current!;
     const panel = dialog.querySelector<HTMLElement>(".menu")!;
+    const scroll = dialog.querySelector<HTMLElement>(".pop-scroll")!;
     const trigger = isPointAnchor(anchor) ? null : anchor.getBoundingClientRect();
     dialog.showModal();
+    const setOverflowFlag = (name: string, active: boolean) => {
+      if (active) {
+        if (scroll.getAttribute(name) !== "true") scroll.setAttribute(name, "true");
+      } else if (scroll.hasAttribute(name)) {
+        scroll.removeAttribute(name);
+      }
+    };
+    const updateOverflow = () => {
+      setOverflowFlag("data-overflow-top", scroll.scrollTop > 1);
+      setOverflowFlag(
+        "data-overflow-bottom",
+        scroll.scrollTop + scroll.clientHeight < scroll.scrollHeight - 1,
+      );
+    };
     const place = () => {
       const sheet = !compact && window.matchMedia("(max-width: 560px)").matches;
       if (sheet) {
         panel.classList.remove("below", "left");
-        panel.style.removeProperty("left");
-        panel.style.removeProperty("top");
-        panel.style.removeProperty("--origin");
+        setStyleProperty(panel, "left", "");
+        setStyleProperty(panel, "top", "");
+        setStyleProperty(panel, "bottom", "");
+        setStyleProperty(panel, "max-height", "");
+        setStyleProperty(panel, "--origin", "");
         return;
       }
       if (center) {
         panel.classList.remove("below", "left");
-        panel.style.left = "50%";
-        panel.style.top = "50%";
-        panel.style.removeProperty("--origin");
+        setStyleProperty(panel, "left", "50%");
+        setStyleProperty(panel, "top", "50%");
+        setStyleProperty(panel, "bottom", "");
+        setStyleProperty(panel, "max-height", "");
+        setStyleProperty(panel, "--origin", "");
         return;
       }
       const area = dialog.getBoundingClientRect();
-      const { offsetHeight: h, offsetWidth: w } = panel;
+      const { offsetWidth: w } = panel;
+      const h = naturalPanelHeight(panel);
       if (isPointAnchor(anchor)) {
+        const y = anchor.y - area.top;
         applyMenuPlacement(
           panel,
           computePointMenuPlacement({
@@ -114,6 +181,7 @@ export function Menu({
             panel: { width: w, height: h },
             compact,
           }),
+          { area, y },
         );
         return;
       }
@@ -122,21 +190,31 @@ export function Menu({
       const y = bounds.top - area.top + bounds.height / 2;
       const below =
         y < h - MENU_GAP_PX && (area.height - y >= h - MENU_GAP_PX || y < area.height / 2);
-      const left = !compact && x < area.width / 2;
+      const left =
+        !compact && (align === "end" ? false : align === "start" ? true : x < area.width / 2);
       applyMenuPlacement(
         panel,
         placePanel({ x, y, area, panel: { width: w, height: h }, below, left }),
+        { area, y },
       );
     };
-    const observer = new ResizeObserver(place);
+    const observer = new ResizeObserver(() => {
+      place();
+      updateOverflow();
+    });
     observer.observe(panel);
     observer.observe(dialog);
+    observer.observe(scroll);
+    for (const child of Array.from(scroll.children)) observer.observe(child);
+    scroll.addEventListener("scroll", updateOverflow, { passive: true });
     place();
+    updateOverflow();
     return () => {
+      scroll.removeEventListener("scroll", updateOverflow);
       observer.disconnect();
       dialog.close();
     };
-  }, [anchor, compact, center]);
+  }, [anchor, align, compact, center]);
   return (
     <dialog
       ref={ref}
@@ -151,7 +229,9 @@ export function Menu({
       }}
     >
       <div className={"menu" + (compact ? " compact" : "") + (center ? " centered" : "")}>
-        <section className="glass pop scroll">{children}</section>
+        <section className="glass pop">
+          <div className="pop-scroll scroll">{children}</div>
+        </section>
         <button className="glass primary icon" aria-label={"Close " + title} onClick={close}>
           <X />
         </button>

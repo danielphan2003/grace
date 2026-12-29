@@ -909,6 +909,7 @@ export function Library(props: Props) {
   };
   const fileInputRef = useRef<HTMLInputElement>(null);
   const folderInputRef = useRef<HTMLInputElement>(null);
+  const tabsRef = useRef<HTMLDivElement>(null);
   const [dragActive, setDragActive] = useState(false);
   const suggestionsEnabled =
     root &&
@@ -954,6 +955,28 @@ export function Library(props: Props) {
     ? player.getRecognitionTarget()
     : null;
   const isEmptyLibrary = !state.tracks.length && !group && !searching && !memoriesTab;
+  const tabsVisible = (!isEmptyLibrary || recognition || state.memories.length > 0) && root;
+  // oxlint-disable-next-line grace/no-unreasoned-state-sync -- observe the horizontally scrolling library tab strip so its edge scroll fades track scroll position and viewport width
+  useEffect(() => {
+    const strip = tabsRef.current;
+    if (!strip) return;
+    const update = () => {
+      const remaining = strip.scrollWidth - strip.clientWidth - strip.scrollLeft;
+      if (strip.scrollLeft > 2) strip.dataset.overflowStart = "true";
+      else delete strip.dataset.overflowStart;
+      if (remaining > 2) strip.dataset.overflowEnd = "true";
+      else delete strip.dataset.overflowEnd;
+    };
+    const observer = new ResizeObserver(update);
+    observer.observe(strip);
+    for (const button of strip.querySelectorAll("button")) observer.observe(button);
+    strip.addEventListener("scroll", update, { passive: true });
+    update();
+    return () => {
+      observer.disconnect();
+      strip.removeEventListener("scroll", update);
+    };
+  }, [tabsVisible]);
 
   const searchBox = <SearchField input={props.input} query={query} onQuery={props.onQuery} />;
   const previous = (
@@ -1060,8 +1083,8 @@ export function Library(props: Props) {
         )}
       </div>
       {!isEmptyLibrary && !mobile && !group && searchBox}
-      {(!isEmptyLibrary || recognition || state.memories.length > 0) && root && (
-        <div className="tabs" role="tablist" aria-label="Library views">
+      {tabsVisible && (
+        <div className="tabs" role="tablist" aria-label="Library views" ref={tabsRef}>
           {filters.map((value, i) => (
             <button
               key={value}

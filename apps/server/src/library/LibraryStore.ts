@@ -229,6 +229,11 @@ export interface RecordPlayOptions {
   readonly source?: PlayEventSource | undefined;
 }
 
+interface RecordPlayBatchOptions extends RecordPlayOptions {
+  /** If any track is missing, return an empty batch without writing any plays. */
+  readonly requireAllTracks?: boolean;
+}
+
 export interface UserTasteProfile {
   readonly favoriteTrackIds: ReadonlySet<string>;
   readonly trackPlayCounts: ReadonlyMap<string, number>;
@@ -709,7 +714,7 @@ export class LibraryStore extends Context.Service<
     readonly recordPlayBatch: (
       userId: UserId,
       inputs: ReadonlyArray<RecordPlayInput>,
-      options?: RecordPlayOptions,
+      options?: RecordPlayBatchOptions,
     ) => Effect.Effect<
       {
         readonly entries: ReadonlyArray<ListeningHistoryEntry>;
@@ -6471,7 +6476,7 @@ const make = Effect.gen(function* () {
   const recordPlayBatch = Effect.fn("LibraryStore.recordPlayBatch")(function* (
     userId: UserId,
     inputs: ReadonlyArray<RecordPlayInput>,
-    options?: RecordPlayOptions,
+    options?: RecordPlayBatchOptions,
   ) {
     if (inputs.length === 0) {
       return { entries: [], cursor: SyncCursor.make(0) };
@@ -6481,6 +6486,9 @@ const make = Effect.gen(function* () {
     const preservePosition = options?.preservePosition === true;
     const uniqueTrackIds = [...new Set(inputs.map((input) => input.trackId))];
     const tracks = yield* getTracksByIds(uniqueTrackIds);
+    if (options?.requireAllTracks && tracks.length !== uniqueTrackIds.length) {
+      return { entries: [], cursor: SyncCursor.make(0) };
+    }
     const trackById = new Map(tracks.map((track) => [track.id, track]));
     const prepared = inputs.map((input) => ({
       trackId: input.trackId,

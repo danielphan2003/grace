@@ -11,7 +11,6 @@ import {
   type ArtistTopSong,
   type CreateMusicMemoryInput,
   type DiscoveryLyricsResponse,
-  LibraryStats,
   type ListeningHistoryEntry,
   LyricsCandidate,
   LyricsDocument,
@@ -194,11 +193,7 @@ export const loadLibraryStats = Effect.fn("GraceOperations.loadLibraryStats")(fu
     store.getStatsGeneration(),
     store.getUserSyncCursor(userId),
   ]);
-  const libStats = yield* store.stats();
-  const stats = LibraryStats.make({
-    ...libStats,
-    syncCursor: userSyncCursor,
-  });
+  const stats = yield* store.stats(userSyncCursor);
   return { generation, userSyncCursor, stats };
 });
 

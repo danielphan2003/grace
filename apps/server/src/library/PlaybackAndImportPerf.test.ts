@@ -193,6 +193,38 @@ describe("Playback and import perf regressions", () => {
     },
   );
 
+  it.effect("saves queue revisions without reading the previous track IDs", () => {
+    const queries: string[] = [];
+    return Effect.gen(function* () {
+      const store = yield* LibraryStore.LibraryStore;
+      const user = yield* store.upsertUser({
+        username: "queue_replace",
+        displayName: "Queue Replace",
+        role: "member",
+      });
+      const a = TrackId.make("trk_1");
+      const b = TrackId.make("trk_2");
+      for (const [trackIds, revision, membershipRevision] of [
+        [[a, b], 1, 1],
+        [[a, b], 2, 1],
+        [[b, a], 3, 3],
+        [[b, a], 4, 3],
+      ] as const) {
+        queries.length = 0;
+        const input = {
+          trackIds,
+          currentIndex: revision % 2,
+          positionMs: revision * 100,
+          isPlaying: true,
+        };
+        const saved = yield* store.saveQueue(user.id, input);
+        expect(countMatching(queries, "playback_queues")).toBe(1);
+        expect(saved).toMatchObject({ ...input, revision, membershipRevision });
+        expect(yield* store.getQueue(user.id)).toEqual(saved);
+      }
+    }).pipe(Effect.provide(makeSpiedStoreLayer(queries)));
+  });
+
   it.effect(
     "skips track_ids_json on applied updatePlaybackState and returns full queue on conflict",
     () => {

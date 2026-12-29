@@ -1160,6 +1160,7 @@ const QueueRevisionRow = Schema.Struct({
   revision: Schema.Int,
   membership_revision: Schema.Int,
 });
+const decodeSavedQueueRevision = Schema.decodeUnknownEffect(Schema.Tuple([QueueRevisionRow]));
 const decodeQueueRevisionRows = Schema.decodeUnknownEffect(Schema.Array(QueueRevisionRow));
 
 const ArtistRow = Schema.Struct({
@@ -5026,45 +5027,34 @@ const make = Effect.gen(function* () {
     now: number,
   ) {
     const encodedIds = yield* encodeTrackIdsJson(input.trackIds);
-    const existing = yield* readQueueRow(writer, userId);
-    const nextRevision = existing !== undefined ? existing.revision + 1 : 1;
-    const nextMembershipRevision =
-      existing === undefined
-        ? 1
-        : encodedIds !== existing.track_ids_json
-          ? nextRevision
-          : existing.membership_revision;
-    if (existing === undefined) {
-      yield* writer`
-        INSERT INTO playback_queues (
-          user_id, track_ids_json, current_index, position_ms, is_playing, revision, membership_revision, updated_at_ms
-        ) VALUES (
-          ${userId}, ${encodedIds}, ${input.currentIndex}, ${input.positionMs},
-          ${input.isPlaying ? 1 : 0}, ${nextRevision}, ${nextMembershipRevision}, ${now}
-        )
-      `;
-    } else {
-      yield* writer`
-        UPDATE playback_queues
-        SET
-          track_ids_json = ${encodedIds},
-          current_index = ${input.currentIndex},
-          position_ms = ${input.positionMs},
-          is_playing = ${input.isPlaying ? 1 : 0},
-          revision = ${nextRevision},
-          membership_revision = ${nextMembershipRevision},
-          updated_at_ms = ${now}
-        WHERE user_id = ${userId}
-      `;
-    }
+    const [saved] = yield* writer`
+      INSERT INTO playback_queues (
+        user_id, track_ids_json, current_index, position_ms, is_playing, revision, membership_revision, updated_at_ms
+      ) VALUES (
+        ${userId}, ${encodedIds}, ${input.currentIndex}, ${input.positionMs},
+        ${input.isPlaying ? 1 : 0}, 1, 1, ${now}
+      )
+      ON CONFLICT(user_id) DO UPDATE SET
+        track_ids_json = excluded.track_ids_json,
+        current_index = excluded.current_index,
+        position_ms = excluded.position_ms,
+        is_playing = excluded.is_playing,
+        revision = playback_queues.revision + 1,
+        membership_revision = CASE
+          WHEN playback_queues.track_ids_json = excluded.track_ids_json THEN playback_queues.membership_revision
+          ELSE playback_queues.revision + 1
+        END,
+        updated_at_ms = excluded.updated_at_ms
+      RETURNING revision, membership_revision
+    `.pipe(Effect.flatMap(decodeSavedQueueRevision));
     const nextQueue = PlaybackQueueState.make({
       userId,
       trackIds: input.trackIds,
       currentIndex: input.currentIndex,
       positionMs: input.positionMs,
       isPlaying: input.isPlaying,
-      revision: nextRevision,
-      membershipRevision: nextMembershipRevision,
+      revision: saved.revision,
+      membershipRevision: saved.membership_revision,
       updatedAtMs: now,
     });
     const payload = yield* encodeQueueJson(nextQueue);

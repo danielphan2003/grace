@@ -74,10 +74,20 @@ private constructor(
   override fun dismiss() {
     wantsPresented = false
     ownerRegistry.remove(modalId)
-    mainHandler.post {
-      val current = dialogFragment ?: return@post
+    val runDismiss = {
+      val current = dialogFragment
       dialogFragment = null
-      if (current.isAdded) current.dismissAllowingStateLoss()
+      if (current != null && current.isAdded) {
+        // React has already begun tearing down the sheet's view tree on programmatic goBack();
+        // avoid sliding an empty blank BottomSheetDialog down during dismiss.
+        (current.dialog as? BottomSheetDialog)?.dismissWithAnimation = false
+        current.dismissAllowingStateLoss()
+      }
+    }
+    if (Looper.myLooper() == Looper.getMainLooper()) {
+      runDismiss()
+    } else {
+      mainHandler.post(runDismiss)
     }
   }
 

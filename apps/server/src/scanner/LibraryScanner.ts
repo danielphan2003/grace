@@ -99,7 +99,7 @@ const MAX_EMBEDDED_COVER_BYTES = 20 * 1024 * 1024;
 const SCAN_STAT_CONCURRENCY = 8;
 const SCAN_BATCH_SIZE = 256;
 
-interface ProbedTrackMetadata {
+export interface ProbedTrackMetadata {
   readonly codec?: AudioCodec;
   readonly sampleRateHz: number | undefined;
   readonly bitDepth: number | undefined;
@@ -518,13 +518,39 @@ const probeWithMediabunny = async (
   }
 };
 
+export const mergeProbedFallback = (
+  fast: ProbedTrackMetadata,
+  fallback: ProbedTrackMetadata,
+): ProbedTrackMetadata => ({
+  ...fallback,
+  ...fast,
+  durationMs: fast.durationMs > 0 ? fast.durationMs : fallback.durationMs,
+  bitrateKbps: fast.bitrateKbps ?? fallback.bitrateKbps,
+  sampleRateHz: fast.sampleRateHz ?? fallback.sampleRateHz,
+  bitDepth: fast.bitDepth ?? fallback.bitDepth,
+  title: fast.title ?? fallback.title,
+  artist: fast.artist ?? fallback.artist,
+  artists: fast.artists.length > 0 ? fast.artists : fallback.artists,
+  album: fast.album ?? fallback.album,
+  trackNumber: fast.trackNumber ?? fallback.trackNumber,
+  discNumber: fast.discNumber ?? fallback.discNumber,
+  replayGainTrackDb: fast.replayGainTrackDb ?? fallback.replayGainTrackDb,
+  replayGainAlbumDb: fast.replayGainAlbumDb ?? fallback.replayGainAlbumDb,
+  replayGainTrackPeak: fast.replayGainTrackPeak ?? fallback.replayGainTrackPeak,
+  replayGainAlbumPeak: fast.replayGainAlbumPeak ?? fallback.replayGainAlbumPeak,
+  embeddedLyrics: fast.embeddedLyrics ?? fallback.embeddedLyrics,
+  picture: fast.picture ?? fallback.picture,
+});
+
 const probeNonFlacTrack = async (
   absPath: string,
   sizeBytes: number,
 ): Promise<ProbedTrackMetadata | undefined> => {
   const fast = await probeWithMediabunny(absPath, sizeBytes);
-  if (fast !== undefined) return fast;
-  return probeWithFfprobe(absPath);
+  if (fast !== undefined && fast.durationMs > 0) return fast;
+  const fallback = await probeWithFfprobe(absPath);
+  if (fallback === undefined) return fast;
+  return fast === undefined ? fallback : mergeProbedFallback(fast, fallback);
 };
 
 const sha256Hex = (data: string | Uint8Array): string =>

@@ -1811,4 +1811,56 @@ describe("@grace/server/scanner", () => {
         expect(incrementalState).toEqual(fullState);
       }).pipe(Effect.provide(BunServices.layer)),
   );
+
+  it("merges ffprobe fallback metadata when the fast probe omits duration", () => {
+    const picture = { mimeType: "image/jpeg", data: new Uint8Array([0xff, 0xd8, 0xff]) };
+    const merged = LibraryScanner.mergeProbedFallback(
+      {
+        codec: "mp3",
+        sampleRateHz: 44_100,
+        bitDepth: undefined,
+        durationMs: 0,
+        bitrateKbps: undefined,
+        title: "Make You Mine",
+        artist: undefined,
+        artists: [],
+        album: undefined,
+        trackNumber: undefined,
+        discNumber: undefined,
+        replayGainTrackDb: undefined,
+        replayGainAlbumDb: undefined,
+        replayGainTrackPeak: undefined,
+        replayGainAlbumPeak: undefined,
+        embeddedLyrics: undefined,
+        picture,
+      },
+      {
+        codec: "mp3",
+        sampleRateHz: 44_100,
+        bitDepth: undefined,
+        durationMs: 232_907,
+        bitrateKbps: 334,
+        title: "Fallback Title",
+        artist: "PUBLIC",
+        artists: ["PUBLIC"],
+        album: "Make You Mine",
+        trackNumber: 1,
+        discNumber: 1,
+        replayGainTrackDb: undefined,
+        replayGainAlbumDb: undefined,
+        replayGainTrackPeak: undefined,
+        replayGainAlbumPeak: undefined,
+        embeddedLyrics: undefined,
+        picture: undefined,
+      },
+    );
+
+    expect(merged.durationMs).toBe(232_907);
+    expect(merged.bitrateKbps).toBe(334);
+    expect(merged.title).toBe("Make You Mine");
+    expect(merged.artist).toBe("PUBLIC");
+    expect(merged.artists).toEqual(["PUBLIC"]);
+    expect(merged.album).toBe("Make You Mine");
+    expect(merged.picture).toBe(picture);
+  });
 });

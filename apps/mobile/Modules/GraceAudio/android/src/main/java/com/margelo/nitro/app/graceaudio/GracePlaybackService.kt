@@ -1133,6 +1133,7 @@ object GraceAudioController {
           (code == PlaybackException.ERROR_CODE_IO_BAD_HTTP_STATUS && error.message?.contains("401") == true)
         val isPermanentHttpStatus = httpStatus == 403 || httpStatus == 404 || httpStatus == 410
         val isDecoderOrAudioError = code in 4000..5999
+        val isParsingError = code in 3000..3999
         val isCacheOrMediaError =
           code in 3000..4999 ||
           code == PlaybackException.ERROR_CODE_IO_UNSPECIFIED ||
@@ -1151,9 +1152,10 @@ object GraceAudioController {
           val path = Uri.parse(activeUri).path
           path.isNullOrBlank() || !File(path).exists()
         }.getOrDefault(false)
+        val isLocalParsingError = isLocal && isParsingError
 
         val maxRetries = if (httpStatus in setOf(502, 503, 504)) 1 else RETRY_DELAYS_MS.size
-        if (!isAuthError && !isPermanentHttpStatus && !isMissingLocalFile && idx in 0 until created.mediaItemCount) {
+        if (!isAuthError && !isPermanentHttpStatus && !isMissingLocalFile && !isLocalParsingError && idx in 0 until created.mediaItemCount) {
           if (!isLocal && !hasInternetConnection()) {
             lastError = "Waiting for connection..."
             retryResumePosMs = pos
@@ -1166,7 +1168,11 @@ object GraceAudioController {
             val delayMs = RETRY_DELAYS_MS[attempt]
             retryResumePosMs = pos
             // Keep first retry silent so transient HTTP/2 or handoff blips recover seamlessly.
-            lastError = if (attempt == 0) "" else "Reconnecting..."
+            lastError = when {
+              attempt == 0 -> ""
+              isParsingError || isDecoderOrAudioError || isLocal -> "Retrying playback..."
+              else -> "Reconnecting..."
+            }
             val shouldEvictCache = !isLocal && (isCacheOrMediaError || attempt >= 1)
             val gen = retryGeneration
             retryRunnable?.let { mainHandler.removeCallbacks(it) }

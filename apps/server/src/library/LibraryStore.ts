@@ -756,7 +756,7 @@ export class LibraryStore extends Context.Service<
       options?: { readonly favoriteEvents?: "snapshot" | "delta" | undefined },
     ) => Effect.Effect<SyncEventsResponse, LibraryStoreError>;
     readonly getUserSyncCursor: (userId: UserId) => Effect.Effect<SyncCursor, LibraryStoreError>;
-    readonly stats: () => Effect.Effect<LibraryStats, LibraryStoreError>;
+    readonly stats: (capturedCursor?: SyncCursor) => Effect.Effect<LibraryStats, LibraryStoreError>;
   }
 >()("@grace/server/library/LibraryStore") {}
 
@@ -8709,7 +8709,7 @@ const make = Effect.gen(function* () {
     };
   }, storeError("LibraryStore.listSyncEvents"));
 
-  const stats = Effect.fn("LibraryStore.stats")(function* () {
+  const stats = Effect.fn("LibraryStore.stats")(function* (capturedCursor?: SyncCursor) {
     let catalogCounts = cachedCatalogCounts;
     if (catalogCounts === undefined) {
       const generationBefore = catalogCountsGeneration;
@@ -8741,13 +8741,13 @@ const make = Effect.gen(function* () {
         cachedMemoryCount = memoryCount;
       }
     }
-    const syncCursor = yield* readMaxSyncCursor(reader);
+    const syncCursor = capturedCursor ?? SyncCursor.make(yield* readMaxSyncCursor(reader));
     return LibraryStats.make({
       trackCount: catalogCounts.trackCount,
       albumCount: catalogCounts.albumCount,
       artistCount: catalogCounts.artistCount,
       memoryCount,
-      syncCursor: SyncCursor.make(syncCursor),
+      syncCursor,
     });
   }, storeError("LibraryStore.stats"));
 

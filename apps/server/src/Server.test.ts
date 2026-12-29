@@ -47,6 +47,7 @@ import * as Option from "effect/Option";
 import * as Path from "effect/Path";
 import * as Reactivity from "effect/reactivity/Reactivity";
 import * as SqlClient from "effect/sql/SqlClient";
+import * as Statement from "effect/sql/Statement";
 import * as Stream from "effect/Stream";
 import * as TestClock from "effect/testing/TestClock";
 import * as HttpRouter from "effect/http/HttpRouter";
@@ -56,6 +57,7 @@ import * as HttpServerRequest from "effect/http/HttpServerRequest";
 import * as AuthService from "./auth/AuthService.ts";
 import * as Cli from "./cli.ts";
 import * as ServerConfig from "./config/ServerConfig.ts";
+import * as GraceOperations from "./http/GraceOperations.ts";
 import * as AudioMuseClient from "./library/AudioMuseClient.ts";
 import * as CoverVariants from "./library/CoverVariants.ts";
 import * as LibraryStore from "./library/LibraryStore.ts";
@@ -3700,6 +3702,47 @@ describe("@grace/server", () => {
       expect(idle.events).toEqual([]);
       expect(idle.hasMore).toBe(false);
       expect(idle.serverMaxCursor).toBe(full.serverMaxCursor);
+    }).pipe(Effect.provide(testServicesLayer)),
+  );
+
+  it.effect("keeps library stats cursors scoped across cold and warm count caches", () =>
+    Effect.gen(function* () {
+      const store = yield* LibraryStore.LibraryStore;
+      const first = yield* store.upsertUser({
+        username: "first",
+        displayName: "First",
+        role: "admin",
+      });
+      const second = yield* store.upsertUser({
+        username: "second",
+        displayName: "Second",
+        role: "member",
+      });
+      const shared = yield* store.upsertTrack({ track: sampleTrack, filePath: "stats.flac" });
+      yield* store.setFavorite(second.id, sampleTrack.id, true);
+      const latest = yield* store.getGlobalSyncCursor();
+      expect(latest).toBeGreaterThan(shared);
+
+      let queryCount = 0;
+      const trace: Statement.Transformer = (statement) => {
+        queryCount += 1;
+        return Effect.succeed(statement);
+      };
+      for (const [user, cursor, expectedQueries] of [
+        [first, shared, 3],
+        [second, latest, 1],
+        [first, shared, 1],
+      ] as const) {
+        queryCount = 0;
+        const snapshot = yield* GraceOperations.loadLibraryStats(user.id).pipe(
+          Effect.provideService(Statement.CurrentTransformer, trace),
+        );
+        expect(queryCount).toBe(expectedQueries);
+        expect(snapshot.userSyncCursor).toBe(cursor);
+        expect(snapshot.stats.syncCursor).toBe(cursor);
+        expect(snapshot.stats.trackCount).toBe(1);
+      }
+      expect((yield* store.stats()).syncCursor).toBe(latest);
     }).pipe(Effect.provide(testServicesLayer)),
   );
 

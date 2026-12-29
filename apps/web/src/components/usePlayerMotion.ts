@@ -39,7 +39,7 @@ function controller(root: HTMLElement, initial: boolean) {
       skin.style.transform = "translateY(" + y + "px)";
       skin.style.insetInline = inset * q + "px";
       skin.style.height = height + (totalHeight - height) * p + "px";
-      skin.style.borderRadius = 23 * q + "px";
+      skin.style.borderRadius = 34 * q + "px";
       haze.style.opacity = String(p);
       art.style.transform =
         "translate(" + dx * q + "px," + dy * q + "px) scale(" + (scale + (1 - scale) * p) + ")";

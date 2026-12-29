@@ -23,10 +23,12 @@ import {
   Download,
   FolderOpen,
   Heart,
+  ListFilter,
   MapPin,
   Play,
   RefreshCw,
   Search,
+  Settings,
   Settings2,
   Shuffle,
   Sparkles,
@@ -1005,33 +1007,57 @@ export function Library(props: Props) {
                 </>
               )}
             </h1>
-            {!isEmptyLibrary && (
-              <button
-                className="sort"
-                aria-label={"Sort library, " + sort}
-                aria-haspopup="dialog"
-                onClick={(e) => onSort(e.currentTarget)}
-              >
-                <ArrowDownWideNarrow />
-                <span>{sort}</span>
-              </button>
-            )}
-            {mobile && !isEmptyLibrary && (
-              <button className="icon" aria-label="Search" onClick={onSearch}>
-                <Search />
-              </button>
+            {!isEmptyLibrary && mobile ? (
+              <div className="browser-actions" role="group" aria-label="Library actions">
+                <button className="toolbar-seg" aria-label="Search library" onClick={onSearch}>
+                  <Search />
+                </button>
+                <button
+                  className="toolbar-seg"
+                  aria-label={"Sort library, " + sort}
+                  aria-haspopup="dialog"
+                  onClick={(e) => onSort(e.currentTarget)}
+                >
+                  <ListFilter />
+                </button>
+                <button
+                  className="toolbar-seg"
+                  ref={props.settingsButton}
+                  aria-label="Settings"
+                  aria-haspopup="dialog"
+                  onClick={(e) => onSettings(e.currentTarget)}
+                >
+                  <Settings />
+                </button>
+              </div>
+            ) : (
+              <>
+                {!isEmptyLibrary && (
+                  <button
+                    className="sort"
+                    aria-label={"Sort library, " + sort}
+                    aria-haspopup="dialog"
+                    onClick={(e) => onSort(e.currentTarget)}
+                  >
+                    <ArrowDownWideNarrow />
+                    <span>{sort}</span>
+                  </button>
+                )}
+              </>
             )}
           </>
         )}
-        <button
-          className="icon"
-          ref={props.settingsButton}
-          aria-label="Settings"
-          aria-haspopup="dialog"
-          onClick={(e) => onSettings(e.currentTarget)}
-        >
-          <Settings2 />
-        </button>
+        {(!mobile || isEmptyLibrary || group || searching) && (
+          <button
+            className="icon"
+            ref={props.settingsButton}
+            aria-label="Settings"
+            aria-haspopup="dialog"
+            onClick={(e) => onSettings(e.currentTarget)}
+          >
+            <Settings2 />
+          </button>
+        )}
       </div>
       {!isEmptyLibrary && !mobile && !group && searchBox}
       {(!isEmptyLibrary || recognition || state.memories.length > 0) && root && (
@@ -1070,30 +1096,36 @@ export function Library(props: Props) {
           ))}
         </div>
       )}
-      {!isEmptyLibrary && root && state.environments.length > 1 && (
-        <div className="env-filter-row" role="group" aria-label="Filter by environment">
-          <button
-            type="button"
-            className="env-pill"
-            aria-pressed={state.environmentFilter === "all"}
-            onClick={() => player.setEnvironmentFilter("all")}
-          >
-            All
-          </button>
-          {state.environments.map((env) => (
+      {(() => {
+        const filterableEnvs = state.environments.filter(
+          (env) => env.kind !== "local" || env.trackCount > 0,
+        );
+        if (isEmptyLibrary || !root || filterableEnvs.length <= 1) return null;
+        return (
+          <div className="env-filter-row" role="group" aria-label="Filter by environment">
             <button
-              key={env.id}
               type="button"
               className="env-pill"
-              aria-pressed={state.environmentFilter === env.id}
-              onClick={() => player.setEnvironmentFilter(env.id)}
+              aria-pressed={state.environmentFilter === "all"}
+              onClick={() => player.setEnvironmentFilter("all")}
             >
-              <span className={`env-status-dot status-${env.status}`} aria-hidden="true" />
-              <span className="truncate">{env.name}</span>
+              All
             </button>
-          ))}
-        </div>
-      )}
+            {filterableEnvs.map((env) => (
+              <button
+                key={env.id}
+                type="button"
+                className="env-pill"
+                aria-pressed={state.environmentFilter === env.id}
+                onClick={() => player.setEnvironmentFilter(env.id)}
+              >
+                <span className={`env-status-dot status-${env.status}`} aria-hidden="true" />
+                <span className="truncate">{env.name}</span>
+              </button>
+            ))}
+          </div>
+        );
+      })()}
       {!!selection.length && (
         <div className="choices selection">
           <button onClick={back}>Cancel</button>

@@ -1,6 +1,6 @@
 import { formatDuration } from "@grace/client-runtime";
 import type { Track } from "@grace/contracts";
-import { ArrowDown, ArrowUp, Disc3, GripHorizontal, ListStart, X } from "lucide-react";
+import { ArrowDown, ArrowUp, Disc3, ListStart, ListX, MoreHorizontal, X } from "lucide-react";
 import { useRef, useState } from "react";
 import { gracePlayerStore as player, type GracePlayerState } from "../audio/GracePlayerStore.ts";
 import { createLongPressHandlers } from "../lib/longPress.ts";
@@ -72,11 +72,19 @@ export function Queue({
   return (
     <>
       <div className="page-head">
-        <h2>Up next</h2>
-        <small>
-          {rows.length} {rows.length === 1 ? "track" : "tracks"} ·{" "}
-          {minutes >= 60 ? formatLongDuration(duration) : formatDuration(duration)}
-        </small>
+        <div className="page-head-title">
+          <h2>Up next</h2>
+          <small>
+            {rows.length} {rows.length === 1 ? "song" : "songs"} ·{" "}
+            {minutes >= 60 ? formatLongDuration(duration) : formatDuration(duration)}
+          </small>
+        </div>
+        {state.queue.length > 0 && (
+          <button className="clear-pill" onClick={clearQueue}>
+            <ListX size={15} />
+            <span>Clear</span>
+          </button>
+        )}
       </div>
       <div className="sr-only" aria-live="polite">
         {announcement}
@@ -85,13 +93,6 @@ export function Queue({
         tracks={rows}
         className="queue"
         before={!rows.length && <p className="empty">End of queue</p>}
-        after={
-          state.queue.length > 0 && (
-            <button className="clear" onClick={clearQueue}>
-              Clear queue
-            </button>
-          )
-        }
         renderRow={(track, i) => {
           const index = i + first;
           const openMenu = (anchor: MenuAnchor) => setAction({ index, anchor, queue: state.queue });
@@ -166,7 +167,7 @@ export function Queue({
                 onPointerCancel={(e) => finish(index, e.pointerId, true)}
                 onLostPointerCapture={(e) => finish(index, e.pointerId, true)}
               >
-                <GripHorizontal />
+                <MoreHorizontal />
               </button>
             </div>
           );

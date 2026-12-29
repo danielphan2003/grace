@@ -88,9 +88,19 @@ export function Menu({
     const trigger = isPointAnchor(anchor) ? null : anchor.getBoundingClientRect();
     dialog.showModal();
     const place = () => {
+      const sheet = !compact && window.matchMedia("(max-width: 560px)").matches;
+      if (sheet) {
+        panel.classList.remove("below", "left");
+        panel.style.removeProperty("left");
+        panel.style.removeProperty("top");
+        panel.style.removeProperty("--origin");
+        return;
+      }
       if (center) {
+        panel.classList.remove("below", "left");
         panel.style.left = "50%";
         panel.style.top = "50%";
+        panel.style.removeProperty("--origin");
         return;
       }
       const area = dialog.getBoundingClientRect();

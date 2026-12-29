@@ -8,6 +8,7 @@ import { Check, Languages, RefreshCw, Search } from "lucide-react";
 import { Fragment, memo, useEffect, useRef, useState, useSyncExternalStore } from "react";
 import { gracePlayerStore as player, type GracePlayerState } from "../audio/GracePlayerStore.ts";
 import { LyricsSearchModal } from "./LyricsSearchModal.tsx";
+import type { MenuAnchor } from "./Menu.tsx";
 
 const cjk = /[\u3040-\u30ff\u3400-\u9fff\uac00-\ud7af]/u;
 const legacyGap = (previous: LyricWord, next: LyricWord): string =>
@@ -70,9 +71,10 @@ export function KaraokeLyrics({ state }: { state: GracePlayerState }) {
     activeLyric: { lineIndex, wordIndex, wordProgress },
     positionMs,
   } = lyricClock;
-  const { lyricsPrefs: prefs, lyrics, lyricsStatus, currentTrack: track, audio } = state;
+  const { lyricsPrefs: prefs, lyrics: rawLyrics, lyricsStatus, currentTrack: track, audio } = state;
+  const lyrics = track && rawLyrics?.trackId === track.id ? rawLyrics : null;
   const [follow, setFollow] = useState(prefs.autoScroll);
-  const [searchOpen, setSearchOpen] = useState(false);
+  const [searchAnchor, setSearchAnchor] = useState<MenuAnchor | null>(null);
   const ref = useRef<HTMLButtonElement>(null);
   const instrumental = track ? isLikelyInstrumentalTrack(track) : false;
   const canRefetchLyrics =
@@ -216,7 +218,7 @@ export function KaraokeLyrics({ state }: { state: GracePlayerState }) {
             </button>
           )}
           {canRefetchLyrics && (
-            <button onClick={() => setSearchOpen(true)}>
+            <button aria-haspopup="dialog" onClick={(e) => setSearchAnchor(e.currentTarget)}>
               <RefreshCw size={14} />
               Refetch
             </button>
@@ -242,7 +244,11 @@ export function KaraokeLyrics({ state }: { state: GracePlayerState }) {
             <>
               No lyrics found
               {canSearchLyrics && (
-                <button className="button" onClick={() => setSearchOpen(true)}>
+                <button
+                  className="button"
+                  aria-haspopup="dialog"
+                  onClick={(e) => setSearchAnchor(e.currentTarget)}
+                >
                   <Search size={14} />
                   Search lyrics
                 </button>
@@ -308,11 +314,12 @@ export function KaraokeLyrics({ state }: { state: GracePlayerState }) {
           )}
         </div>
       )}
-      {searchOpen && track && (
+      {searchAnchor && track && (
         <LyricsSearchModal
           track={track}
-          currentLyrics={lyrics?.trackId === track.id ? lyrics : null}
-          close={() => setSearchOpen(false)}
+          anchor={searchAnchor}
+          currentLyrics={lyrics}
+          close={() => setSearchAnchor(null)}
         />
       )}
     </>

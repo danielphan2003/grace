@@ -58,6 +58,18 @@ interface Props {
   onGroup: (kind: "album" | "artist", track: Track, artist?: string) => void;
   onSong: (track: Track, anchor: MenuAnchor) => void;
 }
+function formatCodecBadge(track: Track): string {
+  const parts: string[] = [];
+  const codec = track.codec.trim().toUpperCase();
+  if (codec) parts.push(codec);
+  if (track.bitDepth && track.bitDepth > 0) parts.push(`${track.bitDepth}-bit`);
+  if (track.sampleRateHz && track.sampleRateHz > 0) {
+    const khz = track.sampleRateHz / 1000;
+    const formatted = Number.isInteger(khz) ? String(khz) : khz.toFixed(1);
+    parts.push(`${formatted} kHz`);
+  }
+  return parts.join(" · ");
+}
 const currentDuration = (state: GracePlayerState, track: Track) =>
   (state.currentTrack && state.audio.durationMs) || track.durationMs;
 function PlayButton({ state, big = false }: { state: GracePlayerState; big?: boolean }) {
@@ -156,7 +168,7 @@ function Timeline({
   const position = state.currentTrack ? clock.positionMs : 0;
   const remaining = Math.max(0, duration - position);
   const onDemand = state.onDemand[track.id];
-  const codec = track.codec.trim().toUpperCase();
+  const codec = formatCodecBadge(track);
   const readyTrack = onDemand?.upgradeStatus === "ready" ? onDemand.upgradedTrack : undefined;
   const formatLabel = onDemand
     ? readyTrack
@@ -514,6 +526,16 @@ function Sheet({ state, track, mobile, layer, back, onGroup, clearQueue }: Props
             <small {...artistLongPress}>{formatTrackArtist(track)}</small>
           </span>
         </button>
+        {mobile && (
+          <button
+            className="icon"
+            aria-label="Previous"
+            disabled={!state.currentTrack}
+            onClick={() => player.playPrevious()}
+          >
+            <SkipBack fill="currentColor" />
+          </button>
+        )}
         <PlayButton state={state} />
         <button
           className="icon"
@@ -744,14 +766,6 @@ export function Listen(props: Props) {
         </div>
       )}
       <div className="expanded" inert={mini || !!layer} aria-hidden={mini || !!layer}>
-        {mobile && (
-          <div className="player-head">
-            <button className="icon" aria-label="Minimize player" onClick={back}>
-              <ChevronDown />
-            </button>
-            <span className="icon" aria-hidden="true" />
-          </div>
-        )}
         <div className="main-part">
           <div className="spot">{!mobile && artwork}</div>
           <div className="title-row">

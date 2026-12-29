@@ -6,9 +6,10 @@ import type {
   LyricsSyncLevel,
   Track,
 } from "@grace/contracts";
-import { Loader2, Search, X } from "lucide-react";
+import { Loader2, Search } from "lucide-react";
 import { useEffect, useRef, useState } from "react";
 import { gracePlayerStore as player } from "../audio/GracePlayerStore.ts";
+import { Menu, type MenuAnchor } from "./Menu.tsx";
 
 function describeCurrentLyrics(
   lyrics: LyricsDocument | null | undefined,
@@ -66,10 +67,12 @@ function formatSourceLabel(source: LyricsCandidateSource): string {
 
 export function LyricsSearchModal({
   track,
+  anchor,
   currentLyrics,
   close,
 }: {
   readonly track: Track;
+  readonly anchor: MenuAnchor;
   readonly currentLyrics?: LyricsDocument | null;
   readonly close: () => void;
 }) {
@@ -137,108 +140,96 @@ export function LyricsSearchModal({
   };
 
   return (
-    <div
-      className="sheet-backdrop"
-      role="presentation"
-      onClick={(e) => {
-        if (e.target === e.currentTarget) close();
-      }}
-    >
-      <div className="sheet" role="dialog" aria-modal="true" aria-label="Search lyrics">
-        <div className="sheet-head">
-          <h3>Search lyrics</h3>
-          <button type="button" className="icon-btn" aria-label="Close" onClick={close}>
-            <X size={18} />
-          </button>
+    <Menu center title="Search lyrics" anchor={anchor} close={close}>
+      <div className="metadata-modal">
+        <div className="lyrics-modal-head">
+          <h2 className="lyrics-modal-title">Search lyrics</h2>
+          <span
+            className={
+              currentLyricsInfo.aligned ? "metadata-badge cover-high" : "metadata-badge source"
+            }
+          >
+            {currentLyricsInfo.label}
+          </span>
         </div>
 
-        <div className="metadata-modal">
-          <p className="metadata-current">
-            <span className="meta">
-              <small
-                className={
-                  currentLyricsInfo.aligned
-                    ? "metadata-cover-tag metadata-cover-tag-high"
-                    : "metadata-cover-tag"
-                }
-              >
-                {currentLyricsInfo.label}
-              </small>
-            </span>
-          </p>
-
-          <form
-            className="metadata-search"
-            onSubmit={(e) => {
-              e.preventDefault();
-              void runSearch(query);
-            }}
+        <form
+          className="metadata-search"
+          onSubmit={(e) => {
+            e.preventDefault();
+            void runSearch(query);
+          }}
+        >
+          <input
+            type="search"
+            value={query}
+            onChange={(e) => setQuery(e.target.value)}
+            placeholder="Song or artist"
+            aria-label="Search lyrics"
+            disabled={applyingId !== null}
+          />
+          <button
+            type="submit"
+            className="metadata-btn"
+            disabled={loading || applyingId !== null || query.trim().length === 0}
           >
-            <input
-              type="search"
-              value={query}
-              onChange={(e) => setQuery(e.target.value)}
-              placeholder="Song or artist"
-              aria-label="Search lyrics"
-              disabled={applyingId !== null}
-            />
-            <button
-              type="submit"
-              className="metadata-btn"
-              disabled={loading || applyingId !== null || query.trim().length === 0}
-            >
-              <Search size={15} />
-              Search
-            </button>
-          </form>
+            <Search size={15} />
+            Search
+          </button>
+        </form>
 
-          {error && (
-            <p className="metadata-error" role="alert">
-              {error}
+        {error && (
+          <p className="metadata-error" role="alert">
+            {error}
+          </p>
+        )}
+
+        <div className="metadata-candidates" role="list" aria-label="Lyrics matches">
+          {loading ? (
+            <p className="metadata-empty">
+              <Loader2 size={16} className="spin" />
+              Searching...
             </p>
-          )}
-
-          <div className="metadata-candidates" role="list" aria-label="Lyrics matches">
-            {loading ? (
-              <p className="metadata-empty">
-                <Loader2 size={16} className="spin" />
-                Searching...
-              </p>
-            ) : candidates.length === 0 ? (
-              <p className="metadata-empty">No matches found.</p>
-            ) : (
-              candidates.map((candidate) => {
-                const isApplying = applyingId === candidate.id;
-                const meta = [
-                  candidate.artist,
-                  candidate.durationMs ? formatDuration(candidate.durationMs) : null,
-                  formatSyncLabel(candidate.syncLevel),
-                  formatSourceLabel(candidate.source),
-                ]
-                  .filter(Boolean)
-                  .join(" · ");
-                return (
-                  <button
-                    key={candidate.id}
-                    type="button"
-                    role="listitem"
-                    className="metadata-candidate"
-                    disabled={applyingId !== null}
-                    onClick={() => void applyCandidate(candidate)}
-                  >
-                    <span className="meta">
-                      <strong>{candidate.title}</strong>
-                      <small>{meta}</small>
-                      {candidate.previewLines[0] && <small>{candidate.previewLines[0]}</small>}
+          ) : candidates.length === 0 ? (
+            <p className="metadata-empty">No matches found.</p>
+          ) : (
+            candidates.map((candidate) => {
+              const isApplying = applyingId === candidate.id;
+              const meta = [
+                candidate.artist,
+                candidate.durationMs ? formatDuration(candidate.durationMs) : null,
+                formatSyncLabel(candidate.syncLevel),
+                formatSourceLabel(candidate.source),
+              ]
+                .filter(Boolean)
+                .join(" · ");
+              return (
+                <button
+                  key={candidate.id}
+                  type="button"
+                  role="listitem"
+                  className="metadata-candidate"
+                  disabled={applyingId !== null}
+                  onClick={() => void applyCandidate(candidate)}
+                >
+                  <span className="metadata-candidate-body">
+                    <strong className="truncate">{candidate.title}</strong>
+                    <small className="truncate">{meta}</small>
+                    {candidate.previewLines[0] && (
+                      <small className="truncate">{candidate.previewLines[0]}</small>
+                    )}
+                  </span>
+                  {isApplying && (
+                    <span className="metadata-candidate-action" aria-hidden="true">
+                      <Loader2 size={16} className="spin" />
                     </span>
-                    {isApplying && <Loader2 size={15} className="spin" />}
-                  </button>
-                );
-              })
-            )}
-          </div>
+                  )}
+                </button>
+              );
+            })
+          )}
         </div>
       </div>
-    </div>
+    </Menu>
   );
 }

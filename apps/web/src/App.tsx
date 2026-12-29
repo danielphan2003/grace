@@ -352,7 +352,7 @@ export function App() {
           }}
           expand={() => change({ full: true, layer: null }, true)}
           back={back}
-          onLayer={(value) => change({ layer: value }, true)}
+          onLayer={(value) => change({ layer: value }, !activeLayer)}
           onGroup={openGroup}
           onSong={song}
         />

@@ -366,6 +366,7 @@ class MemoryIndexedDbFactory {
     readonly stores: ReadonlyArray<string>;
     readonly mode: string;
     puts: number;
+    gets: number;
   }> = [];
 
   open(name: string): IDBOpenDBRequest {
@@ -393,7 +394,7 @@ class MemoryIndexedDbFactory {
           for (const fn of txListeners.get(ev) ?? []) fn();
         };
         const storeNames = Array.isArray(storeName) ? storeName : [storeName];
-        const record = { stores: storeNames, mode, puts: 0 };
+        const record = { stores: storeNames, mode, puts: 0, gets: 0 };
         this.transactions.push(record);
         return {
           addEventListener: (ev: string, fn: () => void) => {
@@ -405,6 +406,7 @@ class MemoryIndexedDbFactory {
             const store = stores!.get(name ?? storeNames[0]!);
             return {
               get: (key: string) => {
+                record.gets += 1;
                 const req = {
                   result: undefined as unknown,
                   addEventListener: (ev: string, fn: () => void) => {
@@ -834,6 +836,62 @@ describe("LocalLibrary storage and import", () => {
     const picked = await pickLocalDirectoryFiles();
     expect(picked).toHaveLength(1);
     expect(picked![0]?.relativePath).toBe("Music/Album/song.flac");
+  });
+
+  it("shares one readonly transaction across simultaneous cold cover reads", async () => {
+    const factory = new MemoryIndexedDbFactory();
+    vi.stubGlobal("indexedDB", factory);
+    const covers = Array.from({ length: 24 }, (_, i) => new Uint8Array([137, 80, 78, 71, i]));
+    const files = covers.map((coverBytes, i) =>
+      createFakeFile(i + ".flac", buildFlacFile({ coverBytes }), "audio/flac"),
+    );
+    const { importedTracks } = await new LocalLibrary().importFiles(files, FIXED_NOW_MS);
+    const lib = new LocalLibrary();
+    const open = vi.spyOn(factory, "open");
+    const start = factory.transactions.length;
+    const blobs = await Promise.all(
+      importedTracks.map((track) => lib.readCoverBlob(track.coverHash!)),
+    );
+    expect(blobs).toHaveLength(covers.length);
+    for (const [i, blob] of blobs.entries()) {
+      expect(blob?.type).toBe("image/png");
+      expect(new Uint8Array(await blob!.arrayBuffer())).toEqual(covers[i]);
+    }
+    const reads = factory.transactions.slice(start);
+    expect(open).toHaveBeenCalledOnce();
+    expect(reads).toEqual([{ stores: ["covers"], mode: "readonly", gets: 24, puts: 0 }]);
+  });
+
+  it("keeps cold reads on either side of a cover write in separate transactions", async () => {
+    const factory = new MemoryIndexedDbFactory();
+    vi.stubGlobal("indexedDB", factory);
+    const reader = new LocalLibrary();
+    await Promise.all([
+      reader.readCoverBlob("a"),
+      new LocalLibrary()["idbDelete"]("covers", "b"),
+      reader.readCoverBlob("b"),
+    ]);
+    expect(factory.transactions.map((tx) => tx.mode)).toEqual([
+      "readonly",
+      "readwrite",
+      "readonly",
+    ]);
+  });
+
+  it("settles all cold reads when opening IndexedDB fails and allows retries", async () => {
+    const factory = new MemoryIndexedDbFactory();
+    vi.stubGlobal("indexedDB", factory);
+    const open = vi.spyOn(factory, "open").mockImplementationOnce(() => {
+      throw new DOMException("Unavailable");
+    });
+    const lib = new LocalLibrary();
+    expect(await Promise.all([lib.readCoverBlob("a"), lib.readCoverBlob("b")])).toEqual([
+      null,
+      null,
+    ]);
+    expect(open).toHaveBeenCalledOnce();
+    expect(await lib.readCoverBlob("a")).toBeNull();
+    expect(open).toHaveBeenCalledTimes(2);
   });
 
   it("loads tracks lazily without reading covers or creating cover object URLs", async () => {

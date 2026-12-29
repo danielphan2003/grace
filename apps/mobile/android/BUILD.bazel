@@ -263,8 +263,8 @@ android_binary(
         "applicationId": "me.c137.grace",
         "minSdkVersion": "28",
         "targetSdkVersion": "36",
-        "versionCode": "26122616",
-        "versionName": "0.5.64",
+        "versionCode": "26122617",
+        "versionName": "0.5.65",
     },
     nocompress_extensions = [".js"],
     proguard_specs = [

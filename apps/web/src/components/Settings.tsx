@@ -1818,7 +1818,7 @@ export function Settings({
                 onClick={() => setView("import")}
               >
                 <Upload />
-                Import library
+                <span className="settings-row-name">Import library</span>
                 <span className="value">
                   <ChevronRight />
                 </span>
@@ -1898,7 +1898,7 @@ export function Settings({
               onClick={() => setView("providers")}
             >
               <AudioLines />
-              Recognition providers
+              <span className="settings-row-name">Recognition providers</span>
               <span className="value">
                 <ChevronRight />
               </span>
@@ -1911,6 +1911,38 @@ export function Settings({
               Connect a device
             </button>
           )}
+        </div>
+      </div>
+
+      <div className="settings-section">
+        <div className="settings-section-label">App</div>
+        <div className="settings-card">
+          <button
+            type="button"
+            className="menu-item settings-nav-row"
+            onClick={() => {
+              void (async () => {
+                if ("caches" in window) {
+                  const keys = await caches.keys();
+                  await Promise.all(
+                    keys
+                      .filter(
+                        (key) => key.startsWith("grace-shell-") || key.startsWith("grace-covers-"),
+                      )
+                      .map((key) => caches.delete(key)),
+                  );
+                }
+                if ("serviceWorker" in navigator) {
+                  const regs = await navigator.serviceWorker.getRegistrations();
+                  await Promise.all(regs.map((reg) => reg.unregister()));
+                }
+                window.location.reload();
+              })();
+            }}
+          >
+            <Trash2 />
+            Clear app cache
+          </button>
         </div>
       </div>
     </div>

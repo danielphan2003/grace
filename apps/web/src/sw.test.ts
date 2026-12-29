@@ -6,7 +6,7 @@ import * as NodeVM from "node:vm";
 import { describe, expect, it } from "vite-plus/test";
 
 const ORIGIN = "https://grace.test";
-const SHELL_CACHE = "grace-shell-v11";
+const SHELL_CACHE = "grace-shell-v27";
 const PIN_META_STORE = "grace-pins-meta-v1";
 const COVER_CACHE = "grace-covers-v1";
 const MAX_COVER_ENTRIES = 200;

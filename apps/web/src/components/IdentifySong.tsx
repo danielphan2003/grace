@@ -1,11 +1,44 @@
 // @effect-diagnostics globalDate:off globalTimers:off -- Timestamp and stop a browser MediaRecorder clip.
+import { GraceHttpError } from "@grace/client-runtime";
 import type { IdentifySongResponse } from "@grace/contracts";
-import { Mic, Play, Search, Square } from "lucide-react";
+import { Ear, Play, Search, Square } from "lucide-react";
 import { useEffect, useRef, useState } from "react";
 import { gracePlayerStore as player } from "../audio/GracePlayerStore.ts";
 
 type Target = NonNullable<ReturnType<typeof player.getRecognitionTarget>>;
 type Match = IdentifySongResponse & { heardAtMs: number };
+
+const LISTEN_DURATION_SECONDS = 9;
+
+export function canRecordAudio(
+  env: {
+    readonly mediaDevices?: { readonly getUserMedia?: unknown } | undefined;
+    readonly hasMediaRecorder?: boolean;
+  } = {
+    mediaDevices: typeof navigator !== "undefined" ? navigator.mediaDevices : undefined,
+    hasMediaRecorder: typeof MediaRecorder !== "undefined",
+  },
+): boolean {
+  return Boolean(
+    env.hasMediaRecorder && env.mediaDevices && typeof env.mediaDevices.getUserMedia === "function",
+  );
+}
+
+export function recognitionErrorMessage(error: unknown, captured: boolean): string {
+  if (!captured) return "Check microphone access and try again.";
+  if (error instanceof GraceHttpError) {
+    if (error.status === 429) {
+      return "Recognition is busy or rate limited. Try again shortly.";
+    }
+    if (error.status === 503) {
+      return "Song recognition is unavailable on this server.";
+    }
+    if (error.status === 415) {
+      return "This browser recorded an unsupported audio format.";
+    }
+  }
+  return "Could not identify the clip. Try again.";
+}
 
 function encode(blob: Blob) {
   return new Promise<string>((resolve, reject) => {
@@ -16,7 +49,11 @@ function encode(blob: Blob) {
   });
 }
 
-async function record(signal: AbortSignal, ready: (stop: () => void) => void) {
+async function record(
+  signal: AbortSignal,
+  ready: (stop: () => void) => void,
+  onTick: (elapsedSec: number) => void,
+) {
   const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
   try {
     signal.throwIfAborted();
@@ -31,8 +68,18 @@ async function record(signal: AbortSignal, ready: (stop: () => void) => void) {
       };
       recorder.addEventListener("dataavailable", (event) => parts.push(event.data));
       recorder.start();
-      const timer = window.setTimeout(stop, 9000);
+      const startedAt = Date.now();
+      const interval = window.setInterval(() => {
+        onTick(
+          Math.min(
+            LISTEN_DURATION_SECONDS,
+            Math.max(0, Math.floor((Date.now() - startedAt) / 1000)),
+          ),
+        );
+      }, 250);
+      const timer = window.setTimeout(stop, LISTEN_DURATION_SECONDS * 1000);
       const cleanup = () => {
+        window.clearInterval(interval);
         window.clearTimeout(timer);
         signal.removeEventListener("abort", stop);
       };
@@ -55,13 +102,16 @@ async function record(signal: AbortSignal, ready: (stop: () => void) => void) {
 export function IdentifySong({
   target,
   onSearch,
+  onDone,
 }: {
   target: Target;
   onSearch: ((query: string) => void) | undefined;
+  onDone?: () => void;
 }) {
   const [phase, setPhase] = useState<
     "idle" | "permission" | "listening" | "identifying" | "saving" | "saved"
   >("idle");
+  const [elapsedSec, setElapsedSec] = useState(0);
   const [match, setMatch] = useState<Match>();
   const [message, setMessage] = useState("");
   const active = useRef<AbortController | null>(null);
@@ -73,23 +123,38 @@ export function IdentifySong({
   function cancel() {
     active.current?.abort();
     setPhase("idle");
+    setElapsedSec(0);
     setMessage("");
   }
 
   async function identify() {
+    if (!canRecordAudio()) {
+      setMatch(undefined);
+      setMessage("Microphone requires HTTPS or a supported browser.");
+      setPhase("idle");
+      return;
+    }
     const controller = new AbortController();
     active.current = controller;
     const { signal } = controller;
     setPhase("permission");
+    setElapsedSec(0);
     setMatch(undefined);
     setMessage("Waiting for microphone...");
     let captured = false;
     try {
-      const clip = await record(signal, (finish) => {
-        stop.current = finish;
-        setPhase("listening");
-        setMessage("Listening for 9s...");
-      });
+      const clip = await record(
+        signal,
+        (finish) => {
+          stop.current = finish;
+          setPhase("listening");
+          setMessage(`Listening… 0s / ${LISTEN_DURATION_SECONDS}s`);
+        },
+        (sec) => {
+          setElapsedSec(sec);
+          setMessage(`Listening… ${sec}s / ${LISTEN_DURATION_SECONDS}s`);
+        },
+      );
       if (signal.aborted) return;
       if (!clip.size || clip.size > 5 * 1024 * 1024) throw new Error("Invalid recording");
       captured = true;
@@ -102,13 +167,8 @@ export function IdentifySong({
       if (signal.aborted) return;
       if (result.song) setMatch({ ...result, heardAtMs });
       setMessage(result.song ? "" : "No match. Try closer to the music.");
-    } catch {
-      if (!signal.aborted)
-        setMessage(
-          captured
-            ? "Could not identify the clip. Try again."
-            : "Check microphone access and try again.",
-        );
+    } catch (error) {
+      if (!signal.aborted) setMessage(recognitionErrorMessage(error, captured));
     } finally {
       if (!signal.aborted) setPhase("idle");
     }
@@ -146,9 +206,11 @@ export function IdentifySong({
               {phase === "listening" && (
                 <button
                   type="button"
-                  className="settings-button primary"
+                  className="settings-button primary listen-active"
                   onClick={() => stop.current()}
+                  aria-label={`Stop and identify after ${elapsedSec} seconds`}
                 >
+                  <span className="listen-pulse" aria-hidden="true" />
                   <Square />
                   Stop and identify
                 </button>
@@ -164,7 +226,7 @@ export function IdentifySong({
               onClick={() => void identify()}
               disabled={phase === "identifying" || phase === "saving"}
             >
-              <Mic />
+              <Ear />
               Identify song
             </button>
           )}
@@ -174,8 +236,15 @@ export function IdentifySong({
         </div>
         {song && (
           <div className="listen-result">
-            <div aria-live="polite">
-              <strong>{song.title}</strong> · {song.artist}
+            <div className="listen-result-head" aria-live="polite">
+              {song.artworkUrl && (
+                <img className="listen-cover" src={song.artworkUrl} alt="" loading="lazy" />
+              )}
+              <div className="listen-result-meta">
+                <strong>{song.title}</strong>
+                <span>{song.artist}</span>
+                {song.album && <small>{song.album}</small>}
+              </div>
             </div>
             <div className="listen-actions">
               {phase !== "saved" && (
@@ -192,9 +261,10 @@ export function IdentifySong({
                 <button
                   type="button"
                   className="settings-button"
-                  onClick={() =>
-                    void player.playFromList([target.scopeTrack(track)], 0, "Memories")
-                  }
+                  onClick={() => {
+                    void player.playFromList([target.scopeTrack(track)], 0, "Memories");
+                    onDone?.();
+                  }}
                 >
                   <Play />
                   Play
@@ -204,7 +274,10 @@ export function IdentifySong({
                   <button
                     type="button"
                     className="settings-button"
-                    onClick={() => onSearch(song.title + " " + song.artist)}
+                    onClick={() => {
+                      onSearch(song.title + " " + song.artist);
+                      onDone?.();
+                    }}
                   >
                     <Search />
                     Search On Demand

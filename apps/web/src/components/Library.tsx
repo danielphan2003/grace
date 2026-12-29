@@ -21,6 +21,7 @@ import {
   ChevronRight,
   Circle,
   Download,
+  Ear,
   FolderOpen,
   Heart,
   ListFilter,
@@ -29,7 +30,6 @@ import {
   RefreshCw,
   Search,
   Settings,
-  Settings2,
   Shuffle,
   Sparkles,
   Upload,
@@ -56,6 +56,7 @@ import { createAsciiSortKeys, sortRowsByKey } from "../lib/trackSortKey.ts";
 import type { MenuAnchor } from "./Menu.tsx";
 import { CoverArt } from "./CoverArt.tsx";
 import { PullToRefresh } from "./PullToRefresh.tsx";
+import { SwipeRow } from "./SwipeRow.tsx";
 import { WindowedList } from "./WindowedList.tsx";
 
 const IdentifySong = lazy(() =>
@@ -954,6 +955,16 @@ export function Library(props: Props) {
   const recognition = state.effectiveCapabilities.recognition
     ? player.getRecognitionTarget()
     : null;
+  const [identifyOpen, setIdentifyOpen] = useState(false);
+  // oxlint-disable-next-line grace/no-unreasoned-state-sync -- dismiss the SongRec dialog with Escape when open.
+  useEffect(() => {
+    if (!identifyOpen) return;
+    const onKey = (event: KeyboardEvent) => {
+      if (event.key === "Escape") setIdentifyOpen(false);
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [identifyOpen]);
   const isEmptyLibrary = !state.tracks.length && !group && !searching && !memoriesTab;
   const tabsVisible = (!isEmptyLibrary || recognition || state.memories.length > 0) && root;
   // oxlint-disable-next-line grace/no-unreasoned-state-sync -- observe the horizontally scrolling library tab strip so its edge scroll fades track scroll position and viewport width
@@ -1043,6 +1054,16 @@ export function Library(props: Props) {
                 >
                   <ListFilter />
                 </button>
+                {recognition && (
+                  <button
+                    className="toolbar-seg"
+                    aria-label="Recognize song"
+                    aria-haspopup="dialog"
+                    onClick={() => setIdentifyOpen(true)}
+                  >
+                    <Ear />
+                  </button>
+                )}
                 <button
                   className="toolbar-seg"
                   ref={props.settingsButton}
@@ -1071,15 +1092,27 @@ export function Library(props: Props) {
           </>
         )}
         {(!mobile || isEmptyLibrary || group || searching) && (
-          <button
-            className="icon"
-            ref={props.settingsButton}
-            aria-label="Settings"
-            aria-haspopup="dialog"
-            onClick={(e) => onSettings(e.currentTarget)}
-          >
-            <Settings2 />
-          </button>
+          <>
+            {recognition && (
+              <button
+                className="icon"
+                aria-label="Recognize song"
+                aria-haspopup="dialog"
+                onClick={() => setIdentifyOpen(true)}
+              >
+                <Ear />
+              </button>
+            )}
+            <button
+              className="icon"
+              ref={props.settingsButton}
+              aria-label="Settings"
+              aria-haspopup="dialog"
+              onClick={(e) => onSettings(e.currentTarget)}
+            >
+              <Settings />
+            </button>
+          </>
         )}
       </div>
       {!isEmptyLibrary && !mobile && !group && searchBox}
@@ -1478,7 +1511,7 @@ export function Library(props: Props) {
               const longPress = selection.length
                 ? undefined
                 : createLongPressHandlers((el) => onSong(t, el));
-              return (
+              const row = (
                 <div
                   className={
                     "row" + (current ? " active" : "") + (unavailable ? " unavailable" : "")
@@ -1538,6 +1571,19 @@ export function Library(props: Props) {
                   )}
                 </div>
               );
+              if (selection.length) return row;
+              return (
+                <SwipeRow
+                  key={t.id}
+                  enabled={mobile}
+                  favorite={favorite}
+                  trackTitle={t.title}
+                  onFavorite={() => void player.toggleFavorite(t.id)}
+                  onPlayNext={() => player.playNext(t)}
+                >
+                  {row}
+                </SwipeRow>
+              );
             }}
             after={
               <>
@@ -1567,6 +1613,29 @@ export function Library(props: Props) {
             }
           />
         </PullToRefresh>
+      )}
+      {identifyOpen && recognition && (
+        <div
+          className="listen-modal-backdrop"
+          role="dialog"
+          aria-modal="true"
+          aria-label="Recognize song"
+          onClick={(event) => {
+            if (event.target === event.currentTarget) setIdentifyOpen(false);
+          }}
+        >
+          <div className="listen-modal">
+            <div className="listen-modal-title">Recognize song</div>
+            <Suspense fallback={null}>
+              <IdentifySong
+                key={recognition.id}
+                target={recognition}
+                onSearch={state.remoteCapabilities.onDemand ? props.onQuery : undefined}
+                onDone={() => setIdentifyOpen(false)}
+              />
+            </Suspense>
+          </div>
+        </div>
       )}
     </section>
   );

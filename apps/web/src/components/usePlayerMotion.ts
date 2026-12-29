@@ -1,53 +1,87 @@
+import {
+  clampUnit,
+  computeMiniExpandProgress,
+  computeSheetMorphFrame,
+  createGestureVelocityTracker,
+  resolveExpansionSettle,
+  resolveMiniPanAxis,
+} from "@grace/client-runtime";
 import { useLayoutEffect, useRef } from "react";
 
-const clamp = (x: number) => Math.min(1, Math.max(0, x));
-
-function controller(root: HTMLElement, initial: boolean) {
+function controller(
+  root: HTMLElement,
+  initial: boolean,
+  onTransitionChange?: (animating: boolean) => void,
+) {
   const mini = root.querySelector<HTMLElement>(".mini")!;
+  const miniSkin = root.querySelector<HTMLElement>(".mini-skin");
+  const sheetBg = root.querySelector<HTMLElement>(".sheet-bg");
   const expanded = root.querySelector<HTMLElement>(".expanded")!;
   const art = root.querySelector<HTMLElement>(".artwork")!;
   const slot = root.querySelector<HTMLElement>(".spot")!;
   const thumb = root.querySelector<HTMLElement>(".mini-space")!;
-  const skin = root.querySelector<HTMLElement>(".skin")!;
-  const haze = root.querySelector<HTMLElement>(".haze")!;
+  const peekViewport = root.querySelector<HTMLElement>(".mini-peek-viewport");
   let progress = Number(initial),
     goal = progress,
     velocity = 0,
     frame = 0;
-  let distance = 1;
+  let miniTop = 1;
   let paint = () => {};
+  let lastAnimating = false;
+  const setAnimating = (next: boolean) => {
+    if (lastAnimating === next) return;
+    lastAnimating = next;
+    if (next) root.dataset.animating = "true";
+    else delete root.dataset.animating;
+    onTransitionChange?.(next);
+  };
+  const clearMiniTranslate = () => {
+    mini.style.removeProperty("translate");
+    if (miniSkin) miniSkin.style.removeProperty("translate");
+    art.style.removeProperty("translate");
+    if (peekViewport) {
+      peekViewport.style.opacity = "0";
+      peekViewport.style.visibility = "hidden";
+    }
+  };
   const measure = () => {
     const box = root.getBoundingClientRect();
     const large = slot.getBoundingClientRect();
     const small = thumb.getBoundingClientRect();
     const start = mini.offsetTop;
-    distance = Math.max(1, start);
+    miniTop = Math.max(1, start);
     const dx = small.left - large.left;
     const top = large.top - expanded.getBoundingClientRect().top;
     const dy = start + small.top - mini.getBoundingClientRect().top - top;
     const scale = small.width / Math.max(1, large.width);
-    const inset = mini.offsetLeft;
-    const totalHeight = box.height;
-    const height = mini.offsetHeight;
     art.style.width = large.width + "px";
     art.style.left = large.left - box.left + "px";
     art.style.top = top + "px";
     paint = () => {
-      const p = clamp(progress),
-        q = 1 - p;
-      const y = start * q;
-      skin.style.transform = "translateY(" + y + "px)";
-      skin.style.insetInline = inset * q + "px";
-      skin.style.height = height + (totalHeight - height) * p + "px";
-      skin.style.borderRadius = 34 * q + "px";
-      haze.style.opacity = String(p);
+      const p = clampUnit(progress);
+      const q = 1 - p;
+      const morph = computeSheetMorphFrame(p, miniTop);
+      if (p > 0.001) clearMiniTranslate();
+      if (sheetBg) {
+        sheetBg.style.transform = "translate3d(0," + morph.sheetTop + "px,0)";
+        sheetBg.style.opacity = String(morph.sheetAlpha);
+        const corner = morph.sheetCornerRadius + "px";
+        sheetBg.style.borderTopLeftRadius = corner;
+        sheetBg.style.borderTopRightRadius = corner;
+      }
+      if (miniSkin) {
+        miniSkin.style.transform = "translate3d(0," + -miniTop * p + "px,0)";
+        miniSkin.style.opacity = String(morph.miniAlpha);
+        miniSkin.style.visibility = morph.miniAlpha <= 0.005 ? "hidden" : "visible";
+      }
       const s = scale + (1 - scale) * p;
-      art.style.transform = "translate(" + dx * q + "px," + dy * q + "px) scale(" + s + ")";
-      art.style.borderRadius = (20 * q + 22 * p) / Math.max(0.05, s) + "px";
-      mini.style.transform = "translateY(" + -start * p + "px)";
-      mini.style.opacity = String(clamp(1 - p * 4));
-      expanded.style.transform = "translateY(" + y + "px)";
-      expanded.style.opacity = String(clamp((p - 0.12) / 0.65));
+      art.style.transform = "translate3d(" + dx * q + "px," + dy * q + "px,0) scale(" + s + ")";
+      art.style.borderRadius = (13 * q + 22 * p) / Math.max(0.05, s) + "px";
+      mini.style.transform = "translate3d(0," + -miniTop * p + "px,0)";
+      mini.style.opacity = String(morph.miniAlpha);
+      expanded.style.transform =
+        "translate3d(0," + (morph.sheetTop + morph.contentSlideY) + "px,0)";
+      expanded.style.opacity = String(morph.contentAlpha);
       art.style.pointerEvents = p === 1 ? "auto" : "none";
     };
     paint();
@@ -61,18 +95,20 @@ function controller(root: HTMLElement, initial: boolean) {
     cancelAnimationFrame(frame);
     frame = 0;
   };
-  const settle = (open: boolean, speed = 0) => {
+  const settle = (open: boolean, speedPxPerSec = 0) => {
     stop();
     goal = Number(open);
-    velocity = speed / distance;
+    velocity = -speedPxPerSec / miniTop;
     if (
       matchMedia("(prefers-reduced-motion: reduce)").matches ||
       Math.abs(goal - progress) < 0.001
     ) {
       progress = goal;
       paint();
+      setAnimating(false);
       return;
     }
+    setAnimating(true);
     let last = performance.now();
     const step = (time: number) => {
       const dt = Math.max(0, Math.min(0.032, (time - last) / 1000));
@@ -87,8 +123,12 @@ function controller(root: HTMLElement, initial: boolean) {
       if (Math.abs(progress - goal) < 0.0005 && Math.abs(velocity) < 0.02) {
         progress = goal;
         frame = 0;
-      } else frame = requestAnimationFrame(step);
-      paint();
+        paint();
+        setAnimating(false);
+      } else {
+        paint();
+        frame = requestAnimationFrame(step);
+      }
     };
     frame = requestAnimationFrame(step);
   };
@@ -102,12 +142,16 @@ function controller(root: HTMLElement, initial: boolean) {
     },
     drag: (start: number, dy: number) => {
       stop();
-      progress = clamp(start - dy / distance);
+      setAnimating(true);
+      progress = clampUnit(
+        dy < 0 ? start + computeMiniExpandProgress(dy, miniTop) : start - dy / miniTop,
+      );
       paint();
     },
     dispose: () => {
       observer.disconnect();
       stop();
+      setAnimating(false);
     },
   };
 }
@@ -116,13 +160,11 @@ interface Gesture {
   id: number;
   x: number;
   y: number;
-  last: number;
-  time: number;
-  speed: number;
   start: number;
   moving: boolean;
   horizontal: boolean;
   art: boolean;
+  tracker: ReturnType<typeof createGestureVelocityTracker>;
 }
 export function usePlayerMotion(
   mobile: boolean,
@@ -131,15 +173,24 @@ export function usePlayerMotion(
   onClose: () => void,
   onQueue: () => void,
   skip: (forward: boolean) => void,
+  onTransitionChange?: (animating: boolean) => void,
 ) {
   const root = useRef<HTMLElement>(null);
   const motion = useRef<ReturnType<typeof controller> | null>(null);
   const gesture = useRef<Gesture | null>(null);
   const suppress = useRef(false);
-  // oxlint-disable-next-line grace/no-unreasoned-state-sync -- measure both artwork slots and maintain an interruptible browser animation across viewport changes
+  const transitionCb = useRef(onTransitionChange);
+  // oxlint-disable-next-line grace/no-unreasoned-state-sync -- keep latest transition callback without restarting the motion controller
   useLayoutEffect(() => {
-    if (!mobile) return;
-    const control = controller(root.current!, full);
+    transitionCb.current = onTransitionChange;
+  }, [onTransitionChange]);
+  // oxlint-disable-next-line grace/no-unreasoned-state-sync -- measure both artwork slots and maintain an interruptible GPU-composited animation across viewport changes
+  useLayoutEffect(() => {
+    if (!mobile) {
+      transitionCb.current?.(false);
+      return;
+    }
+    const control = controller(root.current!, full, (anim) => transitionCb.current?.(anim));
     motion.current = control;
     return () => {
       control.dispose();
@@ -162,10 +213,12 @@ export function usePlayerMotion(
     if (drag.horizontal) {
       if (!cancel && drag.art && Math.abs(dx) > 65) skip(dx < 0);
     } else if (control) {
-      const speed = e.timeStamp - drag.time > 80 ? 0 : drag.speed;
-      const open = cancel ? full : Math.abs(speed) > 500 ? speed > 0 : control.progress >= 0.5;
-      control.settle(open, cancel ? 0 : speed);
-      if (!cancel && full && dy < -66 && open) onQueue();
+      const { vy } = cancel ? { vy: 0 } : drag.tracker.velocity(e.timeStamp);
+      const { open, openQueue } = cancel
+        ? { open: full, openQueue: false }
+        : resolveExpansionSettle(control.progress, vy, full, dy);
+      control.settle(open, cancel ? 0 : vy);
+      if (!cancel && openQueue) onQueue();
       else if (open !== full) (open ? onOpen : onClose)();
     }
   };
@@ -177,17 +230,17 @@ export function usePlayerMotion(
       if (e.target.closest(".sheet,[role=slider],button:not(.open),input")) return;
       const art = !!e.target.closest(".artwork");
       if (!mobile && !art) return;
+      const tracker = createGestureVelocityTracker(90);
+      tracker.reset(e.clientX, e.clientY, e.timeStamp);
       gesture.current = {
         id: e.pointerId,
         x: e.clientX,
         y: e.clientY,
-        last: e.clientY,
-        time: e.timeStamp,
-        speed: 0,
         start: motion.current?.progress ?? 1,
         moving: false,
         horizontal: false,
         art,
+        tracker,
       };
     },
     onPointerMove: (e: React.PointerEvent<HTMLElement>) => {
@@ -197,15 +250,12 @@ export function usePlayerMotion(
         dy = e.clientY - drag.y;
       if (!drag.moving) {
         if (Math.max(Math.abs(dx), Math.abs(dy)) < 5) return;
-        drag.horizontal = Math.abs(dx) > Math.abs(dy);
+        drag.horizontal = resolveMiniPanAxis(dx, dy) === "horizontal";
         drag.moving = true;
         e.currentTarget.setPointerCapture(e.pointerId);
       }
       if (drag.horizontal) return;
-      const dt = e.timeStamp - drag.time;
-      if (dt > 0) drag.speed = ((drag.last - e.clientY) * 1000) / dt;
-      drag.last = e.clientY;
-      drag.time = e.timeStamp;
+      drag.tracker.push(e.clientX, e.clientY, e.timeStamp);
       motion.current?.drag(drag.start, dy);
     },
     onPointerUp: (e: React.PointerEvent<HTMLElement>) => finish(e, false),

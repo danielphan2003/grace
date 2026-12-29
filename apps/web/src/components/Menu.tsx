@@ -80,16 +80,16 @@ function applyMenuPlacement(
 const naturalPanelHeight = (panel: HTMLElement) => {
   const pop = panel.querySelector<HTMLElement>(":scope > .pop");
   const scroll = pop?.querySelector<HTMLElement>(":scope > .pop-scroll");
+  if (!pop || !scroll) return panel.offsetHeight;
   const close = panel.querySelector<HTMLElement>(":scope > .icon");
-  if (!pop || !scroll || !close) return panel.offsetHeight;
-  const gap = Number.parseFloat(getComputedStyle(panel).rowGap) || 0;
+  const gap = close ? Number.parseFloat(getComputedStyle(panel).rowGap) || 0 : 0;
   const popStyle = getComputedStyle(pop);
   const frame =
     (Number.parseFloat(popStyle.paddingTop) || 0) +
     (Number.parseFloat(popStyle.paddingBottom) || 0) +
     (Number.parseFloat(popStyle.borderTopWidth) || 0) +
     (Number.parseFloat(popStyle.borderBottomWidth) || 0);
-  return scroll.scrollHeight + frame + close.offsetHeight + gap;
+  return scroll.scrollHeight + frame + (close ? close.offsetHeight + gap : 0);
 };
 
 export function computePointMenuPlacement(params: {
@@ -232,9 +232,11 @@ export function Menu({
         <section className="glass pop">
           <div className="pop-scroll scroll">{children}</div>
         </section>
-        <button className="glass primary icon" aria-label={"Close " + title} onClick={close}>
-          <X />
-        </button>
+        {compact && (
+          <button className="glass primary icon" aria-label={"Close " + title} onClick={close}>
+            <X />
+          </button>
+        )}
       </div>
     </dialog>
   );

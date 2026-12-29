@@ -1,13 +1,31 @@
+// @effect-diagnostics globalTimers:off -- long-press hold timer engages drag-to-reorder on queue rows
 import { formatDuration } from "@grace/client-runtime";
 import type { Track } from "@grace/contracts";
 import { ArrowDown, ArrowUp, Disc3, ListStart, ListX, MoreHorizontal, X } from "lucide-react";
-import { useRef, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { gracePlayerStore as player, type GracePlayerState } from "../audio/GracePlayerStore.ts";
-import { createLongPressHandlers } from "../lib/longPress.ts";
 import { CoverArt } from "./CoverArt.tsx";
 import { formatLongDuration, formatTrackArtist } from "./Library.tsx";
 import { Menu, type MenuAnchor } from "./Menu.tsx";
 import { WindowedList } from "./WindowedList.tsx";
+
+const REORDER_HOLD_MS = 380;
+const REORDER_MOVE_SLOP_PX = 8;
+const CLICK_SUPPRESS_MS = 350;
+
+interface QueueDragState {
+  y: number;
+  startX: number;
+  index: number;
+  rowIndex: number;
+  row: HTMLElement;
+  entry: HTMLElement;
+  unit: number;
+  offset: number;
+  id: number;
+  active: boolean;
+  timer: ReturnType<typeof setTimeout> | null;
+}
 
 interface QueueRows {
   readonly first: number;
@@ -44,15 +62,29 @@ export function Queue({
     queue: readonly Track[];
   } | null>(null);
   const [announcement, say] = useState("");
-  const drag = useRef<{
-    y: number;
-    row: HTMLElement;
-    unit: number;
-    offset: number;
-    id: number;
-  } | null>(null);
-  const moved = useRef(false);
+  const drag = useRef<QueueDragState | null>(null);
+  const suppressClickUntil = useRef(0);
+  const lastPointerType = useRef<string>("mouse");
   const close = () => setAction(null);
+  const clearTimer = (d: QueueDragState) => {
+    if (d.timer !== null) {
+      clearTimeout(d.timer);
+      d.timer = null;
+    }
+  };
+  // oxlint-disable-next-line grace/no-unreasoned-state-sync -- cancel pending long-press reorder timer when leaving Queue
+  useEffect(
+    () => () => {
+      const d = drag.current;
+      if (d) {
+        clearTimer(d);
+        d.row.style.removeProperty("transform");
+        d.row.classList.remove("moving");
+        drag.current = null;
+      }
+    },
+    [],
+  );
   const move = (from: number, to: number) => {
     const track = state.queue[from];
     if (!track || from === to || to < first || to >= state.queue.length) return;
@@ -63,10 +95,15 @@ export function Queue({
   const finish = (index: number, pointerId: number, cancel = false) => {
     const d = drag.current;
     if (!d || d.id !== pointerId) return;
+    clearTimer(d);
+    const wasActive = d.active;
     d.row.style.removeProperty("transform");
     d.row.classList.remove("moving");
     drag.current = null;
-    if (!cancel && d.offset) move(index, index + d.offset);
+    if (wasActive) {
+      suppressClickUntil.current = performance.now() + CLICK_SUPPRESS_MS;
+      if (!cancel && d.offset) move(index, index + d.offset);
+    }
   };
   const current = action && action.queue === state.queue ? state.queue[action.index] : null;
   return (
@@ -96,13 +133,92 @@ export function Queue({
         renderRow={(track, i) => {
           const index = i + first;
           const openMenu = (anchor: MenuAnchor) => setAction({ index, anchor, queue: state.queue });
-          const longPress = createLongPressHandlers(openMenu);
           return (
             <div key={index} data-index={index} className="row queue-row">
               <button
                 className="entry"
-                {...longPress}
+                onClickCapture={(e) => {
+                  if (performance.now() <= suppressClickUntil.current) {
+                    e.preventDefault();
+                    e.stopPropagation();
+                  }
+                }}
                 onClick={() => void player.playQueueAt(index)}
+                onContextMenu={(e) => {
+                  e.preventDefault();
+                  // On touch, long-press enters drag-to-reorder instead of opening the menu.
+                  if (lastPointerType.current === "touch" || drag.current?.active) return;
+                  const d = drag.current;
+                  if (d) {
+                    clearTimer(d);
+                    drag.current = null;
+                  }
+                  const hasPoint = e.clientX !== 0 || e.clientY !== 0;
+                  openMenu(hasPoint ? { x: e.clientX, y: e.clientY } : e.currentTarget);
+                }}
+                onPointerDown={(e) => {
+                  lastPointerType.current = e.pointerType;
+                  if (!e.isPrimary || (e.pointerType === "mouse" && e.button !== 0) || drag.current)
+                    return;
+                  const entry = e.currentTarget;
+                  const row = entry.parentElement!;
+                  const d: QueueDragState = {
+                    id: e.pointerId,
+                    index,
+                    rowIndex: i,
+                    startX: e.clientX,
+                    y: e.clientY,
+                    row,
+                    entry,
+                    unit: row.offsetHeight || 60,
+                    offset: 0,
+                    active: false,
+                    timer: null,
+                  };
+                  d.timer = setTimeout(() => {
+                    d.timer = null;
+                    if (drag.current !== d) return;
+                    d.active = true;
+                    suppressClickUntil.current = performance.now() + CLICK_SUPPRESS_MS;
+                    try {
+                      d.entry.setPointerCapture(d.id);
+                    } catch {
+                      // Pointer may have been released before capture.
+                    }
+                    d.row.classList.add("moving");
+                    if (
+                      typeof navigator !== "undefined" &&
+                      typeof navigator.vibrate === "function"
+                    ) {
+                      navigator.vibrate(12);
+                    }
+                    say("Reordering " + track.title);
+                  }, REORDER_HOLD_MS);
+                  drag.current = d;
+                }}
+                onPointerMove={(e) => {
+                  const d = drag.current;
+                  if (!d || d.id !== e.pointerId) return;
+                  if (!d.active) {
+                    if (Math.hypot(e.clientX - d.startX, e.clientY - d.y) > REORDER_MOVE_SLOP_PX) {
+                      clearTimer(d);
+                      drag.current = null;
+                    }
+                    return;
+                  }
+                  if (e.cancelable) e.preventDefault();
+                  const delta = e.clientY - d.y;
+                  const { unit } = d;
+                  const y = Math.max(
+                    -d.rowIndex * unit,
+                    Math.min(delta, (rows.length - d.rowIndex - 1) * unit),
+                  );
+                  d.offset = Math.round(y / unit);
+                  d.row.style.transform = "translateY(" + y + "px)";
+                }}
+                onPointerUp={(e) => finish(index, e.pointerId)}
+                onPointerCancel={(e) => finish(index, e.pointerId, true)}
+                onLostPointerCapture={(e) => finish(index, e.pointerId, true)}
               >
                 <CoverArt track={track} />
                 <span className="meta">
@@ -114,11 +230,8 @@ export function Queue({
               <button
                 className="icon handle"
                 aria-haspopup="dialog"
-                aria-label={"Move " + track.title + " or open queue options"}
-                onClick={(e) => {
-                  if (e.detail && moved.current) return;
-                  openMenu(e.currentTarget);
-                }}
+                aria-label={"Queue options for " + track.title}
+                onClick={(e) => openMenu(e.currentTarget)}
                 onContextMenu={(e) => {
                   e.preventDefault();
                   const hasPoint = e.clientX !== 0 || e.clientY !== 0;
@@ -138,34 +251,6 @@ export function Queue({
                     }
                   }
                 }}
-                onPointerDown={(e) => {
-                  if (e.button !== 0 || !e.isPrimary || drag.current) return;
-                  moved.current = false;
-                  e.currentTarget.setPointerCapture(e.pointerId);
-                  const row = e.currentTarget.parentElement!;
-                  drag.current = {
-                    id: e.pointerId,
-                    y: e.clientY,
-                    row,
-                    unit: row.offsetHeight,
-                    offset: 0,
-                  };
-                }}
-                onPointerMove={(e) => {
-                  const d = drag.current;
-                  if (!d || d.id !== e.pointerId) return;
-                  const delta = e.clientY - d.y;
-                  if (Math.abs(delta) < 5 && !moved.current) return;
-                  moved.current = true;
-                  const { unit } = d;
-                  const y = Math.max(-i * unit, Math.min(delta, (rows.length - i - 1) * unit));
-                  d.offset = Math.round(y / unit);
-                  d.row.classList.add("moving");
-                  d.row.style.transform = "translateY(" + y + "px)";
-                }}
-                onPointerUp={(e) => finish(index, e.pointerId)}
-                onPointerCancel={(e) => finish(index, e.pointerId, true)}
-                onLostPointerCapture={(e) => finish(index, e.pointerId, true)}
               >
                 <MoreHorizontal />
               </button>

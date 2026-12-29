@@ -87,6 +87,20 @@ export function WindowedList<T>({
   useLayoutEffect(() => {
     const node = scroll.current!;
     const host = grid.current!;
+    const setOverflowFlag = (name: string, active: boolean) => {
+      if (active) {
+        if (node.getAttribute(name) !== "true") node.setAttribute(name, "true");
+      } else if (node.hasAttribute(name)) {
+        node.removeAttribute(name);
+      }
+    };
+    const updateOverflow = () => {
+      setOverflowFlag("data-overflow-top", node.scrollTop > 1);
+      setOverflowFlag(
+        "data-overflow-bottom",
+        node.scrollTop + node.clientHeight < node.scrollHeight - 1,
+      );
+    };
     let stride = 0,
       columns = 1,
       offset = 0;
@@ -108,6 +122,7 @@ export function WindowedList<T>({
       prefixDirty.current = false;
     };
     const update = () => {
+      updateOverflow();
       if (position && (restore.current === null || !virtual)) position.set(view, node.scrollTop);
       if (!virtual) return;
       if (variable) {
@@ -151,6 +166,7 @@ export function WindowedList<T>({
       );
     };
     const measure = () => {
+      updateOverflow();
       if (!virtual) return;
       if (restore.current !== null && node.scrollHeight - node.clientHeight >= restore.current) {
         node.scrollTop = restore.current;
@@ -195,12 +211,10 @@ export function WindowedList<T>({
     };
     measureRef.current = measure;
     const observer = new ResizeObserver(measure);
-    if (virtual) {
-      observer.observe(node);
-      observer.observe(host);
-      if (host.previousElementSibling) observer.observe(host.previousElementSibling);
-      measure();
-    }
+    observer.observe(node);
+    observer.observe(host);
+    if (host.previousElementSibling) observer.observe(host.previousElementSibling);
+    measure();
     node.addEventListener("scroll", update, { passive: true });
     return () => {
       observer.disconnect();

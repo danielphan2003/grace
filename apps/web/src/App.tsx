@@ -9,6 +9,7 @@ import { Library, filters, sorts, type Filter, type Sort } from "./components/Li
 import { Listen, type Layer } from "./components/Listen.tsx";
 import { Menu, type MenuAnchor } from "./components/Menu.tsx";
 import { usePalette } from "./components/Palette.ts";
+import { startStatusBarSampler } from "./lib/appearance.ts";
 import { getMobileViewportSnapshot, subscribeMobileViewport } from "./lib/viewport.ts";
 
 const loadSettings = () => import("./components/Settings.tsx");
@@ -155,8 +156,10 @@ export function App() {
       player.getEnvIdForCapability("acquisition") ?? undefined,
     ),
   );
-  const style = usePalette(track, onDemandCover);
   const full = mobile && !!track && nav.full;
+  const style = usePalette(track, onDemandCover, full);
+  // oxlint-disable-next-line grace/no-unreasoned-state-sync -- continuously sample top viewport layers (haze, sheets, scrims, scrolls) to keep mobile status bar seamless
+  useEffect(() => startStatusBarSampler(), []);
   const activeLayer = !mobile || full ? layer : null;
   const change = (patch: Partial<Navigation>, push = false) => {
     const next = { ...nav, ...patch };

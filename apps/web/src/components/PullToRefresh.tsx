@@ -6,6 +6,18 @@ export const MAX_PULL = 96;
 export const REFRESH_REST_OFFSET = 52;
 const PULL_ACTIVATE_SLOP = 6;
 const MIN_REFRESH_MS = 450;
+const CLICK_SUPPRESS_MS = 350;
+export const PULL_IGNORE_SELECTOR =
+  "input,textarea,select,[role=dialog],[role=slider],.sheet,[contenteditable=''],[contenteditable='true']";
+
+export function shouldIgnorePullTarget(target: EventTarget | null): boolean {
+  return (
+    target !== null &&
+    typeof Element !== "undefined" &&
+    target instanceof Element &&
+    target.closest(PULL_IGNORE_SELECTOR) !== null
+  );
+}
 
 export function dampPullDistance(deltaY: number): number {
   if (!Number.isFinite(deltaY) || deltaY <= 0) return 0;
@@ -42,6 +54,7 @@ export function PullToRefresh({
   const iconRef = useRef<HTMLSpanElement>(null);
   const gestureRef = useRef<PullGesture | null>(null);
   const refreshingRef = useRef(false);
+  const suppressClickUntilRef = useRef(0);
   const settleTimerRef = useRef<number | null>(null);
   const onRefreshRef = useRef(onRefresh);
   // oxlint-disable-next-line grace/no-unreasoned-state-sync -- keep latest refresh callback reachable from touch event handlers without rebinding listeners
@@ -74,13 +87,7 @@ export function PullToRefresh({
 
     const onTouchStart = (event: TouchEvent) => {
       if (refreshingRef.current || event.touches.length !== 1) return;
-      const target = event.target;
-      if (
-        target instanceof Element &&
-        target.closest("button,input,textarea,select,[role=dialog],.sheet")
-      ) {
-        return;
-      }
+      if (shouldIgnorePullTarget(event.target)) return;
       const scroller = getScroller();
       if (!scroller || scroller.scrollTop > 1) return;
       const touch = event.touches[0];
@@ -145,6 +152,7 @@ export function PullToRefresh({
       if (!gesture || !gesture.engaged || refreshingRef.current) return;
 
       if (!cancelled && gesture.damped >= PULL_THRESHOLD) {
+        suppressClickUntilRef.current = performance.now() + CLICK_SUPPRESS_MS;
         refreshingRef.current = true;
         setPhase("refreshing");
         paintIndicator(REFRESH_REST_OFFSET, true);
@@ -163,8 +171,16 @@ export function PullToRefresh({
             }, delay);
           });
       } else {
+        suppressClickUntilRef.current = performance.now() + CLICK_SUPPRESS_MS;
         setPhase("idle");
         paintIndicator(0, true);
+      }
+    };
+
+    const onClickCapture = (event: MouseEvent) => {
+      if (performance.now() <= suppressClickUntilRef.current) {
+        event.preventDefault();
+        event.stopPropagation();
       }
     };
 
@@ -175,12 +191,14 @@ export function PullToRefresh({
     host.addEventListener("touchmove", onTouchMove, { passive: false });
     host.addEventListener("touchend", onTouchEnd, { passive: true });
     host.addEventListener("touchcancel", onTouchCancel, { passive: true });
+    host.addEventListener("click", onClickCapture, { capture: true });
 
     return () => {
       host.removeEventListener("touchstart", onTouchStart);
       host.removeEventListener("touchmove", onTouchMove);
       host.removeEventListener("touchend", onTouchEnd);
       host.removeEventListener("touchcancel", onTouchCancel);
+      host.removeEventListener("click", onClickCapture, { capture: true });
       if (settleTimerRef.current !== null) {
         window.clearTimeout(settleTimerRef.current);
         settleTimerRef.current = null;

@@ -3,7 +3,7 @@ import type { Track } from "@grace/contracts";
 import { useEffect, useState, useSyncExternalStore, type CSSProperties } from "react";
 import { gracePlayerStore as player } from "../audio/GracePlayerStore.ts";
 import { resolveCoverArtSrc, subscribeCoverUrls } from "../audio/webHost.ts";
-import { DEFAULT_THEME_HUE, setThemeHue } from "../lib/appearance.ts";
+import { DEFAULT_THEME_HUE, setThemeHue, setThemeSheetOpen } from "../lib/appearance.ts";
 
 // Vote by chroma in hue bins. Neutrals, shadows and transparent borders
 // shouldn't drown out a small area of saturated color on a sleeve.
@@ -31,7 +31,7 @@ function swatch(cover: HTMLImageElement) {
   return peak ? bins.indexOf(peak) * 10 : undefined;
 }
 
-export function usePalette(track: Track | undefined, fallbackSrc?: string) {
+export function usePalette(track: Track | undefined, fallbackSrc?: string, sheetOpen = false) {
   const hash = track?.coverHash;
   const envId = track ? player.getTrackEnvironmentId(track.id) : undefined;
   const resolvedCover = useSyncExternalStore(subscribeCoverUrls, () =>
@@ -68,5 +68,10 @@ export function usePalette(track: Track | undefined, fallbackSrc?: string) {
   useEffect(() => {
     setThemeHue(hue);
   }, [hue]);
+  // oxlint-disable-next-line grace/no-unreasoned-state-sync -- match PWA status bar theme-color to the Now Playing top edge color while expanded
+  useEffect(() => {
+    setThemeSheetOpen(sheetOpen);
+    return () => setThemeSheetOpen(false);
+  }, [sheetOpen]);
   return { "--hue": hue, "--art": src ? 'url("' + src + '")' : "none" } as CSSProperties;
 }

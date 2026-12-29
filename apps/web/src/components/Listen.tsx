@@ -1,6 +1,17 @@
 import {
+  clampUnit,
+  computeImmersiveFadeStops,
+  COVER_SWIPE_GAP_PX,
+  createGestureVelocityTracker,
+  formatCodecBadge,
   formatDuration,
+  MINI_PEEK_GAP,
+  resolveAdjacentQueueTracks,
+  resolveCoverHorizontalCommit,
+  resolveCoverHorizontalOffset,
   resolveEffectiveArtworkStyle,
+  resolveMiniHorizontalCommit,
+  resolveMiniHorizontalOffset,
   type SeekbarStylePref,
 } from "@grace/client-runtime";
 import type { Track } from "@grace/contracts";
@@ -39,6 +50,7 @@ import { copyToClipboard, createLongPressHandlers } from "../lib/longPress.ts";
 import { CoverArt } from "./CoverArt.tsx";
 import { KaraokeLyrics } from "./KaraokeLyrics.tsx";
 import { formatTrackArtist, trackArtists } from "./Library.tsx";
+import { useMaterialGlassFilter } from "./MaterialGlass.tsx";
 import { Menu, type MenuAnchor } from "./Menu.tsx";
 import { Queue } from "./Queue.tsx";
 import { Scrubber } from "./ui/Scrubber.tsx";
@@ -58,26 +70,121 @@ interface Props {
   onGroup: (kind: "album" | "artist", track: Track, artist?: string) => void;
   onSong: (track: Track, anchor: MenuAnchor) => void;
 }
-function formatCodecBadge(track: Track): string {
-  const parts: string[] = [];
-  const codec = track.codec.trim().toUpperCase();
-  if (codec) parts.push(codec);
-  if (track.bitDepth && track.bitDepth > 0) parts.push(`${track.bitDepth}-bit`);
-  if (track.sampleRateHz && track.sampleRateHz > 0) {
-    const khz = track.sampleRateHz / 1000;
-    const formatted = Number.isInteger(khz) ? String(khz) : khz.toFixed(1);
-    parts.push(`${formatted} kHz`);
-  }
-  return parts.join(" · ");
-}
 const currentDuration = (state: GracePlayerState, track: Track) =>
   (state.currentTrack && state.audio.durationMs) || track.durationMs;
-function PlayButton({ state, big = false }: { state: GracePlayerState; big?: boolean }) {
+function MaterialGlassButton({
+  active,
+  className,
+  ariaLabel,
+  disabled,
+  radius,
+  darkTintAlpha,
+  lightTintAlpha,
+  specGain,
+  bevelRatio,
+  tintEdgeDrop,
+  onClick,
+  children,
+}: {
+  active: boolean;
+  className: string;
+  ariaLabel: string;
+  disabled?: boolean;
+  radius: number | "pill";
+  darkTintAlpha: number;
+  lightTintAlpha: number;
+  specGain?: number;
+  bevelRatio?: number;
+  tintEdgeDrop?: number;
+  onClick: () => void;
+  children: React.ReactNode;
+}) {
+  const ref = useRef<HTMLButtonElement>(null);
+  const glass = useMaterialGlassFilter(ref, active, radius, {
+    darkTintAlpha,
+    lightTintAlpha,
+    specGain: disabled ? 0.16 : specGain,
+    bevelRatio,
+    tintEdgeDrop,
+  });
+  return (
+    <>
+      <button
+        ref={ref}
+        className={"mg-btn " + className + (glass.filterUrl ? " has-refraction" : "")}
+        aria-label={ariaLabel}
+        disabled={disabled}
+        style={
+          glass.filterUrl
+            ? {
+                backdropFilter: glass.filterUrl,
+                WebkitBackdropFilter: glass.filterUrl,
+              }
+            : undefined
+        }
+        onClick={onClick}
+      >
+        <span
+          className="glass-tint"
+          style={
+            glass.tintMaskUrl
+              ? {
+                  WebkitMaskImage: `url(${glass.tintMaskUrl})`,
+                  maskImage: `url(${glass.tintMaskUrl})`,
+                  WebkitMaskSize: "100% 100%",
+                  maskSize: "100% 100%",
+                }
+              : undefined
+          }
+          aria-hidden="true"
+        />
+        {glass.specularUrl && (
+          <img
+            className="glass-specular"
+            src={glass.specularUrl}
+            alt=""
+            aria-hidden="true"
+            draggable={false}
+          />
+        )}
+        <span className="mg-content">{children}</span>
+      </button>
+      {glass.filterDef}
+    </>
+  );
+}
+function PlayButton({
+  state,
+  big = false,
+  glassActive = false,
+}: {
+  state: GracePlayerState;
+  big?: boolean;
+  glassActive?: boolean;
+}) {
   const active = state.audio.isPlaying || state.audio.isLoading;
   const Icon = active ? Pause : Play;
+  if (big) {
+    return (
+      <MaterialGlassButton
+        active={glassActive}
+        className={"primary main-key" + (active ? "" : " paused")}
+        ariaLabel={active ? "Pause" : "Play"}
+        radius={active ? 22 : "pill"}
+        darkTintAlpha={0.96}
+        lightTintAlpha={0.96}
+        specGain={0.28}
+        bevelRatio={0.12}
+        tintEdgeDrop={0.04}
+        onClick={() => player.togglePlay()}
+      >
+        <Icon fill="currentColor" />
+      </MaterialGlassButton>
+    );
+  }
   return (
     <button
-      className={big ? "glass primary main-key" + (active ? "" : " paused") : "icon play"}
+      className="icon play"
       aria-label={active ? "Pause" : "Play"}
       onClick={() => player.togglePlay()}
     >
@@ -91,8 +198,9 @@ function MiniProgress({ state, track }: { state: GracePlayerState; track: Track 
   const duration = durationMs || track.durationMs;
   const fraction = duration > 0 ? Math.min(1, Math.max(0, positionMs / duration)) : 0;
   const fill = useRef<HTMLSpanElement>(null);
+  const bar = useRef<HTMLSpanElement>(null);
   const running = useRef<{
-    anim: Animation;
+    anims: Animation[];
     trackId: string;
     startPosMs: number;
     startedAt: number;
@@ -102,12 +210,15 @@ function MiniProgress({ state, track }: { state: GracePlayerState; track: Track 
   // oxlint-disable-next-line grace/no-unreasoned-state-sync -- drive compositor progress smoothly without cancelling on every 1-second clock tick
   useLayoutEffect(() => {
     const el = fill.current;
-    if (!el) return;
+    const barEl = bar.current;
+    if (!el || !barEl) return;
     const reduced = matchMedia("(prefers-reduced-motion: reduce)").matches;
     if (!isPlaying || !duration || fraction >= 1 || reduced) {
-      running.current?.anim.cancel();
+      for (const a of running.current?.anims ?? []) a.cancel();
       running.current = null;
-      el.style.transform = "scaleX(" + fraction + ")";
+      const t = "scaleX(" + fraction + ")";
+      el.style.transform = t;
+      barEl.style.transform = t;
       return;
     }
     const current = running.current;
@@ -121,16 +232,15 @@ function MiniProgress({ state, track }: { state: GracePlayerState; track: Track 
         current.startPosMs + (performance.now() - current.startedAt) * current.rate;
       if (Math.abs(positionMs - expectedMs) < 650) return;
     }
-    current?.anim.cancel();
-    const anim = el.animate(
-      [{ transform: "scaleX(" + fraction + ")" }, { transform: "scaleX(1)" }],
-      {
-        duration: Math.max(16, (duration - positionMs) / playbackRate),
-        fill: "forwards",
-      },
-    );
+    for (const a of current?.anims ?? []) a.cancel();
+    const keyframes = [{ transform: "scaleX(" + fraction + ")" }, { transform: "scaleX(1)" }];
+    const opts: KeyframeAnimationOptions = {
+      duration: Math.max(16, (duration - positionMs) / playbackRate),
+      fill: "forwards",
+    };
+    const anims = [el.animate(keyframes, opts), barEl.animate(keyframes, opts)];
     running.current = {
-      anim,
+      anims,
       trackId: track.id,
       startPosMs: positionMs,
       startedAt: performance.now(),
@@ -138,17 +248,26 @@ function MiniProgress({ state, track }: { state: GracePlayerState; track: Track 
       duration,
     };
   }, [track.id, isPlaying, duration, fraction, positionMs, playbackRate]);
-  // oxlint-disable-next-line grace/no-unreasoned-state-sync -- cancel the active Web Animation when the mini progress bar unmounts
+  // oxlint-disable-next-line grace/no-unreasoned-state-sync -- cancel the active Web Animations when the mini progress bar unmounts
   useEffect(
     () => () => {
-      running.current?.anim.cancel();
+      for (const a of running.current?.anims ?? []) a.cancel();
       running.current = null;
     },
     [],
   );
   return (
     <span className="mini-progress" aria-hidden="true">
-      <span ref={fill} style={{ transform: "scaleX(" + fraction + ")" }} />
+      <span
+        className="mini-progress-fill"
+        ref={fill}
+        style={{ transform: "scaleX(" + fraction + ")" }}
+      />
+      <span
+        className="mini-progress-bar"
+        ref={bar}
+        style={{ transform: "scaleX(" + fraction + ")" }}
+      />
     </span>
   );
 }
@@ -305,21 +424,28 @@ function Timeline({
     </div>
   );
 }
-const COVER_SWIPE_GAP_PX = 20;
-
-function rubberBand(distance: number, maxTravel: number) {
-  if (distance === 0 || maxTravel <= 0) return 0;
-  const sign = distance >= 0 ? 1 : -1;
-  return sign * maxTravel * (1 - Math.exp(-Math.abs(distance) / (maxTravel * 1.15)));
-}
+const IMMERSIVE_FADE_GRADIENT = `linear-gradient(to bottom, ${computeImmersiveFadeStops(64, 100)
+  .map((stop) => {
+    const pct = Math.round(stop.alpha * 1000) / 10;
+    return `color-mix(in srgb, var(--mist) ${pct}%, transparent) ${Number((stop.location * 100).toFixed(2))}%`;
+  })
+  .join(", ")})`;
 
 // Use the independent translate property so horizontal movement composes with
 // the player's existing cover scale and vertical expansion transform.
 function swipeSurface(node: HTMLElement, mode: "sheet" | "mini" | "cover") {
   const sheet = mode === "sheet";
-  const target = mode === "mini" ? node.closest<HTMLElement>(".player")! : node;
+  const mini = mode === "mini";
+  const playerRoot = mini ? node.closest<HTMLElement>(".player") : null;
+  const miniSkin = playerRoot?.querySelector<HTMLElement>(".mini-skin") ?? null;
+  const miniArt = playerRoot?.querySelector<HTMLElement>(".artwork") ?? null;
+  const peekViewport = playerRoot?.querySelector<HTMLElement>(".mini-peek-viewport") ?? null;
+  const peekTrack = playerRoot?.querySelector<HTMLElement>(".mini-peek-track") ?? null;
+  const prevPill = playerRoot?.querySelector<HTMLElement>(".mini-peek-pill.prev") ?? null;
+  const nextPill = playerRoot?.querySelector<HTMLElement>(".mini-peek-pill.next") ?? null;
+  const target = node;
   const extent = sheet ? node.offsetHeight : node.offsetWidth;
-  const stride = extent + COVER_SWIPE_GAP_PX;
+  const stride = extent + (mini ? MINI_PEEK_GAP : COVER_SWIPE_GAP_PX);
   const origin = sheet
     ? node.getBoundingClientRect().top - node.parentElement!.getBoundingClientRect().top
     : parseFloat(target.style.translate) || 0;
@@ -332,11 +458,70 @@ function swipeSurface(node: HTMLElement, mode: "sheet" | "mini" | "cover") {
     stride,
     origin,
     draw(value: number) {
+      if (mini) {
+        const px = value + "px 0";
+        target.style.translate = px;
+        if (miniSkin) miniSkin.style.translate = px;
+        if (miniArt) miniArt.style.translate = px;
+        if (peekTrack) peekTrack.style.translate = px;
+        const dragProgress = clampUnit(Math.abs(value) / Math.max(1, stride));
+        const pillOpacity = String(1 - 0.1 * dragProgress);
+        target.style.opacity = pillOpacity;
+        if (miniSkin) miniSkin.style.opacity = pillOpacity;
+        const visible = Math.abs(value) >= 0.5;
+        if (peekViewport) {
+          peekViewport.style.opacity = visible ? "1" : "0";
+          peekViewport.style.visibility = visible ? "visible" : "hidden";
+        }
+        const incomingScale = 0.94 + 0.06 * dragProgress;
+        const incomingOpacity = 0.72 + 0.28 * dragProgress;
+        if (prevPill) {
+          const activePrev = value > 0;
+          prevPill.style.scale = String(activePrev ? incomingScale : 0.94);
+          prevPill.style.opacity = String(activePrev ? incomingOpacity : 0.72);
+        }
+        if (nextPill) {
+          const activeNext = value < 0;
+          nextPill.style.scale = String(activeNext ? incomingScale : 0.94);
+          nextPill.style.opacity = String(activeNext ? incomingOpacity : 0.72);
+        }
+        return;
+      }
       target.style.translate = sheet ? "0 " + value + "px" : value + "px";
       if (mode === "cover") {
-        const reveal = Math.min(1, Math.abs(value) / stride);
+        const reveal = clampUnit(Math.abs(value) / Math.max(1, Math.min(stride * 0.48, 184)));
         target.style.setProperty("--peek-reveal", String(reveal));
         target.style.setProperty("--peek-dir", value > 1 ? "prev" : value < -1 ? "next" : "none");
+      }
+    },
+    clear() {
+      target.style.removeProperty("translate");
+      target.style.removeProperty("transition");
+      if (mini) {
+        target.style.removeProperty("opacity");
+        if (miniSkin) {
+          miniSkin.style.removeProperty("translate");
+          miniSkin.style.removeProperty("opacity");
+        }
+        if (miniArt) miniArt.style.removeProperty("translate");
+        if (peekTrack) peekTrack.style.removeProperty("translate");
+        if (peekViewport) {
+          peekViewport.style.opacity = "0";
+          peekViewport.style.visibility = "hidden";
+        }
+        if (prevPill) {
+          prevPill.style.removeProperty("scale");
+          prevPill.style.removeProperty("opacity");
+        }
+        if (nextPill) {
+          nextPill.style.removeProperty("scale");
+          nextPill.style.removeProperty("opacity");
+        }
+      }
+      if (mode === "cover") {
+        delete target.dataset.swiping;
+        target.style.removeProperty("--peek-reveal");
+        target.style.removeProperty("--peek-dir");
       }
     },
   };
@@ -351,15 +536,7 @@ function settleSwipe(
   const goal = dismiss ? surface.extent : 0;
   const finish = () => {
     if (dismiss) dismiss();
-    else {
-      surface.target.style.removeProperty("translate");
-      surface.target.style.removeProperty("transition");
-      if (surface.mode === "cover") {
-        delete surface.target.dataset.swiping;
-        surface.target.style.removeProperty("--peek-reveal");
-        surface.target.style.removeProperty("--peek-dir");
-      }
-    }
+    else surface.clear();
   };
   if (matchMedia("(prefers-reduced-motion: reduce)").matches) {
     finish();
@@ -408,9 +585,8 @@ function useSwipe(
     x: number;
     y: number;
     last: number;
-    time: number;
-    velocity: number;
     position: number;
+    tracker: ReturnType<typeof createGestureVelocityTracker>;
     surface?: ReturnType<typeof swipeSurface>;
   } | null>(null);
   const finish = (event: PointerEvent<HTMLElement>, cancel: boolean) => {
@@ -418,45 +594,70 @@ function useSwipe(
     if (!d || d.id !== event.pointerId) return;
     drag.current = null;
     if (!d.surface) return;
-    const velocity = cancel || event.timeStamp - d.time > 90 ? 0 : d.velocity;
+    const rawVel = cancel ? { vx: 0, vy: 0 } : d.tracker.velocity(event.timeStamp);
+    const velocity = sheet ? rawVel.vy : rawVel.vx;
     const delta = sheet ? d.position : d.last;
-    const distance = Math.abs(delta);
-    const flick = distance > 24 && Math.abs(velocity) > (sheet ? 500 : mini ? 600 : 750);
-    const threshold = sheet
-      ? d.surface.extent * 0.36
-      : mini
-        ? 44
-        : Math.min(96, d.surface.extent * 0.24);
-    const allowed = sheet ? delta > 0 : delta < 0 ? action.canNext : action.canPrevious;
-    const commit = !cancel && allowed && (flick ? velocity * delta > 0 : distance >= threshold);
-    let settleStart = d.position;
-    if (!sheet && commit) {
-      if (action.mode === "cover") {
-        const stride = d.surface.stride;
-        settleStart = delta < 0 ? d.position + stride : d.position - stride;
-        d.surface.draw(settleStart);
-      }
-      action.skip(delta < 0);
+    if (sheet) {
+      const distance = Math.abs(delta);
+      const flick = distance > 24 && Math.abs(velocity) > 500;
+      const threshold = d.surface.extent * 0.36;
+      const commit = !cancel && delta > 0 && (flick ? velocity * delta > 0 : distance >= threshold);
+      stop.current = settleSwipe(
+        d.surface,
+        d.position,
+        velocity,
+        commit ? action.dismiss : undefined,
+      );
+      return;
     }
-    stop.current = settleSwipe(
-      d.surface,
-      settleStart,
-      mini ? velocity * 0.25 : velocity,
-      sheet && commit ? action.dismiss : undefined,
-    );
+    if (mini) {
+      const decision = cancel
+        ? "none"
+        : resolveMiniHorizontalCommit(delta, velocity, action.canNext, action.canPrevious);
+      let settleStart = d.position;
+      if (decision !== "none") {
+        settleStart =
+          decision === "next" ? d.position + d.surface.stride : d.position - d.surface.stride;
+        d.surface.draw(settleStart);
+        action.skip(decision === "next");
+      }
+      stop.current = settleSwipe(d.surface, settleStart, velocity * 0.3);
+      return;
+    }
+    const coverResult = cancel
+      ? { action: "none" as const, releaseVelocity: 0 }
+      : resolveCoverHorizontalCommit(
+          delta,
+          velocity,
+          d.surface.extent,
+          action.canNext,
+          action.canPrevious,
+          COVER_SWIPE_GAP_PX,
+        );
+    let settleStart = d.position;
+    if (coverResult.action !== "none") {
+      settleStart =
+        coverResult.action === "next"
+          ? d.position + d.surface.stride
+          : d.position - d.surface.stride;
+      d.surface.draw(settleStart);
+      action.skip(coverResult.action === "next");
+    }
+    stop.current = settleSwipe(d.surface, settleStart, coverResult.releaseVelocity);
   };
   return {
     onPointerDown(event: PointerEvent<HTMLElement>) {
       if (!event.isPrimary || event.button !== 0 || !(event.target instanceof Element)) return;
       if (event.target.closest(".scroll,.overlay,button:not(.entry),[role=slider],input")) return;
+      const tracker = createGestureVelocityTracker(90);
+      tracker.reset(event.clientX, event.clientY, event.timeStamp);
       drag.current = {
         id: event.pointerId,
         x: event.clientX,
         y: event.clientY,
         last: 0,
-        time: event.timeStamp,
-        velocity: 0,
         position: 0,
+        tracker,
       };
       // Catch a returning cover or closing sheet on contact. Waiting until
       // the first move lets a fast spring slide out from under the pointer.
@@ -485,18 +686,21 @@ function useSwipe(
         event.currentTarget.setPointerCapture(event.pointerId);
       }
       event.stopPropagation();
-      const dt = event.timeStamp - d.time;
-      if (dt > 0) d.velocity = 0.3 * d.velocity + (700 * (delta - d.last)) / dt;
+      d.tracker.push(event.clientX, event.clientY, event.timeStamp);
       d.last = delta;
-      d.time = event.timeStamp;
       const offset = d.surface.origin + delta;
-      const blocked = sheet ? offset < 0 : offset < 0 ? !action.canNext : !action.canPrevious;
       if (mini) {
-        d.position = rubberBand(offset, blocked ? 18 : 52);
+        d.position = resolveMiniHorizontalOffset(offset, action.canNext, action.canPrevious);
       } else if (action.mode === "cover") {
-        const stride = d.surface.stride;
-        d.position = blocked ? rubberBand(offset, 42) : Math.max(-stride, Math.min(stride, offset));
+        d.position = resolveCoverHorizontalOffset(
+          offset,
+          d.surface.extent,
+          action.canNext,
+          action.canPrevious,
+          COVER_SWIPE_GAP_PX,
+        ).offset;
       } else {
+        const blocked = offset < 0;
         d.position = blocked ? offset / (1 + Math.abs(offset) / 32) : offset;
       }
       d.surface.draw(d.position);
@@ -526,38 +730,38 @@ function Sheet({ state, track, mobile, layer, back, onGroup, clearQueue }: Props
             <small {...artistLongPress}>{formatTrackArtist(track)}</small>
           </span>
         </button>
-        {mobile && (
+        <div className="sheet-controls">
+          {mobile && (
+            <button
+              className="icon"
+              aria-label="Previous"
+              disabled={!state.currentTrack}
+              onClick={() => player.playPrevious()}
+            >
+              <SkipBack fill="currentColor" />
+            </button>
+          )}
+          <PlayButton state={state} />
           <button
             className="icon"
-            aria-label="Previous"
-            disabled={!state.currentTrack}
-            onClick={() => player.playPrevious()}
+            aria-label="Next"
+            disabled={state.queueIndex >= state.queue.length - 1 && state.repeatMode !== "all"}
+            onClick={() => player.advanceNext()}
           >
-            <SkipBack fill="currentColor" />
+            <SkipForward fill="currentColor" />
           </button>
-        )}
-        <PlayButton state={state} />
-        <button
-          className="icon"
-          aria-label="Next"
-          disabled={state.queueIndex >= state.queue.length - 1 && state.repeatMode !== "all"}
-          onClick={() => player.advanceNext()}
-        >
-          <SkipForward fill="currentColor" />
-        </button>
+        </div>
       </div>
       <div className="sheet-body">
-        {!mobile && (
-          <div className="sheet-art" aria-hidden="true">
-            <div className="sheet-art-frame">
-              <CoverArt track={track} large />
-            </div>
-            <span className="meta">
-              <strong>{track.title}</strong>
-              <small>{formatTrackArtist(track)}</small>
-            </span>
+        <div className="sheet-art" aria-hidden="true">
+          <div className="sheet-art-frame">
+            <CoverArt track={track} large />
           </div>
-        )}
+          <span className="meta">
+            <strong>{track.title}</strong>
+            <small>{formatTrackArtist(track)}</small>
+          </span>
+        </div>
         <div className="sheet-panel">
           {layer === "Lyrics" ? (
             <KaraokeLyrics key={track.id} state={state} />
@@ -583,7 +787,12 @@ export function Listen(props: Props) {
     readonly comboActive: boolean;
   } | null>(null);
   const seekFeedbackTimer = useRef<number | null>(null);
+  const expandedRef = useRef<HTMLDivElement>(null);
+  const miniGlassRef = useRef<HTMLDivElement>(null);
+  const openMiniRef = useRef<HTMLButtonElement>(null);
+  const prevExpandedRef = useRef(mobile && full);
   const [seekFeedback, setSeekFeedback] = useState<"back" | "forward" | null>(null);
+  const [motionAnimating, setMotionAnimating] = useState(false);
   // oxlint-disable-next-line grace/no-unreasoned-state-sync -- clear tap-seek indicator timer on unmount
   useEffect(
     () => () => {
@@ -601,20 +810,11 @@ export function Listen(props: Props) {
     title: track.title,
     hasArtwork,
   });
-  const prevTrack = state.currentTrack
-    ? state.queueIndex > 0
-      ? state.queue[state.queueIndex - 1]
-      : state.repeatMode === "all" && state.queue.length > 1
-        ? state.queue[state.queue.length - 1]
-        : undefined
-    : undefined;
-  const nextTrack = state.currentTrack
-    ? state.queueIndex < state.queue.length - 1
-      ? state.queue[state.queueIndex + 1]
-      : state.repeatMode === "all" && state.queue.length > 1
-        ? state.queue[0]
-        : undefined
-    : state.tracks[1];
+  const adjacent = state.currentTrack
+    ? resolveAdjacentQueueTracks(state.queue, state.queueIndex, state.repeatMode)
+    : { prevTrack: null, prevIndex: null, nextTrack: state.tracks[1] ?? null, nextIndex: null };
+  const prevTrack = adjacent.prevTrack ?? undefined;
+  const nextTrack = adjacent.nextTrack ?? undefined;
   const canNext = !!nextTrack;
   const canPrevious = !!prevTrack || !!state.currentTrack;
   const skip = (forward: boolean) => {
@@ -626,11 +826,37 @@ export function Listen(props: Props) {
     }
   };
   const queue = () => onLayer("Up next");
-  const events = usePlayerMotion(mobile, full, expand, back, queue, skip);
+  const events = usePlayerMotion(mobile, full, expand, back, queue, skip, setMotionAnimating);
   const coverSwipe = useSwipe({ mode: "cover", skip, canNext, canPrevious });
   const miniSwipe = useSwipe({ mode: "mini", skip, canNext, canPrevious });
   const mini = mobile && !full;
   const immersive = !mini && !layer && effectiveArtworkStyle === "immersive";
+  const miniGlass = useMaterialGlassFilter(miniGlassRef, mini, 24);
+  const transportGlassActive = !mini && !layer && !motionAnimating;
+  // oxlint-disable-next-line grace/no-unreasoned-state-sync -- synchronize focus when expanding or collapsing the mobile Now Playing surface so assistive tech and Android WebView refresh the active subtree
+  useEffect(() => {
+    const isExpanded = mobile && full;
+    const wasExpanded = prevExpandedRef.current;
+    prevExpandedRef.current = isExpanded;
+    if (!mobile || isExpanded === wasExpanded) return;
+    if (isExpanded && !layer) {
+      const frame = window.requestAnimationFrame(() => {
+        expandedRef.current
+          ?.querySelector<HTMLButtonElement>(".main-key")
+          ?.focus({ preventScroll: true });
+      });
+      return () => window.cancelAnimationFrame(frame);
+    }
+    if (!isExpanded) {
+      const active = document.activeElement;
+      if (active === document.body || (active && expandedRef.current?.contains(active))) {
+        const frame = window.requestAnimationFrame(() => {
+          openMiniRef.current?.focus({ preventScroll: true });
+        });
+        return () => window.cancelAnimationFrame(frame);
+      }
+    }
+  }, [mobile, full, layer]);
   // oxlint-disable-next-line grace/no-unreasoned-state-sync -- refresh Media Session artwork when the mobile mini player expands or minimizes and when cover URLs resolve
   useEffect(() => {
     player.refreshMediaSessionArtwork();
@@ -703,7 +929,7 @@ export function Listen(props: Props) {
       onPointerUp={handleArtworkPointerUp}
       className="artwork"
       inert={mini || !!layer}
-      aria-hidden={mini || !!layer}
+      aria-hidden={mini || !!layer || undefined}
     >
       {prevTrack && (
         <div className="peek-cover prev" aria-hidden="true">
@@ -740,18 +966,87 @@ export function Listen(props: Props) {
       className={"player" + (mini ? " minimized" : "") + (immersive ? " immersive" : "")}
       aria-label={mini ? "Mini player" : "Now Playing"}
     >
-      <div className="skin glass" inert={!!layer}>
-        {effectiveArtworkStyle === "immersive" && !mini && (
+      <div className="sheet-bg" inert={!!layer}>
+        {effectiveArtworkStyle === "immersive" && (
           <div className="immersive-bg" aria-hidden="true">
             <CoverArt track={track} large />
+            <div className="immersive-scrim-top" />
+            <div className="immersive-veil" style={{ background: IMMERSIVE_FADE_GRADIENT }} />
           </div>
         )}
         <div className="haze" />
       </div>
       {mobile && (
-        <div {...miniSwipe} className="mini" inert={!mini} aria-hidden={!mini}>
+        <>
+          <div
+            ref={miniGlassRef}
+            className={"mini-skin" + (mini && miniGlass.filterUrl ? " has-refraction" : "")}
+            style={
+              mini && miniGlass.filterUrl
+                ? {
+                    backdropFilter: miniGlass.filterUrl,
+                    WebkitBackdropFilter: miniGlass.filterUrl,
+                  }
+                : undefined
+            }
+            aria-hidden="true"
+          >
+            <div
+              className="glass-tint"
+              style={
+                miniGlass.tintMaskUrl
+                  ? {
+                      WebkitMaskImage: `url(${miniGlass.tintMaskUrl})`,
+                      maskImage: `url(${miniGlass.tintMaskUrl})`,
+                      WebkitMaskSize: "100% 100%",
+                      maskSize: "100% 100%",
+                    }
+                  : undefined
+              }
+            />
+            {miniGlass.specularUrl && (
+              <img
+                className="glass-specular"
+                src={miniGlass.specularUrl}
+                alt=""
+                draggable={false}
+              />
+            )}
+          </div>
+          {miniGlass.filterDef}
+          <div className="mini-peek-viewport" aria-hidden="true">
+            <div className="mini-peek-track">
+              {prevTrack && (
+                <div className="mini-peek-pill prev">
+                  <span className="meta">
+                    <strong>{prevTrack.title}</strong>
+                    <small>{formatTrackArtist(prevTrack)}</small>
+                  </span>
+                  <span className="mini-peek-art">
+                    <CoverArt track={prevTrack} defer={false} />
+                  </span>
+                </div>
+              )}
+              {nextTrack && (
+                <div className="mini-peek-pill next">
+                  <span className="mini-peek-art">
+                    <CoverArt track={nextTrack} defer={false} />
+                  </span>
+                  <span className="meta">
+                    <strong>{nextTrack.title}</strong>
+                    <small>{formatTrackArtist(nextTrack)}</small>
+                  </span>
+                </div>
+              )}
+            </div>
+          </div>
+        </>
+      )}
+      {mobile && (
+        <div {...miniSwipe} className="mini" inert={!mini} aria-hidden={!mini || undefined}>
           {mini && <MiniProgress key={track.id} state={state} track={track} />}
           <button
+            ref={openMiniRef}
             className="entry open"
             aria-label={"Open Now Playing, " + track.title}
             onClick={expand}
@@ -760,14 +1055,18 @@ export function Listen(props: Props) {
             {info}
           </button>
           <PlayButton state={state} />
-          <button className="icon" aria-label="Next" disabled={!canNext} onClick={() => skip(true)}>
-            <SkipForward fill="currentColor" />
-          </button>
         </div>
       )}
-      <div className="expanded" inert={mini || !!layer} aria-hidden={mini || !!layer}>
+      <div
+        ref={expandedRef}
+        className="expanded"
+        inert={mini || !!layer}
+        aria-hidden={mini || !!layer || undefined}
+      >
         <div className="main-part">
-          <div className="spot">{!mobile && artwork}</div>
+          <div className="spot-box">
+            <div className="spot">{!mobile && artwork}</div>
+          </div>
           <div className="title-row">
             <div className="meta">
               <strong
@@ -843,23 +1142,37 @@ export function Listen(props: Props) {
             <Shuffle />
           </button>
           <div className="group-keys">
-            <button
-              className="glass"
-              aria-label="Previous"
+            <MaterialGlassButton
+              active={transportGlassActive}
+              className="side-key"
+              ariaLabel="Previous"
               disabled={!state.currentTrack}
+              radius="pill"
+              darkTintAlpha={0.9}
+              lightTintAlpha={0.92}
+              specGain={0.22}
+              bevelRatio={0.12}
+              tintEdgeDrop={0.04}
               onClick={() => skip(false)}
             >
               <SkipBack fill="currentColor" />
-            </button>
-            <PlayButton state={state} big />
-            <button
-              className="glass"
-              aria-label="Next"
+            </MaterialGlassButton>
+            <PlayButton state={state} big glassActive={transportGlassActive} />
+            <MaterialGlassButton
+              active={transportGlassActive}
+              className="side-key"
+              ariaLabel="Next"
               disabled={!canNext}
+              radius="pill"
+              darkTintAlpha={0.9}
+              lightTintAlpha={0.92}
+              specGain={0.22}
+              bevelRatio={0.12}
+              tintEdgeDrop={0.04}
               onClick={() => skip(true)}
             >
               <SkipForward fill="currentColor" />
-            </button>
+            </MaterialGlassButton>
           </div>
           <button
             className="icon"

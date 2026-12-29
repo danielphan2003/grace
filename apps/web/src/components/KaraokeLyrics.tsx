@@ -4,7 +4,7 @@ import {
   resolveLyricTranslation,
 } from "@grace/client-runtime";
 import type { LyricLine, LyricWord } from "@grace/contracts";
-import { Check, Languages, RefreshCw, Search } from "lucide-react";
+import { Check, Languages, Music2, RefreshCw, Search } from "lucide-react";
 import { Fragment, memo, useEffect, useRef, useState, useSyncExternalStore } from "react";
 import { gracePlayerStore as player, type GracePlayerState } from "../audio/GracePlayerStore.ts";
 import { LyricsSearchModal } from "./LyricsSearchModal.tsx";
@@ -226,26 +226,34 @@ export function KaraokeLyrics({ state }: { state: GracePlayerState }) {
         </div>
       </div>
       {!track ? (
-        <p className="empty">Play a song to see its lyrics.</p>
+        <div className="empty lyrics-empty">
+          <Music2 className="lyrics-empty-icon" size={28} aria-hidden="true" />
+          <p>Play a song to see its lyrics.</p>
+        </div>
       ) : !lyrics?.lines.length ? (
-        <div className="empty" role="status">
+        <div className="empty lyrics-empty" role="status">
           {lyricsStatus === "loading" ? (
-            "Loading lyrics…"
+            <p>Loading lyrics…</p>
           ) : lyricsStatus === "error" ? (
             <>
-              Lyrics unavailable
+              <p>Lyrics unavailable</p>
               <button className="button" onClick={() => player.retryLyrics()}>
+                <RefreshCw size={14} />
                 Retry
               </button>
             </>
           ) : instrumental ? (
-            "Instrumental track"
+            <>
+              <Music2 className="lyrics-empty-icon" size={28} aria-hidden="true" />
+              <p>Instrumental track</p>
+            </>
           ) : (
             <>
-              No lyrics found
+              <Music2 className="lyrics-empty-icon" size={28} aria-hidden="true" />
+              <p>No lyrics found</p>
               {canSearchLyrics && (
                 <button
-                  className="button"
+                  className="button lyrics-empty-btn"
                   aria-haspopup="dialog"
                   onClick={(e) => setSearchAnchor(e.currentTarget)}
                 >

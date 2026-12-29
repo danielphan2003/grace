@@ -53,6 +53,7 @@ import { pickLocalFiles } from "../lib/fileInput.ts";
 import { createAsciiSortKeys, sortRowsByKey } from "../lib/trackSortKey.ts";
 import type { MenuAnchor } from "./Menu.tsx";
 import { CoverArt } from "./CoverArt.tsx";
+import { PullToRefresh } from "./PullToRefresh.tsx";
 import { WindowedList } from "./WindowedList.tsx";
 
 const IdentifySong = lazy(() =>
@@ -1197,312 +1198,320 @@ export function Library(props: Props) {
           </div>
         </div>
       ) : memoriesTab ? (
-        <WindowedList
-          reset={JSON.stringify(["memories", sort, state.environmentFilter])}
-          tracks={sortedMemories}
-          className={"library memories-list" + (state.currentTrack ? " with-mini" : "")}
-          tab="Memories"
-          position={positions}
-          view={view}
-          variable
-          before={
-            <>
-              {recognition && (
-                <Suspense fallback={null}>
-                  <IdentifySong
-                    key={recognition.id}
-                    target={recognition}
-                    onSearch={state.remoteCapabilities.onDemand ? props.onQuery : undefined}
-                  />
-                </Suspense>
-              )}
-              {!sortedMemories.length && (
-                <div className="empty">
-                  Choose Save memory in a song’s menu to remember where and when it found you.
-                </div>
-              )}
-            </>
-          }
-          renderRow={(memory, index) => {
-            const linked = resolveMemoryTrack(trackLookups, memory);
-            const current = linked !== undefined && state.currentTrack?.id === linked.id;
-            const memoryMenu = createLongPressHandlers((anchor) =>
-              onMemory(memory, linked, anchor),
-            );
-            return (
-              <article
-                className={"memory-card" + (current ? " active" : "")}
-                key={memory.id}
-                data-index={index}
-              >
-                <button
-                  className="memory-main"
-                  aria-current={current || undefined}
-                  aria-label={
-                    linked
-                      ? `Play ${memory.recognizedTitle} by ${memory.recognizedArtist}`
-                      : `Options for ${memory.recognizedTitle} by ${memory.recognizedArtist}`
-                  }
-                  {...memoryMenu}
-                  onClick={(e) => {
-                    if (linked) {
-                      const playable = sortedMemories
-                        .map((item) => resolveMemoryTrack(trackLookups, item))
-                        .filter((track): track is Track => track !== undefined);
-                      const idx = playable.findIndex((track) => track.id === linked.id);
-                      if (idx >= 0) {
-                        void player.playFromList(playable, idx, "Memories");
-                      } else {
-                        void player.playFromList([linked], 0, "Memories");
-                      }
-                    } else if (state.remoteCapabilities.onDemand) {
-                      onSearch();
-                      props.onQuery(`${memory.recognizedTitle} ${memory.recognizedArtist}`.trim());
-                    } else {
-                      onMemory(memory, undefined, e.currentTarget);
-                    }
-                  }}
-                >
-                  <CoverArt track={linked} />
-                  <span className="meta">
-                    <strong>{memory.recognizedTitle}</strong>
-                    <small>{memory.recognizedArtist}</small>
-                    <span className="memory-sub">
-                      <time>{memoryDateFormatter.format(memory.heardAtMs)}</time>
-                      {memory.placeLabel && (
-                        <span className="memory-place">
-                          <MapPin />
-                          <span className="truncate">{memory.placeLabel}</span>
-                        </span>
-                      )}
-                    </span>
-                    {memory.note && <span className="memory-note">{memory.note}</span>}
-                  </span>
-                  {current && state.audio.isPlaying && (
-                    <AudioLines className="playing memory-playing" aria-label="Playing" />
-                  )}
-                </button>
-              </article>
-            );
-          }}
-        />
-      ) : (
-        <WindowedList
-          reset={JSON.stringify([sort, searching ? query : "", state.environmentFilter])}
-          tracks={list}
-          className={
-            "library" + (albums ? " albums" : "") + (state.currentTrack ? " with-mini" : "")
-          }
-          tab={root ? tab : undefined}
-          position={positions}
-          view={view}
-          before={
-            <div>
-              {searching && <h2>{recent ? "Recently played" : "In Library"}</h2>}
-              {offline && (
-                <button
-                  className="policy-banner"
-                  aria-haspopup="dialog"
-                  onClick={(e) => onOfflinePolicy(e.currentTarget)}
-                >
-                  <span className="policy-banner-top">
-                    <Download className="policy-icon" />
-                    <span className="meta">
-                      <strong>{offlineBannerTitle}</strong>
-                      <small>{offlineBannerSummary}</small>
-                    </span>
-                    <ChevronRight className="policy-chevron" />
-                  </span>
-                  {downloadingOffline && (
-                    <span className="policy-progress" aria-hidden="true">
-                      <span
-                        className={offlineBannerPercent === null ? "indeterminate" : undefined}
-                        style={
-                          offlineBannerPercent !== null
-                            ? { width: offlineBannerPercent + "%" }
-                            : undefined
-                        }
-                      />
-                    </span>
-                  )}
-                </button>
-              )}
-              {!list.length ? (
-                <div className="empty">{empty}</div>
-              ) : group?.kind === "album" ? (
-                <div className="album-hero">
-                  <CoverArt track={group.track} large />
-                  <div>
-                    <button
-                      className="button glass primary"
-                      onClick={() => {
-                        if (state.shuffle) player.toggleShuffle();
-                        void player.playFromList(list, 0, name);
-                      }}
-                    >
-                      <Play fill="currentColor" />
-                      Play album
-                    </button>
-                    <button
-                      className="button glass"
-                      aria-label="Shuffle album"
-                      title="Shuffle album (hold or right-click to ignore tiering)"
-                      {...albumShuffleLongPress}
-                      onClick={() => shuffle(false)}
-                    >
-                      <Shuffle />
-                      <span>Shuffle</span>
-                    </button>
+        <PullToRefresh enabled={mobile} onRefresh={() => player.syncAllEnvironments()}>
+          <WindowedList
+            reset={JSON.stringify(["memories", sort, state.environmentFilter])}
+            tracks={sortedMemories}
+            className={"library memories-list" + (state.currentTrack ? " with-mini" : "")}
+            tab="Memories"
+            position={positions}
+            view={view}
+            variable
+            before={
+              <>
+                {recognition && (
+                  <Suspense fallback={null}>
+                    <IdentifySong
+                      key={recognition.id}
+                      target={recognition}
+                      onSearch={state.remoteCapabilities.onDemand ? props.onQuery : undefined}
+                    />
+                  </Suspense>
+                )}
+                {!sortedMemories.length && (
+                  <div className="empty">
+                    Choose Save memory in a song’s menu to remember where and when it found you.
                   </div>
-                </div>
-              ) : root && !albums && !selection.length ? (
-                <>
-                  <ShuffleRow
-                    tracks={list}
-                    tab={tab}
-                    shuffle={() => shuffle(false)}
-                    shuffleIgnoreTiering={() => shuffle(true)}
-                  />
-                  {suggestionPicks !== null &&
-                    suggestionPicks.length > 0 &&
-                    (() => {
-                      const top = suggestionPicks[0]!;
-                      const second = suggestionPicks[1]?.track ?? top.track;
-                      return (
-                        <button
-                          className="shuffle-row"
-                          title="Play on-device ML suggestions for right now"
-                          onClick={() => void player.playSuggestions(0)}
-                        >
-                          <span className="stack">
-                            <CoverArt track={second} />
-                            <CoverArt track={top.track} />
-                            <span className="glass">
-                              <Sparkles />
-                            </span>
-                          </span>
-                          <span className="meta">
-                            <strong>Suggested for now</strong>
-                            <small>
-                              {top.tag} · {top.track.title}
-                            </small>
-                          </span>
-                        </button>
-                      );
-                    })()}
-                </>
-              ) : null}
-            </div>
-          }
-          renderRow={(t, i) => {
-            const unavailable = state.unavailableTrackIds.has(t.id);
-            if (albums)
-              return (
-                <button
-                  key={albumKey(t)}
-                  className={"tile" + (unavailable ? " unavailable" : "")}
-                  onClick={() => onAlbum(t)}
-                >
-                  <CoverArt track={t} size={160} />
-                  <span className="meta">
-                    <strong>{t.album}</strong>
-                    <small>{formatTrackArtist(t)}</small>
-                  </span>
-                </button>
+                )}
+              </>
+            }
+            renderRow={(memory, index) => {
+              const linked = resolveMemoryTrack(trackLookups, memory);
+              const current = linked !== undefined && state.currentTrack?.id === linked.id;
+              const memoryMenu = createLongPressHandlers((anchor) =>
+                onMemory(memory, linked, anchor),
               );
-            const current = state.currentTrack?.id === t.id;
-            const pinned = state.pinned.has(t.id);
-            const pinning = state.pinning.has(t.id);
-            const favorite = state.favoriteIds.has(t.id);
-            const longPress = selection.length
-              ? undefined
-              : createLongPressHandlers((el) => onSong(t, el));
-            return (
-              <div
-                className={"row" + (current ? " active" : "") + (unavailable ? " unavailable" : "")}
-                key={t.id}
-                data-index={i}
-              >
-                <button
-                  className="entry"
-                  aria-current={current || undefined}
-                  aria-pressed={selection.length ? selected.has(t.id) : undefined}
-                  {...longPress}
-                  onClick={() => {
-                    if (selection.length) toggle(t.id);
-                    else if (recent) player.resumeRecent(list, i);
-                    else void player.playFromList(list, i, name);
-                  }}
+              return (
+                <article
+                  className={"memory-card" + (current ? " active" : "")}
+                  key={memory.id}
+                  data-index={index}
                 >
-                  <CoverArt track={t} />
-                  <span className="meta">
-                    <strong>{t.title}</strong>
-                    <small>{pinning ? "Saving…" : formatTrackArtist(t)}</small>
-                  </span>
-                  <span className="end">
-                    {unavailable && <span className="env-offline-badge">Offline</span>}
-                    {pinned && <CheckCircle2 className="pinned" aria-label="Pinned offline" />}
-                    <span className="duration">
-                      <time>{t.durationMs ? formatDuration(t.durationMs) : "--:--"}</time>
-                      {current && state.audio.isPlaying && (
-                        <AudioLines className="playing" aria-label="Playing" />
-                      )}
-                    </span>
-                  </span>
-                </button>
-                {selection.length ? (
                   <button
-                    className="icon"
-                    aria-label={"Select " + t.title}
-                    aria-pressed={selected.has(t.id)}
-                    onClick={() => toggle(t.id)}
-                  >
-                    {selected.has(t.id) ? <CheckCircle2 /> : <Circle />}
-                  </button>
-                ) : (
-                  <button
-                    className="icon row-heart"
+                    className="memory-main"
+                    aria-current={current || undefined}
                     aria-label={
-                      favorite
-                        ? "Remove " + t.title + " from favorites"
-                        : "Add " + t.title + " to favorites"
+                      linked
+                        ? `Play ${memory.recognizedTitle} by ${memory.recognizedArtist}`
+                        : `Options for ${memory.recognizedTitle} by ${memory.recognizedArtist}`
                     }
-                    aria-pressed={favorite}
-                    onClick={() => void player.toggleFavorite(t.id)}
+                    {...memoryMenu}
+                    onClick={(e) => {
+                      if (linked) {
+                        const playable = sortedMemories
+                          .map((item) => resolveMemoryTrack(trackLookups, item))
+                          .filter((track): track is Track => track !== undefined);
+                        const idx = playable.findIndex((track) => track.id === linked.id);
+                        if (idx >= 0) {
+                          void player.playFromList(playable, idx, "Memories");
+                        } else {
+                          void player.playFromList([linked], 0, "Memories");
+                        }
+                      } else if (state.remoteCapabilities.onDemand) {
+                        onSearch();
+                        props.onQuery(
+                          `${memory.recognizedTitle} ${memory.recognizedArtist}`.trim(),
+                        );
+                      } else {
+                        onMemory(memory, undefined, e.currentTarget);
+                      }
+                    }}
                   >
-                    <Heart fill={favorite ? "currentColor" : "none"} />
+                    <CoverArt track={linked} />
+                    <span className="meta">
+                      <strong>{memory.recognizedTitle}</strong>
+                      <small>{memory.recognizedArtist}</small>
+                      <span className="memory-sub">
+                        <time>{memoryDateFormatter.format(memory.heardAtMs)}</time>
+                        {memory.placeLabel && (
+                          <span className="memory-place">
+                            <MapPin />
+                            <span className="truncate">{memory.placeLabel}</span>
+                          </span>
+                        )}
+                      </span>
+                      {memory.note && <span className="memory-note">{memory.note}</span>}
+                    </span>
+                    {current && state.audio.isPlaying && (
+                      <AudioLines className="playing memory-playing" aria-label="Playing" />
+                    )}
+                  </button>
+                </article>
+              );
+            }}
+          />
+        </PullToRefresh>
+      ) : (
+        <PullToRefresh enabled={mobile} onRefresh={() => player.syncAllEnvironments()}>
+          <WindowedList
+            reset={JSON.stringify([sort, searching ? query : "", state.environmentFilter])}
+            tracks={list}
+            className={
+              "library" + (albums ? " albums" : "") + (state.currentTrack ? " with-mini" : "")
+            }
+            tab={root ? tab : undefined}
+            position={positions}
+            view={view}
+            before={
+              <div>
+                {searching && <h2>{recent ? "Recently played" : "In Library"}</h2>}
+                {offline && (
+                  <button
+                    className="policy-banner"
+                    aria-haspopup="dialog"
+                    onClick={(e) => onOfflinePolicy(e.currentTarget)}
+                  >
+                    <span className="policy-banner-top">
+                      <Download className="policy-icon" />
+                      <span className="meta">
+                        <strong>{offlineBannerTitle}</strong>
+                        <small>{offlineBannerSummary}</small>
+                      </span>
+                      <ChevronRight className="policy-chevron" />
+                    </span>
+                    {downloadingOffline && (
+                      <span className="policy-progress" aria-hidden="true">
+                        <span
+                          className={offlineBannerPercent === null ? "indeterminate" : undefined}
+                          style={
+                            offlineBannerPercent !== null
+                              ? { width: offlineBannerPercent + "%" }
+                              : undefined
+                          }
+                        />
+                      </span>
+                    )}
                   </button>
                 )}
+                {!list.length ? (
+                  <div className="empty">{empty}</div>
+                ) : group?.kind === "album" ? (
+                  <div className="album-hero">
+                    <CoverArt track={group.track} large />
+                    <div>
+                      <button
+                        className="button glass primary"
+                        onClick={() => {
+                          if (state.shuffle) player.toggleShuffle();
+                          void player.playFromList(list, 0, name);
+                        }}
+                      >
+                        <Play fill="currentColor" />
+                        Play album
+                      </button>
+                      <button
+                        className="button glass"
+                        aria-label="Shuffle album"
+                        title="Shuffle album (hold or right-click to ignore tiering)"
+                        {...albumShuffleLongPress}
+                        onClick={() => shuffle(false)}
+                      >
+                        <Shuffle />
+                        <span>Shuffle</span>
+                      </button>
+                    </div>
+                  </div>
+                ) : root && !albums && !selection.length ? (
+                  <>
+                    <ShuffleRow
+                      tracks={list}
+                      tab={tab}
+                      shuffle={() => shuffle(false)}
+                      shuffleIgnoreTiering={() => shuffle(true)}
+                    />
+                    {suggestionPicks !== null &&
+                      suggestionPicks.length > 0 &&
+                      (() => {
+                        const top = suggestionPicks[0]!;
+                        const second = suggestionPicks[1]?.track ?? top.track;
+                        return (
+                          <button
+                            className="shuffle-row"
+                            title="Play on-device ML suggestions for right now"
+                            onClick={() => void player.playSuggestions(0)}
+                          >
+                            <span className="stack">
+                              <CoverArt track={second} />
+                              <CoverArt track={top.track} />
+                              <span className="glass">
+                                <Sparkles />
+                              </span>
+                            </span>
+                            <span className="meta">
+                              <strong>Suggested for now</strong>
+                              <small>
+                                {top.tag} · {top.track.title}
+                              </small>
+                            </span>
+                          </button>
+                        );
+                      })()}
+                  </>
+                ) : null}
               </div>
-            );
-          }}
-          after={
-            <>
-              {offline && (
-                <div className="storage">
-                  <h2>Streaming cache</h2>
-                  <p>
-                    {state.cachedTrackCount} cached ({formatBytes(state.cachedBytes)}) ·{" "}
-                    {formatBytes(WEB_TRANSIENT_CACHE_DEFAULT_BYTES)} limit
-                  </p>
+            }
+            renderRow={(t, i) => {
+              const unavailable = state.unavailableTrackIds.has(t.id);
+              if (albums)
+                return (
                   <button
-                    className="button"
-                    disabled={!state.cachedTrackCount}
-                    onClick={() => void player.clearOfflineCache()}
+                    key={albumKey(t)}
+                    className={"tile" + (unavailable ? " unavailable" : "")}
+                    onClick={() => onAlbum(t)}
                   >
-                    Clear streaming cache
+                    <CoverArt track={t} size={160} />
+                    <span className="meta">
+                      <strong>{t.album}</strong>
+                      <small>{formatTrackArtist(t)}</small>
+                    </span>
                   </button>
-                  <p>Saved songs stay on this device when the cache clears.</p>
+                );
+              const current = state.currentTrack?.id === t.id;
+              const pinned = state.pinned.has(t.id);
+              const pinning = state.pinning.has(t.id);
+              const favorite = state.favoriteIds.has(t.id);
+              const longPress = selection.length
+                ? undefined
+                : createLongPressHandlers((el) => onSong(t, el));
+              return (
+                <div
+                  className={
+                    "row" + (current ? " active" : "") + (unavailable ? " unavailable" : "")
+                  }
+                  key={t.id}
+                  data-index={i}
+                >
+                  <button
+                    className="entry"
+                    aria-current={current || undefined}
+                    aria-pressed={selection.length ? selected.has(t.id) : undefined}
+                    {...longPress}
+                    onClick={() => {
+                      if (selection.length) toggle(t.id);
+                      else if (recent) player.resumeRecent(list, i);
+                      else void player.playFromList(list, i, name);
+                    }}
+                  >
+                    <CoverArt track={t} />
+                    <span className="meta">
+                      <strong>{t.title}</strong>
+                      <small>{pinning ? "Saving…" : formatTrackArtist(t)}</small>
+                    </span>
+                    <span className="end">
+                      {unavailable && <span className="env-offline-badge">Offline</span>}
+                      {pinned && <CheckCircle2 className="pinned" aria-label="Pinned offline" />}
+                      <span className="duration">
+                        <time>{t.durationMs ? formatDuration(t.durationMs) : "--:--"}</time>
+                        {current && state.audio.isPlaying && (
+                          <AudioLines className="playing" aria-label="Playing" />
+                        )}
+                      </span>
+                    </span>
+                  </button>
+                  {selection.length ? (
+                    <button
+                      className="icon"
+                      aria-label={"Select " + t.title}
+                      aria-pressed={selected.has(t.id)}
+                      onClick={() => toggle(t.id)}
+                    >
+                      {selected.has(t.id) ? <CheckCircle2 /> : <Circle />}
+                    </button>
+                  ) : (
+                    <button
+                      className="icon row-heart"
+                      aria-label={
+                        favorite
+                          ? "Remove " + t.title + " from favorites"
+                          : "Add " + t.title + " to favorites"
+                      }
+                      aria-pressed={favorite}
+                      onClick={() => void player.toggleFavorite(t.id)}
+                    >
+                      <Heart fill={favorite ? "currentColor" : "none"} />
+                    </button>
+                  )}
                 </div>
-              )}
-              {searching && state.remoteCapabilities.onDemand && (
-                <Suspense fallback={null}>
-                  <ExternalDiscovery query={query} state={state} onSong={onSong} />
-                </Suspense>
-              )}
-            </>
-          }
-        />
+              );
+            }}
+            after={
+              <>
+                {offline && (
+                  <div className="storage">
+                    <h2>Streaming cache</h2>
+                    <p>
+                      {state.cachedTrackCount} cached ({formatBytes(state.cachedBytes)}) ·{" "}
+                      {formatBytes(WEB_TRANSIENT_CACHE_DEFAULT_BYTES)} limit
+                    </p>
+                    <button
+                      className="button"
+                      disabled={!state.cachedTrackCount}
+                      onClick={() => void player.clearOfflineCache()}
+                    >
+                      Clear streaming cache
+                    </button>
+                    <p>Saved songs stay on this device when the cache clears.</p>
+                  </div>
+                )}
+                {searching && state.remoteCapabilities.onDemand && (
+                  <Suspense fallback={null}>
+                    <ExternalDiscovery query={query} state={state} onSong={onSong} />
+                  </Suspense>
+                )}
+              </>
+            }
+          />
+        </PullToRefresh>
       )}
     </section>
   );

@@ -4,8 +4,8 @@
   "description": "Self-hosted lossless music player with karaoke lyrics and music memories.",
   "start_url": "/",
   "display": "standalone",
-  "background_color": "#f7f8ff",
-  "theme_color": "#f7f8ff",
+  "background_color": "#111d1a",
+  "theme_color": "#111d1a",
   "icons": [
     {
       "src": "/icon.svg",

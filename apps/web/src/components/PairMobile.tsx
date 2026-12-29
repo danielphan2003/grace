@@ -1,10 +1,11 @@
 // @effect-diagnostics globalFetch:off globalDate:off -- Pair mobile calls /api/tokens and /api/auth/pair endpoints and ticks pairing countdown in browser UI.
 import { Check, Copy, Smartphone, Trash2 } from "lucide-react";
-import { useEffect, useState, useSyncExternalStore } from "react";
+import { useEffect, useRef, useState, useSyncExternalStore } from "react";
 import { gracePlayerStore as player } from "../audio/GracePlayerStore.ts";
 import { createEnvApiClient, fetchWithEnvAuth, webApiClient } from "../audio/webHost.ts";
 import { getRemoteServerUrl, resolveEnvApiUrl } from "../audio/webAuth.ts";
 import { formatCountdown } from "../lib/countdown.ts";
+import { copyToClipboard } from "../lib/longPress.ts";
 import { pairingQr } from "./pairingQr.ts";
 
 interface SettingRowProps {
@@ -98,6 +99,8 @@ export function loadMobileTokens(): void {
 export function PairMobile() {
   const devices = useSyncExternalStore(subscribeMobileTokens, getMobileTokensSnapshot);
   const [copiedPair, setCopiedPair] = useState(false);
+  const [copiedCode, setCopiedCode] = useState(false);
+  const copiedCodeTimer = useRef<number | null>(null);
   const [pairState, setPairState] = useState<PairCodeState | null>(null);
   const [pairNowMs, setPairNowMs] = useState(() => Date.now());
   const [pairingBusy, setPairingBusy] = useState(false);
@@ -133,6 +136,24 @@ export function PairMobile() {
     };
   }, [pairState]);
 
+  // oxlint-disable-next-line grace/no-unreasoned-state-sync -- clear copied-code reset timer on unmount.
+  useEffect(
+    () => () => {
+      if (copiedCodeTimer.current !== null) window.clearTimeout(copiedCodeTimer.current);
+    },
+    [],
+  );
+
+  const copyPairCode = (code: string) => {
+    copyToClipboard(code);
+    setCopiedCode(true);
+    if (copiedCodeTimer.current !== null) window.clearTimeout(copiedCodeTimer.current);
+    copiedCodeTimer.current = window.setTimeout(() => {
+      copiedCodeTimer.current = null;
+      setCopiedCode(false);
+    }, 2_000);
+  };
+
   const copyPairLink = (value: string) => {
     if (!navigator.clipboard) {
       setError("Clipboard unavailable. Select and copy the link manually.");
@@ -148,6 +169,11 @@ export function PairMobile() {
     setPairingBusy(true);
     setError(null);
     setCopiedPair(false);
+    setCopiedCode(false);
+    if (copiedCodeTimer.current !== null) {
+      window.clearTimeout(copiedCodeTimer.current);
+      copiedCodeTimer.current = null;
+    }
     try {
       const created = await targetApi.createPairingCode();
       const pairUri =
@@ -233,9 +259,19 @@ export function PairMobile() {
                 <path d={pairState.qr.path} />
               </svg>
             )}
-            <strong className="pair-code-inline" dir="ltr">
-              {pairState.code}
-            </strong>
+            <button
+              type="button"
+              className="pair-code-inline pair-code-copy"
+              dir="ltr"
+              aria-label={`Copy pairing code ${pairState.code}`}
+              onClick={() => copyPairCode(pairState.code)}
+            >
+              <span>{pairState.code}</span>
+              <span className="pair-code-copy-icon" aria-hidden="true">
+                {copiedCode ? <Check /> : <Copy />}
+                {copiedCode ? "Copied" : "Copy"}
+              </span>
+            </button>
             <small>Expires in {formatCountdown(pairRemainingMs)}</small>
             <button
               type="button"

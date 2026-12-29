@@ -3,6 +3,7 @@ import type { Track } from "@grace/contracts";
 import { useEffect, useState, useSyncExternalStore, type CSSProperties } from "react";
 import { gracePlayerStore as player } from "../audio/GracePlayerStore.ts";
 import { resolveCoverArtSrc, subscribeCoverUrls } from "../audio/webHost.ts";
+import { DEFAULT_THEME_HUE, setThemeHue } from "../lib/appearance.ts";
 
 // Vote by chroma in hue bins. Neutrals, shadows and transparent borders
 // shouldn't drown out a small area of saturated color on a sleeve.
@@ -62,6 +63,10 @@ export function usePalette(track: Track | undefined, fallbackSrc?: string) {
       ? sample.hue
       : track
         ? coverArtHue(track.album, track.artist, track.title)
-        : 165;
+        : DEFAULT_THEME_HUE;
+  // oxlint-disable-next-line grace/no-unreasoned-state-sync -- sync dynamic cover hue to document background and theme-color meta for PWA system bars
+  useEffect(() => {
+    setThemeHue(hue);
+  }, [hue]);
   return { "--hue": hue, "--art": src ? 'url("' + src + '")' : "none" } as CSSProperties;
 }

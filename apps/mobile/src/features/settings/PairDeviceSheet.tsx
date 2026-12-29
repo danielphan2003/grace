@@ -1,14 +1,16 @@
 // @effect-diagnostics globalTimers:off globalDate:off -- ticks 1-second expiration countdown for active server pairing code.
-import { useSyncExternalStore } from "react";
+import { useEffect, useRef, useState, useSyncExternalStore } from "react";
 import type { GraceApiClient } from "@grace/client-runtime";
 import { Image, Text, View } from "nitro-ui-renderer";
 import { getGraceStore } from "../../state/graceStore.ts";
 import { GroupedSection } from "../../ui/Grouped.tsx";
 import { M3Button } from "../../ui/M3Button.tsx";
 import { M3LoadingIndicator } from "../../ui/M3LoadingIndicator.tsx";
+import { Pressable } from "../../ui/Pressable.tsx";
 import { useQrCodeLoader } from "../../ui/RemoteImage.tsx";
 import { ScrollPage } from "../../ui/ScrollPage.tsx";
 import { useTheme } from "../../ui/theme.ts";
+import { copyText, triggerHaptic } from "../../ui/uikit.ts";
 import { formatClock } from "../player/playerMotion.logic.ts";
 import { createSnapshotStore } from "./snapshotStore.ts";
 
@@ -128,8 +130,32 @@ export function PairDeviceSheet(props: { readonly envId?: string }) {
     pairSheetStore.subscribe,
     pairSheetStore.getSnapshot,
   );
+  const [copiedCodeValue, setCopiedCodeValue] = useState<string | null>(null);
+  const copiedTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const copiedCode = issued !== null && copiedCodeValue === issued.code;
+
+  // oxlint-disable-next-line grace/no-unreasoned-state-sync -- clear copied pairing code reset timer on unmount.
+  useEffect(
+    () => () => {
+      if (copiedTimerRef.current !== null) clearTimeout(copiedTimerRef.current);
+    },
+    [],
+  );
 
   const qrLoader = useQrCodeLoader(issued?.pairUri ?? null);
+
+  const handleCopyCode = () => {
+    if (!issued) return;
+    const code = issued.code;
+    triggerHaptic("confirm");
+    copyText(code);
+    setCopiedCodeValue(code);
+    if (copiedTimerRef.current !== null) clearTimeout(copiedTimerRef.current);
+    copiedTimerRef.current = setTimeout(() => {
+      copiedTimerRef.current = null;
+      setCopiedCodeValue(null);
+    }, 2_000);
+  };
 
   return (
     <ScrollPage gap={20}>
@@ -173,14 +199,23 @@ export function PairDeviceSheet(props: { readonly envId?: string }) {
                   <M3LoadingIndicator size={36} contentDescription="Loading QR code" />
                 )}
               </View>
-              <View
-                layout={{ paddingHorizontal: 22, paddingVertical: 10 }}
+              <Pressable
+                onPress={handleCopyCode}
+                layout={{
+                  paddingHorizontal: 22,
+                  paddingVertical: 10,
+                  alignItems: "center",
+                  gap: 2,
+                }}
                 style={{ background: theme.primaryContainer, cornerRadius: 16 }}
               >
                 <Text fontSize={22} fontWeight="bold" color={theme.onPrimaryContainer}>
                   {issued.code}
                 </Text>
-              </View>
+                <Text fontSize={11} color={theme.onPrimaryContainer}>
+                  {copiedCode ? "Copied" : "Tap to copy"}
+                </Text>
+              </Pressable>
               <Text fontSize={13} color={theme.muted}>
                 {`Expires in ${formatClock(Math.max(0, issued.expiresAtMs - nowMs) + 999)}`}
               </Text>

@@ -3,7 +3,12 @@
   <head>
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
-    <meta name="theme-color" content="#f7f8ff" />
+    <meta name="theme-color" content="#f6f9f8" media="(prefers-color-scheme: light)" />
+    <meta name="theme-color" content="#111d1a" media="(prefers-color-scheme: dark)" />
+    <meta name="color-scheme" content="light dark" />
+    <meta name="mobile-web-app-capable" content="yes" />
+    <meta name="apple-mobile-web-app-capable" content="yes" />
+    <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
     <script>
       (() => {
         try {
@@ -22,11 +27,15 @@
           const dark =
             mode === "dark" ||
             (mode === "system" && window.matchMedia("(prefers-color-scheme: dark)").matches);
+          const color = dark ? "#111d1a" : "#f6f9f8";
           const root = document.documentElement;
           root.classList.toggle("dark", dark);
           root.classList.toggle("light", mode === "light");
-          const meta = document.querySelector('meta[name="theme-color"]');
-          if (meta) meta.setAttribute("content", dark ? "#000000" : "#F7F8FF");
+          root.style.backgroundColor = color;
+          document.querySelectorAll('meta[name="theme-color"]').forEach((meta) => {
+            meta.removeAttribute("media");
+            meta.setAttribute("content", color);
+          });
         } catch {}
       })();
     </script>

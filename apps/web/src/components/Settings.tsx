@@ -35,6 +35,7 @@ import {
   ChevronDown,
   ChevronLeft,
   ChevronRight,
+  Copy,
   Disc3,
   Download,
   FolderOpen,
@@ -97,6 +98,7 @@ import {
 import { GRACE_APPEARANCE_MODES, initialMode, setAppearance } from "../lib/appearance.ts";
 import { formatCountdown } from "../lib/countdown.ts";
 import { pickLocalFiles } from "../lib/fileInput.ts";
+import { copyToClipboard } from "../lib/longPress.ts";
 import { CoverArt } from "./CoverArt.tsx";
 import { formatTrackArtist, offlinePolicyFor, trackArtists } from "./Library.tsx";
 import { ShazamImport } from "./ShazamImport.tsx";
@@ -514,11 +516,14 @@ function EnvironmentsView({ state, onBack }: { state: GracePlayerState; onBack: 
   const [syncingIds, setSyncingIds] = useState<ReadonlySet<EnvironmentId>>(() => new Set());
   const [renamingId, setRenamingId] = useState<EnvironmentId | null>(null);
   const [renameDraft, setRenameDraft] = useState("");
+  const [copiedPairCodeValue, setCopiedPairCodeValue] = useState<string | null>(null);
+  const copiedPairCodeTimer = useRef<number | null>(null);
   const fileInputRef = useRef<HTMLInputElement>(null);
   const folderInputRef = useRef<HTMLInputElement>(null);
   const prevRemoteCountRef = useRef(remoteEnvs.length);
 
   const pairingSession = state.pairingSession;
+  const copiedPairCode = pairingSession !== null && copiedPairCodeValue === pairingSession.code;
 
   // oxlint-disable-next-line grace/no-unreasoned-state-sync -- tick pairing countdown timer while a device pairing code is active
   useEffect(() => {
@@ -528,6 +533,24 @@ function EnvironmentsView({ state, onBack }: { state: GracePlayerState; onBack: 
     }, 1_000);
     return () => window.clearInterval(timer);
   }, [pairingSession]);
+
+  // oxlint-disable-next-line grace/no-unreasoned-state-sync -- clear copied pairing code timer on unmount
+  useEffect(
+    () => () => {
+      if (copiedPairCodeTimer.current !== null) window.clearTimeout(copiedPairCodeTimer.current);
+    },
+    [],
+  );
+
+  const copyPairingCode = (code: string) => {
+    copyToClipboard(code);
+    setCopiedPairCodeValue(code);
+    if (copiedPairCodeTimer.current !== null) window.clearTimeout(copiedPairCodeTimer.current);
+    copiedPairCodeTimer.current = window.setTimeout(() => {
+      copiedPairCodeTimer.current = null;
+      setCopiedPairCodeValue(null);
+    }, 2_000);
+  };
 
   // oxlint-disable-next-line grace/no-unreasoned-state-sync -- collapse or reveal add-server form when remote environment count changes
   useEffect(() => {
@@ -835,9 +858,19 @@ function EnvironmentsView({ state, onBack }: { state: GracePlayerState; onBack: 
                 <small>
                   Approve this code on an existing Grace device or via <code>grace approve</code>:
                 </small>
-                <strong className="pair-code-inline" dir="ltr">
-                  {pairingSession.code}
-                </strong>
+                <button
+                  type="button"
+                  className="pair-code-inline pair-code-copy"
+                  dir="ltr"
+                  aria-label={`Copy pairing code ${pairingSession.code}`}
+                  onClick={() => copyPairingCode(pairingSession.code)}
+                >
+                  <span>{pairingSession.code}</span>
+                  <span className="pair-code-copy-icon" aria-hidden="true">
+                    {copiedPairCode ? <Check /> : <Copy />}
+                    {copiedPairCode ? "Copied" : "Copy"}
+                  </span>
+                </button>
                 <small>Expires in {formatCountdown(pairingRemainingMs)}</small>
                 <button
                   type="button"

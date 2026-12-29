@@ -43,7 +43,7 @@ function controller(root: HTMLElement, initial: boolean) {
       haze.style.opacity = String(p);
       art.style.transform =
         "translate(" + dx * q + "px," + dy * q + "px) scale(" + (scale + (1 - scale) * p) + ")";
-      art.style.borderRadius = 21 - 15 * p + "%";
+      art.style.borderRadius = 10 + 12 * p + "px";
       mini.style.transform = "translateY(" + -start * p + "px)";
       mini.style.opacity = String(clamp(1 - p * 4));
       expanded.style.transform = "translateY(" + y + "px)";

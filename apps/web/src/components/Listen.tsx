@@ -8,7 +8,6 @@ import {
   Check,
   ChevronDown,
   ChevronUp,
-  Disc3,
   Ellipsis,
   Heart,
   MessageSquareText,
@@ -690,7 +689,7 @@ export function Listen(props: Props) {
         </div>
       )}
       <div className="artwork-frame">
-        <CoverArt track={track} large defer={mini} />
+        <CoverArt track={track} large={!mini} />
       </div>
       {nextTrack && (
         <div className="peek-cover next" aria-hidden="true">
@@ -745,26 +744,14 @@ export function Listen(props: Props) {
         </div>
       )}
       <div className="expanded" inert={mini || !!layer} aria-hidden={mini || !!layer}>
-        <div className="player-head">
-          {mobile ? (
+        {mobile && (
+          <div className="player-head">
             <button className="icon" aria-label="Minimize player" onClick={back}>
               <ChevronDown />
             </button>
-          ) : (
             <span className="icon" aria-hidden="true" />
-          )}
-          <button
-            className="album-link"
-            title={track.album}
-            aria-label={"View " + track.album}
-            {...albumLongPress}
-            onClick={() => onGroup("album", track)}
-          >
-            <Disc3 />
-            <span className="truncate">{track.album}</span>
-          </button>
-          <span className="icon" aria-hidden="true" />
-        </div>
+          </div>
+        )}
         <div className="main-part">
           <div className="spot">{!mobile && artwork}</div>
           <div className="title-row">
@@ -785,6 +772,19 @@ export function Listen(props: Props) {
                   <span className="truncate">{formatTrackArtist(track)}</span>
                 </button>
               </div>
+              {track.album.trim() ? (
+                <button
+                  className="album-link"
+                  title={track.album}
+                  aria-label={"View " + track.album}
+                  {...albumLongPress}
+                  onClick={() => onGroup("album", track)}
+                >
+                  <span className="truncate">{track.album}</span>
+                </button>
+              ) : (
+                <span className="album-link-spacer" aria-hidden="true" />
+              )}
             </div>
             <button
               className="heart-btn"

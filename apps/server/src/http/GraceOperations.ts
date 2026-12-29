@@ -396,7 +396,7 @@ export const trackLyrics = Effect.fn("GraceOperations.trackLyrics")(function* (t
   const store = yield* LibraryStore.LibraryStore;
   const lyricsEnricher = yield* LyricsEnricher.LyricsEnricher;
   const foundFile = yield* store.getTrackFile(trackId);
-  const enriched = yield* lyricsEnricher.enrichTrack(trackId);
+  const enriched = yield* lyricsEnricher.enrichTrack(trackId, { foundFile });
   if (Option.isSome(enriched)) {
     return enriched.value;
   }

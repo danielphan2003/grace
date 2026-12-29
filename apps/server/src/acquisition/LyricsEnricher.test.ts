@@ -1,10 +1,12 @@
-import { Track, TrackId } from "@grace/contracts";
+import { spyOn } from "bun:test";
+import { LyricLine, LyricsDocument, Track, TrackId } from "@grace/contracts";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import * as Fiber from "effect/Fiber";
 import * as Option from "effect/Option";
 import * as TestClock from "effect/testing/TestClock";
 
+import * as GraceOperations from "../http/GraceOperations.ts";
 import * as LibraryStore from "../library/LibraryStore.ts";
 import { hasWordTiming } from "../scanner/LyricsParser.ts";
 import {
@@ -81,6 +83,53 @@ const startMockLyricsServer = (
   );
 
 describe("@grace/server/acquisition/LyricsEnricher", () => {
+  it.effect("reads the track once for lyrics cache hits, misses, cooldown and repair", () =>
+    Effect.gen(function* () {
+      const server = yield* startMockLyricsServer(() => ({ body: MISS_LYRICS_RESPONSE }));
+      const layer = makeTestServicesLayer({ acquisitionUrl: Option.some(serverUrl(server)) });
+
+      yield* Effect.gen(function* () {
+        const store = yield* LibraryStore.LibraryStore;
+        const track = makeMissingTrack("trk_lookup", "Lookup", 1000);
+        yield* store.upsertTrack({ track, filePath: "lookup.flac", mtimeMs: 1000 });
+        const files = spyOn(store, "getTrackFile");
+        const entries = spyOn(store, "getLyricsEntry");
+        yield* Effect.addFinalizer(() =>
+          Effect.sync(() => {
+            files.mockRestore();
+            entries.mockRestore();
+          }),
+        );
+        const read = Effect.fn("test.readLyrics")(function* (expectedEntryReads: number) {
+          files.mockClear();
+          entries.mockClear();
+          const doc = yield* GraceOperations.trackLyrics(track.id);
+          expect(files).toHaveBeenCalledTimes(1);
+          expect(entries).toHaveBeenCalledTimes(expectedEntryReads);
+          return doc;
+        });
+
+        expect(yield* read(2)).toBeNull();
+        expect(yield* read(1)).toBeNull();
+
+        const poisoned = LyricsDocument.make({
+          trackId: track.id,
+          format: "plain",
+          lines: ["[00:01.00]First", "[00:02.00]Second"].map((text) =>
+            LyricLine.make({ startMs: 0, endMs: 0, text, voice: "lead", words: [] }),
+          ),
+        });
+        yield* store.upsertLyrics(poisoned, 1000);
+        yield* TestClock.adjust("7 hours");
+        const repaired = yield* read(2);
+        expect(repaired?.format).toBe("lrc");
+        expect(repaired?.lines[0]?.startMs).toBe(1000);
+        yield* TestClock.adjust("7 hours");
+        expect(yield* read(1)).toEqual(repaired);
+      }).pipe(Effect.provide(layer));
+    }),
+  );
+
   it.live(
     "enriches tracks missing lyrics, persists sidecar via importer, and marks hasLyrics=true",
     () =>

@@ -703,16 +703,14 @@ const subsonicRoutes = Effect.gen(function* () {
         return yield* subsonicError(request, 10, "Missing required parameter: id", format);
       }
       const trackIds = ids.map((rawId) => TrackId.make(rawId));
-      const foundTracks = yield* store.getTracksByIds(trackIds);
-      const foundIds = new Set(foundTracks.map((track) => track.id));
-      for (const trackId of trackIds) {
-        if (!foundIds.has(trackId)) {
+      const submissionParam = params.get("submission")?.trim().toLowerCase();
+      if (submissionParam === "false") {
+        const tracks = yield* store.getTracksByIds(trackIds);
+        // getTracksByIds preserves duplicates and omits missing IDs.
+        if (tracks.length !== trackIds.length) {
           return yield* subsonicError(request, 70, "Song not found", format);
         }
-      }
-      const submissionParam = params.get("submission")?.trim().toLowerCase();
-      const isSubmission = submissionParam !== "false";
-      if (isSubmission) {
+      } else {
         const times = params.getAll("time");
         const inputs = trackIds.map((trackId, index) => {
           const rawTime = times[index] ?? times[0];
@@ -729,7 +727,11 @@ const subsonicRoutes = Effect.gen(function* () {
         const recorded = yield* store.recordPlayBatch(user.id, inputs, {
           preservePosition: true,
           source: "subsonic",
+          requireAllTracks: true,
         });
+        if (recorded.entries.length === 0) {
+          return yield* subsonicError(request, 70, "Song not found", format);
+        }
         for (const entry of recorded.entries) {
           yield* hub.publishHistory(user.id, entry);
         }

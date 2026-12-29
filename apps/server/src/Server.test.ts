@@ -1455,14 +1455,28 @@ describe("@grace/server", () => {
             expect(track).toBeDefined();
             if (track === undefined) return;
 
-            const missingScrobble = yield* webRequest(
+            for (const suffix of ["", "&submission=false"]) {
+              const missingScrobble = yield* webRequest(
+                webHandler,
+                `/rest/scrobble?f=json&id=${track.id}&id=${track.id}&id=trk_does_not_exist${suffix}`,
+              );
+              expect(missingScrobble.status).toBe(200);
+              const missingPayload =
+                yield* jsonAs<SubsonicEnvelope<SubsonicError>>(missingScrobble);
+              expect(missingPayload["subsonic-response"].status).toBe("failed");
+              expect(missingPayload["subsonic-response"].error?.code).toBe(70);
+            }
+
+            const validation = yield* webRequest(
               webHandler,
-              "/rest/scrobble?f=json&id=trk_does_not_exist",
+              `/rest/scrobble?f=json&id=${track.id}&id=${track.id}&submission=false`,
             );
-            expect(missingScrobble.status).toBe(200);
-            const missingPayload = yield* jsonAs<SubsonicEnvelope<SubsonicError>>(missingScrobble);
-            expect(missingPayload["subsonic-response"].status).toBe("failed");
-            expect(missingPayload["subsonic-response"].error?.code).toBe(70);
+            const validated = yield* jsonAs<SubsonicEnvelope<SubsonicError>>(validation);
+            expect(validated["subsonic-response"].status).toBe("ok");
+            const before = yield* webRequest(webHandler, "/api/history?limit=10");
+            expect(
+              (yield* decodeListeningHistoryResponse(yield* responseJson(before))).entries,
+            ).toEqual([]);
 
             yield* webRequest(webHandler, "/api/history/play", {
               method: "POST",
@@ -1475,13 +1489,14 @@ describe("@grace/server", () => {
             });
             const okScrobble = yield* webRequest(
               webHandler,
-              `/rest/scrobble?f=json&id=${track.id}&time=1796880099000`,
+              `/rest/scrobble?f=json&id=${track.id}&id=${track.id}&time=1796880099000&time=1796880100000`,
             );
             expect(okScrobble.status).toBe(200);
             const histRes = yield* webRequest(webHandler, "/api/history?limit=10");
             const hist = yield* decodeListeningHistoryResponse(yield* responseJson(histRes));
             expect(hist.entries[0]?.lastPositionMs).toBe(55_500);
-            expect(hist.entries[0]?.playCount).toBe(2);
+            expect(hist.entries[0]?.playCount).toBe(3);
+            expect(hist.entries[0]?.lastPlayedAtMs).toBe(1_796_880_100_000);
           }),
         (webHandler) => Effect.promise(() => webHandler.dispose()),
       ),

@@ -10893,13 +10893,15 @@ describe("Wave 8 Round 8 shuffle after remote queue update", () => {
     expect([...computeDesiredPolicyPins("favorites", tracks, favorites, recent)]).toEqual([
       tid("a"),
       tid("c"),
+      tid("od_yt_unupgraded"),
+      tid("env_home::od_yt_scoped"),
     ]);
     expect([...computeDesiredPolicyPins("recent", tracks, favorites, recent, 2)]).toEqual([
       tid("d"),
-      tid("b"),
+      tid("od_yt_unupgraded"),
     ]);
     expect([...computeDesiredPolicyPins("favorites_recent", tracks, favorites, recent, 2)]).toEqual(
-      [tid("a"), tid("c"), tid("d"), tid("b")],
+      [tid("a"), tid("c"), tid("od_yt_unupgraded"), tid("env_home::od_yt_scoped"), tid("d")],
     );
   });
 
@@ -10937,7 +10939,13 @@ describe("Wave 8 Round 8 shuffle after remote queue update", () => {
     }
     expect([
       ...computeDesiredPolicyPins("favorites_recent", tracks, favorites, recent, 25, lookup),
-    ]).toEqual([tid("lookup-a"), tid("lookup-c"), tid("lookup-b")]);
+    ]).toEqual([
+      tid("lookup-a"),
+      tid("lookup-c"),
+      tid("od_yt_lookup"),
+      tid("env_home::od_yt_lookup_scoped"),
+      tid("lookup-b"),
+    ]);
   });
 
   it("caches track lookup maps by tracks array identity", () => {

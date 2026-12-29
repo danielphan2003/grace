@@ -1,4 +1,3 @@
-import { isUnupgradedOnDemandId } from "@grace/client-runtime";
 import type { Track, TrackId } from "@grace/contracts";
 import * as Predicate from "effect/Predicate";
 
@@ -13,10 +12,7 @@ function validOfflineTrackIds(tracks: ReadonlyArray<Track>): Set<TrackId> {
   if (cached !== undefined) return cached;
   const valid = new Set<TrackId>();
   for (let i = 0; i < tracks.length; i += 1) {
-    const id = tracks[i]!.id;
-    if (!isUnupgradedOnDemandId(id)) {
-      valid.add(id);
-    }
+    valid.add(tracks[i]!.id);
   }
   validTrackIdsCache.set(tracks, valid);
   return valid;

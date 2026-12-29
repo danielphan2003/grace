@@ -498,9 +498,10 @@ function reconcileTracksByIdFor(tracks: ReadonlyArray<Track>): ReadonlyMap<Track
 
 /**
  * Reconciles automatic offline downloads for the active OfflinePolicy
- * (Favorites, Recent, Favorites & recent). Skips unupgraded YouTube on-demand
- * (`od_*`) tracks until they upgrade to library tracks, and continues past
- * single-track failures instead of aborting the batch.
+ * (Favorites, Recent, Favorites & recent), including unupgraded YouTube
+ * on-demand (`od_*`/`yt_*`) tracks. Replaces old `od_*` pins cleanly when
+ * they upgrade to library `trk_*` tracks, and continues past single-track
+ * failures instead of aborting the batch.
  */
 export async function reconcileOfflinePolicy(
   policy: OfflinePolicyId,

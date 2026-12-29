@@ -18,7 +18,6 @@ import {
   foldSearchText,
   IDLE_OFFLINE_PROGRESS,
   isOnDemandTrackId,
-  isUnupgradedOnDemandId,
   LOCAL_ENVIRONMENT_CAPABILITIES,
   LOCAL_ENVIRONMENT_ID,
   mergeEnvironmentCapabilities,
@@ -462,15 +461,9 @@ export const computeDesiredPolicyPins = (
   if (policy === "custom") return new Set();
   const valid = trackLookup
     ? null
-    : new Set(
-        tracks
-          .filter((t) => !isLocalTrackId(t.id) && !isUnupgradedOnDemandId(t.id))
-          .map((t) => t.id),
-      );
+    : new Set(tracks.filter((t) => !isLocalTrackId(t.id)).map((t) => t.id));
   const isValid = (id: TrackId): boolean =>
-    trackLookup !== undefined
-      ? trackLookup.has(id) && !isLocalTrackId(id) && !isUnupgradedOnDemandId(id)
-      : valid!.has(id);
+    trackLookup !== undefined ? trackLookup.has(id) && !isLocalTrackId(id) : valid!.has(id);
   const desired = new Set<TrackId>();
   if (policy === "favorites" || policy === "favorites_recent") {
     for (const id of favoriteIds) {

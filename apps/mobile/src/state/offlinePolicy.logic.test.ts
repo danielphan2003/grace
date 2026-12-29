@@ -110,7 +110,7 @@ const seedCommitted = (
 };
 
 describe("mobile offlinePolicy.logic", () => {
-  it("skips unupgraded od_* tracks until they upgrade to a library FLAC track and updates the signature", () => {
+  it("includes unupgraded od_* tracks and updates the signature when they upgrade to a library FLAC track", () => {
     const keepTrack = makeTrack("trk_keep", "Moral of the Story");
     const beforeTrack = makeTrack("od_6795697687", "Stop The Wedding!");
     const scopedOdTrack = makeTrack("env_home::od_yt_abc123", "Scoped Pending");
@@ -129,11 +129,23 @@ describe("mobile offlinePolicy.logic", () => {
       [],
     );
 
-    expect(beforeDesired).toEqual([keepTrack.id]);
-    expect(afterDesired).toEqual([keepTrack.id, afterTrack.id]);
+    expect(beforeDesired).toEqual([keepTrack.id, beforeTrack.id, scopedOdTrack.id]);
+    expect(afterDesired).toEqual([keepTrack.id, afterTrack.id, scopedOdTrack.id]);
     expect(computeOfflinePolicySignature("favorites", [keepTrack.id, beforeTrack.id])).not.toBe(
       computeOfflinePolicySignature("favorites", [keepTrack.id, afterTrack.id]),
     );
+  });
+
+  it("includes od_* and yt_* tracks in recent policy up to the 25-track cap", () => {
+    const t1 = makeTrack("od_yt_one", "YT One");
+    const t2 = makeTrack("env_home::yt_two", "YT Two");
+    const t3 = makeTrack("trk_three", "Lib Three");
+
+    expect(computeDesiredOfflineTrackIds("recent", [t1, t2, t3], new Set(), [t1.id, t2.id, t3.id])).toEqual([
+      t1.id,
+      t2.id,
+      t3.id,
+    ]);
   });
 
   it("plans pinning the upgraded FLAC track and unpinning the removed od_* track", () => {
@@ -253,6 +265,7 @@ describe("mobile offlinePolicy.logic", () => {
 
     expect(computeDesiredOfflineTrackIds("favorites", libraryTracks, favoriteIds, [])).toEqual([
       "trk_second",
+      "od_pending",
       "trk_keep",
     ]);
 
@@ -260,10 +273,12 @@ describe("mobile offlinePolicy.logic", () => {
     const upgradedTracks = [...libraryTracks, makeTrack("trk_third", "Third")];
     expect(computeDesiredOfflineTrackIds("favorites", libraryTracks, favoriteIds, [])).toEqual([
       "trk_second",
+      "od_pending",
       "trk_keep",
     ]);
     expect(computeDesiredOfflineTrackIds("favorites", upgradedTracks, favoriteIds, [])).toEqual([
       "trk_second",
+      "od_pending",
       "trk_keep",
       "trk_third",
     ]);

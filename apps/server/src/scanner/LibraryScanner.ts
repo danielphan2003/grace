@@ -1210,7 +1210,7 @@ const make = Effect.gen(function* () {
     const existingIndex = yield* store.listTrackIndex();
     const existingByPath = new Map(existingIndex.map((entry) => [entry.filePath, entry]));
     const seenPaths = new Set(files.map((file) => file.relPath));
-    const initialCursor = (yield* store.stats()).syncCursor;
+    const initialCursor = yield* store.getGlobalSyncCursor();
     const now = yield* Clock.currentTimeMillis;
 
     const indexed = yield* indexCollectedFiles({
@@ -1306,7 +1306,7 @@ const make = Effect.gen(function* () {
       normalizedPaths.push(normalized);
     }
 
-    const initialCursor = (yield* store.stats()).syncCursor;
+    const initialCursor = yield* store.getGlobalSyncCursor();
     if (normalizedPaths.length === 0) {
       return {
         summary: ScanSummary.make({

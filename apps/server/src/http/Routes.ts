@@ -1175,7 +1175,7 @@ const apiRoutes = Effect.gen(function* () {
 
   const health = Effect.gen(function* () {
     const request = yield* HttpServerRequest.HttpServerRequest;
-    const [dbStatus, libStats] = yield* Effect.all([db.status(), store.stats()]);
+    const [dbStatus, syncCursor] = yield* Effect.all([db.status(), store.getGlobalSyncCursor()]);
     return yield* HttpConditional.jsonResponse(
       request,
       HealthResponse.make({
@@ -1186,7 +1186,7 @@ const apiRoutes = Effect.gen(function* () {
         sqliteWal: dbStatus.sqliteWal,
         fts5Enabled: dbStatus.fts5Enabled,
         incrementalVacuumEnabled: dbStatus.incrementalVacuumEnabled,
-        syncCursor: libStats.syncCursor,
+        syncCursor,
       }),
     );
   }).pipe(

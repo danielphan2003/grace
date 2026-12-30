@@ -95,20 +95,17 @@ const responseHeadersToRecord = (
 const makeHttpHost = (
   getConnectionFn: GraceHttpHost["getConnection"],
   getFetchFn: () => typeof globalThis.fetch,
+  credentials: () => RequestCredentials,
 ): GraceHttpHost => ({
   getConnection: getConnectionFn,
   async fetch(input: string, init?: GraceHttpRequestInit): Promise<GraceHttpResponse> {
-    const fetchInit: RequestInit | undefined =
-      init === undefined
-        ? undefined
-        : {
-            ...(init.method !== undefined ? { method: init.method } : {}),
-            ...(init.headers !== undefined ? { headers: init.headers } : {}),
-            ...(init.body !== undefined ? { body: init.body } : {}),
-            ...(init.signal !== undefined ? { signal: init.signal as AbortSignal } : {}),
-          };
+    const { signal, ...request } = init ?? {};
     const fetchFn = getFetchFn();
-    const res = fetchInit !== undefined ? await fetchFn(input, fetchInit) : await fetchFn(input);
+    const res = await fetchFn(input, {
+      ...request,
+      credentials: credentials(),
+      ...(signal !== undefined ? { signal: signal as AbortSignal } : {}),
+    });
     const headers = responseHeadersToRecord(res.headers);
     return {
       ok: res.ok,
@@ -129,6 +126,16 @@ const browserHttpHost: GraceHttpHost = makeHttpHost(
     return { serverUrl: conn?.serverUrl ?? "", token: conn?.token ?? "" };
   },
   () => getFetchForEnv(getRemoteConnection()?.environmentId),
+  () => (getRemoteConnection() ? "omit" : "same-origin"),
+);
+
+// A hosted session stays on this origin even when a linked server becomes primary.
+export const hostedApiClient = new GraceApiClient(
+  makeHttpHost(
+    () => null,
+    () => globalThis.fetch,
+    () => "same-origin",
+  ),
 );
 
 export const webApiClient = new GraceApiClient(browserHttpHost);
@@ -141,6 +148,7 @@ export const createEnvApiClient = (envId: EnvironmentId): GraceApiClient =>
         return { serverUrl: conn?.serverUrl ?? "", token: conn?.token ?? "" };
       },
       () => getFetchForEnv(envId),
+      () => "omit",
     ),
   );
 

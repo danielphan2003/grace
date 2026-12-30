@@ -61,6 +61,7 @@ import {
 import {
   browserStorageHost,
   createEnvApiClient,
+  hostedApiClient,
   fetchWithEnvAuth,
   fetchWithRemoteAuth,
   resolveCoverArtSrc,
@@ -1629,7 +1630,7 @@ export class GracePlayerStore {
       historyEntries,
       historyPositions,
       userSyncCursor: persistedSync?.cursor ?? 0,
-      api: isCookieSession ? webApiClient : createEnvApiClient(envId),
+      api: isCookieSession ? hostedApiClient : createEnvApiClient(envId),
       catalog: undefined as unknown as Catalog,
       sync: undefined as unknown as LiveSync,
     };

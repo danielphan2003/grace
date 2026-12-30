@@ -1,8 +1,14 @@
 import { STORAGE_KEY_LINKED_ENVIRONMENTS, type EnvironmentId } from "@grace/client-runtime";
 import { afterEach, describe, expect, it, vi } from "vite-plus/test";
 import { disconnectRemote } from "./webAuth.ts";
-import { resolveCoverArtSrc, resolveCoverArtSrcForMediaSession } from "./webHost.ts";
+import {
+  createEnvApiClient,
+  hostedApiClient,
+  resolveCoverArtSrc,
+  resolveCoverArtSrcForMediaSession,
+} from "./webHost.ts";
 
+const NativeURL = URL;
 const FIXED_NOW_MS = 1_700_000_000_000;
 
 const okResponse = (bytes: Uint8Array): Response =>
@@ -77,6 +83,23 @@ afterEach(() => {
   disconnectRemote();
   vi.useRealTimers();
   vi.unstubAllGlobals();
+});
+
+describe("web API session credentials", () => {
+  it("keeps hosted API calls on this origin while a linked environment exists", async () => {
+    const { fetchMock } = setupRemoteCoverEnv({ fetchImpl: async () => errorResponse(401) });
+    vi.stubGlobal("URL", NativeURL);
+    await expect(hostedApiClient.getStats()).rejects.toThrow();
+    expect(fetchMock).toHaveBeenCalledWith(
+      expect.stringMatching(/^\/api\//u),
+      expect.objectContaining({ credentials: "same-origin" }),
+    );
+    await expect(createEnvApiClient("env_cover").getStats()).rejects.toThrow();
+    expect(fetchMock).toHaveBeenCalledWith(
+      expect.stringMatching(/^https:\/\/cover\.c-137\.me\//u),
+      expect.objectContaining({ credentials: "omit" }),
+    );
+  });
 });
 
 describe("webHost remote cover cache", () => {

@@ -398,7 +398,7 @@ export function ExpandablePlayer(props: ExpandablePlayerProps) {
   const draggingAxisRef = useRef<"vertical" | "horizontal" | null>(null);
   const horizontalSwipeInFlightRef = useRef(false);
   const frozenCarouselRef = useRef<FrozenCarouselSnapshot | null>(null);
-  const pendingCarouselResetRef = useRef(false);
+  const pendingCarouselLayoutRef = useRef(false);
   const carouselOffsetRef = useRef(0);
   const carouselSafetyTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const currentTrackIdRef = useRef<string | null>(track?.id ?? null);
@@ -541,6 +541,8 @@ export function ExpandablePlayer(props: ExpandablePlayerProps) {
 
   const applyCarouselVisuals = useCallback((offset: number, stride: number, immersive: boolean) => {
     carouselOffsetRef.current = offset;
+    // A rebased offset belongs to the replacement images, not the still-mounted frozen slots.
+    if (pendingCarouselLayoutRef.current) return;
     const safeStride = Math.max(1, stride);
     const unit = offset / safeStride;
     const slots = computeCarouselSlotTransforms(unit, immersive);
@@ -592,7 +594,7 @@ export function ExpandablePlayer(props: ExpandablePlayerProps) {
   const stopCoverSpring = useCallback(() => {
     stopRef(stopCoverSpringRef);
     clearCarouselSafetyTimer();
-    pendingCarouselResetRef.current = false;
+    pendingCarouselLayoutRef.current = false;
     horizontalSwipeInFlightRef.current = false;
     if (frozenCarouselRef.current !== null) {
       frozenCarouselRef.current = null;
@@ -1369,7 +1371,7 @@ export function ExpandablePlayer(props: ExpandablePlayerProps) {
     horizontalSwipeInFlightRef.current = false;
     if (hadFrozen) {
       carouselOffsetRef.current = 0;
-      pendingCarouselResetRef.current = true;
+      pendingCarouselLayoutRef.current = true;
       setFrozenCarousel(null);
     } else {
       resetCarouselVisuals();
@@ -1413,7 +1415,7 @@ export function ExpandablePlayer(props: ExpandablePlayerProps) {
       };
       frozenCarouselRef.current = snapshot;
       horizontalSwipeInFlightRef.current = true;
-      pendingCarouselResetRef.current = false;
+      pendingCarouselLayoutRef.current = true;
       setFrozenCarousel(snapshot);
 
       // Switch audio immediately so playback responds with zero delay while the frozen carousel glides.
@@ -1471,18 +1473,8 @@ export function ExpandablePlayer(props: ExpandablePlayerProps) {
 
   // oxlint-disable-next-line grace/no-unreasoned-state-sync -- applies the preserved or settled offset in the same commit that replaces frozen artwork with live queue slots
   useLayoutEffect(() => {
-    if (frozenCarousel !== null) {
-      if (
-        frozenCarousel.settled &&
-        track !== null &&
-        (track.id === frozenCarousel.targetTrackId || track.id !== frozenCarousel.current.id)
-      ) {
-        unfreezeCarousel();
-      }
-      return;
-    }
-    if (pendingCarouselResetRef.current) {
-      pendingCarouselResetRef.current = false;
+    if (pendingCarouselLayoutRef.current) {
+      pendingCarouselLayoutRef.current = false;
       const immersive = isImmersiveRef.current;
       const g = geomRef.current;
       applyCarouselVisuals(
@@ -1490,8 +1482,17 @@ export function ExpandablePlayer(props: ExpandablePlayerProps) {
         immersive ? g.winW : g.coverSize + PEEK_GAP,
         immersive,
       );
-      applyArtworkMorph(artworkBlendForStyle(displayedArtworkStyleRef.current));
-      triggerDeferredArtworkMorphIfNeeded();
+      if (!horizontalSwipeInFlightRef.current) {
+        applyArtworkMorph(artworkBlendForStyle(displayedArtworkStyleRef.current));
+        triggerDeferredArtworkMorphIfNeeded();
+      }
+    }
+    if (
+      frozenCarousel?.settled &&
+      track !== null &&
+      (track.id === frozenCarousel.targetTrackId || track.id !== frozenCarousel.current.id)
+    ) {
+      unfreezeCarousel();
     }
   }, [
     frozenCarousel,
@@ -1982,7 +1983,7 @@ export function ExpandablePlayer(props: ExpandablePlayerProps) {
         carouselOffsetRef.current = dragStartOffset;
         if (frozenCarouselRef.current !== null) {
           frozenCarouselRef.current = null;
-          pendingCarouselResetRef.current = true;
+          pendingCarouselLayoutRef.current = true;
           setFrozenCarousel(null);
         }
         resetArtworkMorphToResting();

@@ -120,6 +120,11 @@ interface StoredCoverRecord {
   readonly bytes: ArrayBuffer;
 }
 
+interface PendingCoverRead {
+  readonly hash: string;
+  readonly resolve: (record: StoredCoverRecord | null) => void;
+}
+
 interface CoverUrlCacheEntry {
   readonly url: string;
   readonly bytes: number;
@@ -1731,7 +1736,11 @@ export class LocalLibrary {
   private coverUrlCacheBytes = 0;
   private opfsDirPromise: Promise<FileSystemDirectoryHandle | null> | null = null;
 
+  private static coverReads: PendingCoverRead[] | undefined;
+
   private openDb(): Promise<IDBDatabase | null> {
+    // All instances use the same database. Never group reads across an intervening write.
+    LocalLibrary.coverReads = undefined;
     if (typeof indexedDB === "undefined") return Promise.resolve(null);
     return new Promise((resolve) => {
       try {
@@ -2096,13 +2105,58 @@ export class LocalLibrary {
     return null;
   }
 
+  private readStoredCover(hash: string): Promise<StoredCoverRecord | null> {
+    return new Promise((resolve) => {
+      const read = { hash, resolve };
+      if (LocalLibrary.coverReads) {
+        LocalLibrary.coverReads.push(read);
+        return;
+      }
+      const reads = [read];
+      const opening = this.openDb();
+      LocalLibrary.coverReads = reads;
+      queueMicrotask(() => {
+        if (LocalLibrary.coverReads === reads) LocalLibrary.coverReads = undefined;
+      });
+      void opening.then((db) => {
+        const fail = () => {
+          db?.close();
+          for (const pending of reads) pending.resolve(null);
+        };
+        if (!db) return fail();
+        try {
+          const tx = db.transaction(STORE_COVERS, "readonly");
+          tx.addEventListener("complete", () => db.close(), { once: true });
+          tx.addEventListener("abort", fail, { once: true });
+          const store = tx.objectStore(STORE_COVERS);
+          for (const pending of reads) {
+            const req = store.get(pending.hash);
+            req.addEventListener("success", () => pending.resolve(req.result ?? null), {
+              once: true,
+            });
+            req.addEventListener(
+              "error",
+              (event) => {
+                event.preventDefault();
+                pending.resolve(null);
+              },
+              { once: true },
+            );
+          }
+        } catch {
+          fail();
+        }
+      });
+    });
+  }
+
   async readCoverBlob(coverHash: string): Promise<Blob | null> {
     const mem = this.touchMemoryCover(coverHash);
     if (mem !== undefined) {
       this.cacheCoverObjectUrl(coverHash, mem.mimeType, mem.bytes);
       return new Blob([mem.bytes], { type: mem.mimeType });
     }
-    const idb = await this.idbGet<StoredCoverRecord>(STORE_COVERS, coverHash);
+    const idb = await this.readStoredCover(coverHash);
     if (idb !== null) {
       this.rememberCover(idb);
       return new Blob([idb.bytes], { type: idb.mimeType });

@@ -219,6 +219,7 @@ object GraceAudioController {
   private const val TAG = "GraceAudio"
   private const val ACTION_RETRY_ALARM = "me.c137.grace.RETRY_ALARM"
   private const val EXTRA_RETRY_GEN = "retry_gen"
+  private const val EXTRA_RETRY_TASK_SEQ = "retry_task_seq"
   private const val POSITION_TICK_MS = 1_000L
   private const val PREWARM_BYTES = 256L * 1024L
   private const val VOLUME_KEY_JS_FALLBACK_DELAY_MS = 180L
@@ -255,6 +256,8 @@ object GraceAudioController {
 
   private var retryAttempt: Int = 0
   private var retryGeneration: Long = 0L
+  private var retryTaskSeq: Long = 0L
+  private var activeRetryTaskSeq: Long = 0L
   private var retryRunnable: Runnable? = null
   private var retryAlarmRegistered: Boolean = false
   private var recoveryWakeLock: PowerManager.WakeLock? = null
@@ -273,8 +276,9 @@ object GraceAudioController {
     override fun onReceive(context: Context, intent: Intent) {
       if (intent.action != ACTION_RETRY_ALARM) return
       val gen = intent.getLongExtra(EXTRA_RETRY_GEN, -1L)
+      val taskSeq = intent.getLongExtra(EXTRA_RETRY_TASK_SEQ, 0L)
       val dispatch = Runnable {
-        if (retryGeneration != gen) return@Runnable
+        if (taskSeq <= 0L || retryGeneration != gen || activeRetryTaskSeq != taskSeq) return@Runnable
         retryRunnable?.run()
       }
       if (Looper.myLooper() == Looper.getMainLooper()) {
@@ -880,10 +884,16 @@ object GraceAudioController {
     runCatching { ctx.unregisterReceiver(retryAlarmReceiver) }
   }
 
-  private fun retryAlarmPendingIntent(ctx: Context, gen: Long, create: Boolean): PendingIntent? {
+  private fun retryAlarmPendingIntent(
+    ctx: Context,
+    gen: Long,
+    taskSeq: Long,
+    create: Boolean,
+  ): PendingIntent? {
     val intent = Intent(ACTION_RETRY_ALARM)
       .setPackage(ctx.packageName)
       .putExtra(EXTRA_RETRY_GEN, gen)
+      .putExtra(EXTRA_RETRY_TASK_SEQ, taskSeq)
     val flags = (if (create) PendingIntent.FLAG_UPDATE_CURRENT else PendingIntent.FLAG_NO_CREATE) or
       PendingIntent.FLAG_IMMUTABLE
     return PendingIntent.getBroadcast(ctx, 0, intent, flags)
@@ -891,9 +901,17 @@ object GraceAudioController {
 
   private fun cancelRetryAlarm() {
     val ctx = requireAppContext() ?: return
-    val pi = retryAlarmPendingIntent(ctx, 0L, create = false) ?: return
+    val pi = retryAlarmPendingIntent(ctx, 0L, 0L, create = false) ?: return
     runCatching { ctx.getSystemService(AlarmManager::class.java)?.cancel(pi) }
     runCatching { pi.cancel() }
+  }
+
+  private fun clearScheduledRetryTask() {
+    retryRunnable?.let { mainHandler.removeCallbacks(it) }
+    retryRunnable = null
+    activeRetryTaskSeq = 0L
+    cancelRetryAlarm()
+    syncRecoveryWakeLock()
   }
 
   private fun ensureRecoveryWakeLock(ctx: Context): PowerManager.WakeLock? {
@@ -933,10 +951,13 @@ object GraceAudioController {
   private fun scheduleRetryTask(delayMs: Long, gen: Long, action: () -> Unit) {
     retryRunnable?.let { mainHandler.removeCallbacks(it) }
     cancelRetryAlarm()
+    val taskSeq = ++retryTaskSeq
+    activeRetryTaskSeq = taskSeq
     val task = object : Runnable {
       override fun run() {
-        if (retryRunnable !== this) return
+        if (retryRunnable !== this || activeRetryTaskSeq != taskSeq) return
         retryRunnable = null
+        activeRetryTaskSeq = 0L
         mainHandler.removeCallbacks(this)
         cancelRetryAlarm()
         if (retryGeneration != gen) {
@@ -954,7 +975,7 @@ object GraceAudioController {
       val ctx = requireAppContext()
       if (ctx != null && ensureRetryAlarmReceiver(ctx)) {
         val am = ctx.getSystemService(AlarmManager::class.java)
-        val pi = retryAlarmPendingIntent(ctx, gen, create = true)
+        val pi = retryAlarmPendingIntent(ctx, gen, taskSeq, create = true)
         if (am != null && pi != null) {
           val triggerAt = PlaybackRecoveryPolicy.computeRetryAlarmTriggerElapsedMs(
             SystemClock.elapsedRealtime(),
@@ -982,15 +1003,12 @@ object GraceAudioController {
 
   private fun cancelAutoRetry() {
     retryGeneration += 1L
-    retryRunnable?.let { mainHandler.removeCallbacks(it) }
-    retryRunnable = null
-    cancelRetryAlarm()
     retryAttempt = 0
     retryResumePosMs = 0L
     retryPendingPlay = false
     retryEvictInFlight = false
     unregisterRetryNetworkCallback()
-    syncRecoveryWakeLock()
+    clearScheduledRetryTask()
   }
 
   private fun extractHttpStatusCode(error: Throwable?): Int? {
@@ -1131,6 +1149,9 @@ object GraceAudioController {
               retryPendingPlay = true
               retryResumePosMs = trackedPos
               if (!hasInternetConnection()) {
+                retryGeneration += 1L
+                retryEvictInFlight = false
+                clearScheduledRetryTask()
                 lastError = PlaybackRecoveryPolicy.ERROR_WAITING_FOR_CONNECTION
                 waitForNetworkAndRetry(trackedTrackId, trackedIndex, trackedPos)
               } else {
@@ -1314,7 +1335,19 @@ object GraceAudioController {
     syncRecoveryWakeLock()
     try {
       lastError = ""
-      ensureServiceStarted(true)
+      if (activeSession == null) {
+        if (uiActive) {
+          ensureServiceStarted(true)
+        } else {
+          // Avoid startForegroundService from background (NetworkCallback / Doze alarm);
+          // Media3 promotes the running service when playback resumes and best-effort
+          // startService avoids clobbering lastError on Android 12+ background restrictions.
+          requireAppContext()?.let { ctx ->
+            runCatching { ctx.startService(Intent(ctx, GracePlaybackService::class.java)) }
+              .onFailure { Log.w(TAG, "Background playback service restart skipped during auto-retry", it) }
+          }
+        }
+      }
       if (liveIdx != p.currentMediaItemIndex || resumePosMs > 0L) {
         p.seekTo(liveIdx, resumePosMs.coerceAtLeast(0L))
       }
@@ -1568,6 +1601,9 @@ object GraceAudioController {
         )
         when (decision) {
           PlaybackRecoveryPolicy.ErrorDecision.WaitForNetwork -> {
+            retryGeneration += 1L
+            retryEvictInFlight = false
+            clearScheduledRetryTask()
             lastError = PlaybackRecoveryPolicy.ERROR_WAITING_FOR_CONNECTION
             retryResumePosMs = pos
             waitForNetworkAndRetry(failedTrackId, idx, pos)

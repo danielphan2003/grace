@@ -158,6 +158,64 @@ class PlaybackRecoveryPolicyTest {
   }
 
   @Test
+  fun cacheMediaErrorsAndRetryLabelsAndDefaultCaps() {
+    assertEquals(
+      ErrorDecision.Retry(0, 400L, "", evictCache = true),
+      PlaybackRecoveryPolicy.decidePlayerError(
+        baseErrorContext(isCacheOrMediaError = true, isNetworkFailureCode = false, retryAttempt = 0),
+      ),
+    )
+    assertEquals(
+      ErrorDecision.Retry(1, 1_500L, PlaybackRecoveryPolicy.ERROR_RETRYING_PLAYBACK, evictCache = true),
+      PlaybackRecoveryPolicy.decidePlayerError(
+        baseErrorContext(isParsingError = true, isNetworkFailureCode = false, retryAttempt = 1),
+      ),
+    )
+    assertEquals(
+      ErrorDecision.Retry(1, 1_500L, PlaybackRecoveryPolicy.ERROR_RETRYING_PLAYBACK, evictCache = true),
+      PlaybackRecoveryPolicy.decidePlayerError(
+        baseErrorContext(isDecoderOrAudioError = true, isNetworkFailureCode = false, retryAttempt = 1),
+      ),
+    )
+    assertEquals(
+      ErrorDecision.Retry(1, 1_500L, PlaybackRecoveryPolicy.ERROR_RETRYING_PLAYBACK, evictCache = false),
+      PlaybackRecoveryPolicy.decidePlayerError(
+        baseErrorContext(isLocal = true, hasInternetConnection = false, isNetworkFailureCode = false, retryAttempt = 1),
+      ),
+    )
+    assertEquals(
+      ErrorDecision.SkipNext,
+      PlaybackRecoveryPolicy.decidePlayerError(
+        baseErrorContext(isNetworkFailureCode = false, retryAttempt = 3),
+      ),
+    )
+    assertEquals(
+      ErrorDecision.StopTerminal("Playback not authorized"),
+      PlaybackRecoveryPolicy.decidePlayerError(
+        baseErrorContext(isPermanentHttpStatus = true, httpStatus = 403, isNetworkFailureCode = false, hasNextTrack = false),
+      ),
+    )
+    assertEquals(
+      ErrorDecision.StopTerminal("Stream unavailable"),
+      PlaybackRecoveryPolicy.decidePlayerError(
+        baseErrorContext(httpStatus = 502, isNetworkFailureCode = false, retryAttempt = 1, hasNextTrack = false),
+      ),
+    )
+    assertEquals(
+      ErrorDecision.StopTerminal("Stream unavailable"),
+      PlaybackRecoveryPolicy.decidePlayerError(
+        baseErrorContext(httpStatus = 504, isNetworkFailureCode = false, retryAttempt = 1, hasNextTrack = false),
+      ),
+    )
+    assertEquals(
+      ErrorDecision.StopTerminal(PlaybackRecoveryPolicy.ERROR_PLAYBACK_GENERIC),
+      PlaybackRecoveryPolicy.decidePlayerError(
+        baseErrorContext(isNetworkFailureCode = false, hasValidMediaItem = false, hasNextTrack = false, localizedMessage = null),
+      ),
+    )
+  }
+
+  @Test
   fun stallWatchdogHandlesIgnoreRearmRecoverAndExhausted() {
     val base = StallContext(
       playWhenReady = true,
@@ -174,7 +232,15 @@ class PlaybackRecoveryPolicyTest {
     assertEquals(StallDecision.Ignore, PlaybackRecoveryPolicy.decideStallTimeout(base.copy(isBuffering = false)))
     assertEquals(StallDecision.Rearm, PlaybackRecoveryPolicy.decideStallTimeout(base.copy(currentMediaItemIndex = 3)))
     assertEquals(StallDecision.Rearm, PlaybackRecoveryPolicy.decideStallTimeout(base.copy(currentPositionMs = 10_600L)))
+    assertEquals(
+      StallDecision.Recover(1, evictCache = true),
+      PlaybackRecoveryPolicy.decideStallTimeout(base.copy(currentPositionMs = 10_500L)),
+    )
     assertEquals(StallDecision.Recover(1, evictCache = true), PlaybackRecoveryPolicy.decideStallTimeout(base))
+    assertEquals(
+      StallDecision.Recover(1, evictCache = false),
+      PlaybackRecoveryPolicy.decideStallTimeout(base.copy(activeUri = "   ")),
+    )
     assertEquals(
       StallDecision.Recover(2, evictCache = false),
       PlaybackRecoveryPolicy.decideStallTimeout(base.copy(stallRecoveryCount = 1, isLocal = true, activeUri = "file:///a.flac")),
@@ -182,6 +248,10 @@ class PlaybackRecoveryPolicyTest {
     assertEquals(
       StallDecision.Exhausted(isLocal = false),
       PlaybackRecoveryPolicy.decideStallTimeout(base.copy(stallRecoveryCount = 2)),
+    )
+    assertEquals(
+      StallDecision.Exhausted(isLocal = true),
+      PlaybackRecoveryPolicy.decideStallTimeout(base.copy(stallRecoveryCount = 2, isLocal = true)),
     )
   }
 
@@ -206,6 +276,15 @@ class PlaybackRecoveryPolicyTest {
       ),
     )
     assertEquals(
+      2,
+      PlaybackRecoveryPolicy.resolveLiveTrackIndex(
+        mediaIds = listOf("trk_a", "trk_b", "trk_c"),
+        currentIndex = 99,
+        trackId = "trk_c",
+        fallbackIndex = 0,
+      ),
+    )
+    assertEquals(
       -1,
       PlaybackRecoveryPolicy.resolveLiveTrackIndex(
         mediaIds = listOf("trk_a", "trk_b"),
@@ -221,6 +300,15 @@ class PlaybackRecoveryPolicyTest {
         currentIndex = 0,
         trackId = "",
         fallbackIndex = 1,
+      ),
+    )
+    assertEquals(
+      -1,
+      PlaybackRecoveryPolicy.resolveLiveTrackIndex(
+        mediaIds = listOf("trk_a", "trk_b"),
+        currentIndex = 0,
+        trackId = "",
+        fallbackIndex = 5,
       ),
     )
   }

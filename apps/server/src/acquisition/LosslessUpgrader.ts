@@ -19,6 +19,7 @@ import {
   stripTrailingSoloCredit,
 } from "../library/LibraryTrackMatch.ts";
 import * as SearchText from "../library/SearchText.ts";
+import * as Sqlite from "../persistence/Sqlite.ts";
 import * as LibraryScanner from "../scanner/LibraryScanner.ts";
 import * as SyncHub from "../sync/SyncHub.ts";
 import * as DrainableWorker from "../util/DrainableWorker.ts";
@@ -115,6 +116,7 @@ export const layer = Layer.effect(
   Effect.gen(function* () {
     const config = yield* ServerConfig.ServerConfig;
     const sql = yield* SqlClient.SqlClient;
+    const reader = yield* Sqlite.ReadOnlySql;
     const store = yield* LibraryStore.LibraryStore;
     const scanner = yield* LibraryScanner.LibraryScanner;
     const hub = yield* SyncHub.SyncHub;
@@ -222,31 +224,46 @@ export const layer = Layer.effect(
         const soloBase = stripTrailingSoloCredit(foldedTitle);
         if (soloBase !== null) searchQueries.add(soloBase);
 
-        const candidatesById = new Map<string, LibraryTrackCandidate & { readonly track: Track }>();
+        const candidatesById = new Map<TrackId, Track>();
         for (const query of searchQueries) {
           const rows = yield* store.searchTracks(query, 20);
           for (const candidate of rows) {
             if (candidate.id.startsWith("od_")) continue;
             if (candidatesById.has(candidate.id)) continue;
-            const fileOpt = yield* store
-              .getTrackFile(candidate.id)
-              .pipe(Effect.orElseSucceed(Option.none));
-            const filePath = Option.isSome(fileOpt) ? fileOpt.value.filePath : undefined;
-            if (isVirtualFilePath(filePath)) continue;
-            candidatesById.set(candidate.id, {
-              id: candidate.id,
-              title: candidate.title,
-              artist: candidate.artist,
-              album: candidate.album,
-              durationMs: candidate.durationMs,
-              codec: candidate.codec,
-              filePath,
-              track: candidate,
-            });
+            candidatesById.set(candidate.id, candidate);
           }
         }
         if (candidatesById.size === 0) return null;
-        const matcher = createLibraryTrackMatcher([...candidatesById.values()], {
+
+        const paths = yield* reader<{ readonly id: string; readonly file_path: string }>`
+          SELECT id, file_path FROM tracks WHERE ${reader.in("id", [...candidatesById.keys()])}
+        `.pipe(
+          Effect.map((rows) => new Map(rows.map((row) => [row.id, row.file_path]))),
+          Effect.orElseSucceed(() => undefined),
+        );
+        const candidates: (LibraryTrackCandidate & { readonly track: Track })[] = [];
+        for (const candidate of candidatesById.values()) {
+          let filePath = paths?.get(candidate.id);
+          if (paths === undefined) {
+            const fileOpt = yield* store
+              .getTrackFile(candidate.id)
+              .pipe(Effect.orElseSucceed(Option.none));
+            filePath = Option.isSome(fileOpt) ? fileOpt.value.filePath : undefined;
+          }
+          if (isVirtualFilePath(filePath)) continue;
+          candidates.push({
+            id: candidate.id,
+            title: candidate.title,
+            artist: candidate.artist,
+            album: candidate.album,
+            durationMs: candidate.durationMs,
+            codec: candidate.codec,
+            filePath,
+            track: candidate,
+          });
+        }
+        if (candidates.length === 0) return null;
+        const matcher = createLibraryTrackMatcher(candidates, {
           requireLosslessCodecForSoloFallback: true,
         });
         const matched = matcher.match({

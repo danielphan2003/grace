@@ -40,6 +40,7 @@ exports_files([
 
 exports_files(
     [
+        "apps/mobile/Modules/GraceAudio/android/src/main/java/com/margelo/nitro/app/graceaudio/PlaybackRecoveryPolicy.kt",
         "apps/mobile/Modules/GraceAudio/android/src/main/java/com/margelo/nitro/app/graceaudio/QueueDiffPlanner.kt",
         "apps/mobile/Modules/GraceAudio/android/src/main/java/com/margelo/nitro/app/graceaudio/TrackIndexCache.kt",
         "apps/mobile/Modules/GraceAudio/android/src/main/java/com/margelo/nitro/app/graceaudio/VolumeHoldSkipMachine.kt",

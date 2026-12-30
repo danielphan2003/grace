@@ -263,8 +263,8 @@ android_binary(
         "applicationId": "me.c137.grace",
         "minSdkVersion": "28",
         "targetSdkVersion": "36",
-        "versionCode": "26122620",
-        "versionName": "0.5.68",
+        "versionCode": "26122621",
+        "versionName": "0.5.69",
     },
     nocompress_extensions = [".js"],
     proguard_specs = [
@@ -316,6 +316,11 @@ kt_jvm_library(
 kt_jvm_library(
     name = "track_index_cache_lib",
     srcs = ["//:apps/mobile/Modules/GraceAudio/android/src/main/java/com/margelo/nitro/app/graceaudio/TrackIndexCache.kt"],
+)
+
+kt_jvm_library(
+    name = "playback_recovery_policy_lib",
+    srcs = ["//:apps/mobile/Modules/GraceAudio/android/src/main/java/com/margelo/nitro/app/graceaudio/PlaybackRecoveryPolicy.kt"],
 )
 
 kt_jvm_library(
@@ -401,6 +406,17 @@ kt_jvm_test(
 )
 
 kt_jvm_test(
+    name = "playback_recovery_policy_test",
+    size = "small",
+    srcs = ["app/src/test/java/com/margelo/nitro/app/graceaudio/PlaybackRecoveryPolicyTest.kt"],
+    test_class = "com.margelo.nitro.app.graceaudio.PlaybackRecoveryPolicyTest",
+    deps = [
+        ":playback_recovery_policy_lib",
+        "@maven//:junit_junit",
+    ],
+)
+
+kt_jvm_test(
     name = "volume_hold_skip_machine_test",
     size = "small",
     srcs = ["app/src/test/java/com/margelo/nitro/app/graceaudio/VolumeHoldSkipMachineTest.kt"],
@@ -439,6 +455,7 @@ test_suite(
         ":artwork_hue_extractor_test",
         ":local_library_scan_test",
         ":nitro_renderer_list_item_patch_test",
+        ":playback_recovery_policy_test",
         ":queue_diff_planner_test",
         ":recheck_offline_pin_index_test",
         ":recognize_audio_engine_test",

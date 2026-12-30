@@ -938,6 +938,10 @@ export class GraceClientStore {
     this.audio.setReplayGainMode(replayGainMode);
     this.audio.setRepeatMode?.(restoredRepeat);
     if (hasLiveNativePlayback) {
+      this.autoPlayIntent =
+        initialAudio.isPlaying ||
+        initialAudio.isBuffering ||
+        this.isRetryAudioError(initialAudio.error);
       if (initialCurrentTrack) {
         this.maybeLoadLyricsForTrack(initialCurrentTrack);
         if (initialAudio.isPlaying) {
@@ -3447,6 +3451,7 @@ export class GraceClientStore {
       if (nextQueue.length === 0) {
         this.nativeQueueLoaded = false;
         this.audio.pause();
+        this.autoPlayIntent = false;
         this.audio.setQueue([], 0, 0, false);
         this.emitMergedState({
           environmentFilter: nextFilter,
@@ -3658,6 +3663,7 @@ export class GraceClientStore {
       this.nativeQueueLoaded = false;
       this.storage.removeItem(STORAGE_PLAYBACK);
       this.audio.pause();
+      this.autoPlayIntent = false;
       this.audio.setQueue([], 0, 0, false);
     } else {
       this.unshuffledQueue = this.unshuffledQueue.filter(
@@ -4800,6 +4806,7 @@ export class GraceClientStore {
       if (resolved.length === 0) {
         this.unshuffledQueue = [];
         this.nativeQueueLoaded = false;
+        this.autoPlayIntent = false;
         this.latestAudioPositionMs = 0;
         this.latestAudioAnchorNowMs = Date.now();
         this.audio.setQueue([], 0, 0, false);
@@ -4827,6 +4834,7 @@ export class GraceClientStore {
         shuffle: false,
       });
       const nextPos = Math.max(0, Math.round(remote.positionMs));
+      this.autoPlayIntent = false;
       this.latestAudioPositionMs = nextPos;
       this.latestAudioAnchorNowMs = Date.now();
       this.audio.setQueue(
@@ -4895,6 +4903,7 @@ export class GraceClientStore {
         currentTrack: nextTrack,
       });
       const nextPos = Math.max(0, Math.round(patch.positionMs));
+      this.autoPlayIntent = false;
       this.latestAudioPositionMs = nextPos;
       this.latestAudioAnchorNowMs = Date.now();
       if (this.audio.seekToIndex && this.nativeQueueLoaded) {
@@ -6036,7 +6045,7 @@ export class GraceClientStore {
         refs,
         currentIndex,
         this.latestAudioPositionMs,
-        this.state.audio.isPlaying,
+        this.state.audio.isPlaying || this.autoPlayIntent,
       );
       this.nativeQueueLoaded = true;
     }
@@ -6083,6 +6092,7 @@ export class GraceClientStore {
     }
     this.pendingSkipSource = null;
     this.pendingNavDirection = null;
+    this.autoPlayIntent = true;
     this.pendingTrackGuard = currentTrack ? this.createPendingTrackGuard(currentTrack) : null;
     this.emit({ queueIndex: index, currentTrack });
     if (currentTrack) {
@@ -6130,7 +6140,7 @@ export class GraceClientStore {
         nextQueue.map((t) => this.buildAudioTrackRef(t)),
         nextIndex,
         0,
-        this.state.audio.isPlaying,
+        this.state.audio.isPlaying || this.autoPlayIntent,
       );
       if (nextTrack) this.maybeLoadLyricsForTrack(nextTrack);
     } else {
@@ -6386,6 +6396,7 @@ export class GraceClientStore {
   }
 
   clearQueue(): void {
+    this.autoPlayIntent = false;
     this.pendingPlaybackRestore = null;
     this.unshuffledQueue = [];
     this.prewarmedUrls.clear();

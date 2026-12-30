@@ -847,6 +847,23 @@ describe("GraceClientStore", () => {
     const replacedAfterPause = await store.replaceQueuedTrack(odTrack.id, upgradedTrack);
     expect(replacedAfterPause).toBe(true);
     expect(setQueueCalls).toEqual([{ autoPlay: false }]);
+
+    // jumpToQueueIndex starts playback with autoPlay=true and keeps it through buffering.
+    store.playQueue([odTrack], 0, "Test", false);
+    store.jumpToQueueIndex(0);
+    audio.emitSnapshot({
+      isPlaying: false,
+      isBuffering: true,
+      positionMs: 0,
+      durationMs: 221_000,
+      currentIndex: 0,
+      activeTrackId: odTrack.id,
+      error: null,
+    });
+    setQueueCalls.length = 0;
+    const replacedAfterJump = await store.replaceQueuedTrack(odTrack.id, upgradedTrack);
+    expect(replacedAfterJump).toBe(true);
+    expect(setQueueCalls).toEqual([{ autoPlay: true }]);
     store.dispose();
   });
 });

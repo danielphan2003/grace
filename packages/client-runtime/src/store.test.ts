@@ -815,6 +815,38 @@ describe("GraceClientStore", () => {
     const replacedWhileRetrying = await store.replaceQueuedTrack(odTrack.id, upgradedTrack);
     expect(replacedWhileRetrying).toBe(true);
     expect(setQueueCalls).toEqual([{ autoPlay: true }]);
+
+    // Intentionally paused playback (autoPlay=false) must NOT auto-start even while buffering.
+    store.playQueue([odTrack], 0, "Test", false);
+    audio.emitSnapshot({
+      isPlaying: false,
+      isBuffering: true,
+      positionMs: 0,
+      durationMs: 221_000,
+      currentIndex: 0,
+      activeTrackId: odTrack.id,
+      error: null,
+    });
+    setQueueCalls.length = 0;
+    const replacedWhilePausedBuffering = await store.replaceQueuedTrack(odTrack.id, upgradedTrack);
+    expect(replacedWhilePausedBuffering).toBe(true);
+    expect(setQueueCalls).toEqual([{ autoPlay: false }]);
+
+    // Paused externally (e.g. notification pause) must also keep autoPlay=false.
+    store.playQueue([odTrack], 0, "Test", true);
+    audio.emitSnapshot({
+      isPlaying: false,
+      isBuffering: false,
+      positionMs: 20_000,
+      durationMs: 221_000,
+      currentIndex: 0,
+      activeTrackId: odTrack.id,
+      error: null,
+    });
+    setQueueCalls.length = 0;
+    const replacedAfterPause = await store.replaceQueuedTrack(odTrack.id, upgradedTrack);
+    expect(replacedAfterPause).toBe(true);
+    expect(setQueueCalls).toEqual([{ autoPlay: false }]);
     store.dispose();
   });
 });

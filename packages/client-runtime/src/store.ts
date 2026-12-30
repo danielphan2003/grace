@@ -501,6 +501,7 @@ export class GraceClientStore {
   private upgradeTimers = new Map<string, unknown>();
   private disposed = false;
   private lastRecordedTrackId: string | null = null;
+  private autoPlayIntent = false;
   private pendingTrackGuard: {
     readonly trackId: string;
     readonly previousTrackId: string | null;
@@ -2725,6 +2726,11 @@ export class GraceClientStore {
     }
 
     const playingChanged = snapshot.isPlaying !== prevAudio.isPlaying;
+    if (snapshot.isPlaying) {
+      this.autoPlayIntent = true;
+    } else if (!snapshot.isBuffering && !this.isRetryAudioError(snapshot.error)) {
+      this.autoPlayIntent = false;
+    }
     const discreteAudioChanged =
       hadPendingGuard ||
       trackChanged ||
@@ -4711,16 +4717,22 @@ export class GraceClientStore {
     }
   }
 
+  private isRetryAudioError(err: string | null | undefined): boolean {
+    return (
+      err === "Reconnecting..." ||
+      err === "Waiting for connection..." ||
+      err === "Retrying playback..."
+    );
+  }
+
   private isAudioSessionActive(): boolean {
     const hasActiveGuard =
       this.pendingTrackGuard !== null && Date.now() < this.pendingTrackGuard.untilMs;
-    const err = this.state.audio.error;
-    const isRetrying =
-      err === "Reconnecting..." ||
-      err === "Waiting for connection..." ||
-      err === "Retrying playback...";
     return (
-      this.state.audio.isPlaying || this.state.audio.isBuffering || hasActiveGuard || isRetrying
+      this.state.audio.isPlaying ||
+      this.state.audio.isBuffering ||
+      hasActiveGuard ||
+      this.isRetryAudioError(this.state.audio.error)
     );
   }
 
@@ -5910,6 +5922,7 @@ export class GraceClientStore {
   }): void {
     const { effectiveQueue, effectiveIndex, sourceLabel, autoPlay, trigger, emitPatch } = params;
     const currentTrack = effectiveQueue[effectiveIndex] ?? null;
+    this.autoPlayIntent = autoPlay;
     this.lastRecordedTrackId = null;
     this.pendingSkipSource = null;
     this.pendingNavDirection = null;
@@ -6395,6 +6408,7 @@ export class GraceClientStore {
 
   togglePlayPause(): void {
     if (this.state.audio.isPlaying) {
+      this.autoPlayIntent = false;
       this.audio.pause();
       return;
     }
@@ -6415,6 +6429,7 @@ export class GraceClientStore {
       }
     }
     if (this.state.currentTrack) {
+      this.autoPlayIntent = true;
       this.audio.play();
     } else if (this.state.tracks.length > 0) {
       const visible = filterTracksByEnvironment(
@@ -7124,7 +7139,12 @@ export class GraceClientStore {
       this.latestAudioPositionMs = positionMs;
       this.latestAudioAnchorNowMs = Date.now();
       const refs = nextQueue.map((t) => this.buildAudioTrackRef(t));
-      this.audio.setQueue(refs, targetIndex, positionMs, this.isAudioSessionActive());
+      this.audio.setQueue(
+        refs,
+        targetIndex,
+        positionMs,
+        this.state.audio.isPlaying || this.autoPlayIntent,
+      );
       this.nativeQueueLoaded = true;
       void this.loadLyricsForTrack(replacement);
     } else {

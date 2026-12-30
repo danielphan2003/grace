@@ -497,7 +497,7 @@ describe("GraceClientStore sync", () => {
               positionMs: 0,
               isPlaying: false,
               revision: 7,
-              membershipRevision: 1,
+              membershipRevision: 2,
               updatedAtMs: 2500,
             },
           }),

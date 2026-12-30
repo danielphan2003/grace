@@ -215,6 +215,9 @@ object GraceAudioController {
   private const val TAG = "GraceAudio"
   private val RETRY_DELAYS_MS = longArrayOf(400L, 1_500L, 4_000L, 8_000L, 15_000L, 30_000L)
   private const val BUFFER_STALL_TIMEOUT_MS = 10_000L
+  private const val NETWORK_RETRY_POLL_MS = 15_000L
+  private const val NETWORK_FALLBACK_RETRY_MS = 30_000L
+  private const val MAX_NETWORK_POLL_CHECKS = 8
   private const val POSITION_TICK_MS = 1_000L
   private const val MAX_CONSECUTIVE_ERROR_SKIPS = 5
   private const val PREWARM_BYTES = 256L * 1024L
@@ -228,6 +231,7 @@ object GraceAudioController {
 
   private val mainHandler = Handler(Looper.getMainLooper())
   private val cacheIoExecutor = Executors.newSingleThreadExecutor()
+  private val cacheEvictExecutor = Executors.newSingleThreadExecutor()
   private val prewarmLock = Any()
   private val prewarmQueue = ArrayDeque<String>()
   private var prewarmWorkerRunning = false
@@ -252,6 +256,8 @@ object GraceAudioController {
   private var retryGeneration: Long = 0L
   private var retryRunnable: Runnable? = null
   private var retryNetworkCallback: ConnectivityManager.NetworkCallback? = null
+  private var retryNetworkPollRunnable: Runnable? = null
+  private var retryNetworkPollAttempts: Int = 0
   private var retryResumePosMs: Long = 0L
   private var retryPendingPlay: Boolean = false
   private var hadPlaybackError: Boolean = false
@@ -339,9 +345,13 @@ object GraceAudioController {
     } else {
       if (p.currentPosition > 3_000L) {
         cancelAutoRetry()
+        cancelStallRecovery()
         p.seekTo(0L)
         if (p.playbackState == Player.STATE_IDLE && p.mediaItemCount > 0) {
           p.prepare()
+        }
+        if (p.playWhenReady) {
+          armStallWatchdog(p)
         }
         publishState()
       } else {
@@ -644,7 +654,14 @@ object GraceAudioController {
   internal fun releasePlayerIfIdle() {
     mainHandler.post {
       val p = player ?: return@post
-      if (!p.isPlaying && activeSession == null) {
+      val busy =
+        p.isPlaying ||
+          p.playWhenReady ||
+          p.playbackState == Player.STATE_BUFFERING ||
+          stallRecoveryInFlight ||
+          retryRunnable != null ||
+          retryNetworkCallback != null
+      if (!busy && activeSession == null) {
         volumeKeyFallbackRunnable?.let { mainHandler.removeCallbacks(it) }
         volumeKeyFallbackRunnable = null
         pendingVolumeKeyDedup = null
@@ -801,6 +818,9 @@ object GraceAudioController {
   }
 
   private fun unregisterRetryNetworkCallback() {
+    retryNetworkPollRunnable?.let { mainHandler.removeCallbacks(it) }
+    retryNetworkPollRunnable = null
+    retryNetworkPollAttempts = 0
     val cb = retryNetworkCallback ?: return
     retryNetworkCallback = null
     val ctx = requireAppContext() ?: return
@@ -838,7 +858,7 @@ object GraceAudioController {
       }
       return
     }
-    cacheIoExecutor.execute {
+    cacheEvictExecutor.execute {
       runCatching {
         ensureStreamCache(ctx)?.removeResource(url)
       }
@@ -846,6 +866,20 @@ object GraceAudioController {
         if (isStillValid()) onDone()
       }
     }
+  }
+
+  private fun resolveLiveTrackIndex(p: ExoPlayer, trackId: String, fallbackIndex: Int): Int {
+    val cur = p.currentMediaItemIndex
+    if (trackId.isNotEmpty()) {
+      if (cur in 0 until p.mediaItemCount && p.getMediaItemAt(cur).mediaId == trackId) {
+        return cur
+      }
+      for (i in 0 until p.mediaItemCount) {
+        if (p.getMediaItemAt(i).mediaId == trackId) return i
+      }
+      return C.INDEX_UNSET
+    }
+    return if (fallbackIndex in 0 until p.mediaItemCount) fallbackIndex else C.INDEX_UNSET
   }
 
   private fun skipToNextAfterFailure(p: ExoPlayer, keepPlaying: Boolean): Boolean {
@@ -909,20 +943,25 @@ object GraceAudioController {
       if (current.currentMediaItemIndex != trackedIndex) return@Runnable
       if (current.currentPosition > trackedPos + 500L) return@Runnable
       val activeTrack = currentTracks.getOrNull(trackedIndex)
+      val trackedTrackId = activeTrack?.id.orEmpty()
       val activeUri = activeTrack?.streamUrl.orEmpty()
       val isLocal = isLocalUri(activeUri)
       if (stallRecoveryCount >= 2) {
         Log.w(
           TAG,
-          "Stall recovery exhausted (trackId=${activeTrack?.id}, index=$trackedIndex, pos=$trackedPos, local=$isLocal)",
+          "Stall recovery exhausted (trackId=$trackedTrackId, index=$trackedIndex, pos=$trackedPos, local=$isLocal)",
         )
         if (!skipToNextAfterFailure(current, keepPlaying = true)) {
           if (!isLocal) {
+            // Stop the stalled player so it enters STATE_IDLE (ensuring executeAutoRetry's
+            // prepare() actually runs even at position 0) and stop hammering a dead socket.
+            current.stop()
+            current.playWhenReady = true
             retryPendingPlay = true
             retryResumePosMs = trackedPos
             if (!hasInternetConnection()) {
               lastError = "Waiting for connection..."
-              waitForNetworkAndRetry(trackedIndex, trackedPos)
+              waitForNetworkAndRetry(trackedTrackId, trackedIndex, trackedPos)
             } else {
               lastError = "Reconnecting..."
               val gen = retryGeneration
@@ -930,7 +969,7 @@ object GraceAudioController {
               val task = Runnable {
                 retryRunnable = null
                 if (retryGeneration != gen) return@Runnable
-                executeAutoRetry(trackedIndex, trackedPos)
+                executeAutoRetry(trackedTrackId, trackedIndex, trackedPos)
               }
               retryRunnable = task
               mainHandler.postDelayed(task, RETRY_DELAYS_MS.last())
@@ -946,16 +985,17 @@ object GraceAudioController {
       stallRecoveryCount += 1
       Log.w(
         TAG,
-        "Stall watchdog triggered (trackId=${activeTrack?.id}, index=$trackedIndex, pos=$trackedPos, local=$isLocal, recovery=$stallRecoveryCount)",
+        "Stall watchdog triggered (trackId=$trackedTrackId, index=$trackedIndex, pos=$trackedPos, local=$isLocal, recovery=$stallRecoveryCount)",
       )
       // If a track transition or stream stalled in buffering, fall back out of DSP offload for
       // this track, evict any poisoned partial stream cache span, and re-prepare cleanly.
-      offloadDisabledTrackId = activeTrack?.id ?: ""
+      offloadDisabledTrackId = trackedTrackId
       applyOffloadPreference(current)
       if (activeUri.isNotBlank() && !isLocal) {
-        // Use a dedicated stallRecoveryGeneration (not retryGeneration or cancelStallWatchdog)
-        // because current.stop() emits STATE_IDLE and would otherwise cancel its own callback,
-        // leaving ExoPlayer stranded in STATE_IDLE with playWhenReady=true.
+        // Track cache eviction under stallRecoveryGeneration (separate from retryGeneration and
+        // cancelStallWatchdog) so STATE_IDLE emitted by current.stop() and unrelated retry resets
+        // do not drop the callback, while explicit user commands (pause/seek/skip) do cancel it.
+        cancelPendingPrewarms()
         val recoveryGen = ++stallRecoveryGeneration
         stallRecoveryInFlight = true
         current.stop()
@@ -963,10 +1003,13 @@ object GraceAudioController {
         evictStreamCacheAndRun(activeUri, { stallRecoveryGeneration == recoveryGen }) {
           stallRecoveryInFlight = false
           val live = player ?: return@evictStreamCacheAndRun
-          if (!live.playWhenReady || live.currentMediaItemIndex != trackedIndex) {
+          if (!live.playWhenReady) return@evictStreamCacheAndRun
+          val liveIdx = resolveLiveTrackIndex(live, trackedTrackId, trackedIndex)
+          if (liveIdx == C.INDEX_UNSET) {
+            Log.w(TAG, "Stall recovery aborted: active track removed (trackId=$trackedTrackId)")
             return@evictStreamCacheAndRun
           }
-          live.seekTo(trackedIndex, trackedPos)
+          live.seekTo(liveIdx, trackedPos)
           live.prepare()
           live.playWhenReady = true
           live.play()
@@ -986,41 +1029,102 @@ object GraceAudioController {
     mainHandler.postDelayed(runnable, BUFFER_STALL_TIMEOUT_MS)
   }
 
-  private fun waitForNetworkAndRetry(resumeIndex: Int, resumePosMs: Long) {
-    if (retryNetworkCallback != null) return
-    val ctx = requireAppContext() ?: return
-    val cm = ctx.getSystemService(ConnectivityManager::class.java) ?: return
+  private fun scheduleNetworkPoll(
+    trackId: String,
+    resumeIndex: Int,
+    resumePosMs: Long,
+    gen: Long,
+    delayMs: Long,
+    bounded: Boolean,
+  ) {
+    retryNetworkPollRunnable?.let { mainHandler.removeCallbacks(it) }
+    val poll = Runnable {
+      retryNetworkPollRunnable = null
+      if (retryGeneration != gen || !retryPendingPlay || player == null) return@Runnable
+      if (hasInternetConnection()) {
+        unregisterRetryNetworkCallback()
+        retryAttempt = 0
+        executeAutoRetry(trackId, resumeIndex, resumePosMs)
+        return@Runnable
+      }
+      if (!bounded || retryNetworkPollAttempts < MAX_NETWORK_POLL_CHECKS) {
+        retryNetworkPollAttempts += 1
+        scheduleNetworkPoll(trackId, resumeIndex, resumePosMs, gen, delayMs, bounded)
+      }
+    }
+    retryNetworkPollRunnable = poll
+    mainHandler.postDelayed(poll, delayMs)
+  }
+
+  private fun waitForNetworkAndRetry(trackId: String, resumeIndex: Int, resumePosMs: Long) {
+    if (retryNetworkCallback != null || retryNetworkPollRunnable != null) return
+    val gen = retryGeneration
+    val ctx = requireAppContext()
+    val cm = ctx?.getSystemService(ConnectivityManager::class.java)
+    if (cm == null) {
+      scheduleNetworkPoll(
+        trackId,
+        resumeIndex,
+        resumePosMs,
+        gen,
+        NETWORK_FALLBACK_RETRY_MS,
+        bounded = false,
+      )
+      return
+    }
+    val onRecovered: (ConnectivityManager.NetworkCallback) -> Unit = { self ->
+      mainHandler.post {
+        if (retryNetworkCallback !== self || retryGeneration != gen) return@post
+        if (!hasInternetConnection()) return@post
+        unregisterRetryNetworkCallback()
+        retryAttempt = 0
+        executeAutoRetry(trackId, resumeIndex, resumePosMs)
+      }
+    }
     val cb = object : ConnectivityManager.NetworkCallback() {
       override fun onAvailable(network: Network) {
-        val self = this
-        mainHandler.post {
-          if (retryNetworkCallback !== self) return@post
-          if (!hasInternetConnection()) return@post
-          unregisterRetryNetworkCallback()
-          retryAttempt = 0
-          executeAutoRetry(resumeIndex, resumePosMs)
+        onRecovered(this)
+      }
+
+      override fun onCapabilitiesChanged(network: Network, networkCapabilities: NetworkCapabilities) {
+        if (networkCapabilities.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)) {
+          onRecovered(this)
         }
       }
     }
     retryNetworkCallback = cb
-    runCatching { cm.registerDefaultNetworkCallback(cb) }.onFailure {
+    val registered = runCatching { cm.registerDefaultNetworkCallback(cb) }.onFailure {
+      Log.w(TAG, "Failed to register network callback; falling back to periodic polling", it)
       retryNetworkCallback = null
-    }
+    }.isSuccess
+    retryNetworkPollAttempts = 0
+    scheduleNetworkPoll(
+      trackId = trackId,
+      resumeIndex = resumeIndex,
+      resumePosMs = resumePosMs,
+      gen = gen,
+      delayMs = if (registered) NETWORK_RETRY_POLL_MS else NETWORK_FALLBACK_RETRY_MS,
+      bounded = registered,
+    )
   }
 
-  private fun executeAutoRetry(resumeIndex: Int, resumePosMs: Long) {
+  private fun executeAutoRetry(trackId: String, fallbackIndex: Int, resumePosMs: Long) {
     val p = player ?: return
-    if (p.mediaItemCount == 0 || resumeIndex !in 0 until p.mediaItemCount) {
+    val liveIdx = resolveLiveTrackIndex(p, trackId, fallbackIndex)
+    if (p.mediaItemCount == 0 || liveIdx == C.INDEX_UNSET) {
       cancelAutoRetry()
       return
     }
     lastError = ""
-    if (resumeIndex != p.currentMediaItemIndex || resumePosMs > 0L) {
-      p.seekTo(resumeIndex, resumePosMs.coerceAtLeast(0L))
+    if (liveIdx != p.currentMediaItemIndex || resumePosMs > 0L) {
+      p.seekTo(liveIdx, resumePosMs.coerceAtLeast(0L))
     }
-    p.prepare()
+    if (p.playbackState == Player.STATE_IDLE || p.playbackState == Player.STATE_ENDED) {
+      p.prepare()
+    }
     p.playWhenReady = true
     p.play()
+    armStallWatchdog(p)
     publishState()
   }
 
@@ -1094,6 +1198,9 @@ object GraceAudioController {
             TAG,
             "playWhenReady became false (reason=$reason, state=${created.playbackState}, index=${created.currentMediaItemIndex})",
           )
+        }
+        if (playWhenReady && created.playbackState == Player.STATE_BUFFERING) {
+          armStallWatchdog(created)
         }
         updateVolumeSkipPlaybackState(created)
       }
@@ -1215,7 +1322,7 @@ object GraceAudioController {
           if (!isLocal && !hasInternetConnection()) {
             lastError = "Waiting for connection..."
             retryResumePosMs = pos
-            waitForNetworkAndRetry(idx, pos)
+            waitForNetworkAndRetry(failedTrackId, idx, pos)
             publishState()
             return
           }
@@ -1237,10 +1344,10 @@ object GraceAudioController {
               if (retryGeneration != gen) return@Runnable
               if (shouldEvictCache) {
                 evictStreamCacheAndRun(activeUri, { retryGeneration == gen }) {
-                  executeAutoRetry(idx, pos)
+                  executeAutoRetry(failedTrackId, idx, pos)
                 }
               } else {
-                executeAutoRetry(idx, pos)
+                executeAutoRetry(failedTrackId, idx, pos)
               }
             }
             retryRunnable = task
@@ -1454,6 +1561,7 @@ object GraceAudioController {
         p.playWhenReady = autoPlay
         if (autoPlay) {
           p.play()
+          armStallWatchdog(p)
         }
       }
       publishState()
@@ -1599,6 +1707,7 @@ object GraceAudioController {
       p.playWhenReady = autoPlay
       if (autoPlay) {
         p.play()
+        armStallWatchdog(p)
       }
       publishState()
     }
@@ -1626,6 +1735,7 @@ object GraceAudioController {
       }
       p.playWhenReady = true
       p.play()
+      armStallWatchdog(p)
       publishState()
     }
   }
@@ -1636,6 +1746,7 @@ object GraceAudioController {
       cancelStallRecovery()
       consecutiveErrorSkips = 0
       hadPlaybackError = false
+      lastError = ""
       player?.pause()
       publishState()
     }
@@ -1650,9 +1761,13 @@ object GraceAudioController {
       }
       val p = player ?: return@post
       cancelAutoRetry()
+      cancelStallRecovery()
       p.seekTo(positionMs.coerceAtLeast(0L))
       if (p.playbackState == Player.STATE_IDLE && p.mediaItemCount > 0) {
         p.prepare()
+      }
+      if (p.playWhenReady) {
+        armStallWatchdog(p)
       }
       publishState()
     }

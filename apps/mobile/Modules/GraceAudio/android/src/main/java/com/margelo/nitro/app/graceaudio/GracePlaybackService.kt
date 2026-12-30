@@ -1018,25 +1018,30 @@ object GraceAudioController {
         current.stop()
         current.playWhenReady = true
         evictStreamCacheAndRun(activeUri, { stallRecoveryGeneration == recoveryGen }) {
-          stallRecoveryInFlight = false
-          val live = player ?: return@evictStreamCacheAndRun
-          if (!live.playWhenReady) {
-            publishState()
+          val live = player
+          if (live == null || !live.playWhenReady) {
+            stallRecoveryInFlight = false
+            if (live != null) publishState()
             return@evictStreamCacheAndRun
           }
           val liveIdx = resolveLiveTrackIndex(live, trackedTrackId, trackedIndex)
           if (liveIdx == C.INDEX_UNSET) {
             Log.w(TAG, "Stall recovery aborted: active track removed (trackId=$trackedTrackId)")
+            stallRecoveryInFlight = false
             live.playWhenReady = false
             lastError = ""
             publishState()
             return@evictStreamCacheAndRun
           }
-          live.seekTo(liveIdx, trackedPos)
-          live.prepare()
-          live.playWhenReady = true
-          live.play()
-          armStallWatchdog(live)
+          try {
+            live.seekTo(liveIdx, trackedPos)
+            live.prepare()
+            live.playWhenReady = true
+            live.play()
+            armStallWatchdog(live)
+          } finally {
+            stallRecoveryInFlight = false
+          }
           publishState()
         }
       } else {
@@ -1231,9 +1236,19 @@ object GraceAudioController {
               "playWhenReady became false (reason=$reason, state=${created.playbackState}, index=${created.currentMediaItemIndex})",
             )
           }
+          val hadActiveRecovery =
+            retryPendingPlay ||
+              retryInFlight ||
+              retryEvictInFlight ||
+              retryRunnable != null ||
+              retryNetworkCallback != null ||
+              retryNetworkPollRunnable != null ||
+              stallRecoveryInFlight
           cancelAutoRetry()
           cancelStallRecovery()
-          lastError = ""
+          if (hadActiveRecovery) {
+            lastError = ""
+          }
           publishState()
         } else if (created.playbackState == Player.STATE_BUFFERING) {
           armStallWatchdog(created)
@@ -1779,8 +1794,8 @@ object GraceAudioController {
         publishState()
         return@post
       }
-      ensureServiceStarted(true)
       lastError = ""
+      ensureServiceStarted(true)
       if (p.playbackState == Player.STATE_ENDED) {
         p.seekTo(0, 0L)
       } else if (p.playbackState == Player.STATE_IDLE) {

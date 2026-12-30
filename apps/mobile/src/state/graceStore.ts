@@ -496,13 +496,7 @@ function reconcileTracksByIdFor(tracks: ReadonlyArray<Track>): ReadonlyMap<Track
   return byId;
 }
 
-/**
- * Reconciles automatic offline downloads for the active OfflinePolicy
- * (Favorites, Recent, Favorites & recent), including unupgraded YouTube
- * on-demand (`od_*`/`yt_*`) tracks. Replaces old `od_*` pins cleanly when
- * they upgrade to library `trk_*` tracks, and continues past single-track
- * failures instead of aborting the batch.
- */
+/** Reconcile managed downloads, retaining the selected song and continuing past pin failures. */
 export async function reconcileOfflinePolicy(
   policy: OfflinePolicyId,
   storeOverride?: GraceClientStore,
@@ -544,6 +538,7 @@ export async function reconcileOfflinePolicy(
         pinnedTrackIds: snap.pinnedTrackIds,
         pinningTrackIds: snap.pinningTrackIds,
         managedPins: managedPins.ids,
+        currentTrackId: snap.currentTrack?.id ?? null,
       });
 
       const unpinIdSet = new Set<string>(plan.unpinIds);
@@ -838,6 +833,7 @@ export function getGraceStore(): GraceClientStore {
   let prevPolicy: OfflinePolicyId = "custom";
   let prevTracks: ReadonlyArray<Track> | null = null;
   let prevFavoriteIds: ReadonlySet<TrackId> | null = null;
+  let prevCurrentTrackId: TrackId | null = null;
   let prevRecentTrackIds: ReadonlyArray<TrackId> | null = null;
   let prevSyncCursor: number | undefined;
   let lastArtworkKey = "";
@@ -884,12 +880,15 @@ export function getGraceStore(): GraceClientStore {
     const policy = readStoredOfflinePolicy();
     const syncCursor = snap.stats?.syncCursor;
     if (snap.connected && policy !== "custom") {
+      const currentTrackId = snap.currentTrack?.id ?? null;
+      const currentChanged = currentTrackId !== prevCurrentTrackId;
       const inputsChanged =
         snap.connected !== prevConnected ||
         policy !== prevPolicy ||
         snap.tracks !== prevTracks ||
         snap.favoriteIds !== prevFavoriteIds ||
         snap.recentTrackIds !== prevRecentTrackIds ||
+        currentChanged ||
         syncCursor !== prevSyncCursor;
       if (inputsChanged) {
         const cursorAdvanced = syncCursor !== undefined && syncCursor !== prevSyncCursor;
@@ -897,6 +896,7 @@ export function getGraceStore(): GraceClientStore {
         prevPolicy = policy;
         prevTracks = snap.tracks;
         prevFavoriteIds = snap.favoriteIds;
+        prevCurrentTrackId = currentTrackId;
         prevRecentTrackIds = snap.recentTrackIds;
         prevSyncCursor = syncCursor;
         const desiredIds = computeRemoteDesiredOfflineIds(snap, policy);
@@ -904,7 +904,7 @@ export function getGraceStore(): GraceClientStore {
         const hasMissingDesired =
           cursorAdvanced &&
           desiredIds.some((id) => !snap.pinnedTrackIds.has(id) && !snap.pinningTrackIds.has(id));
-        if (sig !== lastOfflinePolicySig || hasMissingDesired) {
+        if (sig !== lastOfflinePolicySig || hasMissingDesired || currentChanged) {
           lastOfflinePolicySig = sig;
           void Promise.resolve().then(() => reconcileOfflinePolicy(policy, store));
         }
@@ -915,6 +915,7 @@ export function getGraceStore(): GraceClientStore {
       prevPolicy = policy;
       prevTracks = null;
       prevFavoriteIds = null;
+      prevCurrentTrackId = null;
       prevRecentTrackIds = null;
       prevSyncCursor = syncCursor;
     }

@@ -96,7 +96,8 @@ export class WebOfflinePolicy {
   private persist() {
     this.storage.setItem("grace.policyPins.v1", JSON.stringify([...this.automatic]));
   }
-  reconcile() {
+  reconcile(force = false) {
+    if (force) this.previous = undefined;
     const next = this.library();
     const previous = this.previous;
     if (

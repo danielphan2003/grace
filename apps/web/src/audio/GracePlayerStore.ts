@@ -245,7 +245,14 @@ export class GracePlayerStore {
           ...snapshot.recentTrackIds,
         ]),
       ],
-      audio: this.audio.getEngineSnapshot(),
+      audio: {
+        ...this.audio.getEngineSnapshot(),
+        durationMs:
+          this.audio.getEngineSnapshot().durationMs ||
+          snapshot.audio.durationMs ||
+          snapshot.currentTrack?.durationMs ||
+          0,
+      },
       isScanning: this.isScanning,
       lastScan: this.lastScan,
       sleepTimerMode: this.sleepTimerMode,
@@ -334,9 +341,12 @@ export class GracePlayerStore {
     };
     document.addEventListener("visibilitychange", onVisibility);
     window.addEventListener("pagehide", onPageHide);
+    const onOnline = () => this.policy.reconcile(true);
+    window.addEventListener("online", onOnline);
     this.cleanups.push(
       () => document.removeEventListener("visibilitychange", onVisibility),
       () => window.removeEventListener("pagehide", onPageHide),
+      () => window.removeEventListener("online", onOnline),
     );
     const [favorites, memories, history] = await Promise.all([
       localLibrary.loadLocalFavorites(),

@@ -67,6 +67,7 @@ describe("web shared store adapter", () => {
     expect(restored.runtime.getSnapshot().audio.activeTrackId).toBe(a.id);
     expect(restored.runtime.getSnapshot().queueIndex).toBe(0);
     expect(restored.getSnapshot().audio.isPlaying).toBe(false);
+    expect(restored.getSnapshot().audio.durationMs).toBe(a.durationMs);
     expect(restored.getClockSnapshot().positionMs).toBe(42000);
   });
   it("restores a countdown deadline and clears it after expiry", () => {

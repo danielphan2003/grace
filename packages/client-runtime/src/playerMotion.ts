@@ -103,6 +103,23 @@ export interface CoverCommitResult {
   readonly releaseVelocity: number;
 }
 
+/** Keep visible covers in place when the live track replaces a frozen carousel's center. */
+export function resolveCarouselRebaseOffset(
+  offset: number,
+  stride: number,
+  frozen: {
+    readonly prev: { readonly id: string } | null;
+    readonly current: { readonly id: string };
+    readonly next: { readonly id: string } | null;
+  } | null,
+  currentId: string | null,
+): number {
+  if (frozen === null || currentId === frozen.current.id) return offset;
+  if (currentId === frozen.next?.id) return offset + stride;
+  if (currentId === frozen.prev?.id) return offset - stride;
+  return 0;
+}
+
 export function resolveCoverHorizontalOffset(
   dx: number,
   coverSize: number,
@@ -654,38 +671,6 @@ export function resolveDeferredArtworkStyle(
     nextDisplayedStyle: targetStyle,
     shouldMorph: targetStyle !== currentDisplayedStyle,
     targetBlend: targetStyle === "immersive" ? 1 : 0,
-  };
-}
-
-export interface CrossStyleSlideFrame {
-  /** Effective `0` (normal) to `1` (immersive) morph blend for the incoming artwork. */
-  readonly blend: number;
-  /** Remaining horizontal slide fraction (`1` at start, `0` centered) for the incoming hero. */
-  readonly incomingSlideFraction: number;
-  /** Smooth exit fade for the outgoing track slot as it clears the screen edge. */
-  readonly outgoingOpacity: number;
-}
-
-/**
- * Unified single-spring choreography for `auto` mode track switches where the incoming track
- * changes between Normal and Immersive artwork. Combines the horizontal slide and the single-artwork
- * FLIP shape morph into one continuous motion so there is zero pause between sliding and morphing.
- */
-export function computeCrossStyleSlideFrame(
-  progress: number,
-  fromStyle: EffectiveArtworkStyle,
-  toStyle: EffectiveArtworkStyle,
-): CrossStyleSlideFrame {
-  const p = clampUnit(progress);
-  const morphPhase = clampUnit((p - 0.14) / 0.86);
-  const fromBlend = fromStyle === "immersive" ? 1 : 0;
-  const toBlend = toStyle === "immersive" ? 1 : 0;
-  const blend = fromBlend + (toBlend - fromBlend) * morphPhase;
-  const outgoingOpacity = 1 - clampUnit((p - 0.52) / 0.34);
-  return {
-    blend,
-    incomingSlideFraction: 1 - p,
-    outgoingOpacity,
   };
 }
 

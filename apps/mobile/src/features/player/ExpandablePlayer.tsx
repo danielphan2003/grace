@@ -12,7 +12,6 @@ import {
   isOnDemandTrackId,
   LOCAL_ENVIRONMENT_ID,
   resolveEffectiveArtworkStyle,
-  type ArtworkStylePref,
   type EffectiveArtworkStyle,
 } from "@grace/client-runtime";
 import type { Track } from "@grace/contracts";
@@ -76,7 +75,6 @@ import {
   computeCarouselSlotTransforms,
   computeCoverRequestWidth,
   computeCoverSize,
-  computeCrossStyleSlideFrame,
   computeHeroArtworkFrame,
   computeImmersiveFadeStops,
   computeLyricSettingsFrame,
@@ -92,6 +90,7 @@ import {
   formatCodecBadge,
   type HeroArtworkRect,
   resolveAdjacentQueueTracks,
+  resolveCarouselRebaseOffset,
   resolveCoverHorizontalCommit,
   resolveCoverHorizontalOffset,
   resolveDeferredArtworkStyle,
@@ -173,8 +172,6 @@ interface FrozenCarouselSnapshot {
   readonly current: Track;
   readonly next: Track | null;
   readonly targetTrackId: string;
-  readonly targetTrack: Track;
-  readonly crossStyleMorph: boolean;
   readonly settled: boolean;
 }
 
@@ -402,6 +399,7 @@ export function ExpandablePlayer(props: ExpandablePlayerProps) {
   const horizontalSwipeInFlightRef = useRef(false);
   const frozenCarouselRef = useRef<FrozenCarouselSnapshot | null>(null);
   const pendingCarouselResetRef = useRef(false);
+  const carouselOffsetRef = useRef(0);
   const carouselSafetyTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const currentTrackIdRef = useRef<string | null>(track?.id ?? null);
   const carouselTracksRef = useRef<{
@@ -430,7 +428,6 @@ export function ExpandablePlayer(props: ExpandablePlayerProps) {
   const stopSubSurfaceSpringRef = useRef<(() => void) | null>(null);
 
   const displayedArtworkStyleRef = useRef<EffectiveArtworkStyle>(displayedArtworkStyle);
-  const artworkStyleRef = useRef<ArtworkStylePref>(artworkStyle);
   const targetArtworkStyleRef = useRef<EffectiveArtworkStyle>(targetArtworkStyle);
   const immersiveBlendRef = useRef<number>(displayedArtworkStyle === "immersive" ? 1 : 0);
 
@@ -457,7 +454,6 @@ export function ExpandablePlayer(props: ExpandablePlayerProps) {
     tabRef.current = tab;
     lyricSettingsOpenRef.current = lyricSettingsOpen;
     isImmersiveRef.current = isImmersive;
-    artworkStyleRef.current = artworkStyle;
     targetArtworkStyleRef.current = targetArtworkStyle;
     tapSeekEnabledRef.current = tapArtworkSideToSeek;
     durationMsRef.current = durationMs;
@@ -544,6 +540,7 @@ export function ExpandablePlayer(props: ExpandablePlayerProps) {
   }, []);
 
   const applyCarouselVisuals = useCallback((offset: number, stride: number, immersive: boolean) => {
+    carouselOffsetRef.current = offset;
     const safeStride = Math.max(1, stride);
     const unit = offset / safeStride;
     const slots = computeCarouselSlotTransforms(unit, immersive);
@@ -763,11 +760,6 @@ export function ExpandablePlayer(props: ExpandablePlayerProps) {
     (
       blend: number,
       heroOverride?: { readonly active: boolean; readonly immersiveYield: number },
-      crossSlideOverride?: {
-        readonly fromStyle: EffectiveArtworkStyle;
-        readonly incomingSlideX: number;
-        readonly outgoingOpacity: number;
-      },
     ) => {
       const b = clampUnit(blend);
       immersiveBlendRef.current = b;
@@ -783,20 +775,14 @@ export function ExpandablePlayer(props: ExpandablePlayerProps) {
       );
       const heroSuppressesNormal =
         heroOverride?.active === true && displayedArtworkStyleRef.current !== "immersive";
-      const isCrossSliding = crossSlideOverride !== undefined;
       const morphHeroActive =
-        heroOverride?.active !== true &&
-        (isCrossSliding || frame.morphHeroVisible) &&
-        !geomRef.current.isUltraShort;
+        heroOverride?.active !== true && frame.morphHeroVisible && !geomRef.current.isUltraShort;
 
       const expandYield = heroOverride?.immersiveYield ?? 1;
       const groupOpacity =
         heroOverride?.active === true ? expandYield : subFrame.immersiveMaskOpacity * expandYield;
       const groupHasVisibleContent =
-        isCrossSliding ||
-        morphHeroActive ||
-        frame.immersiveOpacity > 0.001 ||
-        frame.veilOpacity > 0.001;
+        morphHeroActive || frame.immersiveOpacity > 0.001 || frame.veilOpacity > 0.001;
       const immersiveGroup = immersiveGroupRef.current;
       if (immersiveGroup) {
         const showGroup = groupOpacity > 0.001 && groupHasVisibleContent;
@@ -810,11 +796,7 @@ export function ExpandablePlayer(props: ExpandablePlayerProps) {
         if (morphHeroActive) {
           morphHero.setHidden(false);
           morphHero.opacity = 1;
-          morphHero.setTranslation(
-            frame.boxTranslateX + (crossSlideOverride?.incomingSlideX ?? 0),
-            frame.boxTranslateY,
-            0,
-          );
+          morphHero.setTranslation(frame.boxTranslateX, frame.boxTranslateY, 0);
           morphHero.setScale(frame.boxScaleX, frame.boxScaleY, 1);
           morphHero.cornerRadius = frame.cornerRadius;
           morphImage?.setScale(frame.imageScaleX, frame.imageScaleY, 1);
@@ -830,25 +812,13 @@ export function ExpandablePlayer(props: ExpandablePlayerProps) {
 
       const normalViewport = normalArtViewportRef.current;
       if (normalViewport) {
-        const normalOpacity = isCrossSliding
-          ? crossSlideOverride.fromStyle === "normal"
-            ? crossSlideOverride.outgoingOpacity
-            : 0
-          : heroSuppressesNormal || morphHeroActive
-            ? 0
-            : frame.normalOpacity;
+        const normalOpacity = heroSuppressesNormal || morphHeroActive ? 0 : frame.normalOpacity;
         normalViewport.setHidden(normalOpacity <= 0.001);
         normalViewport.opacity = normalOpacity;
         normalViewport.setScale(1, 1, 1);
       }
 
-      const effectiveImmersiveOpacity = isCrossSliding
-        ? crossSlideOverride.fromStyle === "immersive"
-          ? crossSlideOverride.outgoingOpacity
-          : 0
-        : morphHeroActive
-          ? 0
-          : frame.immersiveOpacity;
+      const effectiveImmersiveOpacity = morphHeroActive ? 0 : frame.immersiveOpacity;
       const immersiveArt = immersiveArtRef.current;
       if (immersiveArt) {
         immersiveArt.setHidden(effectiveImmersiveOpacity <= 0.001);
@@ -1398,6 +1368,7 @@ export function ExpandablePlayer(props: ExpandablePlayerProps) {
     frozenCarouselRef.current = null;
     horizontalSwipeInFlightRef.current = false;
     if (hadFrozen) {
+      carouselOffsetRef.current = 0;
       pendingCarouselResetRef.current = true;
       setFrozenCarousel(null);
     } else {
@@ -1408,7 +1379,7 @@ export function ExpandablePlayer(props: ExpandablePlayerProps) {
 
   // Smooth pixel-continuous 3-slot slide shared by swipe commits and Next/Previous button taps.
   const animateCarouselSlide = useCallback(
-    (direction: "next" | "previous", fromOffset: number, releaseVelocity: number) => {
+    (direction: "next" | "previous", fromOffset: number | undefined, releaseVelocity: number) => {
       const tracks = carouselTracksRef.current;
       const current = tracks.current;
       const targetTrack = direction === "next" ? tracks.next : tracks.prev;
@@ -1425,31 +1396,19 @@ export function ExpandablePlayer(props: ExpandablePlayerProps) {
         return;
       }
 
-      const hadCrossStyleSlide = frozenCarouselRef.current?.crossStyleMorph === true;
+      const interrupted = frozenCarouselRef.current;
+      const slideFromOffset =
+        fromOffset ??
+        resolveCarouselRebaseOffset(carouselOffsetRef.current, stride, interrupted, current.id);
       stopRef(stopCoverSpringRef);
       clearCarouselSafetyTimer();
-      if (stopArtworkMorphRef.current !== null || hadCrossStyleSlide) {
-        resetArtworkMorphToResting();
-      }
-
-      const fromStyle = displayedArtworkStyleRef.current;
-      const targetStyleForSlide = g.isUltraShort
-        ? "normal"
-        : resolveEffectiveArtworkStyle(artworkStyleRef.current, {
-            album: targetTrack.album,
-            artist: targetTrack.artist,
-            title: targetTrack.title,
-            hasArtwork: Boolean(store.getCoverUrlForTrack(targetTrack, coverRequestWidth)),
-          });
-      const willMorphStyle = targetStyleForSlide !== fromStyle;
+      resetArtworkMorphToResting();
 
       const snapshot: FrozenCarouselSnapshot = {
         prev: tracks.prev,
         current,
         next: tracks.next,
         targetTrackId: targetTrack.id,
-        targetTrack,
-        crossStyleMorph: willMorphStyle,
         settled: false,
       };
       frozenCarouselRef.current = snapshot;
@@ -1462,23 +1421,12 @@ export function ExpandablePlayer(props: ExpandablePlayerProps) {
 
       const targetUnit = direction === "next" ? -1 : 1;
       const targetOffset = targetUnit * stride;
-      const fromUnit = fromOffset / stride;
+      const fromUnit = slideFromOffset / stride;
       const initialVelocityUnit = releaseVelocity / stride;
 
       const finishSlide = () => {
         stopCoverSpringRef.current = null;
         applyCarouselVisuals(targetOffset, stride, useImmersiveCarousel);
-        if (willMorphStyle) {
-          // Hold `artworkMorphHeroRef` cleanly at the settled target rect until `unfreezeCarousel`
-          // commits `carouselCurrent = targetTrack` in `useLayoutEffect` (zero 1-frame old-track flash).
-          displayedArtworkStyleRef.current = targetStyleForSlide;
-          setDisplayedArtworkStyle(targetStyleForSlide);
-          applyArtworkMorph(targetStyleForSlide === "immersive" ? 1 : 0, undefined, {
-            fromStyle,
-            incomingSlideX: 0,
-            outgoingOpacity: 0,
-          });
-        }
         const active = frozenCarouselRef.current;
         if (!active || active !== snapshot) return;
         const liveId = currentTrackIdRef.current;
@@ -1498,51 +1446,7 @@ export function ExpandablePlayer(props: ExpandablePlayerProps) {
         }
       };
 
-      if (willMorphStyle) {
-        // Unified single-spring cross-style choreography: outgoing track glides off in `fromStyle`
-        // while the single-artwork FLIP hero brings in `targetTrack` and morphs its frame into
-        // `targetStyleForSlide` simultaneously (zero pause between slide and morph).
-        const unitDelta = targetUnit - fromUnit;
-        const pVelocity =
-          Math.abs(unitDelta) > 0.01 ? Math.max(0, initialVelocityUnit / unitDelta) : 0;
-
-        const applyCrossFrame = (p: number) => {
-          const cross = computeCrossStyleSlideFrame(p, fromStyle, targetStyleForSlide);
-          const curUnit = fromUnit + unitDelta * p;
-          applyCarouselVisuals(curUnit * stride, stride, useImmersiveCarousel);
-          // Hide neighbor slots in the outgoing carousel so the incoming artwork renders only once
-          // inside `artworkMorphHeroRef` (zero double vision).
-          if (useImmersiveCarousel) {
-            if (immersivePrevSlotRef.current) immersivePrevSlotRef.current.opacity = 0;
-            if (immersiveNextSlotRef.current) immersiveNextSlotRef.current.opacity = 0;
-          } else {
-            if (normalPrevSlotRef.current) normalPrevSlotRef.current.opacity = 0;
-            if (normalNextSlotRef.current) normalNextSlotRef.current.opacity = 0;
-          }
-          const incomingSlideX = (curUnit - targetUnit) * stride;
-          applyArtworkMorph(cross.blend, undefined, {
-            fromStyle,
-            incomingSlideX,
-            outgoingOpacity: cross.outgoingOpacity,
-          });
-        };
-
-        applyCarouselVisuals(fromOffset, stride, useImmersiveCarousel);
-        stopCoverSpringRef.current = startNativeSpring({
-          from: 0,
-          to: 1,
-          initialVelocity: pVelocity,
-          stiffness: 245,
-          dampingRatio: 0.94,
-          onFrame: (p) => {
-            applyCrossFrame(p);
-          },
-          onComplete: finishSlide,
-        });
-        return;
-      }
-
-      applyCarouselVisuals(fromOffset, stride, useImmersiveCarousel);
+      applyCarouselVisuals(slideFromOffset, stride, useImmersiveCarousel);
       stopCoverSpringRef.current = startNativeSpring({
         from: fromUnit,
         to: targetUnit,
@@ -1556,7 +1460,6 @@ export function ExpandablePlayer(props: ExpandablePlayerProps) {
       });
     },
     [
-      store,
       stopCoverSpring,
       clearCarouselSafetyTimer,
       resetArtworkMorphToResting,
@@ -1566,7 +1469,7 @@ export function ExpandablePlayer(props: ExpandablePlayerProps) {
     ],
   );
 
-  // oxlint-disable-next-line grace/no-unreasoned-state-sync -- atomically zeroes carousel translation and hero slot transforms on the exact frame unfrozen slot 1 replaces the settled off-center slot
+  // oxlint-disable-next-line grace/no-unreasoned-state-sync -- applies the preserved or settled offset in the same commit that replaces frozen artwork with live queue slots
   useLayoutEffect(() => {
     if (frozenCarousel !== null) {
       if (
@@ -1580,7 +1483,13 @@ export function ExpandablePlayer(props: ExpandablePlayerProps) {
     }
     if (pendingCarouselResetRef.current) {
       pendingCarouselResetRef.current = false;
-      resetCarouselVisuals();
+      const immersive = isImmersiveRef.current;
+      const g = geomRef.current;
+      applyCarouselVisuals(
+        carouselOffsetRef.current,
+        immersive ? g.winW : g.coverSize + PEEK_GAP,
+        immersive,
+      );
       applyArtworkMorph(artworkBlendForStyle(displayedArtworkStyleRef.current));
       triggerDeferredArtworkMorphIfNeeded();
     }
@@ -1588,7 +1497,7 @@ export function ExpandablePlayer(props: ExpandablePlayerProps) {
     frozenCarousel,
     track?.id,
     unfreezeCarousel,
-    resetCarouselVisuals,
+    applyCarouselVisuals,
     applyArtworkMorph,
     triggerDeferredArtworkMorphIfNeeded,
   ]);
@@ -2043,6 +1952,7 @@ export function ExpandablePlayer(props: ExpandablePlayerProps) {
   const coverPanRecognizers = useMemo(() => {
     const pan = new PanGestureRecognizer();
     const velocityTracker = createGestureVelocityTracker();
+    let dragStartOffset = 0;
     pan.gestureRecognizerShouldBegin = (recognizer, view) => {
       if (!expandedRef.current || tabRef.current !== "cover") return false;
       if (draggingAxisRef.current !== null || backGestureActiveRef.current) return false;
@@ -2059,12 +1969,23 @@ export function ExpandablePlayer(props: ExpandablePlayerProps) {
       if (recognizer.state === GestureRecognizerState.Began) {
         if (draggingAxisRef.current !== null) return;
         velocityTracker.reset(t.x, t.y, nowMs);
-        const hadCrossStyleSlide = frozenCarouselRef.current?.crossStyleMorph === true;
         stopExpansionAnimator();
-        stopCoverSpring();
-        if (stopArtworkMorphRef.current !== null || hadCrossStyleSlide) {
-          resetArtworkMorphToResting();
+        stopRef(stopCoverSpringRef);
+        clearCarouselSafetyTimer();
+        const stride = isImmersiveRef.current ? g.winW : g.coverSize + PEEK_GAP;
+        dragStartOffset = resolveCarouselRebaseOffset(
+          carouselOffsetRef.current,
+          stride,
+          frozenCarouselRef.current,
+          currentTrackIdRef.current,
+        );
+        carouselOffsetRef.current = dragStartOffset;
+        if (frozenCarouselRef.current !== null) {
+          frozenCarouselRef.current = null;
+          pendingCarouselResetRef.current = true;
+          setFrozenCarousel(null);
         }
+        resetArtworkMorphToResting();
         draggingAxisRef.current = "horizontal";
         horizontalSwipeInFlightRef.current = true;
       } else if (recognizer.state === GestureRecognizerState.Changed) {
@@ -2080,10 +2001,10 @@ export function ExpandablePlayer(props: ExpandablePlayerProps) {
         const { canNext: allowNext, canPrevious: allowPrev } = queueNavRef.current;
         if (isImmersiveRef.current) {
           const swipe = resolveCoverHorizontalOffset(t.x, g.winW, allowNext, allowPrev, 0);
-          applyCarouselVisuals(swipe.offset, swipe.stride, true);
+          applyCarouselVisuals(dragStartOffset + swipe.offset, swipe.stride, true);
         } else {
           const swipe = resolveCoverHorizontalOffset(t.x, g.coverSize, allowNext, allowPrev);
-          applyCarouselVisuals(swipe.offset, swipe.stride, false);
+          applyCarouselVisuals(dragStartOffset + swipe.offset, swipe.stride, false);
         }
         return;
       }
@@ -2105,6 +2026,7 @@ export function ExpandablePlayer(props: ExpandablePlayerProps) {
         const gap = useImmersiveCarousel ? 0 : PEEK_GAP;
         const { canNext: allowNext, canPrevious: allowPrev } = queueNavRef.current;
         const swipe = resolveCoverHorizontalOffset(t.x, spanSize, allowNext, allowPrev, gap);
+        const offset = dragStartOffset + swipe.offset;
         const result = cancelled
           ? { action: "none" as const, targetOffset: 0, releaseVelocity: 0 }
           : resolveCoverHorizontalCommit(t.x, v.vx, spanSize, allowNext, allowPrev, gap);
@@ -2120,15 +2042,15 @@ export function ExpandablePlayer(props: ExpandablePlayerProps) {
         };
 
         if (result.action !== "none") {
-          animateCarouselSlide(result.action, swipe.offset, result.releaseVelocity);
+          animateCarouselSlide(result.action, offset, result.releaseVelocity);
         } else {
-          if (!carousel || !areAnimatorsEnabled() || Math.abs(swipe.offset) < 0.5) {
+          if (!carousel || !areAnimatorsEnabled() || Math.abs(offset) < 0.5) {
             finishCancel();
             return;
           }
           const stride = Math.max(1, swipe.stride);
           stopCoverSpringRef.current = startNativeSpring({
-            from: swipe.offset / stride,
+            from: offset / stride,
             to: 0,
             initialVelocity: result.releaseVelocity / stride,
             stiffness: 290,
@@ -2144,7 +2066,7 @@ export function ExpandablePlayer(props: ExpandablePlayerProps) {
     return [pan];
   }, [
     stopExpansionAnimator,
-    stopCoverSpring,
+    clearCarouselSafetyTimer,
     resetArtworkMorphToResting,
     applyCarouselVisuals,
     animateCarouselSlide,
@@ -2312,9 +2234,6 @@ export function ExpandablePlayer(props: ExpandablePlayerProps) {
     ? store.getCoverUrlForTrack(carouselNext, coverRequestWidth)
     : null;
   const carouselNextAuthHeader = carouselNext ? store.getAuthHeaderForTrack(carouselNext) : null;
-  const morphHeroTrack = frozenCarousel?.crossStyleMorph ? frozenCarousel.targetTrack : track;
-  const morphHeroCoverUrl = store.getCoverUrlForTrack(morphHeroTrack, coverRequestWidth);
-  const morphHeroAuthHeader = store.getAuthHeaderForTrack(morphHeroTrack);
   const isLocalTrack = store.getTrackOrigin(track.id).environmentId === LOCAL_ENVIRONMENT_ID;
   const onDemandEntry = state.onDemandEntry;
   const isOnDemand = isOnDemandTrackId(track.id) || onDemandEntry !== undefined;
@@ -2697,7 +2616,7 @@ export function ExpandablePlayer(props: ExpandablePlayerProps) {
           compact={geom.isCompact}
           onPrevious={() => {
             if (canPrevious && store.getClockSnapshot().positionMs <= 3_000) {
-              animateCarouselSlide("previous", 0, 0);
+              animateCarouselSlide("previous", undefined, 0);
             } else {
               triggerHaptic("selection");
               store.seek(0);
@@ -2709,7 +2628,7 @@ export function ExpandablePlayer(props: ExpandablePlayerProps) {
           }}
           onNext={() => {
             if (canNext) {
-              animateCarouselSlide("next", 0, 0);
+              animateCarouselSlide("next", undefined, 0);
             } else {
               triggerHaptic("selection");
               store.next();
@@ -3078,11 +2997,11 @@ export function ExpandablePlayer(props: ExpandablePlayerProps) {
                   >
                     <RemoteImage
                       eager
-                      url={morphHeroCoverUrl}
-                      authHeader={morphHeroAuthHeader}
-                      album={morphHeroTrack.album}
-                      artist={morphHeroTrack.artist}
-                      title={morphHeroTrack.title}
+                      url={coverUrl}
+                      authHeader={trackAuthHeader}
+                      album={track.album}
+                      artist={track.artist}
+                      title={track.title}
                       size={morphSquareSize}
                       cornerRadius={0}
                       layout={{ width: "100%", height: "100%" }}

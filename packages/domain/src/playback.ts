@@ -38,10 +38,17 @@ export type PlaybackCommand =
 
 export const deterministicShuffle = <T>(items: readonly T[], seed: number): Array<T> => {
   const result = [...items];
-  let state = (seed | 1) >>> 0;
+  // Mulberry32: full 32-bit mixing (no even/odd seed collapse) and unbiased float scaling.
+  let state = seed >>> 0;
+  const nextUnit = (): number => {
+    state = (state + 0x6d2b79f5) >>> 0;
+    let t = state;
+    t = Math.imul(t ^ (t >>> 15), t | 1);
+    t ^= t + Math.imul(t ^ (t >>> 7), t | 61);
+    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+  };
   for (let i = result.length - 1; i > 0; i -= 1) {
-    state = (Math.imul(state, 1664525) + 1013904223) >>> 0;
-    const j = state % (i + 1);
+    const j = Math.floor(nextUnit() * (i + 1));
     const tmp = result[i]!;
     result[i] = result[j]!;
     result[j] = tmp;

@@ -5102,11 +5102,21 @@ const make = Effect.gen(function* () {
       } satisfies UpdatePlaybackStateResult;
     }
 
+    const fullRow = yield* readQueueRow(writer, userId);
+    const existingCount = fullRow !== undefined ? (yield* decodeTrackIdsJson(fullRow.track_ids_json)).length : 0;
+    const boundedIndex =
+      existingCount === 0
+        ? -1
+        : input.currentIndex >= 0 && input.currentIndex < existingCount
+          ? input.currentIndex
+          : stateRow.current_index >= 0 && stateRow.current_index < existingCount
+            ? stateRow.current_index
+            : 0;
     const nextRevision = stateRow.revision + 1;
     yield* writer`
       UPDATE playback_queues
       SET
-        current_index = ${input.currentIndex},
+        current_index = ${boundedIndex},
         position_ms = ${input.positionMs},
         is_playing = ${input.isPlaying ? 1 : 0},
         revision = ${nextRevision},
@@ -5115,7 +5125,7 @@ const make = Effect.gen(function* () {
     `;
     const statePatch = PlaybackQueueStatePatch.make({
       userId: UserId.make(stateRow.user_id),
-      currentIndex: input.currentIndex,
+      currentIndex: boundedIndex,
       positionMs: input.positionMs,
       isPlaying: input.isPlaying,
       revision: nextRevision,

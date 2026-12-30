@@ -716,30 +716,55 @@ const make = Effect.gen(function* () {
       return { files: found, filesByDir };
     }
 
+    const isWithinRoot = (candidate: string, base: string): boolean => {
+      const rel = path.relative(base, candidate);
+      return rel !== ".." && !rel.startsWith(`..${path.sep}`) && !path.isAbsolute(rel);
+    };
+    const rootReal = yield* fs
+      .realPath(rootDir)
+      .pipe(Effect.orElseSucceed(() => path.resolve(rootDir)));
+    const startReal = yield* fs
+      .realPath(startDir)
+      .pipe(Effect.orElseSucceed(() => path.resolve(startDir)));
+    const visitedDirs = new Set<string>([startReal]);
     const stack: Array<string> = [startDir];
 
     while (stack.length > 0) {
       const current = stack.pop();
       if (current === undefined) break;
-      const entries = yield* fs.readDirectory(current);
+      const entries = yield* fs
+        .readDirectory(current)
+        .pipe(Effect.orElseSucceed((): Array<string> => []));
       const visibleEntries = entries.filter((entry) => !entry.startsWith("."));
       const entryStats = yield* Effect.forEach(
         visibleEntries,
         (entry) => {
           const abs = path.join(current, entry);
-          return fs.stat(abs).pipe(Effect.map((info) => ({ entry, abs, info })));
+          return fs.stat(abs).pipe(
+            Effect.map((info) => ({ entry, abs, info })),
+            Effect.orElseSucceed(() => null),
+          );
         },
         { concurrency: SCAN_STAT_CONCURRENCY },
       );
       const dirMap = new Map<string, WalkedFileStat>();
       filesByDir.set(current, dirMap);
 
-      for (const { entry, abs, info } of entryStats) {
+      for (const item of entryStats) {
+        if (item === null) continue;
+        const { entry, abs, info } = item;
         if (info.type === "Directory") {
+          const dirReal = yield* fs.realPath(abs).pipe(Effect.orElseSucceed(() => null));
+          if (dirReal === null || !isWithinRoot(dirReal, rootReal) || visitedDirs.has(dirReal)) {
+            continue;
+          }
+          visitedDirs.add(dirReal);
           stack.push(abs);
           continue;
         }
         if (info.type !== "File") continue;
+        const fileReal = yield* fs.realPath(abs).pipe(Effect.orElseSucceed(() => null));
+        if (fileReal === null || !isWithinRoot(fileReal, rootReal)) continue;
         const mtimeMs = toMillis(info.mtime);
         const sizeBytes = Number(info.size);
         dirMap.set(entry, { absPath: abs, mtimeMs, sizeBytes });

@@ -1,4 +1,4 @@
-// @effect-diagnostics globalFetch:off globalTimers:off globalDate:off -- browser external store coordinating Web Audio, OPFS, multi-environment WebSocket sync, real queue, favorites, and sleep timer.
+// @effect-diagnostics globalFetch:off globalTimers:off globalDate:off globalRandom:off -- browser external store coordinating Web Audio, OPFS, multi-environment WebSocket sync, real queue, favorites, and sleep timer.
 import {
   audioRevisionOf,
   isInt,
@@ -1123,7 +1123,7 @@ export class GracePlayerStore {
   private pendingQueueSyncRevision = 0;
   private revisionReconcileChain: Promise<void> = Promise.resolve();
   private remotePosition = 0;
-  private shuffleSalt = 17;
+  private shuffleSalt = ((Date.now() ^ Math.floor(Math.random() * 0x100000000)) >>> 0) || 17;
   private queueMembershipRevision = 0;
   private syncedQueueTrackIds: ReadonlyArray<TrackId> = [];
   private lyricsVisible = false;
@@ -6256,7 +6256,11 @@ export class GracePlayerStore {
             ? this.unshuffledQueue
             : this.state.queue;
         this.unshuffledQueue = [...base];
-        const rest = base.filter((t) => t.id !== current.id);
+        const anchorIdx =
+          this.unshuffledQueue.length > 0 && base === this.state.queue
+            ? this.state.queueIndex
+            : base.findIndex((t) => t.id === current.id);
+        const rest = anchorIdx >= 0 ? base.filter((_, i) => i !== anchorIdx) : base;
         const nextQueue = [
           current,
           ...this.shuffleTracksWithConfig(rest, this.shuffleSalt, { ignoreTiering: true }),
@@ -6309,7 +6313,8 @@ export class GracePlayerStore {
         this.unshuffledQueue !== null && this.unshuffledQueue.length > 0
           ? this.unshuffledQueue
           : this.state.queue;
-      const rest = base.filter((t) => t.id !== current.id);
+      const anchorIdx = base.findIndex((t) => t.id === current.id);
+      const rest = anchorIdx >= 0 ? base.filter((_, i) => i !== anchorIdx) : base;
       const scores =
         sanitized.smartSkipAvoidance !== false && this.state.mlSettings.smartShuffle
           ? this.telemetry.scoreShuffleVectors(rest, {

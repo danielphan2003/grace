@@ -40,6 +40,7 @@ import javax.crypto.Cipher
 import javax.crypto.SecretKey
 import javax.crypto.spec.GCMParameterSpec
 import javax.crypto.spec.SecretKeySpec
+import okhttp3.Call
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import org.json.JSONArray
@@ -98,6 +99,10 @@ class HybridGracePlatform : HybridGracePlatformSpec() {
   private val offlineUnindexedFlagLock = Any()
   @Volatile private var offlineHasUnindexedAudio = false
   @Volatile private var offlineUnindexedFlagReady = false
+  private val pinStateLock = Any()
+  private val clearOfflineEpoch = AtomicLong(0L)
+  private val pinAttemptGen = HashMap<String, Long>()
+  private val activePinCalls = HashMap<String, Call>()
 
   private val baseDownloadHttp = OkHttpClient.Builder()
     .connectTimeout(15, TimeUnit.SECONDS)
@@ -364,13 +369,16 @@ class HybridGracePlatform : HybridGracePlatformSpec() {
     kvBlobWriteGen.merge(key, 1L) { prev, _ -> prev + 1L } ?: 1L
 
   private fun enqueueKvBlobWrite(ctx: Context, key: String, value: String) {
-    val gen = nextKvBlobWriteGen(key)
-    kvBlobKeys.add(key)
+    val gen: Long
     val trackPending = value.length > KV_BLOB_CACHE_MAX_CHARS
-    if (trackPending) {
-      kvPendingOversizedWrites[key] = gen to value
-    } else {
-      kvPendingOversizedWrites.remove(key)
+    synchronized(kvBlobStateLock) {
+      gen = nextKvBlobWriteGen(key)
+      kvBlobKeys.add(key)
+      if (trackPending) {
+        kvPendingOversizedWrites[key] = gen to value
+      } else {
+        kvPendingOversizedWrites.remove(key)
+      }
     }
     kvWriteExecutor.execute {
       if (kvBlobWriteGen[key] != gen) {
@@ -382,24 +390,30 @@ class HybridGracePlatform : HybridGracePlatformSpec() {
         return@execute
       }
       val target = kvBlobFile(ctx, key)
-      if (writeFileAtomically(target) { it.writeText(value, Charsets.UTF_8) }) {
-        val p = ctx.getSharedPreferences("grace_nitro_kv", Context.MODE_PRIVATE)
-        if (p.contains(key)) {
-          p.edit().remove(key).apply()
+      val wrote = writeFileAtomically(target) { it.writeText(value, Charsets.UTF_8) }
+      synchronized(kvBlobStateLock) {
+        if (wrote && kvBlobWriteGen[key] == gen) {
+          val p = ctx.getSharedPreferences("grace_nitro_kv", Context.MODE_PRIVATE)
+          if (p.contains(key)) {
+            p.edit().remove(key).apply()
+          }
         }
-      }
-      if (trackPending) {
-        kvPendingOversizedWrites.computeIfPresent(key) { _, cur ->
-          if (cur.first == gen) null else cur
+        if (trackPending) {
+          kvPendingOversizedWrites.computeIfPresent(key) { _, cur ->
+            if (cur.first == gen) null else cur
+          }
         }
       }
     }
   }
 
   private fun enqueueKvBlobDelete(ctx: Context, key: String) {
-    val gen = nextKvBlobWriteGen(key)
-    kvPendingOversizedWrites.remove(key)
-    kvBlobKeys.remove(key)
+    val gen: Long
+    synchronized(kvBlobStateLock) {
+      gen = nextKvBlobWriteGen(key)
+      kvPendingOversizedWrites.remove(key)
+      kvBlobKeys.remove(key)
+    }
     kvWriteExecutor.execute {
       if (kvBlobWriteGen[key] != gen) return@execute
       runCatching { kvBlobFile(ctx, key).delete() }
@@ -445,22 +459,26 @@ class HybridGracePlatform : HybridGracePlatformSpec() {
       enqueueKvBlobWrite(ctx, key, value)
       return
     }
-    val cached = kvBlobCache[key]
-    val mayHaveBlob = kvKeyMayHaveBlob(ctx, key, cached)
-    kvBlobCache[key] = KV_ABSENT
-    if (mayHaveBlob) enqueueKvBlobDelete(ctx, key)
-    prefs().edit().putString(key, value).apply()
+    synchronized(kvBlobStateLock) {
+      val cached = kvBlobCache[key]
+      val mayHaveBlob = kvKeyMayHaveBlob(ctx, key, cached)
+      kvBlobCache[key] = KV_ABSENT
+      if (mayHaveBlob) enqueueKvBlobDelete(ctx, key)
+      prefs().edit().putString(key, value).apply()
+    }
   }
 
   override fun removeItem(key: String) {
     val ctx = context()
-    val cached = kvBlobCache[key]
-    val mayHaveBlob = kvKeyMayHaveBlob(ctx, key, cached)
-    kvBlobCache[key] = KV_ABSENT
-    if (mayHaveBlob) enqueueKvBlobDelete(ctx, key)
-    val p = prefs()
-    if (p.contains(key)) {
-      p.edit().remove(key).apply()
+    synchronized(kvBlobStateLock) {
+      val cached = kvBlobCache[key]
+      val mayHaveBlob = kvKeyMayHaveBlob(ctx, key, cached)
+      kvBlobCache[key] = KV_ABSENT
+      if (mayHaveBlob) enqueueKvBlobDelete(ctx, key)
+      val p = prefs()
+      if (p.contains(key)) {
+        p.edit().remove(key).apply()
+      }
     }
   }
 
@@ -835,10 +853,21 @@ class HybridGracePlatform : HybridGracePlatformSpec() {
       val fileName = hashedFileName(trackId)
       val target = File(dir, fileName)
       val tmp = File(dir, "$fileName.${random.nextLong().toULong().toString(16)}.part")
+      val reqBuilder = Request.Builder().url(url)
+      if (authHeader.isNotBlank()) reqBuilder.header("Authorization", authHeader)
+      val call = downloadHttp.newCall(reqBuilder.build())
+      val epoch: Long
+      val attemptGen: Long
+      val previousCall: Call?
+      synchronized(pinStateLock) {
+        epoch = clearOfflineEpoch.get()
+        attemptGen = (pinAttemptGen[trackId] ?: 0L) + 1L
+        pinAttemptGen[trackId] = attemptGen
+        previousCall = activePinCalls.put(trackId, call)
+      }
+      previousCall?.cancel()
       try {
-        val reqBuilder = Request.Builder().url(url)
-        if (authHeader.isNotBlank()) reqBuilder.header("Authorization", authHeader)
-        downloadHttp.newCall(reqBuilder.build()).execute().use { res ->
+        call.execute().use { res ->
           if (!res.isSuccessful) throw RuntimeException("Download failed (${res.code})")
           val body = res.body ?: throw RuntimeException("Empty download body")
           val expectedLength = res.header("Content-Length")?.toLongOrNull()
@@ -850,22 +879,35 @@ class HybridGracePlatform : HybridGracePlatformSpec() {
             throw RuntimeException("Incomplete download ($written/$expectedLength bytes)")
           }
         }
-        if (target.exists()) target.delete()
-        if (!tmp.renameTo(target)) throw RuntimeException("Could not save offline track")
-        updatePinIndex { index ->
-          index[trackId] = fileName
+        synchronized(pinStateLock) {
+          if (clearOfflineEpoch.get() != epoch || pinAttemptGen[trackId] != attemptGen) {
+            throw RuntimeException("Offline download cancelled")
+          }
+          // POSIX rename atomically replaces target without leaving a missing-file gap.
+          if (!tmp.renameTo(target)) throw RuntimeException("Could not save offline track")
+          updatePinIndex { index ->
+            index[trackId] = fileName
+          }
         }
         localAudioUriCache.remove(trackId)
         activePinTrackIds.remove(trackId)
         invalidateUnindexedAudioFlag()
         "file://${target.absolutePath}"
       } finally {
+        synchronized(pinStateLock) {
+          if (activePinCalls[trackId] === call) activePinCalls.remove(trackId)
+        }
         if (tmp.exists()) tmp.delete()
       }
     }
 
   override fun unpinTrack(trackId: String): Promise<Unit> =
     Promise.parallel {
+      val cancelledCall = synchronized(pinStateLock) {
+        pinAttemptGen[trackId] = (pinAttemptGen[trackId] ?: 0L) + 1L
+        activePinCalls.remove(trackId)
+      }
+      cancelledCall?.cancel()
       localAudioUriCache.remove(trackId)
       val fileName = updatePinIndex { index ->
         index.remove(trackId) ?: hashedFileName(trackId)
@@ -886,6 +928,14 @@ class HybridGracePlatform : HybridGracePlatformSpec() {
 
   override fun clearOfflineFiles(): Promise<Unit> =
     Promise.parallel {
+      val callsToCancel = synchronized(pinStateLock) {
+        clearOfflineEpoch.incrementAndGet()
+        pinAttemptGen.clear()
+        val copy = activePinCalls.values.toList()
+        activePinCalls.clear()
+        copy
+      }
+      for (call in callsToCancel) call.cancel()
       synchronized(this) {
         readPinIndex().clear()
         markPinIndexDirtyLocked()
@@ -1746,6 +1796,7 @@ class HybridGracePlatform : HybridGracePlatformSpec() {
     private const val ACTIVE_VALIDATION_ENTRY_LIMIT = 512
     private const val PIN_INDEX_ROLLING_VALIDATION_LIMIT = 64
     private const val REQUEST_PICK_LOCAL_AUDIO_FOLDER = 4102
+    private val kvBlobStateLock = Any()
     private val kvBlobCache = ConcurrentHashMap<String, String>()
     private val kvBlobKeys = ConcurrentHashMap.newKeySet<String>()
     private val kvBlobWriteGen = ConcurrentHashMap<String, Long>()

@@ -308,7 +308,22 @@ describe("shuffle", () => {
         [libB.id, 0.99],
       ]),
     });
-    expect(bypassed.map((t) => t.id)).toEqual([libB.id, favB.id, favA.id, libA.id]);
+    expect(bypassed.map((t) => t.id)).toEqual(
+      deterministicShuffle(tracks, 4).map((t) => t.id),
+    );
+    // Regression: even/odd seeds must diverge and 4 items must span >12 permutations.
+    const tenTracks = Array.from({ length: 10 }, (_, i) => ({
+      id: TrackId.make(`s_${i}`),
+      updatedAtMs: now - i * 1000,
+    }));
+    expect(deterministicShuffle(tenTracks, 2).map((t) => t.id)).not.toEqual(
+      deterministicShuffle(tenTracks, 3).map((t) => t.id),
+    );
+    const seen = new Set<string>();
+    for (let s = 1; s <= 100; s += 1) {
+      seen.add(deterministicShuffle(tracks, s).map((t) => t.id).join(","));
+    }
+    expect(seen.size).toBeGreaterThan(12);
 
     const tiered = applyTieredShuffle(tracks, { ...baseOptions, ignoreTiering: false });
     expect(

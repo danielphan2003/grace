@@ -1,4 +1,4 @@
-// @effect-diagnostics globalTimers:off globalDate:off -- shared Grace reactive client store managing multi-environment sync, playback, On Demand, lyrics, and offline pins.
+// @effect-diagnostics globalTimers:off globalDate:off globalRandom:off -- shared Grace reactive client store managing multi-environment sync, playback, On Demand, lyrics, and offline pins.
 import * as Predicate from "effect/Predicate";
 import type {
   AlbumMetadataResponse,
@@ -507,7 +507,7 @@ export class GraceClientStore {
     readonly previousTrackId: string | null;
     readonly untilMs: number;
   } | null = null;
-  private shuffleSeed = 1;
+  private shuffleSeed = ((Date.now() ^ Math.floor(Math.random() * 0x100000000)) >>> 0) || 1;
   private unshuffledQueue: ReadonlyArray<Track> = [];
   private prewarmedUrls = new Set<string>();
   private nativeQueueLoaded = false;
@@ -725,6 +725,7 @@ export class GraceClientStore {
       readonly currentTrackId?: string | null;
       readonly queueSourceLabel?: string;
       readonly positionMs?: number;
+      readonly updatedAtMs?: number;
       readonly shuffle?: boolean;
       readonly repeatMode?: DomainRepeatMode;
       readonly lyricsOffsetMs?: number;
@@ -732,6 +733,11 @@ export class GraceClientStore {
       readonly queueMembershipRevision?: number;
       readonly currentTrack?: Track;
     }>(this.storage, STORAGE_PLAYBACK);
+    const savedCheckpoint = readJson<{
+      readonly trackId?: string;
+      readonly positionMs?: number;
+      readonly updatedAtMs?: number;
+    }>(this.storage, "grace.playback.checkpoint.v1");
     const actualSavedPositionMs =
       typeof savedPlayback?.positionMs === "number" &&
       Number.isFinite(savedPlayback.positionMs) &&
@@ -781,7 +787,20 @@ export class GraceClientStore {
     );
     const restoredQueue = resolvedSaved.queue;
     const restoredIndex = resolvedSaved.index;
-    const restoredPositionMs = resolvedSaved.positionMs;
+    const restoredTrackId = restoredQueue[restoredIndex]?.id ?? savedPlayback?.currentTrackId ?? null;
+    const checkpointMatches =
+      savedCheckpoint !== null &&
+      typeof savedCheckpoint.trackId === "string" &&
+      savedCheckpoint.trackId === restoredTrackId &&
+      typeof savedCheckpoint.positionMs === "number" &&
+      Number.isFinite(savedCheckpoint.positionMs) &&
+      savedCheckpoint.positionMs >= 0 &&
+      typeof savedCheckpoint.updatedAtMs === "number" &&
+      Number.isFinite(savedCheckpoint.updatedAtMs) &&
+      savedCheckpoint.updatedAtMs >= (savedPlayback?.updatedAtMs ?? 0);
+    const restoredPositionMs = checkpointMatches
+      ? Math.round(savedCheckpoint.positionMs!)
+      : resolvedSaved.positionMs;
     const restoredRepeat: DomainRepeatMode =
       savedPlayback?.repeatMode === "all" || savedPlayback?.repeatMode === "one"
         ? savedPlayback.repeatMode
@@ -985,8 +1004,8 @@ export class GraceClientStore {
           ...(savedPlayback?.queueSourceLabel !== undefined
             ? { queueSourceLabel: savedPlayback.queueSourceLabel }
             : {}),
-          ...(savedPlayback?.positionMs !== undefined
-            ? { positionMs: savedPlayback.positionMs }
+          ...(checkpointMatches || savedPlayback?.positionMs !== undefined
+            ? { positionMs: checkpointMatches ? restoredPositionMs : savedPlayback!.positionMs }
             : {}),
           ...(savedPlayback?.shuffle !== undefined ? { shuffle: savedPlayback.shuffle } : {}),
           ...(savedPlayback?.repeatMode !== undefined
@@ -2692,7 +2711,7 @@ export class GraceClientStore {
       }
     }
 
-    if (snapshot.activeTrackId) {
+    if (snapshot.isPlaying) {
       this.pendingPlaybackRestore = null;
     }
     this.latestAudioPositionMs = snapshot.positionMs;
@@ -2966,6 +2985,7 @@ export class GraceClientStore {
         ...(activeTrack?.id === currentTrackId ? { currentTrack: activeTrack } : {}),
         queueSourceLabel: this.state.queueSourceLabel,
         positionMs,
+        updatedAtMs: Date.now(),
         shuffle: this.state.shuffle,
         repeatMode: this.state.repeatMode,
         lyricsOffsetMs: this.state.lyricsOffsetMs,
@@ -2991,10 +3011,7 @@ export class GraceClientStore {
     const pending = this.pendingPlaybackRestore;
     if (!pending || this.disposed) return;
     const liveAudio = this.audio.getSnapshot();
-    if (
-      (typeof liveAudio.activeTrackId === "string" && liveAudio.activeTrackId.length > 0) ||
-      liveAudio.isPlaying
-    ) {
+    if (liveAudio.isPlaying) {
       this.pendingPlaybackRestore = null;
       return;
     }
@@ -4534,6 +4551,41 @@ export class GraceClientStore {
     }
   }
 
+  private mapLocalQueueToRemote(
+    primary: RemoteEnvSession,
+    queue: ReadonlyArray<Track>,
+    queueIndex: number,
+  ): { readonly trackIds: Array<TrackId>; readonly mappedIndex: number } {
+    const trackIds: Array<TrackId> = [];
+    let mappedIndex = -1;
+    let primaryTrackIds: ReadonlySet<TrackId> | ReadonlyMap<TrackId, Track> | null = null;
+    for (let i = 0; i < queue.length; i += 1) {
+      const track = queue[i]!;
+      const origin = this.getTrackOrigin(track.id);
+      if (origin.environmentId !== this.primaryRemoteEnvId) continue;
+      if (isOnDemandTrackId(origin.rawTrackId)) {
+        if (primaryTrackIds === null) {
+          const cachedPrimary = this.sessionTrackStates.get(primary);
+          if (cachedPrimary !== undefined && cachedPrimary.tracks === primary.tracks) {
+            primaryTrackIds = cachedPrimary.byId;
+          } else {
+            const idSet = new Set<TrackId>();
+            for (let j = 0; j < primary.tracks.length; j += 1) {
+              idSet.add(primary.tracks[j]!.id);
+            }
+            primaryTrackIds = idSet;
+          }
+        }
+        if (!primaryTrackIds.has(origin.rawTrackId)) continue;
+      }
+      if (i === queueIndex) {
+        mappedIndex = trackIds.length;
+      }
+      trackIds.push(origin.rawTrackId);
+    }
+    return { trackIds, mappedIndex };
+  }
+
   private schedulePushQueue(): void {
     const primarySession = this.primaryRemoteEnvId
       ? this.remoteSessions.get(this.primaryRemoteEnvId)
@@ -4553,33 +4605,11 @@ export class GraceClientStore {
         return;
       }
 
-      const trackIds: Array<TrackId> = [];
-      let mappedIndex = -1;
-      let primaryTrackIds: ReadonlySet<TrackId> | ReadonlyMap<TrackId, Track> | null = null;
-      for (let i = 0; i < this.state.queue.length; i += 1) {
-        const track = this.state.queue[i]!;
-        const origin = this.getTrackOrigin(track.id);
-        if (origin.environmentId !== this.primaryRemoteEnvId) continue;
-        if (isOnDemandTrackId(origin.rawTrackId)) {
-          if (primaryTrackIds === null) {
-            const cachedPrimary = this.sessionTrackStates.get(primary);
-            if (cachedPrimary !== undefined && cachedPrimary.tracks === primary.tracks) {
-              primaryTrackIds = cachedPrimary.byId;
-            } else {
-              const idSet = new Set<TrackId>();
-              for (let j = 0; j < primary.tracks.length; j += 1) {
-                idSet.add(primary.tracks[j]!.id);
-              }
-              primaryTrackIds = idSet;
-            }
-          }
-          if (!primaryTrackIds.has(origin.rawTrackId)) continue;
-        }
-        if (i === this.state.queueIndex) {
-          mappedIndex = trackIds.length;
-        }
-        trackIds.push(origin.rawTrackId);
-      }
+      const { trackIds, mappedIndex } = this.mapLocalQueueToRemote(
+        primary,
+        this.state.queue,
+        this.state.queueIndex,
+      );
       this.inFlightQueuePushCount += 1;
       void primary.api
         .putQueue({
@@ -4644,11 +4674,20 @@ export class GraceClientStore {
         this.flushDeferredRemoteQueueState();
         return;
       }
+      const { mappedIndex } = this.mapLocalQueueToRemote(
+        primary,
+        this.state.queue,
+        this.state.queueIndex,
+      );
+      if (this.state.queueIndex >= 0 && mappedIndex < 0) {
+        this.flushDeferredRemoteQueueState();
+        return;
+      }
       this.inFlightQueueStatePushCount += 1;
       void primary.api
         .patchQueueState({
           baseRevision: this.queueRevision,
-          currentIndex: this.state.queueIndex,
+          currentIndex: mappedIndex,
           positionMs: Math.max(0, Math.round(this.latestAudioPositionMs)),
           isPlaying: this.state.audio.isPlaying,
         })
@@ -4756,9 +4795,15 @@ export class GraceClientStore {
 
     const lookup = trackLookup ?? this.getCurrentTracksById();
     const resolved: Array<Track> = [];
-    for (const id of remote.trackIds) {
+    let resolvedCurrentIndex = -1;
+    for (let i = 0; i < remote.trackIds.length; i += 1) {
+      const id = remote.trackIds[i]!;
       const found = lookup.get(id);
-      if (found) resolved.push(found);
+      if (!found) continue;
+      if (i === remote.currentIndex) {
+        resolvedCurrentIndex = resolved.length;
+      }
+      resolved.push(found);
     }
 
     this.applyingRemoteQueue = true;
@@ -4823,7 +4868,9 @@ export class GraceClientStore {
       }
 
       const clampedIndex =
-        remote.currentIndex >= 0 && remote.currentIndex < resolved.length ? remote.currentIndex : 0;
+        resolvedCurrentIndex >= 0 && resolvedCurrentIndex < resolved.length
+          ? resolvedCurrentIndex
+          : 0;
       const nextTrack = resolved[clampedIndex] ?? null;
       const prevTrackId = this.state.currentTrack?.id ?? null;
       this.unshuffledQueue = resolved;
@@ -5977,6 +6024,7 @@ export class GraceClientStore {
     let effectiveIndex = clampedIndex;
 
     if (this.state.shuffle && tracks.length > 1) {
+      this.shuffleSeed = (this.shuffleSeed + 1) >>> 0;
       const anchor = tracks[clampedIndex]!;
       const rest = tracks.filter((_, i) => i !== clampedIndex);
       const shuffledRest = this.shuffleTracksWithConfig(rest, this.shuffleSeed);
@@ -6045,7 +6093,7 @@ export class GraceClientStore {
         refs,
         currentIndex,
         this.latestAudioPositionMs,
-        this.state.audio.isPlaying || this.autoPlayIntent,
+        this.autoPlayIntent,
       );
       this.nativeQueueLoaded = true;
     }
@@ -6123,7 +6171,13 @@ export class GraceClientStore {
     const removed = this.state.queue[index];
     const nextQueue = this.state.queue.filter((_, i) => i !== index);
     if (removed) {
-      this.unshuffledQueue = this.unshuffledQueue.filter((t) => t.id !== removed.id);
+      const unshuffledIdx =
+        !this.state.shuffle && this.unshuffledQueue[index]?.id === removed.id
+          ? index
+          : this.unshuffledQueue.findIndex((t) => t.id === removed.id);
+      if (unshuffledIdx >= 0) {
+        this.unshuffledQueue = this.unshuffledQueue.filter((_, i) => i !== unshuffledIdx);
+      }
     }
     if (nextQueue.length === 0) {
       this.clearQueue();
@@ -6140,7 +6194,7 @@ export class GraceClientStore {
         nextQueue.map((t) => this.buildAudioTrackRef(t)),
         nextIndex,
         0,
-        this.state.audio.isPlaying || this.autoPlayIntent,
+        this.autoPlayIntent,
       );
       if (nextTrack) this.maybeLoadLyricsForTrack(nextTrack);
     } else {
@@ -6529,7 +6583,11 @@ export class GraceClientStore {
     if (nextShuffle) {
       const base =
         ignoreTiering && this.unshuffledQueue.length > 0 ? this.unshuffledQueue : this.state.queue;
-      const rest = base.filter((t) => t.id !== current.id);
+      const anchorIdx =
+        ignoreTiering && this.unshuffledQueue.length > 0
+          ? base.findIndex((t) => t.id === current.id)
+          : this.state.queueIndex;
+      const rest = anchorIdx >= 0 ? base.filter((_, i) => i !== anchorIdx) : base;
       nextQueue = [
         current,
         ...this.shuffleTracksWithConfig(rest, this.shuffleSeed, { ignoreTiering }),
@@ -7154,7 +7212,7 @@ export class GraceClientStore {
         refs,
         targetIndex,
         positionMs,
-        this.state.audio.isPlaying || this.autoPlayIntent,
+        this.autoPlayIntent,
       );
       this.nativeQueueLoaded = true;
       void this.loadLyricsForTrack(replacement);

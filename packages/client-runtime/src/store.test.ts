@@ -866,4 +866,68 @@ describe("GraceClientStore", () => {
     expect(setQueueCalls).toEqual([{ autoPlay: true }]);
     store.dispose();
   });
+
+  it("preserves unresolved queue entries on paused partial restore and prefers newer native checkpoint", () => {
+    const storage = makeStorage();
+    const a: Track = { ...sampleTrack, id: "a" as TrackId, title: "A" };
+    const b: Track = { ...sampleTrack, id: "b" as TrackId, title: "B" };
+    const c: Track = { ...sampleTrack, id: "c" as TrackId, title: "C" };
+    storage.setItem(
+      "grace.playback.v1",
+      JSON.stringify({
+        queueIds: [a.id, b.id, c.id],
+        queueIndex: 0,
+        currentTrackId: a.id,
+        positionMs: 12_000,
+        updatedAtMs: 1_000,
+        shuffle: false,
+        repeatMode: "off",
+      }),
+    );
+    storage.setItem(
+      "grace.playback.checkpoint.v1",
+      JSON.stringify({
+        trackId: a.id,
+        positionMs: 48_000,
+        updatedAtMs: 2_000,
+      }),
+    );
+    const audio = makeFakeAudio();
+    const store = new GraceClientStore({
+      audio: audio.host,
+      storage,
+    });
+    store.setLocalTracks([a, c], (id) => `file:///offline/${id}.flac`);
+    expect(store.getSnapshot().queue.map((t) => t.id)).toEqual([a.id, c.id]);
+    expect(store.getSnapshot().audio.positionMs).toBe(48_000);
+    // Native reports track A paused: must NOT discard pendingPlaybackRestore for B.
+    audio.emitSnapshot({
+      isPlaying: false,
+      isBuffering: false,
+      positionMs: 48_000,
+      durationMs: 200_000,
+      currentIndex: 0,
+      activeTrackId: a.id,
+      error: null,
+    });
+    store.setLocalTracks([a, b, c], (id) => `file:///offline/${id}.flac`);
+    expect(store.getSnapshot().queue.map((t) => t.id)).toEqual([a.id, b.id, c.id]);
+    store.dispose();
+  });
+
+  it("preserves duplicate queue occurrences across shuffle toggle and removeFromQueue", () => {
+    const a: Track = { ...sampleTrack, id: "dup_a" as TrackId, title: "Dup A" };
+    const b: Track = { ...sampleTrack, id: "dup_b" as TrackId, title: "Dup B" };
+    const c: Track = { ...sampleTrack, id: "dup_c" as TrackId, title: "Dup C" };
+    const store = new GraceClientStore({
+      audio: makeFakeAudio().host,
+      storage: makeStorage(),
+    });
+    store.playQueue([a, b, a, c], 0, "Test", false);
+    store.toggleShuffle();
+    expect(store.getSnapshot().queue.map((t) => t.id).sort()).toEqual([a.id, a.id, b.id, c.id]);
+    store.removeFromQueue(0);
+    expect(store.getSnapshot().queue.filter((t) => t.id === a.id)).toHaveLength(1);
+    store.dispose();
+  });
 });

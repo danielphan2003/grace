@@ -663,9 +663,10 @@ describe("@grace/server/library/MediaFiles", () => {
               expect(openRes.status).toBe(206);
               expect(openRes.headers.get("content-type")).toBe("audio/ogg");
               expect(openRes.headers.get("accept-ranges")).toBe("bytes");
-              expect(openRes.headers.get("content-range")).toBe("bytes 1024-/*");
-              expect(openRes.headers.get("content-length")).toBeNull();
+              const openContentRange = openRes.headers.get("content-range") ?? "";
+              expect(openContentRange).toMatch(/^bytes 1024-\d+\/\d+$/);
               const openBytes = yield* Effect.promise(() => readAllBytes(openRes));
+              expect(openRes.headers.get("content-length")).toBe(String(openBytes.byteLength));
               expect(openBytes.byteLength).toBeGreaterThan(1024);
 
               yield* Effect.promise(() =>
@@ -1289,9 +1290,10 @@ describe("@grace/server/library/MediaFiles", () => {
                 { headers: { range: "bytes=1024-" } },
               );
               expect(reattachRes.status).toBe(206);
-              expect(reattachRes.headers.get("content-range")).toBe("bytes 1024-/*");
-              expect(reattachRes.headers.get("content-length")).toBeNull();
+              const reattachRange = reattachRes.headers.get("content-range") ?? "";
+              expect(reattachRange).toMatch(/^bytes 1024-\d+\/\d+$/);
               const bytes = yield* Effect.promise(() => readAllBytes(reattachRes));
+              expect(reattachRes.headers.get("content-length")).toBe(String(bytes.byteLength));
               expect(bytes.byteLength).toBeGreaterThan(1024);
 
               yield* Effect.promise(() =>
@@ -2022,20 +2024,17 @@ describe("@grace/server/library/MediaFiles", () => {
           { musicDir, dbPath: NodePath.join(tmpRoot, "grace.sqlite") },
           (webHandler) =>
             Effect.gen(function* () {
+              NodeFS.writeFileSync(releasePath, "go");
               const res = yield* webRequest(
                 webHandler,
                 "/stream/openfail?format=opus&bitrate=160",
                 { headers: { range: "bytes=4-" } },
               );
               expect(res.status).toBe(206);
-              expect(res.headers.get("content-range")).toBe("bytes 4-/*");
-              expect(res.headers.get("content-length")).toBeNull();
-              const first = yield* Effect.promise(() => readFirstChunk(res));
-              NodeFS.writeFileSync(releasePath, "go");
-              const rest = yield* Effect.promise(() => readUntilError(first.reader));
-              expect(rest.failed).toBe(true);
-              const bytes = concatChunks([first.chunk, rest.bytes]);
-              expect(Buffer.from(bytes).toString("utf8")).toBe("456789");
+              expect(res.headers.get("content-range")).toMatch(/^bytes 4-\d+\/\d+$/);
+              expect(res.headers.get("x-grace-transcode")).toBe("fallback");
+              const bytes = yield* Effect.promise(() => readAllBytes(res));
+              expect(res.headers.get("content-length")).toBe(String(bytes.byteLength));
               yield* Effect.promise(() =>
                 waitForDirectory(cacheDir, (entries) => entries.length === 0),
               );

@@ -2253,6 +2253,7 @@ const apiRoutes = Effect.gen(function* () {
     maxHits: number,
   ) {
     const now = yield* Clock.currentTimeMillis;
+    // Caddy's mkProxy overwrites X-Real-Ip with {http.request.remote.host}.
     const clientIp =
       HttpConditional.readHeaderValue(request.headers, "x-real-ip") ??
       HttpConditional.readHeaderValue(request.headers, "x-forwarded-for")?.split(",")[0]?.trim() ??
@@ -2261,16 +2262,24 @@ const apiRoutes = Effect.gen(function* () {
     const existing = pairRateWindow.get(key) ?? [];
     const recent = existing.filter((ts) => now - ts < PAIR_RATE_WINDOW_MS);
     if (recent.length >= maxHits) {
+      pairRateWindow.delete(key);
       pairRateWindow.set(key, recent);
       return false;
     }
     recent.push(now);
+    pairRateWindow.delete(key);
     pairRateWindow.set(key, recent);
     if (pairRateWindow.size > 512) {
       for (const [entryKey, hits] of pairRateWindow) {
         if (hits.every((ts) => now - ts >= PAIR_RATE_WINDOW_MS)) {
           pairRateWindow.delete(entryKey);
         }
+      }
+      // Strictly bound memory even if >512 distinct IPs are active inside the window.
+      while (pairRateWindow.size > 512) {
+        const oldestKey = pairRateWindow.keys().next().value;
+        if (oldestKey === undefined) break;
+        pairRateWindow.delete(oldestKey);
       }
     }
     return true;

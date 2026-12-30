@@ -314,7 +314,9 @@ class LiveTranscodeJob {
   abortRequested = false;
   completion: Promise<boolean> = Promise.resolve(false);
   private writeFailed = false;
-  private writeFd: number | undefined;
+  private writeHandle: NodeFSP.FileHandle | undefined;
+  private writeChain: Promise<void> = Promise.resolve();
+  private pendingWriteBytes = 0;
   private child: NodeChildProcess.ChildProcess | undefined;
   private abortTimer: ReturnType<typeof setTimeout> | undefined;
   private readonly subscribers = new Set<TranscodeSubscriber>();
@@ -627,7 +629,7 @@ class LiveTranscodeJob {
         this.notifyAll();
         return false;
       }
-      this.writeFd = NodeFS.openSync(this.tmpPath, "w");
+      this.writeHandle = await NodeFSP.open(this.tmpPath, "w");
       this.state = "running";
       this.notifyAll();
 
@@ -664,21 +666,48 @@ class LiveTranscodeJob {
         this.child = child;
 
         child.stdout.on("data", (chunk: Buffer) => {
-          if (chunk.byteLength === 0 || this.abortRequested) return;
-          if (this.writeFd === undefined) return;
-          try {
-            NodeFS.writeSync(this.writeFd, chunk);
-          } catch {
-            this.writeFailed = true;
-            try {
-              child.kill("SIGKILL");
-            } catch {
-              // Process already exited.
-            }
-            return;
+          if (chunk.byteLength === 0 || this.abortRequested || this.writeFailed) return;
+          const handle = this.writeHandle;
+          if (handle === undefined) return;
+          this.pendingWriteBytes += chunk.byteLength;
+          if (this.pendingWriteBytes >= 4 * 1024 * 1024) {
+            child.stdout.pause();
           }
-          this.bytesWritten += chunk.byteLength;
-          this.notifyAll();
+          this.writeChain = this.writeChain.then(async () => {
+            if (this.abortRequested || this.writeFailed || this.writeHandle !== handle) {
+              this.pendingWriteBytes = Math.max(0, this.pendingWriteBytes - chunk.byteLength);
+              return;
+            }
+            try {
+              let offset = 0;
+              while (offset < chunk.byteLength) {
+                const { bytesWritten } = await handle.write(
+                  chunk,
+                  offset,
+                  chunk.byteLength - offset,
+                  this.bytesWritten,
+                );
+                if (bytesWritten <= 0) {
+                  throw new Error("Short async transcode write");
+                }
+                offset += bytesWritten;
+                this.bytesWritten += bytesWritten;
+              }
+              this.notifyAll();
+            } catch {
+              this.writeFailed = true;
+              try {
+                child.kill("SIGKILL");
+              } catch {
+                // Process already exited.
+              }
+            } finally {
+              this.pendingWriteBytes = Math.max(0, this.pendingWriteBytes - chunk.byteLength);
+              if (this.pendingWriteBytes < 1024 * 1024 && !this.abortRequested && !this.writeFailed) {
+                child.stdout.resume();
+              }
+            }
+          });
         });
 
         child.on("error", () => settle(false));
@@ -688,13 +717,14 @@ class LiveTranscodeJob {
       });
 
       this.child = undefined;
-      if (this.writeFd !== undefined) {
+      await this.writeChain;
+      if (this.writeHandle !== undefined) {
         try {
-          NodeFS.closeSync(this.writeFd);
+          await this.writeHandle.close();
         } catch {
           this.writeFailed = true;
         }
-        this.writeFd = undefined;
+        this.writeHandle = undefined;
       }
 
       if (this.abortRequested) {
@@ -733,13 +763,14 @@ class LiveTranscodeJob {
       return committed;
     } catch {
       this.clearAbortTimer();
-      if (this.writeFd !== undefined) {
+      await this.writeChain;
+      if (this.writeHandle !== undefined) {
         try {
-          NodeFS.closeSync(this.writeFd);
+          await this.writeHandle.close();
         } catch {
-          // Descriptor already closed.
+          // Handle already closed.
         }
-        this.writeFd = undefined;
+        this.writeHandle = undefined;
       }
       this.state = this.abortRequested ? "aborted" : "failed";
       await this.cleanupTmp();
@@ -902,13 +933,21 @@ const openLiveTranscode = async (input: {
     }
 
     if (input.end === undefined) {
-      // Open-ended live ranges only need the first requested byte; a later
-      // ffmpeg failure ends the stream without a promised Content-Length.
+      // RFC 9110 §14.4 requires last-pos in Content-Range for 206 responses;
+      // wait for the transcode to finish so total/last-pos are exact.
+      await job.waitUntil(() => job.isTerminal());
+      if (!job.isCommitted() || job.bytesWritten <= input.start) {
+        job.cancelSubscriber(attached.subscriber);
+        return { kind: "failed" };
+      }
+      const total = job.bytesWritten;
+      const actualEnd = total - 1;
       return {
         kind: "stream",
         readable: attached.readable,
         status: 206,
-        contentRange: `bytes ${input.start}-/*`,
+        contentRange: `bytes ${input.start}-${actualEnd}/${total}`,
+        contentLength: String(actualEnd - input.start + 1),
       };
     }
 
@@ -1098,9 +1137,27 @@ const make = Effect.gen(function* () {
       return yield* new MediaFilePathViolationError({ path: input.relPath });
     }
     const info = yield* statRegularFile(resolved, input.relPath);
+    const [musicRootReal, resolvedReal] = yield* Effect.all([
+      fs.realPath(musicRoot).pipe(Effect.mapError((cause) => new MediaFileReadError({ cause }))),
+      fs.realPath(resolved).pipe(
+        Effect.mapError((cause) =>
+          cause.reason._tag === "NotFound"
+            ? new MediaFileNotFoundError({ path: input.relPath })
+            : new MediaFileReadError({ cause }),
+        ),
+      ),
+    ]);
+    const realRelative = path.relative(musicRootReal, resolvedReal);
+    if (
+      realRelative === ".." ||
+      realRelative.startsWith(`..${path.sep}`) ||
+      path.isAbsolute(realRelative)
+    ) {
+      return yield* new MediaFilePathViolationError({ path: input.relPath });
+    }
     const srcSizeBytes = input.sizeBytes ?? Number(info.size);
     const srcMtimeMs = input.mtimeMs ?? Option.getOrUndefined(info.mtime)?.getTime() ?? 0;
-    return { resolved, infoSize: Number(info.size), srcSizeBytes, srcMtimeMs };
+    return { resolved: resolvedReal, infoSize: Number(info.size), srcSizeBytes, srcMtimeMs };
   });
 
   const transcodeCacheFilePath = (

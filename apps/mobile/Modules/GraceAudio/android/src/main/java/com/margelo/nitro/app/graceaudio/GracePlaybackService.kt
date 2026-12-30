@@ -11,6 +11,7 @@ import android.net.ConnectivityManager
 import android.net.Network
 import android.net.NetworkCapabilities
 import android.net.Uri
+import android.os.Build
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
@@ -43,6 +44,7 @@ import androidx.media3.datasource.okhttp.OkHttpDataSource
 import androidx.media3.exoplayer.DefaultLoadControl
 import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
+import org.json.JSONObject
 import androidx.media3.exoplayer.upstream.DefaultLoadErrorHandlingPolicy
 import androidx.media3.exoplayer.upstream.LoadErrorHandlingPolicy
 import androidx.media3.session.CommandButton
@@ -176,13 +178,14 @@ class GracePlaybackService : MediaSessionService() {
   }
 
   override fun onDestroy() {
+    GraceAudioController.persistBackgroundCheckpointNow()
     GraceAudioController.detachSession(session)
     session?.let {
       removeSession(it)
       it.release()
     }
     session = null
-    GraceAudioController.releasePlayerIfIdle()
+    GraceAudioController.releasePlayerIfIdle(cancelIfPaused = true)
     super.onDestroy()
   }
 
@@ -289,10 +292,14 @@ object GraceAudioController {
     }
   }
 
+  private var inReleasePlayerIfIdle: Boolean = false
   private var stallWatchdogRunnable: Runnable? = null
   private var stallRecoveryCount: Int = 0
   private var stallRecoveryGeneration: Long = 0L
   private var stallRecoveryInFlight: Boolean = false
+  private const val CHECKPOINT_TICK_MS = 10_000L
+  private const val CHECKPOINT_PREFS_NAME = "grace_nitro_kv"
+  private const val CHECKPOINT_KEY = "grace.playback.checkpoint.v1"
 
   private const val AUTH_ORIGIN_CACHE_LIMIT = 8_192
   private const val AUTH_ORIGIN_PREFIX_LIMIT = 16_384
@@ -685,9 +692,13 @@ object GraceAudioController {
       retryNetworkCallback != null ||
       retryNetworkPollRunnable != null
 
-  internal fun releasePlayerIfIdle() {
+  internal fun releasePlayerIfIdle(cancelIfPaused: Boolean = false) {
     mainHandler.post {
       val p = player ?: return@post
+      if (cancelIfPaused && activeSession == null && !p.playWhenReady) {
+        cancelAutoRetry()
+        cancelStallRecovery()
+      }
       val busy = PlaybackRecoveryPolicy.isRecoveryBusy(
         isPlaying = p.isPlaying,
         playWhenReady = p.playWhenReady,
@@ -701,21 +712,65 @@ object GraceAudioController {
         hasNetworkPollRunnable = retryNetworkPollRunnable != null,
       )
       if (!busy && activeSession == null) {
-        volumeKeyFallbackRunnable?.let { mainHandler.removeCallbacks(it) }
-        volumeKeyFallbackRunnable = null
-        pendingVolumeKeyDedup = null
-        volumeSkipDetector.release()
-        sessionPlayer = null
-        cancelAutoRetry()
-        cancelStallRecovery()
-        releaseRecoveryWakeLock()
-        unregisterRetryAlarmReceiver()
-        mainHandler.removeCallbacks(positionTicker)
-        p.release()
-        player = null
-        lastOffloadAllowed = null
-        offloadDisabledTrackId = null
-        lastWakeMode = C.WAKE_MODE_NONE
+        inReleasePlayerIfIdle = true
+        try {
+          persistBackgroundCheckpointNow()
+          volumeKeyFallbackRunnable?.let { mainHandler.removeCallbacks(it) }
+          volumeKeyFallbackRunnable = null
+          pendingVolumeKeyDedup = null
+          volumeSkipDetector.release()
+          sessionPlayer = null
+          cancelAutoRetry()
+          cancelStallRecovery()
+          releaseRecoveryWakeLock()
+          unregisterRetryAlarmReceiver()
+          mainHandler.removeCallbacks(positionTicker)
+          mainHandler.removeCallbacks(checkpointTicker)
+          p.release()
+          player = null
+          lastOffloadAllowed = null
+          offloadDisabledTrackId = null
+          lastWakeMode = C.WAKE_MODE_NONE
+        } finally {
+          inReleasePlayerIfIdle = false
+        }
+      }
+    }
+  }
+
+  private fun maybeReleaseIfDetached() {
+    if (!inReleasePlayerIfIdle && activeSession == null && player != null) {
+      releasePlayerIfIdle()
+    }
+  }
+
+  internal fun persistBackgroundCheckpointNow() {
+    val p = player ?: return
+    val ctx = requireAppContext() ?: return
+    val idx = p.currentMediaItemIndex
+    if (idx < 0 || idx >= p.mediaItemCount) return
+    val trackId = p.getMediaItemAt(idx).mediaId
+    if (trackId.isBlank()) return
+    val posMs = p.currentPosition.coerceAtLeast(0L)
+    val payload = JSONObject()
+      .put("trackId", trackId)
+      .put("positionMs", posMs)
+      .put("updatedAtMs", System.currentTimeMillis())
+      .toString()
+    runCatching {
+      ctx.getSharedPreferences(CHECKPOINT_PREFS_NAME, Context.MODE_PRIVATE)
+        .edit()
+        .putString(CHECKPOINT_KEY, payload)
+        .apply()
+    }
+  }
+
+  private val checkpointTicker = object : Runnable {
+    override fun run() {
+      val p = player
+      if (p != null && p.isPlaying) {
+        persistBackgroundCheckpointNow()
+        mainHandler.postDelayed(this, CHECKPOINT_TICK_MS)
       }
     }
   }
@@ -1009,6 +1064,7 @@ object GraceAudioController {
     retryEvictInFlight = false
     unregisterRetryNetworkCallback()
     clearScheduledRetryTask()
+    maybeReleaseIfDetached()
   }
 
   private fun extractHttpStatusCode(error: Throwable?): Int? {
@@ -1099,6 +1155,7 @@ object GraceAudioController {
     stallRecoveryInFlight = false
     cancelStallWatchdog()
     syncRecoveryWakeLock()
+    maybeReleaseIfDetached()
   }
 
   private fun armStallWatchdog(p: ExoPlayer) {
@@ -1339,10 +1396,7 @@ object GraceAudioController {
       if (activeSession == null) {
         if (uiActive) {
           ensureServiceStarted(true)
-        } else {
-          // Avoid startForegroundService from background (NetworkCallback / Doze alarm);
-          // Media3 promotes the running service when playback resumes and best-effort
-          // startService avoids clobbering lastError on Android 12+ background restrictions.
+        } else if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O) {
           requireAppContext()?.let { ctx ->
             runCatching { ctx.startService(Intent(ctx, GracePlaybackService::class.java)) }
               .onFailure { Log.w(TAG, "Background playback service restart skipped during auto-retry", it) }
@@ -1361,6 +1415,7 @@ object GraceAudioController {
     } finally {
       retryInFlight = false
       syncRecoveryWakeLock()
+      maybeReleaseIfDetached()
     }
     publishState()
   }
@@ -1416,6 +1471,7 @@ object GraceAudioController {
       override fun onIsPlayingChanged(isPlaying: Boolean) {
         updateVolumeSkipPlaybackState(created)
         mainHandler.removeCallbacks(positionTicker)
+        mainHandler.removeCallbacks(checkpointTicker)
         if (isPlaying) {
           cancelAutoRetry()
           cancelStallRecovery()
@@ -1425,6 +1481,9 @@ object GraceAudioController {
           hadPlaybackError = false
           lastError = ""
           if (uiActive) mainHandler.postDelayed(positionTicker, POSITION_TICK_MS)
+          mainHandler.postDelayed(checkpointTicker, CHECKPOINT_TICK_MS)
+        } else {
+          persistBackgroundCheckpointNow()
         }
         publishState()
       }
@@ -1498,6 +1557,7 @@ object GraceAudioController {
       }
 
       override fun onMediaItemTransition(mediaItem: MediaItem?, reason: Int) {
+        persistBackgroundCheckpointNow()
         val resumeAfterError = hadPlaybackError || retryPendingPlay
         lastError = ""
         cancelAutoRetry()

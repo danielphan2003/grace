@@ -168,6 +168,7 @@ interface PlayerGeometry {
 }
 
 interface FrozenCarouselSnapshot {
+  readonly index: number;
   readonly prev: Track | null;
   readonly current: Track;
   readonly next: Track | null;
@@ -403,10 +404,12 @@ export function ExpandablePlayer(props: ExpandablePlayerProps) {
   const carouselSafetyTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const currentTrackIdRef = useRef<string | null>(track?.id ?? null);
   const carouselTracksRef = useRef<{
+    readonly index: number;
     readonly prev: Track | null;
     readonly current: Track | null;
     readonly next: Track | null;
   }>({
+    index: state.queueIndex,
     prev: adjacent.prevTrack,
     current: track,
     next: adjacent.nextTrack,
@@ -462,6 +465,7 @@ export function ExpandablePlayer(props: ExpandablePlayerProps) {
     insetsBottomRef.current = insets.bottom;
     currentTrackIdRef.current = track?.id ?? null;
     carouselTracksRef.current = {
+      index: state.queueIndex,
       prev: adjacent.prevTrack,
       current: track,
       next: adjacent.nextTrack,
@@ -1407,6 +1411,7 @@ export function ExpandablePlayer(props: ExpandablePlayerProps) {
       resetArtworkMorphToResting();
 
       const snapshot: FrozenCarouselSnapshot = {
+        index: tracks.index,
         prev: tracks.prev,
         current,
         next: tracks.next,
@@ -2220,6 +2225,7 @@ export function ExpandablePlayer(props: ExpandablePlayerProps) {
       : adjacent.prevTrack
     : null;
   const carouselCurrent = frozenCarousel ? frozenCarousel.current : track;
+  const carouselIndex = frozenCarousel?.index ?? state.queueIndex;
   const carouselNext = mountAdjacentCarouselSlots
     ? frozenCarousel
       ? frozenCarousel.next
@@ -2365,6 +2371,7 @@ export function ExpandablePlayer(props: ExpandablePlayerProps) {
           >
             {carouselPrev ? (
               <CarouselArtworkSlot
+                key={carouselIndex - 1}
                 slotRef={normalPrevSlotRef}
                 track={carouselPrev}
                 coverUrl={carouselPrevCoverUrl}
@@ -2380,6 +2387,7 @@ export function ExpandablePlayer(props: ExpandablePlayerProps) {
             ) : null}
 
             <CarouselArtworkSlot
+              key={carouselIndex}
               slotRef={normalCurrentSlotRef}
               track={carouselCurrent}
               coverUrl={carouselCurrentCoverUrl}
@@ -2394,6 +2402,7 @@ export function ExpandablePlayer(props: ExpandablePlayerProps) {
 
             {carouselNext ? (
               <CarouselArtworkSlot
+                key={carouselIndex + 1}
                 slotRef={normalNextSlotRef}
                 track={carouselNext}
                 coverUrl={carouselNextCoverUrl}
@@ -2929,6 +2938,7 @@ export function ExpandablePlayer(props: ExpandablePlayerProps) {
                   >
                     {carouselPrev ? (
                       <CarouselArtworkSlot
+                        key={carouselIndex - 1}
                         slotRef={immersivePrevSlotRef}
                         track={carouselPrev}
                         coverUrl={carouselPrevCoverUrl}
@@ -2943,6 +2953,7 @@ export function ExpandablePlayer(props: ExpandablePlayerProps) {
                     ) : null}
 
                     <CarouselArtworkSlot
+                      key={carouselIndex}
                       slotRef={immersiveCurrentSlotRef}
                       track={carouselCurrent}
                       coverUrl={carouselCurrentCoverUrl}
@@ -2957,6 +2968,7 @@ export function ExpandablePlayer(props: ExpandablePlayerProps) {
 
                     {carouselNext ? (
                       <CarouselArtworkSlot
+                        key={carouselIndex + 1}
                         slotRef={immersiveNextSlotRef}
                         track={carouselNext}
                         coverUrl={carouselNextCoverUrl}

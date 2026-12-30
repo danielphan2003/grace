@@ -7432,31 +7432,13 @@ export class GraceClientStore {
           streamCodec: "YouTube",
           upgradeStatus: "no_match",
         };
-    const wasPlayingOrErrored = this.state.audio.isPlaying || Boolean(this.state.audio.error);
-    this.emit({ onDemand: { ...this.state.onDemand, [trackId]: updatedEntry } });
-
-    const inQueueIdx = this.state.queue.findIndex((t) => t.id === trackId);
-    if (inQueueIdx >= 0) {
-      const refs = this.state.queue.map((t) => this.buildAudioTrackRef(t));
-      if (inQueueIdx === this.state.queueIndex) {
-        this.audio.setQueue(
-          refs,
-          this.state.queueIndex,
-          this.latestAudioPositionMs,
-          wasPlayingOrErrored,
-        );
-      } else {
-        this.syncUpcomingAudioQueue(this.state.queue, this.state.queueIndex);
-      }
-    }
-
     const isSaved =
       this.state.favoriteIds.has(trackId) || this.state.tracks.some((t) => t.id === trackId);
     const cap = this.getAcquisitionSessionAndApi(trackId);
     if (cap && isSaved) {
       try {
         await cap.api.saveOnDemandTrack({
-          trackId,
+          trackId: this.getTrackOrigin(trackId).rawTrackId,
           title: updatedEntry.title,
           artist: updatedEntry.artist,
           album: updatedEntry.album,
@@ -7468,27 +7450,35 @@ export class GraceClientStore {
       } catch (error) {
         const message =
           error instanceof Error ? error.message : "Could not save On Demand candidate";
-        const { [trackId]: _discarded, ...restOnDemand } = this.state.onDemand;
-        this.emit({
-          onDemand: existing ? { ...this.state.onDemand, [trackId]: existing } : restOnDemand,
-          statusMessage: message,
-        });
-        if (inQueueIdx >= 0) {
-          const rollbackRefs = this.state.queue.map((t) => this.buildAudioTrackRef(t));
-          if (inQueueIdx === this.state.queueIndex) {
-            this.audio.setQueue(
-              rollbackRefs,
-              this.state.queueIndex,
-              this.latestAudioPositionMs,
-              this.state.audio.isPlaying,
-            );
-          } else {
-            this.syncUpcomingAudioQueue(this.state.queue, this.state.queueIndex);
-          }
-        }
+        this.emit({ statusMessage: message });
         return message;
       }
     }
+
+    const wasPinned = this.state.pinnedTrackIds.has(trackId);
+    try {
+      if (wasPinned) await this.unpinTrack(trackId);
+      await this.audio.invalidateTrackCache?.(trackId);
+    } catch (error) {
+      const message = error instanceof Error ? error.message : "Could not replace cached audio";
+      this.emit({ statusMessage: message });
+      return message;
+    }
+    this.emit({ onDemand: { ...this.state.onDemand, [trackId]: updatedEntry } });
+
+    if (this.state.queue.some((track) => track.id === trackId)) {
+      if (this.state.queue[this.state.queueIndex]?.id === trackId) {
+        this.audio.setQueue(
+          this.state.queue.map((track) => this.buildAudioTrackRef(track)),
+          this.state.queueIndex,
+          this.latestAudioPositionMs,
+          this.autoPlayIntent || Boolean(this.state.audio.error),
+        );
+      } else {
+        this.syncUpcomingAudioQueue(this.state.queue, this.state.queueIndex);
+      }
+    }
+    if (wasPinned && queueTrack) await this.pinTrack(queueTrack);
     return null;
   }
 

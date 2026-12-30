@@ -91,6 +91,8 @@ export interface GraceAudioHost {
   readonly setRepeatMode?: (mode: "off" | "all" | "one") => void;
   readonly updateTrackFavorite?: (trackId: string, favorite: boolean) => void;
   readonly prewarmUrl?: (url: string, authHeader: string) => void;
+  /** Remove cached audio when a track switches to a different source. */
+  readonly invalidateTrackCache?: (trackId: string) => Promise<void>;
   readonly clearStreamCache?: () => Promise<void>;
   readonly clearAuth?: () => void;
   readonly getSnapshot: () => GraceAudioSnapshot;

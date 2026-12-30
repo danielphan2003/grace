@@ -376,6 +376,11 @@ export const createWebAudioHost = (options: WebAudioHostOptions): WebAudioHost =
       refsById.set(trackId, next);
     },
 
+    invalidateTrackCache: async (trackId) => {
+      engine.invalidateLookahead();
+      await options.cache.evict([trackId, trackId + ":opus160"]);
+    },
+
     clearStreamCache: async () => {
       options.cache.clear();
     },

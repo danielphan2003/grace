@@ -81,4 +81,14 @@ describe("WebAudioHost", () => {
     unsub?.();
     vi.unstubAllGlobals();
   });
+  it("discards cached bytes for a track before replacing its source", async () => {
+    const cache = new OpfsAudioCache(1024 * 1024);
+    const bytes = new Uint8Array([1, 2, 3, 4]).buffer;
+    await cache.write("source-test", bytes);
+    expect(await cache.read("source-test" as import("@grace/contracts").TrackId)).toEqual(bytes);
+    const host = createWebAudioHost({ cache });
+    await host.invalidateTrackCache?.("source-test");
+    expect(await cache.read("source-test" as import("@grace/contracts").TrackId)).toBeNull();
+    cache.dispose();
+  });
 });

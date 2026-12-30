@@ -5,7 +5,7 @@ Grace is Daniel's self-hosted music platform (`projects/grace/` inside `factory`
 ## Architecture
 
 - **Server (`apps/server`, `@grace/server`):** TypeScript on Bun with Effect v4, SQLite WAL + FTS5 (`@effect/sql-sqlite-bun`), zero-copy `Bun.file()` streaming, `Bun.Image` cover resizing, compiled to a standalone Bun AOT binary (`bun build --compile --bytecode --format=esm --minify --target=bun`).
-- **Web & Desktop (`apps/web`, `@grace/web`):** First-class installable PWA (Vite + React 19, Web Audio API gapless playback and ReplayGain, OPFS cache, Media Session API). No Tauri, no platform webviews, no Electron.
+- **Web & Desktop (`apps/web`, `@grace/web`):** First-class installable PWA (Vite + React 19, Web Audio API gapless playback and ReplayGain, OPFS cache, Media Session API). The browser facade delegates queue, shuffle, favorites, sync, and playback restore to `GraceClientStore`, using `WebAudioHost` and `WebOfflineHost`. IndexedDB hydrates before the store is constructed. Hosted sessions use cookies and linked servers use Bearer tokens. No Tauri, no platform webviews, no Electron.
 - **Android (`apps/mobile`, `@grace/mobile`):** Nitro UI + Hermes + Media3 + shared `@grace/client-runtime` Android app (`me.c137.grace`). Native Nitro modules (`GraceAudio`, `GracePlatform`, `GraceUIKit`) own ExoPlayer/MediaSessionService, offline pins/covers/lyrics, and Material 3 Expressive widgets.
 - **Shared packages:**
   - `packages/contracts` (`@grace/contracts`): Effect Schema wire contracts, branded IDs, sync cursors, lyrics cues, and Music Memories models.

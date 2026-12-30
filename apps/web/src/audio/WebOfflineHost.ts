@@ -9,7 +9,7 @@ const pinKey = (id: string) => `/.grace/pins/${encodeURIComponent(id)}`;
 const pinLyricsKey = (id: string) => `/.grace/pin-lyrics/${encodeURIComponent(id)}`;
 const pinCoverKey = (id: string) => `/.grace/pin-cover/${encodeURIComponent(id)}`;
 
-export const OPFS_PIN_URI_PREFIX = "grace-opfs://";
+const OPFS_PIN_URI_PREFIX = "grace-opfs://";
 
 export const encodeOpfsPinUri = (trackId: string): string =>
   `${OPFS_PIN_URI_PREFIX}${encodeURIComponent(trackId)}`;
@@ -53,14 +53,16 @@ const trackFromAudioRef = (ref: GraceAudioTrackRef): Track => ({
   ...(ref.replayGainPeak !== null ? { replayGainTrackPeak: ref.replayGainPeak } : {}),
 });
 
-const hasCacheApi = (): boolean => typeof caches !== "undefined" && typeof caches.open === "function";
+const hasCacheApi = (): boolean =>
+  typeof caches !== "undefined" && typeof caches.open === "function";
 
 /**
  * Adapts `OpfsAudioCache` and browser Cache API pin stores to `GraceOfflineHost`.
  */
 export const createWebOfflineHost = (options: WebOfflineHostOptions): WebOfflineHost => {
   const { cache } = options;
-  const fetchImpl = options.fetchFn ?? ((input: string, init?: RequestInit) => globalThis.fetch(input, init));
+  const fetchImpl =
+    options.fetchFn ?? ((input: string, init?: RequestInit) => globalThis.fetch(input, init));
   const pinnedIds = new Set<string>();
   const lyricsCache = new Map<string, string>();
   const coverObjectUrls = new Map<string, string>();

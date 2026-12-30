@@ -3853,6 +3853,7 @@ export class GraceClientStore {
   async fetchTrackMetadataCandidates(
     trackId: TrackId,
     options?: TrackMetadataCandidatesRequest,
+    signal?: GraceAbortSignal,
   ): Promise<TrackMetadataCandidatesResponse> {
     const origin = this.getTrackOrigin(trackId);
     if (origin.environmentId === LOCAL_ENVIRONMENT_ID) {
@@ -3862,12 +3863,13 @@ export class GraceClientStore {
     if (!session) {
       throw new Error("Server environment not found for this track");
     }
-    return session.api.fetchTrackMetadataCandidates(origin.rawTrackId, options);
+    return session.api.fetchTrackMetadataCandidates(origin.rawTrackId, options, signal);
   }
 
   async fetchTrackLyricsCandidates(
     trackId: TrackId,
     options?: TrackLyricsCandidatesRequest,
+    signal?: GraceAbortSignal,
   ): Promise<TrackLyricsCandidatesResponse> {
     const origin = this.getTrackOrigin(trackId);
     if (origin.environmentId === LOCAL_ENVIRONMENT_ID) {
@@ -3877,7 +3879,7 @@ export class GraceClientStore {
     if (!session) {
       throw new Error("Server environment not found for this track");
     }
-    return session.api.fetchTrackLyricsCandidates(origin.rawTrackId, options);
+    return session.api.fetchTrackLyricsCandidates(origin.rawTrackId, options, signal);
   }
 
   async applyTrackLyrics(
@@ -5302,6 +5304,17 @@ export class GraceClientStore {
       }
     } catch (error) {
       this.syncingEnvIds.delete(activeEnvId);
+      if (
+        session.config.authKind === "cookie" &&
+        (isAuthError(error) || (error instanceof GraceHttpError && error.status === 404))
+      ) {
+        this.disconnectLiveForEnvironment(activeEnvId);
+        this.remoteSessions.delete(activeEnvId);
+        if (this.primaryRemoteEnvId === activeEnvId) this.primaryRemoteEnvId = null;
+        this.syncPrimaryConnectionState();
+        this.emitMergedState({ statusMessage: null });
+        return;
+      }
       const msg = error instanceof Error ? error.message : "Sync failed";
       session.status = isAuthError(error) ? "auth-required" : "offline";
       session.error = msg;

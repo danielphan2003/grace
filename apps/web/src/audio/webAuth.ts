@@ -218,7 +218,7 @@ export const toRemoteEnvCapabilities = (
   };
 };
 
-export const toEnvironmentCapabilities = (
+const toEnvironmentCapabilities = (
   envId: EnvironmentId,
   name: string,
   caps?: RemoteEnvCapabilities,
@@ -641,19 +641,6 @@ export const resolveEnvApiUrl = (envId: EnvironmentId, path: string): string => 
   return `${conn.serverUrl}${normalizedPath}`;
 };
 
-const buildWsUrl = (base: string, ticket?: string): string => {
-  const url = new URL("/api/ws", base ? `${base}/` : location.href);
-  url.protocol = url.protocol === "https:" ? "wss:" : "ws:";
-  if (ticket) url.searchParams.set("ticket", ticket);
-  return url.href;
-};
-
-export const resolveRemoteWsUrl = (ticket?: string): string =>
-  buildWsUrl(getRemoteServerUrl(), ticket);
-
-export const resolveEnvWsUrl = (envId: EnvironmentId, ticket?: string): string =>
-  buildWsUrl(getRemoteConnectionById(envId)?.serverUrl ?? "", ticket);
-
 const dynamicGlobalFetch: typeof globalThis.fetch = (...args) => globalThis.fetch(...args);
 const relayFetchCache = new Map<string, typeof globalThis.fetch>();
 
@@ -737,7 +724,7 @@ const upsertRemoteConnection = (conn: RemoteEnvConnection): RemoteEnvConnection 
   return nextConnections.find((item) => item.environmentId === targetId)!;
 };
 
-export const removeRemoteConnection = (envId: EnvironmentId): void => {
+const removeRemoteConnection = (envId: EnvironmentId): void => {
   if (!envId || envId === LOCAL_ENVIRONMENT_ID) return;
   const existingConnections = getRemoteConnections();
   const target = existingConnections.find((item) => item.environmentId === envId);
@@ -786,62 +773,6 @@ export const renameRemoteConnection = (envId: EnvironmentId, name: string): void
         ...(cfg.lastCapabilities !== undefined
           ? { lastCapabilities: { ...cfg.lastCapabilities, name: trimmed } }
           : {}),
-        addedAtMs: cfg.addedAtMs,
-      });
-    } else {
-      updatedConfigs.push(cfg);
-    }
-  }
-  if (typeof localStorage !== "undefined") {
-    writeLinkedEnvironments(browserStorageHost, updatedConfigs);
-  }
-  const nextConnections = updatedConfigs.map((cfg) =>
-    configToConnection(cfg, extraRemoteCapsById.get(cfg.id)),
-  );
-  syncLegacyPrimaryStorage(nextConnections);
-  emitConnections(nextConnections);
-};
-
-export const updateRemoteConnectionCapabilities = (
-  envId: EnvironmentId,
-  nextId: EnvironmentId,
-  name: string,
-  caps: EnvironmentCapabilities,
-): void => {
-  if (!envId || envId === LOCAL_ENVIRONMENT_ID) return;
-  const existingConnections = getRemoteConnections();
-  const target = existingConnections.find((item) => item.environmentId === envId);
-  if (!target) return;
-
-  const collision =
-    nextId !== envId && existingConnections.some((item) => item.environmentId === nextId);
-  const resolvedId = collision ? envId : nextId;
-  const resolvedName = name.trim() || target.name;
-  const normalizedCaps: EnvironmentCapabilities = {
-    ...caps,
-    environmentId: resolvedId,
-    name: resolvedName,
-  };
-  const existingExtra = extraRemoteCapsById.get(envId);
-  if (resolvedId !== envId) {
-    extraRemoteCapsById.delete(envId);
-  }
-  extraRemoteCapsById.set(resolvedId, toRemoteEnvCapabilities(normalizedCaps, existingExtra));
-
-  const existingConfigs = existingConnections.map((item) =>
-    connectionToConfig(item, item.environmentId ?? PROVISIONAL_PRIMARY_ENV_ID),
-  );
-  const updatedConfigs: Array<LinkedEnvironmentConfig> = [];
-  for (const cfg of existingConfigs) {
-    if (cfg.id === envId) {
-      updatedConfigs.push({
-        id: resolvedId,
-        name: resolvedName,
-        serverUrl: cfg.serverUrl,
-        authKind: cfg.authKind,
-        ...(cfg.token !== undefined ? { token: cfg.token } : {}),
-        ...(cfg.relay !== undefined ? { relay: cfg.relay } : {}),
-        lastCapabilities: normalizedCaps,
         addedAtMs: cfg.addedAtMs,
       });
     } else {
@@ -966,7 +897,7 @@ export const parsePairingLink = (rawInput: string): ParsedPairingLink | null => 
   return null;
 };
 
-export const probeServer = async (
+const probeServer = async (
   rawServerUrl?: string,
   relay?: RelayConfig,
 ): Promise<ServerProbeResult> => {
@@ -1195,4 +1126,11 @@ export const connectWithBearerToken = async (
   const probe = await probeServer(serverUrl, normalizedRelay).catch(() => null);
   const connection = buildRemoteEnvConnection(serverUrl, token, normalizedRelay, probe);
   return upsertRemoteConnection(connection);
+};
+
+/** Refresh consumers after the shared runtime persists linked environment configuration. */
+export const refreshRemoteConnections = (): void => {
+  browserStorageHost.removeItem(REMOTE_ENV_STORAGE_KEY);
+  invalidateConnectionsCache();
+  emitConnections(loadAndMigrateConnections());
 };

@@ -13,6 +13,7 @@ import { decodeOpfsPinUri } from "./WebOfflineHost.ts";
 export interface WebAudioHostOptions {
   readonly cache: OpfsAudioCache;
   readonly onOpusFallback?: () => void;
+  readonly onSleepTimerEnded?: () => void;
   readonly hasLocalAudio?: (track: Track) => boolean;
   readonly readLocalAudio?: (track: Track) => Promise<Blob | null>;
   readonly fetchStream?: (track: Track, streamUrl: string) => Promise<Response>;
@@ -28,11 +29,15 @@ export interface WebAudioHost extends GraceAudioHost {
   readonly getEngine: () => WebAudioEngine;
   readonly getEngineSnapshot: () => AudioEngineSnapshot;
   readonly getPositionMs: () => number;
+  readonly setStopAtEndOfTrack: (enabled: boolean) => void;
   readonly setVolume: (volume: number) => void;
   readonly setPlaybackRate: (rate: number) => void;
   readonly clearError: () => void;
   readonly refreshMediaSessionArtwork: () => void;
-  readonly reconcileTracks: (currentTrack: Track | undefined, nextTrack: Track | undefined) => boolean;
+  readonly reconcileTracks: (
+    currentTrack: Track | undefined,
+    nextTrack: Track | undefined,
+  ) => boolean;
   readonly subscribeEngine: (listener: (snapshot: AudioEngineSnapshot) => void) => () => void;
 }
 
@@ -68,6 +73,7 @@ export const createWebAudioHost = (options: WebAudioHostOptions): WebAudioHost =
   let queue: ReadonlyArray<GraceAudioTrackRef> = [];
   let refsById = new Map<string, GraceAudioTrackRef>();
   let currentIndex = -1;
+  let stopAtEndOfTrack = false;
   let repeatMode: "off" | "all" | "one" = "off";
   const listeners = new Set<(snapshot: GraceAudioSnapshot) => void>();
   const engineListeners = new Set<(snapshot: AudioEngineSnapshot) => void>();
@@ -81,7 +87,7 @@ export const createWebAudioHost = (options: WebAudioHostOptions): WebAudioHost =
     currentIndex >= 0 && currentIndex < queue.length ? queue[currentIndex] : undefined;
 
   const nextRef = (): GraceAudioTrackRef | undefined => {
-    if (queue.length === 0 || currentIndex < 0) return undefined;
+    if (stopAtEndOfTrack || queue.length === 0 || currentIndex < 0) return undefined;
     if (repeatMode === "one") return queue[currentIndex];
     if (currentIndex + 1 < queue.length) return queue[currentIndex + 1];
     if (repeatMode === "all" && queue.length > 0) return queue[0];
@@ -143,6 +149,12 @@ export const createWebAudioHost = (options: WebAudioHostOptions): WebAudioHost =
 
   const handleTrackEnded = (): void => {
     if (queue.length === 0 || currentIndex < 0) return;
+    if (stopAtEndOfTrack) {
+      engine.pause();
+      emitSnapshot(engine.getSnapshot());
+      options.onSleepTimerEnded?.();
+      return;
+    }
     if (repeatMode === "one") {
       loadCurrent(0, true);
       return;
@@ -176,12 +188,18 @@ export const createWebAudioHost = (options: WebAudioHostOptions): WebAudioHost =
       hasLocalAudio: (track) => {
         const ref = resolveRefForTrack(track);
         if (ref !== undefined && decodeOpfsPinUri(ref.streamUrl) !== null) return true;
-        return options.hasLocalAudio?.(track) ?? false;
+        return (
+          ref?.streamUrl.startsWith("grace-local://") || (options.hasLocalAudio?.(track) ?? false)
+        );
       },
       readLocalAudio: async (track) => {
         const ref = resolveRefForTrack(track);
         const pinnedId = ref !== undefined ? decodeOpfsPinUri(ref.streamUrl) : null;
-        if (pinnedId !== null && typeof caches !== "undefined" && typeof caches.open === "function") {
+        if (
+          pinnedId !== null &&
+          typeof caches !== "undefined" &&
+          typeof caches.open === "function"
+        ) {
           try {
             const store = await caches.open(PIN_STORE);
             const hit = await store.match(pinKey(pinnedId));
@@ -190,7 +208,13 @@ export const createWebAudioHost = (options: WebAudioHostOptions): WebAudioHost =
             // Fall through to caller-provided local audio reader.
           }
         }
-        return (await options.readLocalAudio?.(track)) ?? null;
+        const localTrack = ref?.streamUrl.startsWith("grace-local://")
+          ? {
+              ...track,
+              id: decodeURIComponent(ref.streamUrl.slice("grace-local://".length)) as TrackId,
+            }
+          : track;
+        return (await options.readLocalAudio?.(localTrack)) ?? null;
       },
       fetchStream: (track, streamUrl) => {
         const ref = resolveRefForTrack(track);
@@ -233,6 +257,15 @@ export const createWebAudioHost = (options: WebAudioHostOptions): WebAudioHost =
   wireMediaSession();
 
   const host: WebAudioHost = {
+    setStopAtEndOfTrack(enabled) {
+      stopAtEndOfTrack = enabled;
+      const active = currentRef();
+      const next = nextRef();
+      engine.reconcileTracks(
+        active ? toTrack(active, options.getTrackById) : undefined,
+        next ? toTrack(next, options.getTrackById) : undefined,
+      );
+    },
     getEngine: () => engine,
     getEngineSnapshot: () => lastEngineSnapshot,
     getPositionMs: () => engine.getPositionMs(),

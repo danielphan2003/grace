@@ -421,6 +421,12 @@ interface FavoritePersistenceScope {
   readonly state: FavoritePersistenceState;
 }
 
+function hasSession(
+  session: RemoteEnvSession | undefined,
+): session is RemoteEnvSession & { config: { authKind: "cookie" } | { token: string } } {
+  return session?.config.authKind === "cookie" || Boolean(session?.config.token);
+}
+
 export class GraceClientStore {
   readonly api: GraceApiClient;
   readonly clock: PlaybackClock;
@@ -507,7 +513,7 @@ export class GraceClientStore {
     readonly previousTrackId: string | null;
     readonly untilMs: number;
   } | null = null;
-  private shuffleSeed = ((Date.now() ^ Math.floor(Math.random() * 0x100000000)) >>> 0) || 1;
+  private shuffleSeed = (Date.now() ^ Math.floor(Math.random() * 0x100000000)) >>> 0 || 1;
   private unshuffledQueue: ReadonlyArray<Track> = [];
   private prewarmedUrls = new Set<string>();
   private nativeQueueLoaded = false;
@@ -591,7 +597,7 @@ export class GraceClientStore {
     this.api = new GraceApiClient(httpHost);
 
     // Migrate legacy single-server connection if multi-env config does not exist yet.
-    let linkedEnvs = [...readLinkedEnvironments(this.storage)];
+    let linkedEnvs: Array<RemoteEnvSession["config"]> = [...readLinkedEnvironments(this.storage)];
     const savedConnection = readJson<GraceConnectionConfig>(this.storage, STORAGE_CONNECTION);
     if (linkedEnvs.length === 0 && savedConnection?.serverUrl && savedConnection.token) {
       const normalizedServer = normalizeGraceServerUrl(savedConnection.serverUrl);
@@ -610,14 +616,26 @@ export class GraceClientStore {
         addedAtMs: Date.now(),
       };
       linkedEnvs = [migrated];
-      writeLinkedEnvironments(this.storage, linkedEnvs);
+      writeLinkedEnvironments(this.storage, [migrated]);
     }
 
+    if (linkedEnvs.length === 0 && options.hostedOrigin) {
+      linkedEnvs.push({
+        id: "__grace_cookie__",
+        name: "This server",
+        serverUrl: options.hostedOrigin,
+        authKind: "cookie",
+        addedAtMs: Date.now(),
+      });
+    }
     this.primaryRemoteEnvId = linkedEnvs[0]?.id ?? null;
 
     for (const envConfig of linkedEnvs) {
-      const normalizedServer = normalizeGraceServerUrl(envConfig.serverUrl);
-      const config: LinkedEnvironmentConfig =
+      const normalizedServer =
+        envConfig.authKind === "cookie"
+          ? envConfig.serverUrl
+          : normalizeGraceServerUrl(envConfig.serverUrl);
+      const config: RemoteEnvSession["config"] =
         normalizedServer === envConfig.serverUrl
           ? envConfig
           : { ...envConfig, serverUrl: normalizedServer };
@@ -787,7 +805,8 @@ export class GraceClientStore {
     );
     const restoredQueue = resolvedSaved.queue;
     const restoredIndex = resolvedSaved.index;
-    const restoredTrackId = restoredQueue[restoredIndex]?.id ?? savedPlayback?.currentTrackId ?? null;
+    const restoredTrackId =
+      restoredQueue[restoredIndex]?.id ?? savedPlayback?.currentTrackId ?? null;
     const checkpointMatches =
       savedCheckpoint !== null &&
       typeof savedCheckpoint.trackId === "string" &&
@@ -1035,7 +1054,7 @@ export class GraceClientStore {
   }
 
   private createRemoteSession(
-    config: LinkedEnvironmentConfig,
+    config: RemoteEnvSession["config"],
     isPrimary: boolean,
     opts?: { readonly customName?: boolean; readonly capabilitiesProbed?: boolean },
   ): RemoteEnvSession {
@@ -1083,12 +1102,12 @@ export class GraceClientStore {
       fetch: sessionFetch,
       api: new GraceApiClient({
         getConnection: () =>
-          session.config.token
-            ? { serverUrl: session.config.serverUrl, token: session.config.token }
+          hasSession(session)
+            ? { serverUrl: session.config.serverUrl, token: session.config.token ?? "" }
             : null,
         fetch: (input, init) => session.fetch(input, init),
       }),
-      status: config.token ? "connecting" : "auth-required",
+      status: config.authKind === "cookie" || config.token ? "connecting" : "auth-required",
       capabilities: config.lastCapabilities ?? defaultRemoteCapabilities(config.id, config.name),
       capabilitiesProbed: opts?.capabilitiesProbed ?? config.lastCapabilities !== undefined,
       customName: opts?.customName ?? false,
@@ -1123,7 +1142,7 @@ export class GraceClientStore {
 
   private hasAnyRemoteConnection(): boolean {
     for (const session of this.remoteSessions.values()) {
-      if (session.config.token) return true;
+      if (hasSession(session)) return true;
     }
     return false;
   }
@@ -1132,12 +1151,13 @@ export class GraceClientStore {
     const primary = this.primaryRemoteEnvId
       ? this.remoteSessions.get(this.primaryRemoteEnvId)
       : undefined;
-    if (primary?.config.token) {
+    if (hasSession(primary)) {
       this.connection = {
         serverUrl: primary.config.serverUrl,
-        token: primary.config.token,
+        token: primary.config.token ?? "",
       };
-      this.storage.setItem(STORAGE_CONNECTION, JSON.stringify(this.connection));
+      if (primary.config.authKind === "cookie") this.storage.removeItem(STORAGE_CONNECTION);
+      else this.storage.setItem(STORAGE_CONNECTION, JSON.stringify(this.connection));
     } else {
       this.connection = null;
       this.storage.removeItem(STORAGE_CONNECTION);
@@ -1145,7 +1165,7 @@ export class GraceClientStore {
   }
 
   private persistLinkedEnvironments(): void {
-    const configs = [...this.remoteSessions.values()].map((s) => s.config);
+    const configs = this.getLinkedEnvironments();
     if (configs.length === 0) {
       this.storage.removeItem(STORAGE_KEY_LINKED_ENVIRONMENTS);
     } else {
@@ -2514,7 +2534,9 @@ export class GraceClientStore {
   getSnapshot = (): GraceClientSnapshot => this.state;
 
   getLinkedEnvironments(): ReadonlyArray<LinkedEnvironmentConfig> {
-    return [...this.remoteSessions.values()].map((session) => session.config);
+    return [...this.remoteSessions.values()]
+      .map((session) => session.config)
+      .filter((config) => config.authKind === "bearer");
   }
 
   getClockSnapshot = (): PlaybackClockSnapshot => this.clock.getClockSnapshot();
@@ -2583,7 +2605,7 @@ export class GraceClientStore {
       const shouldCatchUpSync = this.disconnectedForBackground;
       this.disconnectedForBackground = false;
       for (const [envId, session] of this.remoteSessions) {
-        if (!this.hasLiveConnection(session) && session.config.token && this.createWebSocket) {
+        if (!this.hasLiveConnection(session) && hasSession(session) && this.createWebSocket) {
           void this.connectLiveForEnvironment(envId);
         }
       }
@@ -3097,9 +3119,7 @@ export class GraceClientStore {
     readonly session: RemoteEnvSession;
   } | null {
     const isCandidate = (session: RemoteEnvSession): boolean =>
-      Boolean(session.config.token) &&
-      !session.capabilitiesProbed &&
-      !isRemoteEnvUnavailable(session.status);
+      hasSession(session) && !session.capabilitiesProbed && !isRemoteEnvUnavailable(session.status);
     if (this.primaryRemoteEnvId) {
       const primary = this.remoteSessions.get(this.primaryRemoteEnvId);
       if (primary && isCandidate(primary)) {
@@ -3257,6 +3277,7 @@ export class GraceClientStore {
       const { relay: _prevRelay, ...baseExisting } = existingSession.config;
       existingSession.config = {
         ...baseExisting,
+        authKind: "bearer",
         serverUrl: cleanUrl,
         token: cleanToken,
         name: opts?.name ?? existingSession.config.name,
@@ -3435,10 +3456,7 @@ export class GraceClientStore {
       this.storage.removeItem(scopedStorageKey(envId, suffix));
     }
 
-    const updatedConfigs = removeLinkedEnvironment(
-      [...this.remoteSessions.values()].map((s) => s.config),
-      envId,
-    );
+    const updatedConfigs = removeLinkedEnvironment(this.getLinkedEnvironments(), envId);
     if (updatedConfigs.length === 0) {
       this.storage.removeItem(STORAGE_KEY_LINKED_ENVIRONMENTS);
     } else {
@@ -3526,6 +3544,7 @@ export class GraceClientStore {
       if (existing) {
         existing.config = {
           ...existing.config,
+          authKind: "bearer",
           serverUrl: cleanUrl,
           token: cleanToken,
           ...(normalizeGraceServerUrl(existing.config.serverUrl) !== cleanUrl &&
@@ -4590,7 +4609,7 @@ export class GraceClientStore {
     const primarySession = this.primaryRemoteEnvId
       ? this.remoteSessions.get(this.primaryRemoteEnvId)
       : undefined;
-    if (!primarySession?.config.token || this.applyingRemoteQueue || this.disposed) return;
+    if (!hasSession(primarySession) || this.applyingRemoteQueue || this.disposed) return;
 
     clearTimeout(this.pushQueueTimer);
     clearTimeout(this.pushQueueStateTimer);
@@ -4600,7 +4619,7 @@ export class GraceClientStore {
       const primary = this.primaryRemoteEnvId
         ? this.remoteSessions.get(this.primaryRemoteEnvId)
         : undefined;
-      if (!primary?.config.token || this.applyingRemoteQueue || this.disposed) {
+      if (!hasSession(primary) || this.applyingRemoteQueue || this.disposed) {
         this.flushDeferredRemoteQueueState();
         return;
       }
@@ -4651,7 +4670,7 @@ export class GraceClientStore {
       ? this.remoteSessions.get(this.primaryRemoteEnvId)
       : undefined;
     if (
-      !primarySession?.config.token ||
+      !hasSession(primarySession) ||
       this.applyingRemoteQueue ||
       this.disposed ||
       this.queueRevision <= 0 ||
@@ -4666,7 +4685,7 @@ export class GraceClientStore {
         ? this.remoteSessions.get(this.primaryRemoteEnvId)
         : undefined;
       if (
-        !primary?.config.token ||
+        !hasSession(primary) ||
         this.applyingRemoteQueue ||
         this.disposed ||
         this.queueRevision <= 0
@@ -4982,7 +5001,7 @@ export class GraceClientStore {
     const session = this.remoteSessions.get(activeEnvId);
     if (!session) return;
 
-    if (!session.config.token) {
+    if (!hasSession(session)) {
       session.status = "auth-required";
       session.error = "Authentication required";
       this.emitMergedState();
@@ -5310,7 +5329,7 @@ export class GraceClientStore {
       !session ||
       !shouldKeepLiveConnection({
         appVisible: this.appVisible,
-        authenticated: Boolean(session.config.token),
+        authenticated: hasSession(session),
       }) ||
       !this.createWebSocket ||
       this.disposed
@@ -5564,7 +5583,7 @@ export class GraceClientStore {
     if (
       !shouldKeepLiveConnection({
         appVisible: this.appVisible,
-        authenticated: Boolean(session.config.token),
+        authenticated: hasSession(session),
       }) ||
       !createWebSocket ||
       this.disposed
@@ -5808,7 +5827,7 @@ export class GraceClientStore {
     const mode = this.telemetry.getSettings().federatedPrivacyMode;
     const primaryEnvId = this.primaryRemoteEnvId;
     const primary = primaryEnvId ? this.remoteSessions.get(primaryEnvId) : undefined;
-    if (mode === "local_only" || !primary || !primary.config.token) {
+    if (mode === "local_only" || !primary || !hasSession(primary)) {
       return {
         privacyMode: mode,
         pulled: false,
@@ -5826,7 +5845,7 @@ export class GraceClientStore {
   async hydrateMlPriors(): Promise<boolean> {
     const primaryEnvId = this.primaryRemoteEnvId;
     const primary = primaryEnvId ? this.remoteSessions.get(primaryEnvId) : undefined;
-    if (!primary || !primary.config.token) return false;
+    if (!primary || !hasSession(primary)) return false;
     const updated = await this.telemetry.hydrateFromHistoryPriors(
       primary.api,
       this.state.favoriteIds,
@@ -6089,12 +6108,7 @@ export class GraceClientStore {
       this.audio.updateUpcomingQueue(refs, currentIndex);
       this.nativeQueueLoaded = true;
     } else {
-      this.audio.setQueue(
-        refs,
-        currentIndex,
-        this.latestAudioPositionMs,
-        this.autoPlayIntent,
-      );
+      this.audio.setQueue(refs, currentIndex, this.latestAudioPositionMs, this.autoPlayIntent);
       this.nativeQueueLoaded = true;
     }
   }
@@ -6264,7 +6278,7 @@ export class GraceClientStore {
     let updated = false;
     await Promise.all(
       [...this.remoteSessions.values()].map(async (session) => {
-        if (!session.config.token) return;
+        if (!hasSession(session)) return;
         try {
           session.memories = [...(await session.api.getMemories())].sort(
             (a, b) => b.heardAtMs - a.heardAtMs,
@@ -6289,7 +6303,7 @@ export class GraceClientStore {
         : origin.environmentId;
     if (!targetEnvId) return false;
     const session = this.remoteSessions.get(targetEnvId);
-    if (!session?.config.token) return false;
+    if (!hasSession(session)) return false;
 
     try {
       const place = placeLabel.trim();
@@ -6355,7 +6369,7 @@ export class GraceClientStore {
     let api: GraceApiClient;
     if (
       owningSession &&
-      owningSession.config.token &&
+      hasSession(owningSession) &&
       (owningSession.capabilities.features.sonicRadio || !owningSession.capabilitiesProbed)
     ) {
       envId = origin.environmentId;
@@ -6768,7 +6782,7 @@ export class GraceClientStore {
     const results: Array<Track> = [];
     const seen = new Set<string>();
     for (const [envId, session] of this.remoteSessions) {
-      if (!session.config.token) continue;
+      if (!hasSession(session)) continue;
       const rows = await session.api.searchTracks(trimmed).catch(() => null);
       if (rows === null) continue;
       for (const row of rows) {
@@ -6848,7 +6862,7 @@ export class GraceClientStore {
       const origin = this.getTrackOrigin(trackId);
       if (origin.environmentId !== LOCAL_ENVIRONMENT_ID) {
         const session = this.remoteSessions.get(origin.environmentId);
-        if (session?.config.token) {
+        if (hasSession(session)) {
           return { envId: origin.environmentId, api: session.api };
         }
       }
@@ -7208,12 +7222,7 @@ export class GraceClientStore {
       this.latestAudioPositionMs = positionMs;
       this.latestAudioAnchorNowMs = Date.now();
       const refs = nextQueue.map((t) => this.buildAudioTrackRef(t));
-      this.audio.setQueue(
-        refs,
-        targetIndex,
-        positionMs,
-        this.autoPlayIntent,
-      );
+      this.audio.setQueue(refs, targetIndex, positionMs, this.autoPlayIntent);
       this.nativeQueueLoaded = true;
       void this.loadLyricsForTrack(replacement);
     } else {

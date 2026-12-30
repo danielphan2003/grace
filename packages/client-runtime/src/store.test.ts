@@ -16,6 +16,27 @@ import {
 } from "./store-test-helpers.ts";
 
 describe("GraceClientStore", () => {
+  it("uses the hosted origin without persisting a link or sending bearer auth", async () => {
+    const storage = makeStorage();
+    const requests: string[] = [];
+    const store = new GraceClientStore({
+      hostedOrigin: "https://music.c-137.me",
+      storage,
+      audio: makeFakeAudio().host,
+      fetch: async (url, init) => {
+        requests.push(url);
+        expect(init?.headers?.Authorization).toBeUndefined();
+        return jsonResponse({}, 401);
+      },
+    });
+    await store.syncAll();
+    expect(requests[0]).toMatch(/^https:\/\/music\.c-137\.me\/api\//u);
+    expect(store.getLinkedEnvironments()).toEqual([]);
+    expect(storage.getItem("grace.connection.v1")).toBeNull();
+    expect(storage.getItem("grace.environments.v1")).toBeNull();
+    store.dispose();
+  });
+
   it("restores known lyrics preferences and drops obsolete and invalid fields on save", () => {
     const storage = makeStorage();
     const key = "grace.lyricsPrefs.v1";
@@ -783,7 +804,7 @@ describe("GraceClientStore", () => {
     const store = new GraceClientStore({
       audio: wrappedAudio,
       storage: makeStorage(),
-      fetchImpl: async () => jsonResponse({}),
+      fetch: async () => jsonResponse({}),
     });
     store.playQueue([odTrack], 0, "Test", true);
     audio.emitSnapshot({
@@ -894,6 +915,7 @@ describe("GraceClientStore", () => {
     );
     const audio = makeFakeAudio();
     const store = new GraceClientStore({
+      fetch: async () => jsonResponse({}),
       audio: audio.host,
       storage,
     });
@@ -920,12 +942,18 @@ describe("GraceClientStore", () => {
     const b: Track = { ...sampleTrack, id: "dup_b" as TrackId, title: "Dup B" };
     const c: Track = { ...sampleTrack, id: "dup_c" as TrackId, title: "Dup C" };
     const store = new GraceClientStore({
+      fetch: async () => jsonResponse({}),
       audio: makeFakeAudio().host,
       storage: makeStorage(),
     });
     store.playQueue([a, b, a, c], 0, "Test", false);
     store.toggleShuffle();
-    expect(store.getSnapshot().queue.map((t) => t.id).sort()).toEqual([a.id, a.id, b.id, c.id]);
+    expect(
+      store
+        .getSnapshot()
+        .queue.map((t) => t.id)
+        .sort(),
+    ).toEqual([a.id, a.id, b.id, c.id]);
     store.removeFromQueue(0);
     expect(store.getSnapshot().queue.filter((t) => t.id === a.id)).toHaveLength(1);
     store.dispose();

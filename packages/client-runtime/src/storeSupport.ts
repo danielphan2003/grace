@@ -147,7 +147,9 @@ export interface ServerProbeResult {
 }
 
 export interface RemoteEnvSession {
-  config: LinkedEnvironmentConfig;
+  config:
+    | LinkedEnvironmentConfig
+    | (Omit<LinkedEnvironmentConfig, "authKind"> & { readonly authKind: "cookie" });
   fetch: GraceFetchFn;
   readonly api: GraceApiClient;
   status: EnvironmentConnectionStatus;
@@ -217,6 +219,8 @@ export interface GraceClientSnapshot {
 }
 
 export interface GraceClientStoreOptions {
+  /** Browser origin used for an ephemeral cookie session when no server is linked. */
+  readonly hostedOrigin?: string;
   readonly storage: GraceStorageHost;
   readonly fetch: GraceFetchFn;
   readonly audio: GraceAudioHost;

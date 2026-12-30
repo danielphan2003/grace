@@ -4711,6 +4711,19 @@ export class GraceClientStore {
     }
   }
 
+  private isAudioSessionActive(): boolean {
+    const hasActiveGuard =
+      this.pendingTrackGuard !== null && Date.now() < this.pendingTrackGuard.untilMs;
+    const err = this.state.audio.error;
+    const isRetrying =
+      err === "Reconnecting..." ||
+      err === "Waiting for connection..." ||
+      err === "Retrying playback...";
+    return (
+      this.state.audio.isPlaying || this.state.audio.isBuffering || hasActiveGuard || isRetrying
+    );
+  }
+
   private applyRemoteQueue(
     remote: PlaybackQueueState,
     trackLookup?: ReadonlyMap<TrackId, Track>,
@@ -4734,10 +4747,7 @@ export class GraceClientStore {
     try {
       this.pendingPlaybackRestore = null;
       const current = this.state.currentTrack;
-      const hasActiveGuard =
-        this.pendingTrackGuard !== null && Date.now() < this.pendingTrackGuard.untilMs;
-      const isActivelyPlaying =
-        this.state.audio.isPlaying || this.state.audio.isBuffering || hasActiveGuard;
+      const isActivelyPlaying = this.isAudioSessionActive();
       if (isActivelyPlaying && current) {
         const activeIdx = resolved.findIndex((t) => t.id === current.id);
         if (activeIdx >= 0) {
@@ -4858,9 +4868,7 @@ export class GraceClientStore {
       return;
     }
     this.queueRevision = patch.revision;
-    const hasActiveGuard =
-      this.pendingTrackGuard !== null && Date.now() < this.pendingTrackGuard.untilMs;
-    if (this.state.audio.isPlaying || this.state.audio.isBuffering || hasActiveGuard) {
+    if (this.isAudioSessionActive()) {
       return;
     }
     if (patch.currentIndex < 0 || patch.currentIndex >= this.state.queue.length) return;
@@ -7116,7 +7124,7 @@ export class GraceClientStore {
       this.latestAudioPositionMs = positionMs;
       this.latestAudioAnchorNowMs = Date.now();
       const refs = nextQueue.map((t) => this.buildAudioTrackRef(t));
-      this.audio.setQueue(refs, targetIndex, positionMs, this.state.audio.isPlaying);
+      this.audio.setQueue(refs, targetIndex, positionMs, this.isAudioSessionActive());
       this.nativeQueueLoaded = true;
       void this.loadLyricsForTrack(replacement);
     } else {

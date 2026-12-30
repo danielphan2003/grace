@@ -418,6 +418,66 @@ describe("GraceClientStore sync", () => {
       expect(seekCalls).toHaveLength(0);
       expect(store.getSnapshot().currentTrack?.id).toBe(trackA.id);
 
+      // Transient audio retry states (isPlaying=false, isBuffering=false) must also not be
+      // hijacked or paused by incoming WS QueueStateUpdated or QueueUpdated events.
+      const retryErrors = [
+        "Reconnecting...",
+        "Waiting for connection...",
+        "Retrying playback...",
+      ];
+      for (const [idx, retryError] of retryErrors.entries()) {
+        fake.emitSnapshot(
+          makeAudioSnapshot({
+            isPlaying: false,
+            isBuffering: false,
+            durationMs: trackA.durationMs,
+            currentIndex: 0,
+            activeTrackId: trackA.id,
+            error: retryError,
+          }),
+        );
+        for (const h of wsMessageHandlers) {
+          h({
+            data: JSON.stringify({
+              _tag: "QueueStateUpdated",
+              state: {
+                userId: "usr_1",
+                currentIndex: 1,
+                positionMs: 0,
+                isPlaying: false,
+                revision: 3 + idx,
+                membershipRevision: 1,
+                updatedAtMs: 1600 + idx,
+              },
+            }),
+          });
+        }
+        expect(seekCalls).toHaveLength(0);
+        expect(store.getSnapshot().currentTrack?.id).toBe(trackA.id);
+      }
+
+      // Incoming WS QueueUpdated with the active track missing must not clear or stop playback
+      // while reconnecting.
+      for (const h of wsMessageHandlers) {
+        h({
+          data: JSON.stringify({
+            _tag: "QueueUpdated",
+            queue: {
+              userId: "usr_1",
+              trackIds: [trackB.id],
+              currentIndex: 0,
+              positionMs: 0,
+              isPlaying: false,
+              revision: 6,
+              membershipRevision: 2,
+              updatedAtMs: 1700,
+            },
+          }),
+        });
+      }
+      expect(seekCalls).toHaveLength(0);
+      expect(store.getSnapshot().currentTrack?.id).toBe(trackA.id);
+
       // Even when not buffering, a WS echo arriving while our own PATCH is in flight must not yank.
       fake.emitSnapshot(
         makeAudioSnapshot({
@@ -436,7 +496,7 @@ describe("GraceClientStore sync", () => {
               currentIndex: 0,
               positionMs: 0,
               isPlaying: false,
-              revision: 3,
+              revision: 7,
               membershipRevision: 1,
               updatedAtMs: 2500,
             },

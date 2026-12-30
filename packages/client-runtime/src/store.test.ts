@@ -755,4 +755,66 @@ describe("GraceClientStore", () => {
     });
     store.dispose();
   });
+
+  it("preserves autoPlay when replaceQueuedTrack swaps the active track while buffering or retrying", async () => {
+    const odTrack: Track = {
+      ...sampleTrack,
+      id: "od_yt_buf00000001" as TrackId,
+      title: "Buffering Song",
+      codec: "opus",
+      sizeBytes: 0,
+    };
+    const upgradedTrack: Track = {
+      ...sampleTrack,
+      id: "trk_buf_flac_0001" as TrackId,
+      title: "Buffering Song",
+      codec: "flac",
+      sizeBytes: 20_000_000,
+    };
+    const setQueueCalls: Array<{ readonly autoPlay: boolean }> = [];
+    const audio = makeFakeAudio();
+    const wrappedAudio: GraceAudioHost = {
+      ...audio.host,
+      setQueue: (tracks, startIndex, startPosMs, autoPlay) => {
+        setQueueCalls.push({ autoPlay });
+        audio.host.setQueue(tracks, startIndex, startPosMs, autoPlay);
+      },
+    };
+    const store = new GraceClientStore({
+      audio: wrappedAudio,
+      storage: makeStorage(),
+      fetchImpl: async () => jsonResponse({}),
+    });
+    store.playQueue([odTrack], 0, "Test", true);
+    audio.emitSnapshot({
+      isPlaying: false,
+      isBuffering: true,
+      positionMs: 12_000,
+      durationMs: 221_000,
+      currentIndex: 0,
+      activeTrackId: odTrack.id,
+      error: null,
+    });
+    setQueueCalls.length = 0;
+    const replacedWhileBuffering = await store.replaceQueuedTrack(odTrack.id, upgradedTrack);
+    expect(replacedWhileBuffering).toBe(true);
+    expect(setQueueCalls).toEqual([{ autoPlay: true }]);
+
+    // Also verify retrying error state preserves autoPlay.
+    store.playQueue([odTrack], 0, "Test", true);
+    audio.emitSnapshot({
+      isPlaying: false,
+      isBuffering: false,
+      positionMs: 15_000,
+      durationMs: 221_000,
+      currentIndex: 0,
+      activeTrackId: odTrack.id,
+      error: "Reconnecting...",
+    });
+    setQueueCalls.length = 0;
+    const replacedWhileRetrying = await store.replaceQueuedTrack(odTrack.id, upgradedTrack);
+    expect(replacedWhileRetrying).toBe(true);
+    expect(setQueueCalls).toEqual([{ autoPlay: true }]);
+    store.dispose();
+  });
 });

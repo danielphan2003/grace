@@ -2,6 +2,7 @@ package com.margelo.nitro.app.graceaudio
 
 import com.margelo.nitro.app.graceaudio.PlaybackRecoveryPolicy.ErrorContext
 import com.margelo.nitro.app.graceaudio.PlaybackRecoveryPolicy.ErrorDecision
+import com.margelo.nitro.app.graceaudio.PlaybackRecoveryPolicy.ResumePoint
 import com.margelo.nitro.app.graceaudio.PlaybackRecoveryPolicy.StallContext
 import com.margelo.nitro.app.graceaudio.PlaybackRecoveryPolicy.StallDecision
 import org.junit.Assert.assertEquals
@@ -213,6 +214,15 @@ class PlaybackRecoveryPolicyTest {
         baseErrorContext(isNetworkFailureCode = false, hasValidMediaItem = false, hasNextTrack = false, localizedMessage = null),
       ),
     )
+  }
+
+  @Test
+  fun idleResumeKeepsThePausedOccurrenceAndNeverSeeksIntoAnUnrelatedTrack() {
+    val ids = listOf("a", "b", "a")
+    assertEquals(ResumePoint(2, 42_123L), PlaybackRecoveryPolicy.resumePoint(ids, "a", 2, 42_123L))
+    assertEquals(ResumePoint(1, 42_123L), PlaybackRecoveryPolicy.resumePoint(ids, "b", 0, 42_123L))
+    assertEquals(ResumePoint(0, 0L), PlaybackRecoveryPolicy.resumePoint(ids, "removed", 1, 42_123L))
+    assertEquals(ResumePoint(0, 0L), PlaybackRecoveryPolicy.resumePoint(ids, "", 1, 42_123L))
   }
 
   @Test

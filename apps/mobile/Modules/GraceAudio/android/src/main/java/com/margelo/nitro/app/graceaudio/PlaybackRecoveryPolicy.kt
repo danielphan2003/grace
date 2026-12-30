@@ -198,6 +198,14 @@ object PlaybackRecoveryPolicy {
     )
   }
 
+  data class ResumePoint(val index: Int, val positionMs: Long)
+
+  fun resumePoint(mediaIds: List<String>, trackId: String, index: Int, positionMs: Long): ResumePoint {
+    if (trackId.isEmpty()) return ResumePoint(0, 0L)
+    val liveIndex = resolveLiveTrackIndex(mediaIds, index, trackId, index)
+    return if (liveIndex < 0) ResumePoint(0, 0L) else ResumePoint(liveIndex, positionMs.coerceAtLeast(0L))
+  }
+
   fun resolveLiveTrackIndex(
     mediaIds: List<String>,
     currentIndex: Int,

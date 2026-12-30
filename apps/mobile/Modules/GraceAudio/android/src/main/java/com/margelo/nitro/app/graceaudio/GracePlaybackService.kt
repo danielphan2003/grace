@@ -726,6 +726,9 @@ object GraceAudioController {
           unregisterRetryAlarmReceiver()
           mainHandler.removeCallbacks(positionTicker)
           mainHandler.removeCallbacks(checkpointTicker)
+          // Keep the exact paused position alongside currentTracks. The last UI tick may
+          // be old, and the persisted checkpoint is for a later process launch.
+          latestState = if (p.playbackState == Player.STATE_ENDED) EMPTY_STATE else computeMainThreadState()
           p.release()
           player = null
           lastOffloadAllowed = null
@@ -1420,7 +1423,7 @@ object GraceAudioController {
     publishState()
   }
 
-  fun ensurePlayer(context: Context): ExoPlayer {
+  private fun ensurePlayer(context: Context, restoreQueue: Boolean = true): ExoPlayer {
     player?.let { return it }
     val ctx = context.applicationContext
     appContext = ctx
@@ -1719,6 +1722,9 @@ object GraceAudioController {
       }
     })
     player = created
+    // A MediaSession or queue edit can recreate the player before the next play command.
+    // Restore its timeline without starting a load while paused.
+    if (restoreQueue) ensurePlayerMediaItems(created)
     ensureSessionPlayer(ctx)
     return created
   }
@@ -1871,7 +1877,7 @@ object GraceAudioController {
       if (tracks.isNotEmpty()) {
         ensureServiceStarted(autoPlay)
       }
-      val p = ensurePlayer(ctx)
+      val p = ensurePlayer(ctx, restoreQueue = false)
       val nextTracks = tracks.toList()
       registerTrackAuthHeaders(nextTracks)
       lastError = ""
@@ -2009,8 +2015,14 @@ object GraceAudioController {
   private fun ensurePlayerMediaItems(p: ExoPlayer): Boolean {
     if (p.mediaItemCount > 0) return true
     if (currentTracks.isEmpty()) return false
-    p.setMediaItems(currentTracks.map(::buildMediaItem))
-    p.prepare()
+    val saved = latestState
+    val resume = PlaybackRecoveryPolicy.resumePoint(
+      mediaIds = currentTracks.map { it.id },
+      trackId = saved.activeTrackId,
+      index = saved.currentIndex.toInt(),
+      positionMs = saved.positionMs.toLong(),
+    )
+    p.setMediaItems(currentTracks.map(::buildMediaItem), resume.index, resume.positionMs)
     return p.mediaItemCount > 0
   }
 
@@ -2103,7 +2115,8 @@ object GraceAudioController {
         publishState()
         return@post
       }
-      val p = player ?: return@post
+      if (currentTracks.isEmpty()) return@post
+      val p = player ?: ensurePlayer(requireAppContext() ?: return@post)
       cancelAutoRetry()
       cancelStallRecovery()
       p.seekTo(positionMs.coerceAtLeast(0L))
@@ -2395,7 +2408,7 @@ object GraceAudioController {
   fun getLiveQueue(): Array<GraceAudioTrack> = currentTracks.toTypedArray()
 
   private fun computeMainThreadState(): GraceAudioState {
-    val p = player ?: return EMPTY_STATE.copy(error = lastError)
+    val p = player ?: return latestState.copy(isPlaying = false, isBuffering = false, error = lastError)
     val idx = p.currentMediaItemIndex
     val activeTrack = currentTracks.getOrNull(idx)
     val dur = if (p.duration != C.TIME_UNSET && p.duration > 0L) {

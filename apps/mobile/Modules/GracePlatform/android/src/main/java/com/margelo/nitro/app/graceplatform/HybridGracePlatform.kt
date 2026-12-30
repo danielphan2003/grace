@@ -6,7 +6,6 @@ import android.content.ContentResolver
 import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
-import android.content.SharedPreferences
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.media.AudioManager
@@ -280,15 +279,16 @@ class HybridGracePlatform : HybridGracePlatformSpec() {
       }
       val compactTarget = pinIndexCompactFile(ctx)
       val compactWritten = writeFileAtomically(compactTarget) { it.writeText(compactPayload, Charsets.UTF_8) }
-      if (!compactWritten) {
-        runCatching { compactTarget.delete() }
-      }
-      val target = kvBlobFile(ctx, KEY_PIN_INDEX)
-      if (writeFileAtomically(target) { it.writeText(payload, Charsets.UTF_8) }) {
+      if (compactWritten) {
+        runCatching { GraceKvStore.legacyBlobFile(ctx, KEY_PIN_INDEX).delete() }
+        GraceKvStore.remove(ctx, KEY_PIN_INDEX)
         val p = prefs()
         if (p.contains(KEY_PIN_INDEX)) {
           p.edit().remove(KEY_PIN_INDEX).apply()
         }
+      } else {
+        runCatching { compactTarget.delete() }
+        GraceKvStore.set(ctx, KEY_PIN_INDEX, payload)
       }
       synchronized(this) {
         if (pinIndexDirty) enqueuePinIndexFlushLocked()
@@ -365,67 +365,6 @@ class HybridGracePlatform : HybridGracePlatformSpec() {
     return ArrayBuffer.copy(ByteBuffer.wrap(plain))
   }
 
-  private fun nextKvBlobWriteGen(key: String): Long =
-    kvBlobWriteGen.merge(key, 1L) { prev, _ -> prev + 1L } ?: 1L
-
-  private fun enqueueKvBlobWrite(ctx: Context, key: String, value: String) {
-    val gen: Long
-    val trackPending = value.length > KV_BLOB_CACHE_MAX_CHARS
-    synchronized(kvBlobStateLock) {
-      gen = nextKvBlobWriteGen(key)
-      kvBlobKeys.add(key)
-      if (trackPending) {
-        kvPendingOversizedWrites[key] = gen to value
-      } else {
-        kvPendingOversizedWrites.remove(key)
-      }
-    }
-    kvWriteExecutor.execute {
-      if (kvBlobWriteGen[key] != gen) {
-        if (trackPending) {
-          kvPendingOversizedWrites.computeIfPresent(key) { _, cur ->
-            if (cur.first == gen) null else cur
-          }
-        }
-        return@execute
-      }
-      val target = kvBlobFile(ctx, key)
-      val wrote = writeFileAtomically(target) { it.writeText(value, Charsets.UTF_8) }
-      synchronized(kvBlobStateLock) {
-        if (wrote && kvBlobWriteGen[key] == gen) {
-          val p = ctx.getSharedPreferences("grace_nitro_kv", Context.MODE_PRIVATE)
-          if (p.contains(key)) {
-            p.edit().remove(key).apply()
-          }
-        }
-        if (trackPending) {
-          kvPendingOversizedWrites.computeIfPresent(key) { _, cur ->
-            if (cur.first == gen) null else cur
-          }
-        }
-      }
-    }
-  }
-
-  private fun enqueueKvBlobDelete(ctx: Context, key: String) {
-    val gen: Long
-    synchronized(kvBlobStateLock) {
-      gen = nextKvBlobWriteGen(key)
-      kvPendingOversizedWrites.remove(key)
-      kvBlobKeys.remove(key)
-    }
-    kvWriteExecutor.execute {
-      if (kvBlobWriteGen[key] != gen) return@execute
-      runCatching { kvBlobFile(ctx, key).delete() }
-    }
-  }
-
-  private fun kvKeyMayHaveBlob(ctx: Context, key: String, cached: String?): Boolean =
-    kvBlobKeys.remove(key) ||
-      kvPendingOversizedWrites.containsKey(key) ||
-      cached === KV_OVERSIZED ||
-      (cached == null && kvBlobFile(ctx, key).isFile)
-
   override fun getItem(key: String): String? {
     val ctx = context()
     if (key == KEY_CONNECTION) {
@@ -440,46 +379,15 @@ class HybridGracePlatform : HybridGracePlatformSpec() {
     ) {
       migrateLegacyComposeOfflineIfNeeded(ctx)
     }
-    val p = prefs()
-    val value = readKvItemRaw(ctx, key, p)
-    if (kvBlobCache.containsKey(key)) return value
-    if (value != null && value.length >= KV_BLOB_THRESHOLD) {
-      kvBlobCache[key] = if (value.length <= KV_BLOB_CACHE_MAX_CHARS) value else KV_OVERSIZED
-      enqueueKvBlobWrite(ctx, key, value)
-      return value
-    }
-    kvBlobCache[key] = KV_ABSENT
-    return value
+    return GraceKvStore.get(ctx, key)
   }
 
   override fun setItem(key: String, value: String) {
-    val ctx = context()
-    if (value.length >= KV_BLOB_THRESHOLD) {
-      kvBlobCache[key] = if (value.length <= KV_BLOB_CACHE_MAX_CHARS) value else KV_OVERSIZED
-      enqueueKvBlobWrite(ctx, key, value)
-      return
-    }
-    synchronized(kvBlobStateLock) {
-      val cached = kvBlobCache[key]
-      val mayHaveBlob = kvKeyMayHaveBlob(ctx, key, cached)
-      kvBlobCache[key] = KV_ABSENT
-      if (mayHaveBlob) enqueueKvBlobDelete(ctx, key)
-      prefs().edit().putString(key, value).apply()
-    }
+    GraceKvStore.set(context(), key, value)
   }
 
   override fun removeItem(key: String) {
-    val ctx = context()
-    synchronized(kvBlobStateLock) {
-      val cached = kvBlobCache[key]
-      val mayHaveBlob = kvKeyMayHaveBlob(ctx, key, cached)
-      kvBlobCache[key] = KV_ABSENT
-      if (mayHaveBlob) enqueueKvBlobDelete(ctx, key)
-      val p = prefs()
-      if (p.contains(key)) {
-        p.edit().remove(key).apply()
-      }
-    }
+    GraceKvStore.remove(context(), key)
   }
 
   override fun listPinnedTrackIds(): Array<String> {
@@ -1778,13 +1686,9 @@ class HybridGracePlatform : HybridGracePlatformSpec() {
     private const val LOCAL_SCAN_CACHE_FILE = "local_scan_cache_v1.json"
     private const val LOCAL_SCAN_CACHE_META_FILE = "local_scan_cache_v1.meta.json"
     private const val IMAGE_ACCEPT_HEADER = "image/webp, image/jpeg"
-    private const val KV_BLOB_THRESHOLD = 4096
-    private const val KV_BLOB_CACHE_MAX_CHARS = 512 * 1024
     private const val HASH_CACHE_MAX_ENTRIES = 2048
     private const val LOCAL_AUDIO_URI_CACHE_LIMIT = 8_192
     private const val LOCAL_AUDIO_URI_ABSENT = "\u0000__GRACE_AUDIO_URI_ABSENT__"
-    private const val KV_ABSENT = "\u0000__GRACE_KV_ABSENT__"
-    private const val KV_OVERSIZED = "\u0000__GRACE_KV_OVERSIZED__"
     private const val COVER_CACHE_MAX_BYTES = 64L shl 20
     private const val COVER_CACHE_TRIM_TARGET_BYTES = 48L shl 20
     private const val MAX_CACHED_COVER_BYTES = 8 shl 20
@@ -1796,11 +1700,6 @@ class HybridGracePlatform : HybridGracePlatformSpec() {
     private const val ACTIVE_VALIDATION_ENTRY_LIMIT = 512
     private const val PIN_INDEX_ROLLING_VALIDATION_LIMIT = 64
     private const val REQUEST_PICK_LOCAL_AUDIO_FOLDER = 4102
-    private val kvBlobStateLock = Any()
-    private val kvBlobCache = ConcurrentHashMap<String, String>()
-    private val kvBlobKeys = ConcurrentHashMap.newKeySet<String>()
-    private val kvBlobWriteGen = ConcurrentHashMap<String, Long>()
-    private val kvPendingOversizedWrites = ConcurrentHashMap<String, Pair<Long, String>>()
     private val hashBaseNameCache = object : LinkedHashMap<String, String>(256, 0.75f, true) {
       override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, String>?): Boolean =
         size > HASH_CACHE_MAX_ENTRIES
@@ -1885,12 +1784,6 @@ class HybridGracePlatform : HybridGracePlatformSpec() {
 
     override fun constructor(): HybridGracePlatform = HybridGracePlatform()
 
-    private fun kvBlobsDir(ctx: Context): File =
-      File(ctx.filesDir, "kv_blobs").apply { mkdirs() }
-
-    private fun kvBlobFile(ctx: Context, key: String): File =
-      File(kvBlobsDir(ctx), "${nitroHashedBaseName(key)}.val")
-
     private fun pinIndexCompactFile(ctx: Context): File =
       File(ctx.filesDir, PIN_INDEX_COMPACT_FILE)
 
@@ -1934,10 +1827,9 @@ class HybridGracePlatform : HybridGracePlatformSpec() {
       persistCompact: Boolean = false,
     ): OfflinePinIndexLoad {
       val compactFile = pinIndexCompactFile(ctx)
-      val legacyBlobFile = kvBlobFile(ctx, KEY_PIN_INDEX)
+      val legacyBlobFile = GraceKvStore.legacyBlobFile(ctx, KEY_PIN_INDEX)
       val readLegacyFallback = {
-        ctx.getSharedPreferences("grace_nitro_kv", Context.MODE_PRIVATE)
-          .getString(KEY_PIN_INDEX, null)
+        GraceKvStore.get(ctx, KEY_PIN_INDEX)
       }
       return if (persistCompact) {
         OfflinePinIndex.loadPinIndexAndPersistCompact(
@@ -1968,40 +1860,8 @@ class HybridGracePlatform : HybridGracePlatformSpec() {
       return out
     }
 
-    private fun readKvItemRaw(
-      ctx: Context,
-      key: String,
-      prefs: SharedPreferences,
-    ): String? {
-      val cached = kvBlobCache[key]
-      if (cached != null) {
-        if (cached === KV_ABSENT) return prefs.getString(key, null)
-        if (cached !== KV_OVERSIZED) return cached
-        kvPendingOversizedWrites[key]?.let { return it.second }
-        val blobFile = kvBlobFile(ctx, key)
-        if (blobFile.isFile) {
-          val fromFile = runCatching { blobFile.readText(Charsets.UTF_8) }.getOrNull()
-          if (fromFile != null) {
-            kvBlobKeys.add(key)
-            return fromFile
-          }
-        }
-        return prefs.getString(key, null)
-      }
-      val blobFile = kvBlobFile(ctx, key)
-      if (blobFile.isFile) {
-        val fromFile = runCatching { blobFile.readText(Charsets.UTF_8) }.getOrNull()
-        if (fromFile != null) {
-          kvBlobKeys.add(key)
-          kvBlobCache[key] = if (fromFile.length <= KV_BLOB_CACHE_MAX_CHARS) fromFile else KV_OVERSIZED
-          return fromFile
-        }
-      }
-      return prefs.getString(key, null)
-    }
-
     internal fun readKvItem(ctx: Context, key: String): String? =
-      readKvItemRaw(ctx, key, ctx.getSharedPreferences("grace_nitro_kv", Context.MODE_PRIVATE))
+      GraceKvStore.get(ctx, key)
 
     private fun sampledDecodeOptions(bytes: ByteArray): BitmapFactory.Options {
       val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
@@ -2082,21 +1942,20 @@ class HybridGracePlatform : HybridGracePlatformSpec() {
       synchronized(legacyMigrationLock) {
         if (legacyMigrationChecked) return
         val kv = ctx.getSharedPreferences("grace_nitro_kv", Context.MODE_PRIVATE)
-        if (kv.getBoolean(KEY_LEGACY_MIGRATED, false) || kv.contains(KEY_CONNECTION)) {
+        if (kv.getBoolean(KEY_LEGACY_MIGRATED, false) || GraceKvStore.contains(ctx, KEY_CONNECTION)) {
           legacyMigrationChecked = true
           return
         }
-        val editor = kv.edit().putBoolean(KEY_LEGACY_MIGRATED, true)
         val decrypted = decryptLegacyComposeSession(ctx)
         if (decrypted != null) {
           val (serverUrl, payload) = decrypted
           val token = payload.optString("token", "").trim()
           if (token.isNotEmpty()) {
             val conn = JSONObject().put("serverUrl", serverUrl).put("token", token)
-            editor.putString(KEY_CONNECTION, conn.toString())
+            GraceKvStore.set(ctx, KEY_CONNECTION, conn.toString())
           }
         }
-        editor.commit()
+        kv.edit().putBoolean(KEY_LEGACY_MIGRATED, true).commit()
         legacyMigrationChecked = true
       }
     }
@@ -2111,7 +1970,6 @@ class HybridGracePlatform : HybridGracePlatformSpec() {
           return
         }
         val decrypted = decryptLegacyComposeSession(ctx)
-        val editor = kv.edit().putBoolean(KEY_LEGACY_OFFLINE_MIGRATED, true)
         if (decrypted != null) {
           runCatching {
             val (serverUrl, payload) = decrypted
@@ -2125,7 +1983,7 @@ class HybridGracePlatform : HybridGracePlatformSpec() {
             val offlineLyricsDir = File(ctx.filesDir, "offline_lyrics").apply { mkdirs() }
 
             val pinIndex = mutableMapOf<String, String>()
-            kv.getString(KEY_PIN_INDEX, null)?.let { raw ->
+            GraceKvStore.get(ctx, KEY_PIN_INDEX)?.let { raw ->
               runCatching {
                 val obj = JSONObject(raw)
                 val keys = obj.keys()
@@ -2186,14 +2044,14 @@ class HybridGracePlatform : HybridGracePlatformSpec() {
             if (pinIndexChanged) {
               val obj = JSONObject()
               for ((k, v) in pinIndex) obj.put(k, v)
-              editor.putString(KEY_PIN_INDEX, obj.toString())
+              GraceKvStore.set(ctx, KEY_PIN_INDEX, obj.toString())
             }
 
             // Adopt recorded audio revisions so migrated tracks are not redownloaded on next sync.
             val legacyVersionsRaw = accountPrefs.getString("pinVersions", null)
             if (!legacyVersionsRaw.isNullOrBlank()) {
               runCatching {
-                val mergedRevs = JSONObject(kv.getString(KEY_PIN_REVISIONS, null) ?: "{}")
+                val mergedRevs = JSONObject(GraceKvStore.get(ctx, KEY_PIN_REVISIONS) ?: "{}")
                 val legacyRevs = JSONObject(legacyVersionsRaw)
                 val keys = legacyRevs.keys()
                 var revsChanged = false
@@ -2206,13 +2064,13 @@ class HybridGracePlatform : HybridGracePlatformSpec() {
                   }
                 }
                 if (revsChanged) {
-                  editor.putString(KEY_PIN_REVISIONS, mergedRevs.toString())
+                  GraceKvStore.set(ctx, KEY_PIN_REVISIONS, mergedRevs.toString())
                 }
               }
             }
 
             // Adopt offline policy and policy-managed pin set if not already configured in Nitro.
-            if (!kv.contains(KEY_OFFLINE_POLICY)) {
+            if (!GraceKvStore.contains(ctx, KEY_OFFLINE_POLICY)) {
               val mappedPolicy = when (accountPrefs.getString("offline_policy", null)) {
                 "favorites" -> "favorites"
                 "recent" -> "recent"
@@ -2220,32 +2078,32 @@ class HybridGracePlatform : HybridGracePlatformSpec() {
                 else -> null
               }
               if (mappedPolicy != null) {
-                editor.putString(KEY_OFFLINE_POLICY, mappedPolicy)
+                GraceKvStore.set(ctx, KEY_OFFLINE_POLICY, mappedPolicy)
               }
             }
             val legacyPolicyPins = accountPrefs.getStringSet("policy_pins", emptySet()).orEmpty()
-            if (legacyPolicyPins.isNotEmpty() && !kv.contains(KEY_POLICY_PINS)) {
+            if (legacyPolicyPins.isNotEmpty() && !GraceKvStore.contains(ctx, KEY_POLICY_PINS)) {
               val arr = org.json.JSONArray()
               for (id in legacyPolicyPins) {
                 if (id.isNotBlank() && pinIndex.containsKey(id)) arr.put(id)
               }
               if (arr.length() > 0) {
-                editor.putString(KEY_POLICY_PINS, arr.toString())
+                GraceKvStore.set(ctx, KEY_POLICY_PINS, arr.toString())
               }
             }
-            if (!kv.contains(KEY_APPEARANCE)) {
+            if (!GraceKvStore.contains(ctx, KEY_APPEARANCE)) {
               val legacyAppearance = accountPrefs.getString("appearance", null)
               if (legacyAppearance == "light" || legacyAppearance == "dark" || legacyAppearance == "system") {
-                editor.putString(KEY_APPEARANCE, legacyAppearance)
+                GraceKvStore.set(ctx, KEY_APPEARANCE, legacyAppearance)
               }
             }
-            if (!kv.contains(KEY_CELLULAR_LOSSLESS) && accountPrefs.contains("cellularLossless")) {
+            if (!GraceKvStore.contains(ctx, KEY_CELLULAR_LOSSLESS) && accountPrefs.contains("cellularLossless")) {
               val legacyCellular = accountPrefs.getBoolean("cellularLossless", false)
-              editor.putString(KEY_CELLULAR_LOSSLESS, if (legacyCellular) "true" else "false")
+              GraceKvStore.set(ctx, KEY_CELLULAR_LOSSLESS, if (legacyCellular) "true" else "false")
             }
           }
         }
-        editor.commit()
+        kv.edit().putBoolean(KEY_LEGACY_OFFLINE_MIGRATED, true).commit()
         legacyOfflineMigrationChecked = true
         activeInstanceRef?.get()?.invalidateOfflineAudioCaches()
       }

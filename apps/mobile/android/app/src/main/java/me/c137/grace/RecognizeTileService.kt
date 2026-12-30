@@ -2,10 +2,9 @@ package me.c137.grace
 
 import android.annotation.SuppressLint
 import android.app.PendingIntent
-import android.content.ComponentName
-import android.content.Context
-import android.content.Intent
 import android.os.Build
+import android.os.Handler
+import android.os.Looper
 import android.service.quicksettings.Tile
 import android.service.quicksettings.TileService
 import android.util.Log
@@ -18,7 +17,18 @@ import android.util.Log
 class RecognizeTileService : TileService() {
   override fun onStartListening() {
     super.onStartListening()
+    listeningService = this
     updateTile()
+  }
+
+  override fun onStopListening() {
+    if (listeningService === this) listeningService = null
+    super.onStopListening()
+  }
+
+  override fun onDestroy() {
+    if (listeningService === this) listeningService = null
+    super.onDestroy()
   }
 
   private fun updateTile() {
@@ -79,15 +89,14 @@ class RecognizeTileService : TileService() {
 
   companion object {
     private const val TAG = "GraceRecognize"
+    private val mainHandler = Handler(Looper.getMainLooper())
+    private var listeningService: RecognizeTileService? = null
 
-    fun requestUpdate(context: Context) {
-      runCatching {
-        TileService.requestListeningState(
-          context,
-          ComponentName(context, RecognizeTileService::class.java),
-        )
-      }.onFailure { err ->
-        Log.w(TAG, "Failed to request tile listening state", err)
+    fun requestUpdate() {
+      mainHandler.post {
+        runCatching { listeningService?.updateTile() }.onFailure { err ->
+          Log.w(TAG, "Failed to update recognition tile", err)
+        }
       }
     }
   }

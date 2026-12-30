@@ -123,7 +123,7 @@ class RecognizeForegroundService : Service() {
   override fun onDestroy() {
     setSessionState(SessionState.IDLE)
     workerGeneration.incrementAndGet()
-    RecognizeTileService.requestUpdate(this)
+    RecognizeTileService.requestUpdate()
     workerRef.getAndSet(null)?.interrupt()
     cleanupRecorder()
     releaseMediaProjection()
@@ -211,7 +211,7 @@ class RecognizeForegroundService : Service() {
         }
         updateSessionNotification()
         startWorker()
-        RecognizeTileService.requestUpdate(this)
+        RecognizeTileService.requestUpdate()
       }
       SessionState.IDLE -> {
         lastResultLabel = null
@@ -231,7 +231,7 @@ class RecognizeForegroundService : Service() {
           updateSessionNotification()
         }
         startWorker()
-        RecognizeTileService.requestUpdate(this)
+        RecognizeTileService.requestUpdate()
       }
     }
   }
@@ -242,7 +242,7 @@ class RecognizeForegroundService : Service() {
     activeConnection?.let { runCatching { it.disconnect() } }
     activeConnection = null
     updateSessionNotification()
-    RecognizeTileService.requestUpdate(this)
+    RecognizeTileService.requestUpdate()
   }
 
   private fun handleResume() {
@@ -251,7 +251,7 @@ class RecognizeForegroundService : Service() {
     ensureForeground(mediaProjection != null)
     updateSessionNotification()
     startWorker()
-    RecognizeTileService.requestUpdate(this)
+    RecognizeTileService.requestUpdate()
   }
 
   private fun handleStop() {
@@ -270,7 +270,7 @@ class RecognizeForegroundService : Service() {
     setSessionState(SessionState.IDLE)
     workerGeneration.incrementAndGet()
     val thread = workerRef.getAndSet(null)
-    RecognizeTileService.requestUpdate(this)
+    RecognizeTileService.requestUpdate()
     if (interruptWorker) thread?.interrupt()
     if (disconnect) {
       activeConnection?.let { runCatching { it.disconnect() } }
@@ -855,7 +855,7 @@ class RecognizeForegroundService : Service() {
       Log.e(TAG, "startForeground failed for song recognition", err)
       releaseMediaProjection()
       setSessionState(SessionState.IDLE)
-      RecognizeTileService.requestUpdate(this)
+      RecognizeTileService.requestUpdate()
       stopSelf()
     }
   }

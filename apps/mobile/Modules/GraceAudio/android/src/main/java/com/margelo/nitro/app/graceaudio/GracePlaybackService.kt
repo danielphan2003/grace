@@ -1151,6 +1151,7 @@ object GraceAudioController {
               if (!hasInternetConnection()) {
                 retryGeneration += 1L
                 retryEvictInFlight = false
+                unregisterRetryNetworkCallback()
                 clearScheduledRetryTask()
                 lastError = PlaybackRecoveryPolicy.ERROR_WAITING_FOR_CONNECTION
                 waitForNetworkAndRetry(trackedTrackId, trackedIndex, trackedPos)
@@ -1603,6 +1604,7 @@ object GraceAudioController {
           PlaybackRecoveryPolicy.ErrorDecision.WaitForNetwork -> {
             retryGeneration += 1L
             retryEvictInFlight = false
+            unregisterRetryNetworkCallback()
             clearScheduledRetryTask()
             lastError = PlaybackRecoveryPolicy.ERROR_WAITING_FOR_CONNECTION
             retryResumePosMs = pos

@@ -629,10 +629,12 @@ export function ExpandablePlayer(props: ExpandablePlayerProps) {
   const resetSubSurfaceTransform = useCallback(() => {
     const sub = subSurfaceRef.current;
     if (sub) {
+      const frame = computeSubSurfaceTransitionFrame(subSurfaceProgressRef.current);
       sub.setScale(1, 1, 1);
-      sub.setTranslation(0, 0, 0);
+      sub.setTranslation(0, frame.subTranslateY, 0);
       sub.cornerRadius = 0;
-      sub.opacity = 1;
+      sub.opacity = frame.subOpacity;
+      sub.setHidden(frame.subOpacity <= 0.001);
     }
   }, []);
 
@@ -880,6 +882,7 @@ export function ExpandablePlayer(props: ExpandablePlayerProps) {
       const frame = computeSubSurfaceTransitionFrame(p);
       const sub = subSurfaceRef.current;
       if (sub) {
+        sub.setHidden(frame.subOpacity <= 0.001);
         sub.setTranslation(0, frame.subTranslateY, 0);
         sub.setScale(frame.subScale, frame.subScale, 1);
         sub.cornerRadius = 0;
@@ -1173,7 +1176,15 @@ export function ExpandablePlayer(props: ExpandablePlayerProps) {
       playerCardRef.current?.setHidden(!isOpen);
       expandedBgRef.current?.setHidden(!isOpen);
       expandedChromeRef.current?.setHidden(!isOpen);
-      coverLayerRef.current?.setHidden(subSurfaceProgressRef.current >= 0.999);
+      const subFrame = computeSubSurfaceTransitionFrame(subSurfaceProgressRef.current);
+      if (coverLayerRef.current) {
+        coverLayerRef.current.setHidden(subFrame.coverOpacity <= 0.001);
+        coverLayerRef.current.opacity = subFrame.coverOpacity;
+      }
+      if (subSurfaceRef.current) {
+        subSurfaceRef.current.setHidden(subFrame.subOpacity <= 0.001);
+        subSurfaceRef.current.opacity = subFrame.subOpacity;
+      }
       miniPillRef.current?.setHidden(miniShouldHide);
       hideHeroArtwork();
       applyArtworkMorph(immersiveBlendRef.current);
@@ -1650,14 +1661,18 @@ export function ExpandablePlayer(props: ExpandablePlayerProps) {
     ) {
       applyArtworkMorph(artworkBlendForStyle(displayedArtworkStyleRef.current));
     }
-    if (
-      coverLayerRef.current &&
-      !backGestureActiveRef.current &&
-      stopSubSurfaceSpringRef.current === null
-    ) {
+    if (!backGestureActiveRef.current && stopSubSurfaceSpringRef.current === null) {
       const subFrame = computeSubSurfaceTransitionFrame(subSurfaceProgressRef.current);
-      coverLayerRef.current.opacity = subFrame.coverOpacity;
-      coverLayerRef.current.setScale(subFrame.coverScale, subFrame.coverScale, 1);
+      if (coverLayerRef.current) {
+        coverLayerRef.current.setHidden(subFrame.coverOpacity <= 0.001);
+        coverLayerRef.current.opacity = subFrame.coverOpacity;
+        coverLayerRef.current.setScale(subFrame.coverScale, subFrame.coverScale, 1);
+      }
+      if (subSurfaceRef.current) {
+        subSurfaceRef.current.setHidden(subFrame.subOpacity <= 0.001);
+        subSurfaceRef.current.opacity = subFrame.subOpacity;
+        subSurfaceRef.current.setScale(subFrame.subScale, subFrame.subScale, 1);
+      }
     }
     if (tab === "lyrics" && stopLyricSettingsSpringRef.current === null) {
       const frame = computeLyricSettingsFrame(

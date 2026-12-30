@@ -123,8 +123,8 @@ function SheetStackNavigator(props: NavigatorProps) {
     });
   };
 
-  const stackOf = (routes: Route[]) => (
-    <GroupStack navigation={navigation} stateKey={state.key}>
+  const stackOf = (routes: Route[], ownedByModal = false) => (
+    <GroupStack navigation={navigation} stateKey={state.key} ownedByModal={ownedByModal}>
       {routes.map((route) => {
         const descriptor = descriptorFor(route);
         return (
@@ -165,7 +165,7 @@ function SheetStackNavigator(props: NavigatorProps) {
             detents={options.sheetDetents ?? []}
             onDismiss={() => dismissGroup(root.key)}
           >
-            {stackOf(routes)}
+            {stackOf(routes, true)}
           </PresentedGroup>
         );
       })}
@@ -176,11 +176,12 @@ function SheetStackNavigator(props: NavigatorProps) {
 function GroupStack(props: {
   readonly navigation: Builder["navigation"];
   readonly stateKey: string;
+  readonly ownedByModal?: boolean;
   readonly children: ReactNode;
 }) {
   const parent = useRootContext();
   const [stack] = useState(() => new NavigationStack());
-  const { navigation, stateKey } = props;
+  const { navigation, stateKey, ownedByModal = false } = props;
   // oxlint-disable-next-line grace/no-unreasoned-state-sync -- attaches native NavigationStack to parent ViewController and listens for native pops
   useLayoutEffect(() => {
     stack.attachTo(parent);
@@ -189,9 +190,13 @@ function GroupStack(props: {
     });
     return () => {
       subscription.remove();
-      stack.removeFromParent();
+      // Keep the sheet's native view tree attached while BottomSheetDialog runs its
+      // dismiss animation so programmatic goBack() never flashes a blank sheet.
+      if (!ownedByModal) {
+        stack.removeFromParent();
+      }
     };
-  }, [stack, parent, navigation, stateKey]);
+  }, [stack, parent, navigation, stateKey, ownedByModal]);
   return (
     <NativeStackHost stack={stack} layout={{ flex: 1 }}>
       {props.children}

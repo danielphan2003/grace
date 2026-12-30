@@ -3,7 +3,10 @@ import type { GraceAudioTrackRef } from "@grace/client-runtime";
 import { OpfsAudioCache } from "./OpfsCache.ts";
 import { createWebOfflineHost, decodeOpfsPinUri, encodeOpfsPinUri } from "./WebOfflineHost.ts";
 
-const makeRef = (id: string, streamUrl = `https://example.test/api/tracks/${id}/stream`): GraceAudioTrackRef => ({
+const makeRef = (
+  id: string,
+  streamUrl = `https://example.test/api/tracks/${id}/stream`,
+): GraceAudioTrackRef => ({
   id,
   title: `Track ${id}`,
   artist: "Artist",

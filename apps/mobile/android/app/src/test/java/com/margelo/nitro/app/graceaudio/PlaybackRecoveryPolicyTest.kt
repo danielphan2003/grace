@@ -217,12 +217,42 @@ class PlaybackRecoveryPolicyTest {
   }
 
   @Test
+  fun offloadEligibilityUsesEachCandidateFormatAndKeepsAacOptIn() {
+    assertTrue(PlaybackRecoveryPolicy.isOffloadSafeMimeType("audio/mpeg", false))
+    assertFalse(PlaybackRecoveryPolicy.isOffloadSafeMimeType("audio/mp4a-latm", false))
+    assertTrue(PlaybackRecoveryPolicy.isOffloadSafeMimeType("audio/opus", false))
+    assertTrue(PlaybackRecoveryPolicy.isOffloadSafeMimeType("audio/mp4a-latm", true))
+    assertFalse(PlaybackRecoveryPolicy.isOffloadSafeMimeType("audio/aac", false))
+    assertFalse(PlaybackRecoveryPolicy.isOffloadSafeMimeType("audio/flac", true))
+    assertFalse(PlaybackRecoveryPolicy.isOffloadSafeMimeType(null, true))
+  }
+
+  @Test
   fun idleResumeKeepsThePausedOccurrenceAndNeverSeeksIntoAnUnrelatedTrack() {
     val ids = listOf("a", "b", "a")
     assertEquals(ResumePoint(2, 42_123L), PlaybackRecoveryPolicy.resumePoint(ids, "a", 2, 42_123L))
     assertEquals(ResumePoint(1, 42_123L), PlaybackRecoveryPolicy.resumePoint(ids, "b", 0, 42_123L))
     assertEquals(ResumePoint(0, 0L), PlaybackRecoveryPolicy.resumePoint(ids, "removed", 1, 42_123L))
     assertEquals(ResumePoint(0, 0L), PlaybackRecoveryPolicy.resumePoint(ids, "", 1, 42_123L))
+  }
+
+  @Test
+  fun onlyFirstLocalStallGetsFastRecoveryWithoutCacheEviction() {
+    val local = StallContext(
+      playWhenReady = true,
+      isBuffering = true,
+      currentMediaItemIndex = 29,
+      trackedIndex = 29,
+      currentPositionMs = 13L,
+      trackedPositionMs = 13L,
+      stallRecoveryCount = 0,
+      activeUri = "file:///song.mp3",
+      isLocal = true,
+    )
+    assertEquals(2_000L, PlaybackRecoveryPolicy.stallTimeoutMs(local.isLocal, local.stallRecoveryCount))
+    assertEquals(StallDecision.Recover(1, evictCache = false), PlaybackRecoveryPolicy.decideStallTimeout(local))
+    assertEquals(10_000L, PlaybackRecoveryPolicy.stallTimeoutMs(isLocal = true, stallRecoveryCount = 1))
+    assertEquals(10_000L, PlaybackRecoveryPolicy.stallTimeoutMs(isLocal = false, stallRecoveryCount = 0))
   }
 
   @Test

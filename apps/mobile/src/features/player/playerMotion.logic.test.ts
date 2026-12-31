@@ -7,7 +7,6 @@ import {
   computeCarouselSlotTransforms,
   computeCoverRequestWidth,
   computeCoverSize,
-  computeCrossStyleSlideFrame,
   computeHeroArtworkFrame,
   computeDetailHeroFadeStops,
   computeImmersiveFadeStops,
@@ -24,6 +23,7 @@ import {
   formatClock,
   formatCodecBadge,
   resolveAdjacentQueueTracks,
+  resolveCarouselRebaseOffset,
   resolveCoverHorizontalCommit,
   resolveCoverHorizontalOffset,
   resolveDeferredArtworkStyle,
@@ -610,27 +610,22 @@ describe("playerMotion.logic", () => {
     });
   });
 
-  it("choreographs unified cross-style slide and shape morph in one continuous motion", () => {
-    const startN2I = computeCrossStyleSlideFrame(0, "normal", "immersive");
-    expect(startN2I.blend).toBe(0);
-    expect(startN2I.incomingSlideFraction).toBe(1);
-    expect(startN2I.outgoingOpacity).toBe(1);
-
-    const midN2I = computeCrossStyleSlideFrame(0.57, "normal", "immersive");
-    expect(midN2I.blend).toBeCloseTo(0.5, 2);
-    expect(midN2I.incomingSlideFraction).toBeCloseTo(0.43, 4);
-    expect(midN2I.outgoingOpacity).toBeGreaterThan(0);
-    expect(midN2I.outgoingOpacity).toBeLessThan(1);
-
-    const endN2I = computeCrossStyleSlideFrame(1, "normal", "immersive");
-    expect(endN2I.blend).toBe(1);
-    expect(endN2I.incomingSlideFraction).toBe(0);
-    expect(endN2I.outgoingOpacity).toBe(0);
-
-    const startI2N = computeCrossStyleSlideFrame(0, "immersive", "normal");
-    expect(startI2N.blend).toBe(1);
-    const endI2N = computeCrossStyleSlideFrame(1, "immersive", "normal");
-    expect(endI2N.blend).toBe(0);
+  it("keeps artwork coordinates continuous when interrupting either slide direction", () => {
+    const frozen = { prev: { id: "a" }, current: { id: "b" }, next: { id: "c" } };
+    const stride = 412;
+    const nextOffset = -280;
+    const rebasedNext = resolveCarouselRebaseOffset(nextOffset, stride, frozen, "c");
+    // C moves from the next slot to center, B moves from center to the previous slot.
+    expect(rebasedNext).toBe(stride + nextOffset);
+    expect(rebasedNext - stride).toBe(nextOffset);
+    const previousOffset = 280;
+    const rebasedPrevious = resolveCarouselRebaseOffset(previousOffset, stride, frozen, "a");
+    expect(rebasedPrevious).toBe(previousOffset - stride);
+    expect(rebasedPrevious + stride).toBe(previousOffset);
+    // Cancelled slides keep the original center and their current offset.
+    expect(resolveCarouselRebaseOffset(48, stride, frozen, "b")).toBe(48);
+    expect(resolveCarouselRebaseOffset(48, stride, null, "b")).toBe(48);
+    expect(resolveCarouselRebaseOffset(48, stride, frozen, "removed")).toBe(0);
   });
 
   it("selects cover resolution tiers from the logical viewport size", () => {

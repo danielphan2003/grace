@@ -8,7 +8,6 @@ package com.margelo.nitro.app.graceaudio
  */
 object PlaybackRecoveryPolicy {
   val RETRY_DELAYS_MS: LongArray = longArrayOf(400L, 1_500L, 4_000L, 8_000L, 15_000L, 30_000L)
-  const val BUFFER_STALL_TIMEOUT_MS: Long = 10_000L
   const val MAX_CONSECUTIVE_ERROR_SKIPS: Int = 5
   const val MAX_STALL_RECOVERIES: Int = 2
   const val NETWORK_RETRY_POLL_MS: Long = 15_000L
@@ -76,6 +75,20 @@ object PlaybackRecoveryPolicy {
       val evictCache: Boolean,
     ) : StallDecision()
     data class Exhausted(val isLocal: Boolean) : StallDecision()
+  }
+
+  // Give local playback one quick renderer reset. Keep the full grace period for slow
+  // content providers on retry and for every network load.
+  fun stallTimeoutMs(isLocal: Boolean, stallRecoveryCount: Int): Long =
+    if (isLocal && stallRecoveryCount == 0) 2_000L else 10_000L
+
+  fun isOffloadSafeMimeType(mime: String?, aacOffloadEnabled: Boolean): Boolean {
+    val normalized = mime?.lowercase() ?: return false
+    return when {
+      normalized.startsWith("audio/aac") || normalized.startsWith("audio/mp4a") -> aacOffloadEnabled
+      else -> normalized == "audio/opus" || normalized == "audio/mpeg" ||
+        normalized == "audio/mpeg-l1" || normalized == "audio/mpeg-l2"
+    }
   }
 
   fun isTransientNetworkError(

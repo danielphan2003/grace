@@ -24,11 +24,9 @@ import androidx.media3.common.AudioAttributes
 import androidx.media3.common.C
 import androidx.media3.common.MediaItem
 import androidx.media3.common.MediaMetadata
-import androidx.media3.common.MimeTypes
 import androidx.media3.common.PlaybackException
 import androidx.media3.common.Player
 import androidx.media3.common.TrackSelectionParameters
-import androidx.media3.common.Tracks
 import androidx.media3.common.util.BitmapLoader
 import androidx.media3.common.util.UnstableApi
 import androidx.media3.database.StandaloneDatabaseProvider
@@ -43,7 +41,11 @@ import androidx.media3.datasource.cache.SimpleCache
 import androidx.media3.datasource.okhttp.OkHttpDataSource
 import androidx.media3.exoplayer.DefaultLoadControl
 import androidx.media3.exoplayer.ExoPlayer
+import androidx.media3.exoplayer.audio.AudioOffloadSupport
+import androidx.media3.exoplayer.audio.AudioTrackAudioOutputProvider
+import androidx.media3.exoplayer.audio.DefaultAudioOffloadSupportProvider
 import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
+import androidx.media3.exoplayer.trackselection.DefaultTrackSelector
 import org.json.JSONObject
 import androidx.media3.exoplayer.upstream.DefaultLoadErrorHandlingPolicy
 import androidx.media3.exoplayer.upstream.LoadErrorHandlingPolicy
@@ -846,31 +848,23 @@ object GraceAudioController {
     }
   }
 
-  private fun selectedAudioMimeType(p: ExoPlayer): String? {
-    for (group in p.currentTracks.groups) {
-      if (group.type != C.TRACK_TYPE_AUDIO || !group.isSelected) continue
-      for (i in 0 until group.length) {
-        if (group.isTrackSelected(i)) {
-          group.getTrackFormat(i).sampleMimeType?.let { return it }
-        }
-      }
-    }
-    return p.audioFormat?.sampleMimeType
+  private class OffloadTrackSelector(context: Context) : DefaultTrackSelector(context) {
+    fun onAacPreferenceChanged() = invalidate()
   }
 
-  private fun isAacMimeType(normalized: String): Boolean =
-    normalized == MimeTypes.AUDIO_AAC ||
-      normalized.startsWith("audio/aac") ||
-      normalized.startsWith("audio/mp4a")
-
-  private fun isOffloadSafeMimeType(mime: String?): Boolean {
-    if (mime == null) return false
-    val normalized = mime.lowercase()
-    if (isAacMimeType(normalized)) return aacOffloadEnabled
-    return normalized == MimeTypes.AUDIO_OPUS ||
-      normalized == MimeTypes.AUDIO_MPEG ||
-      normalized == MimeTypes.AUDIO_MPEG_L1 ||
-      normalized == MimeTypes.AUDIO_MPEG_L2
+  // Media3 can select the next item before it becomes current. Filter the candidate format
+  // here so a transition never needs a second selection based on the previous renderer's MIME.
+  private fun audioOutputProvider(context: Context): AudioTrackAudioOutputProvider {
+    val platform = DefaultAudioOffloadSupportProvider(context)
+    return AudioTrackAudioOutputProvider.Builder(context)
+      .setAudioOffloadSupportProvider { format, attributes ->
+        if (PlaybackRecoveryPolicy.isOffloadSafeMimeType(format.sampleMimeType, aacOffloadEnabled)) {
+          platform.getAudioOffloadSupport(format, attributes)
+        } else {
+          AudioOffloadSupport.DEFAULT_UNSUPPORTED
+        }
+      }
+      .build()
   }
 
   private fun applyOffloadPreference(p: ExoPlayer) {
@@ -879,8 +873,7 @@ object GraceAudioController {
     val allowOffload =
       audioOffloadEnabled &&
         !disabledForTrack &&
-        kotlin.math.abs(playbackSpeed - 1.0f) < 0.001f &&
-        isOffloadSafeMimeType(selectedAudioMimeType(p))
+        kotlin.math.abs(playbackSpeed - 1.0f) < 0.001f
     if (lastOffloadAllowed == allowOffload) return
     lastOffloadAllowed = allowOffload
     val offloadPrefs = TrackSelectionParameters.AudioOffloadPreferences.Builder()
@@ -1169,13 +1162,17 @@ object GraceAudioController {
     if (stallWatchdogRunnable != null) return
     val trackedIndex = p.currentMediaItemIndex
     val trackedPos = p.currentPosition.coerceAtLeast(0L)
+    val trackedItem = p.currentMediaItem ?: return
+    val trackedTrackId = trackedItem.mediaId
+    val activeUri = trackedItem.localConfiguration?.uri?.toString().orEmpty()
+    val isLocal = isLocalUri(activeUri)
     val runnable = Runnable {
       stallWatchdogRunnable = null
       val current = player ?: return@Runnable
-      val activeTrack = currentTracks.getOrNull(trackedIndex)
-      val trackedTrackId = activeTrack?.id.orEmpty()
-      val activeUri = activeTrack?.streamUrl.orEmpty()
-      val isLocal = isLocalUri(activeUri)
+      if (current.currentMediaItem?.mediaId != trackedTrackId) {
+        armStallWatchdog(current)
+        return@Runnable
+      }
       when (
         val decision = PlaybackRecoveryPolicy.decideStallTimeout(
           PlaybackRecoveryPolicy.StallContext(
@@ -1242,17 +1239,16 @@ object GraceAudioController {
           )
           // If a track transition or stream stalled in buffering, fall back out of DSP offload for
           // this track, evict any poisoned partial stream cache span, and re-prepare cleanly.
+          // prepare() is a no-op while buffering. Mark recovery before stop() publishes
+          // STATE_IDLE so clients keep their play intent across the renderer reset.
+          val recoveryGen = ++stallRecoveryGeneration
+          stallRecoveryInFlight = true
+          syncRecoveryWakeLock()
+          current.stop()
           offloadDisabledTrackId = trackedTrackId
           applyOffloadPreference(current)
           if (decision.evictCache) {
-            // Track cache eviction under stallRecoveryGeneration (separate from retryGeneration and
-            // cancelStallWatchdog) so STATE_IDLE emitted by current.stop() and unrelated retry resets
-            // do not drop the callback, while explicit user commands (pause/seek/skip) do cancel it.
             cancelPendingPrewarms()
-            val recoveryGen = ++stallRecoveryGeneration
-            stallRecoveryInFlight = true
-            syncRecoveryWakeLock()
-            current.stop()
             current.playWhenReady = true
             evictStreamCacheAndRun(activeUri, { stallRecoveryGeneration == recoveryGen }) {
               val live = player
@@ -1285,18 +1281,21 @@ object GraceAudioController {
               publishState()
             }
           } else {
-            current.seekTo(trackedIndex, trackedPos)
-            current.prepare()
-            current.playWhenReady = true
-            current.play()
-            armStallWatchdog(current)
+            // stop() retains the item, position and playWhenReady.
+            try {
+              current.prepare()
+              armStallWatchdog(current)
+            } finally {
+              stallRecoveryInFlight = false
+              syncRecoveryWakeLock()
+            }
             publishState()
           }
         }
       }
     }
     stallWatchdogRunnable = runnable
-    mainHandler.postDelayed(runnable, PlaybackRecoveryPolicy.BUFFER_STALL_TIMEOUT_MS)
+    mainHandler.postDelayed(runnable, PlaybackRecoveryPolicy.stallTimeoutMs(isLocal, stallRecoveryCount))
   }
 
   private fun scheduleNetworkPoll(
@@ -1458,6 +1457,8 @@ object GraceAudioController {
     val attrs = buildMusicAudioAttributes()
 
     val created = ExoPlayer.Builder(ctx)
+      .setTrackSelector(OffloadTrackSelector(ctx))
+      .setAudioOutputProvider(audioOutputProvider(ctx))
       .setMediaSourceFactory(mediaSourceFactory)
       .setLoadControl(loadControl)
       .setAudioAttributes(attrs, !ignoreAudioFocus)
@@ -1512,15 +1513,10 @@ object GraceAudioController {
         updateVolumeSkipPlaybackState(created)
       }
 
-      override fun onTracksChanged(tracks: Tracks) {
-        applyOffloadPreference(created)
-      }
-
       override fun onPlaybackStateChanged(playbackState: Int) {
         updateVolumeSkipPlaybackState(created)
         when (playbackState) {
           Player.STATE_READY -> {
-            applyOffloadPreference(created)
             cancelAutoRetry()
             cancelStallRecovery()
             stallRecoveryCount = 0
@@ -2255,10 +2251,14 @@ object GraceAudioController {
   }
 
   fun setAacOffloadEnabled(enabled: Boolean) {
+    if (aacOffloadEnabled == enabled) return
     aacOffloadEnabled = enabled
     mainHandler.post {
       if (enabled && audioOffloadEnabled) offloadDisabledTrackId = null
-      player?.let { applyOffloadPreference(it) }
+      player?.let {
+        applyOffloadPreference(it)
+        (it.trackSelector as OffloadTrackSelector).onAacPreferenceChanged()
+      }
     }
   }
 

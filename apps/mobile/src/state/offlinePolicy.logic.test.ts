@@ -141,11 +141,9 @@ describe("mobile offlinePolicy.logic", () => {
     const t2 = makeTrack("env_home::yt_two", "YT Two");
     const t3 = makeTrack("trk_three", "Lib Three");
 
-    expect(computeDesiredOfflineTrackIds("recent", [t1, t2, t3], new Set(), [t1.id, t2.id, t3.id])).toEqual([
-      t1.id,
-      t2.id,
-      t3.id,
-    ]);
+    expect(
+      computeDesiredOfflineTrackIds("recent", [t1, t2, t3], new Set(), [t1.id, t2.id, t3.id]),
+    ).toEqual([t1.id, t2.id, t3.id]);
   });
 
   it("plans pinning the upgraded FLAC track and unpinning the removed od_* track", () => {
@@ -282,6 +280,29 @@ describe("mobile offlinePolicy.logic", () => {
       "trk_keep",
       "trk_third",
     ]);
+  });
+
+  it("keeps an unfavorited current download until another song is selected", () => {
+    const playing = "trk_playing" as TrackId;
+    const next = "trk_next" as TrackId;
+    const input = {
+      desiredIds: [next],
+      pinnedTrackIds: new Set([playing, next]),
+      pinningTrackIds: new Set<TrackId>(),
+      managedPins: new Set<string>([playing, next]),
+    };
+    const unfavorited = planOfflinePolicyReconcile({ ...input, currentTrackId: playing });
+    expect(unfavorited.unpinIds).toEqual([]);
+    expect(unfavorited.staleManagedIds).toEqual([]);
+    const refavorited = planOfflinePolicyReconcile({
+      ...input,
+      desiredIds: [playing, next],
+      currentTrackId: playing,
+    });
+    expect(refavorited.pendingPinIds).toEqual([]);
+    const movedOn = planOfflinePolicyReconcile({ ...input, currentTrackId: next });
+    expect(movedOn.unpinIds).toEqual([playing]);
+    expect(movedOn.staleManagedIds).toEqual([playing]);
   });
 
   it("unions favorites and capped recent tracks without duplicating ids", () => {

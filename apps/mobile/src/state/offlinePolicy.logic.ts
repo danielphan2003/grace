@@ -80,12 +80,16 @@ export function planOfflinePolicyReconcile(input: {
   readonly pinnedTrackIds: ReadonlySet<TrackId>;
   readonly pinningTrackIds: ReadonlySet<TrackId>;
   readonly managedPins: ReadonlySet<string>;
+  readonly currentTrackId?: TrackId | null;
 }): OfflinePolicyReconcilePlan {
   const desiredSet = new Set<string>(input.desiredIds);
   const staleManagedIds: Array<string> = [];
   const unpinIds: Array<TrackId> = [];
 
   for (const id of input.managedPins) {
+    // Retire the selected song's files after leaving it, so favorite changes cannot
+    // replace its artwork or remove audio that the paused player will need again.
+    if (id === input.currentTrackId) continue;
     if (!desiredSet.has(id)) {
       staleManagedIds.push(id);
       if (input.pinnedTrackIds.has(id as TrackId)) {

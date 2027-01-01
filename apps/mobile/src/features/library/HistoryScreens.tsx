@@ -3,13 +3,13 @@ import { useMemo, useState } from "react";
 import type { HistoryExportListen } from "@grace/contracts";
 import { Text, TextInput, View } from "nitro-ui-renderer";
 import type { RootNavigationProp } from "../../navigation/routes.ts";
-import { getGraceStore } from "../../state/graceStore.ts";
+import { getGraceStore, useGraceSelector } from "../../state/graceStore.ts";
 import { M3Button } from "../../ui/M3Button.tsx";
 import { M3ButtonGroup } from "../../ui/M3ButtonGroup.tsx";
 import { M3LoadingIndicator } from "../../ui/M3LoadingIndicator.tsx";
 import { Pressable } from "../../ui/Pressable.tsx";
 import { ScrollPage } from "../../ui/ScrollPage.tsx";
-import { useTheme } from "../../ui/theme.ts";
+import { MINI_PLAYER_HEIGHT, useTheme } from "../../ui/theme.ts";
 import { useOnDevicePlaybackHistory, usePlaybackHistory } from "./playbackHistory.ts";
 import {
   forgetAllSearches,
@@ -140,6 +140,7 @@ export function SearchHistoryPreview(props: {
 
 export function SearchHistoryScreen(props: { readonly navigation: RootNavigationProp }) {
   const theme = useTheme();
+  const hasCurrentTrack = useGraceSelector((state) => state.currentTrack !== null);
   const searches = useSearchHistory();
   const [page, setPage] = useState(0);
   const safePage = Math.min(page, Math.max(0, Math.ceil(searches.length / PAGE_SIZE) - 1));
@@ -148,7 +149,7 @@ export function SearchHistoryScreen(props: { readonly navigation: RootNavigation
     [searches, safePage],
   );
   return (
-    <ScrollPage gap={4}>
+    <ScrollPage gap={4} paddingBottom={hasCurrentTrack ? MINI_PLAYER_HEIGHT + 28 : 28}>
       {searches.length > 0 ? (
         <M3Button variant="text" label="Clear search history" onPress={forgetAllSearches} />
       ) : (
@@ -191,6 +192,7 @@ export function SearchHistoryScreen(props: { readonly navigation: RootNavigation
 
 export function PlaybackHistoryScreen(props: { readonly navigation: RootNavigationProp }) {
   const theme = useTheme();
+  const hasCurrentTrack = useGraceSelector((state) => state.currentTrack !== null);
   const [page, setPage] = useState(0);
   const [source, setSource] = useState<"server" | "device">("server");
   const [pageInput, setPageInput] = useState("");
@@ -200,7 +202,7 @@ export function PlaybackHistoryScreen(props: { readonly navigation: RootNavigati
   const items =
     source === "server" ? history.items : local.slice(page * PAGE_SIZE, (page + 1) * PAGE_SIZE);
   return (
-    <ScrollPage gap={4}>
+    <ScrollPage gap={4} paddingBottom={hasCurrentTrack ? MINI_PLAYER_HEIGHT + 28 : 28}>
       <M3ButtonGroup
         items={[{ label: "Server" }, { label: "On device" }]}
         selectedIndex={source === "server" ? 0 : 1}

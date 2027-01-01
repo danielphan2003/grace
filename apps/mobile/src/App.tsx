@@ -86,6 +86,8 @@ const ConnectedNavigator = memo(function ConnectedNavigator() {
   const showMiniPlayer =
     activeRouteName === "Library" ||
     activeRouteName === "Search" ||
+    activeRouteName === "SearchHistory" ||
+    activeRouteName === "PlaybackHistory" ||
     activeRouteName === "AlbumDetail" ||
     activeRouteName === "ArtistDetail" ||
     activeRouteName === "ArtistChooser" ||

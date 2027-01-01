@@ -132,6 +132,7 @@ export function SearchScreen(props: {
       }
     }, 80);
     return () => {
+      rememberSearch(queryRef.current);
       clearTimeout(timer);
       if (searchDebounceRef.current !== null) {
         clearTimeout(searchDebounceRef.current);

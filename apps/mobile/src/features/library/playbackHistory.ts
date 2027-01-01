@@ -33,6 +33,14 @@ function resourceFor(api: GraceApiClient, key: string): HistoryResource {
   }
   let resource = entries.get(key);
   if (!resource) {
+    if (entries.size >= 32) {
+      for (const [oldKey, old] of entries) {
+        if (old.listeners.size === 0 && !old.loading) {
+          entries.delete(oldKey);
+          break;
+        }
+      }
+    }
     resource = { snapshot: LOADING, updatedAt: 0, loading: false, listeners: new Set() };
     entries.set(key, resource);
   }
@@ -75,8 +83,9 @@ export function usePlaybackHistory(
   enabled = true,
 ): HistorySnapshot {
   useGraceSelector((state) => state.environments);
+  const revision = useGraceSelector((state) => state.telemetryRevision);
   const api = enabled ? getGraceStore().getApiForCapability("streaming") : null;
-  const key = `${page}:${pageSize}:${beforeMs ?? "current"}`;
+  const key = `${page}:${pageSize}:${beforeMs ?? `current-${revision}`}`;
   return useSyncExternalStore(
     (listener) => {
       if (!api) return () => {};

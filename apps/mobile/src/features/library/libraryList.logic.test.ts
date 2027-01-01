@@ -27,6 +27,7 @@ import {
   findSearchTrackActionIndex,
   getFilterableEnvironments,
   groupAlbums,
+  isOnDemandResultFavorite,
   type LibraryListRowState,
   type LibraryListTypes,
   type LibrarySuggestedCard,
@@ -57,6 +58,24 @@ function makeTrack(overrides: Omit<Partial<Track>, "id"> & { readonly id: string
 }
 
 describe("libraryList.logic", () => {
+  it("reflects On Demand favorites, including upgraded library tracks", () => {
+    const virtualId = "od_yt_abcdefghijk" as TrackId;
+    const upgraded = makeTrack({ id: "library-track" });
+    const empty = { favoriteIds: new Set<TrackId>(), onDemand: {} };
+    expect(isOnDemandResultFavorite(empty, "yt_abcdefghijk")).toBe(false);
+    expect(
+      isOnDemandResultFavorite({ ...empty, favoriteIds: new Set([virtualId]) }, "yt_abcdefghijk"),
+    ).toBe(true);
+    const onDemand = {
+      [virtualId]: { upgradedTrack: upgraded },
+    } as GraceClientSnapshot["onDemand"];
+    expect(
+      isOnDemandResultFavorite({ onDemand, favoriteIds: new Set([upgraded.id]) }, "yt_abcdefghijk"),
+    ).toBe(true);
+    expect(
+      isOnDemandResultFavorite({ onDemand, favoriteIds: new Set<TrackId>() }, "yt_abcdefghijk"),
+    ).toBe(false);
+  });
   const tracks = [
     makeTrack({ id: "t1", title: "Zebra", artist: "Beta", album: "First", updatedAtMs: 100 }),
     makeTrack({ id: "t2", title: "Alpha", artist: "Alpha", album: "First", updatedAtMs: 300 }),

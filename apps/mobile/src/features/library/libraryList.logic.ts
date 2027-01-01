@@ -3,6 +3,7 @@ import {
   filterTracksByEnvironment,
   foldSearchText,
   LOCAL_ENVIRONMENT_ID,
+  normalizeOnDemandId,
   searchIndexRevision,
   type EnvironmentId,
   type EnvironmentSummary,
@@ -1016,6 +1017,17 @@ export function selectSearchScreenState(s: GraceClientSnapshot) {
     onDemandSearching: s.onDemandSearching,
     onDemandResults: s.onDemandResults,
   };
+}
+
+export function isOnDemandResultFavorite(
+  state: Pick<GraceClientSnapshot, "favoriteIds" | "onDemand">,
+  resultId: string,
+): boolean {
+  const id = normalizeOnDemandId(resultId);
+  const upgraded = state.onDemand[id]?.upgradedTrack;
+  return (
+    state.favoriteIds.has(id) || (upgraded !== undefined && state.favoriteIds.has(upgraded.id))
+  );
 }
 
 export type SearchScreenState = ReturnType<typeof selectSearchScreenState>;

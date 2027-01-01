@@ -39,6 +39,7 @@ import {
   filterAndSortTracks,
   findSearchTrackActionIndex,
   groupAlbums,
+  isOnDemandResultFavorite,
   resolveLatestSearchTrack,
   type SearchRowTypes,
   selectSearchScreenState,
@@ -49,6 +50,21 @@ import { useSearchScreenList } from "./searchScreenList.ts";
 
 const EMPTY_STRING_SET: ReadonlySet<string> = new Set();
 const NO_TRACKS: ReadonlyArray<Track> = [];
+
+function OnDemandFavoriteButton(props: {
+  readonly id: string;
+  readonly title: string;
+  readonly onPress: () => void;
+}) {
+  const favorite = useGraceSelector((state) => isOnDemandResultFavorite(state, props.id));
+  return (
+    <FavoriteHeartButton
+      favorite={favorite}
+      label={`${favorite ? "Remove" : "Save"} ${props.title} ${favorite ? "from" : "to"} favorites`}
+      onPress={props.onPress}
+    />
+  );
+}
 
 const SearchBackdrop = memo(function SearchBackdrop() {
   const blurredCover = useActiveBlurredCover();
@@ -450,9 +466,9 @@ export function SearchScreen(props: {
                     {formatClock(result.durationMs)}
                   </Text>
                 </Pressable>
-                <FavoriteHeartButton
-                  favorite={false}
-                  label={`Save ${result.title} to favorites`}
+                <OnDemandFavoriteButton
+                  id={result.id}
+                  title={result.title}
                   onPress={() => {
                     triggerHaptic("impact");
                     void store.toggleOnDemandFavorite(result);

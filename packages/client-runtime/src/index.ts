@@ -205,6 +205,7 @@ export {
   type OnDemandUpgradeStatus,
   type OnDemandYoutubeCandidate,
 } from "./parsers.ts";
+export { normalizeOnDemandId } from "./storeSupport.ts";
 export {
   estimateTrackBytes,
   planLookaheadPrefetch,

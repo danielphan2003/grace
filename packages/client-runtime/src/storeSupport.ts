@@ -33,7 +33,6 @@ import type {
   ReplayGainMode,
 } from "./host.ts";
 import {
-  isOnDemandTrackId,
   parseTrack,
   type LyricsDisplayPrefs,
   type OnDemandCatalogSong,
@@ -245,7 +244,7 @@ export interface GraceClientStoreOptions {
 }
 
 export const normalizeOnDemandId = (id: string): TrackId =>
-  (isOnDemandTrackId(id) ? id : `od_${id}`) as TrackId;
+  (id.startsWith("od_") ? id : `od_${id}`) as TrackId;
 
 export const youtubeVideoIdForCatalogSong = (song: OnDemandCatalogSong): string | undefined =>
   song.youtubeVideoId ?? (song.id.startsWith("yt_") ? song.id.slice(3) : undefined);

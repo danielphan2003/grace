@@ -585,7 +585,7 @@ describe("GraceClientStore favorite journal persistence", () => {
       durationMs: 2_000,
     };
     await store.toggleOnDemandFavorite(song);
-    const odId = tid("yt_od_song");
+    const odId = tid("od_yt_od_song");
     expect(store.getSnapshot().favoriteIds.has(odId)).toBe(true);
     expect(store.getSnapshot().favoriteAddedAtMs.get(odId)).toBe(NOW);
     expect(journalEntries(controller, FAVORITE_JOURNAL_STORAGE_KEY)).toEqual([[odId, 1, NOW]]);
@@ -646,6 +646,42 @@ describe("GraceClientStore favorite journal persistence", () => {
     expect(unknownReplay.store.getSnapshot().favoriteIds.has(unknownId)).toBe(false);
     unknownReplay.store.dispose();
     failing.store.dispose();
+    store.dispose();
+  });
+
+  it("saves a YouTube search result favorited from Now Playing with a valid server track ID", async () => {
+    const controller = createStorageController();
+    seedLinked(controller, ["env_main"]);
+    const savedPayloads: Array<{ trackId: string; youtubeVideoId: string; favorite: boolean }> = [];
+    const fallback = makeDefaultFetch("env_main");
+    const fetch: GraceFetchFn = async (url, init) => {
+      if (url.includes("/api/discovery/save") && init?.method === "POST") {
+        const payload = JSON.parse(String(init.body)) as (typeof savedPayloads)[number];
+        savedPayloads.push(payload);
+        if (!/^od_[A-Za-z0-9_-]{1,80}$/u.test(payload.trackId)) {
+          return jsonResponse({ error: "invalid track id" }, 400);
+        }
+        return jsonResponse({ track: makeTrack(payload.trackId), trackIds: [payload.trackId] });
+      }
+      return fallback(url, init);
+    };
+    const { store } = createStore(controller, { fetch });
+    await store.playOnDemand({
+      id: "yt_abcdefghijk",
+      title: "Example",
+      artist: "Artist",
+      album: "Album",
+      durationMs: 2_000,
+      youtubeVideoId: "abcdefghijk",
+    });
+    const trackId = store.getSnapshot().currentTrack?.id;
+    expect(trackId).toBe(tid("od_yt_abcdefghijk"));
+    if (!trackId) throw new Error("Expected a current track");
+    await store.toggleFavorite(trackId);
+    expect(savedPayloads).toMatchObject([
+      { trackId, youtubeVideoId: "abcdefghijk", favorite: true },
+    ]);
+    expect(store.getSnapshot().favoriteIds.has(trackId)).toBe(true);
     store.dispose();
   });
 

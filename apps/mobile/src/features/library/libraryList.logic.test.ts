@@ -58,6 +58,29 @@ function makeTrack(overrides: Omit<Partial<Track>, "id"> & { readonly id: string
 }
 
 describe("libraryList.logic", () => {
+  it("sorts favorites by when they were favorited, regardless of set insertion order", () => {
+    const old = makeTrack({ id: "old", updatedAtMs: 100 });
+    const newest = makeTrack({ id: "new", updatedAtMs: 1 });
+    const input = {
+      tracks: [old, newest],
+      favoriteIds: new Set(["old", "new"]),
+      favoriteAddedAtMs: new Map([
+        ["old", 100],
+        ["new", 200],
+      ]),
+      pinnedTrackIds: new Set<string>(),
+      filter: "Favorites" as const,
+      query: "",
+    };
+    expect(filterAndSortTracks({ ...input, sort: "Newest" }).map((track) => track.id)).toEqual([
+      "new",
+      "old",
+    ]);
+    expect(filterAndSortTracks({ ...input, sort: "Oldest" }).map((track) => track.id)).toEqual([
+      "old",
+      "new",
+    ]);
+  });
   it("reflects On Demand favorites, including upgraded library tracks", () => {
     const virtualId = "od_yt_abcdefghijk" as TrackId;
     const upgraded = makeTrack({ id: "library-track" });

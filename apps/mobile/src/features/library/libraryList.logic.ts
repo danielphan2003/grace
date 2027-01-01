@@ -588,6 +588,7 @@ interface KeyedTrackSortEntry {
 export function filterAndSortTracks(params: {
   readonly tracks: ReadonlyArray<Track>;
   readonly favoriteIds: ReadonlySet<string>;
+  readonly favoriteAddedAtMs?: ReadonlyMap<string, number>;
   readonly pinnedTrackIds: ReadonlySet<string>;
   readonly filter: LibraryFilter;
   readonly sort: LibrarySort;
@@ -630,7 +631,14 @@ export function filterAndSortTracks(params: {
   }
   const favoriteOrder =
     params.filter === "Favorites"
-      ? new Map([...params.favoriteIds].map((id, idx) => [id, idx]))
+      ? new Map(
+          [...params.favoriteIds]
+            .sort(
+              (a, b) =>
+                (params.favoriteAddedAtMs?.get(b) ?? 0) - (params.favoriteAddedAtMs?.get(a) ?? 0),
+            )
+            .map((id, idx) => [id, idx]),
+        )
       : undefined;
   return sortTracks(filtered, params.sort, favoriteOrder);
 }

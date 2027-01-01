@@ -211,6 +211,7 @@ export function LibraryScreen(props: { readonly navigation: RootNavigationProp }
     (s) => ({
       tracks: s.tracks,
       favoriteIds: s.favoriteIds,
+      favoriteAddedAtMs: s.favoriteAddedAtMs,
       pinnedTrackIds: s.pinnedTrackIds,
       pinningTrackIds: s.pinningTrackIds,
       unavailableTrackIds: s.unavailableTrackIds,
@@ -277,6 +278,7 @@ export function LibraryScreen(props: { readonly navigation: RootNavigationProp }
         : filterAndSortTracks({
             tracks: envFilteredTracks,
             favoriteIds: favIdsForFilter,
+            favoriteAddedAtMs: state.favoriteAddedAtMs,
             pinnedTrackIds: pinnedIdsForFilter,
             filter,
             sort,
@@ -288,6 +290,7 @@ export function LibraryScreen(props: { readonly navigation: RootNavigationProp }
     [
       envFilteredTracks,
       favIdsForFilter,
+      state.favoriteAddedAtMs,
       pinnedIdsForFilter,
       filter,
       sort,

@@ -14,6 +14,27 @@ import {
 } from "./store-test-helpers.ts";
 
 describe("GraceClientStore playback", () => {
+  it("stops playback and persists an empty queue when dismissed", () => {
+    const storage = makeStorage();
+    const fakeAudio = makeFakeAudio();
+    const pause = vi.fn(fakeAudio.host.pause);
+    const store = new GraceClientStore({
+      storage,
+      audio: { ...fakeAudio.host, pause },
+      fetch: async () => jsonResponse({}),
+    });
+    store.playQueue([sampleTrack], 0, "Queue", true);
+    store.clearQueue();
+    expect(pause).toHaveBeenCalled();
+    expect(store.getSnapshot().currentTrack).toBeNull();
+    expect(store.getSnapshot().queue).toEqual([]);
+    expect(JSON.parse(storage.getItem("grace.playback.v1") ?? "{}")).toMatchObject({
+      queueIds: [],
+      queueIndex: -1,
+      currentTrackId: null,
+    });
+    store.dispose();
+  });
   it("ignores stale audio ticks from the previous track during an async queue switch", () => {
     const storage = makeStorage();
     const fakeAudio = makeFakeAudio();

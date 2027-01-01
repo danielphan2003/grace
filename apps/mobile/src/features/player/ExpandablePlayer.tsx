@@ -1849,6 +1849,7 @@ export function ExpandablePlayer(props: ExpandablePlayerProps) {
           const nextP = computeMiniExpandProgress(t.y, g.miniTop);
           progressRef.current = nextP;
           applyProgress(nextP);
+          if (t.y > 0) miniPillRef.current?.setTranslation(0, Math.min(t.y, MINI_HEIGHT), 0);
         } else if (axis === "horizontal") {
           const { canNext: allowNext, canMiniPrevious: allowPrev } = queueNavRef.current;
           const offset = resolveMiniHorizontalOffset(t.x, allowNext, allowPrev);

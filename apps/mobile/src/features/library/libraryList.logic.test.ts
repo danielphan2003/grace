@@ -1174,7 +1174,7 @@ describe("libraryList.logic", () => {
       onDemandResults: [],
       bottomSpacerHeight: 20,
     });
-    expect(recent.map((item) => item.key)).toEqual(["hdr-recent", "rec:t1", "rec:t2", "spacer"]);
+    expect(recent.map((item) => item.key)).toEqual(["history-preview", "spacer"]);
     for (const item of recent) {
       if (item.type !== "track") continue;
       expect(Object.keys(item.data).sort()).toEqual(["index", "track"]);
@@ -1253,7 +1253,7 @@ describe("libraryList.logic", () => {
 
     expect(
       buildSearchListItems({ ...input, trimmed: "", matchingTracks: [] }).map((item) => item.key),
-    ).toEqual(["hdr-recent", "empty-recent", "spacer"]);
+    ).toEqual(["history-preview", "spacer"]);
     expect(buildSearchListItems({ ...input, matchingTracks: [] }).map((item) => item.key)).toEqual([
       "hdr-library",
       "empty-library",

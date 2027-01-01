@@ -7,6 +7,7 @@ import { ArtistDetailScreen } from "./features/library/ArtistDetailScreen.tsx";
 import { ArtistDiscographyScreen } from "./features/library/ArtistDiscographyScreen.tsx";
 import { buildAlbumSharedKey } from "./features/library/libraryList.logic.ts";
 import { LibraryScreen } from "./features/library/LibraryScreen.tsx";
+import { PlaybackHistoryScreen, SearchHistoryScreen } from "./features/library/HistoryScreens.tsx";
 import { MemoryDetailScreen } from "./features/library/MemoryDetailScreen.tsx";
 import { SearchScreen } from "./features/library/SearchScreen.tsx";
 import { PairingScreen } from "./features/pairing/PairingScreen.tsx";
@@ -128,6 +129,20 @@ const ConnectedNavigator = memo(function ConnectedNavigator() {
               {({ navigation, route }) => (
                 <SearchScreen navigation={navigation} initialQuery={route.params?.initialQuery} />
               )}
+            </RootStack.Screen>
+
+            <RootStack.Screen
+              name="SearchHistory"
+              options={{ headerShown: true, title: "Search history" }}
+            >
+              {({ navigation }) => <SearchHistoryScreen navigation={navigation} />}
+            </RootStack.Screen>
+
+            <RootStack.Screen
+              name="PlaybackHistory"
+              options={{ headerShown: true, title: "Playback history" }}
+            >
+              {({ navigation }) => <PlaybackHistoryScreen navigation={navigation} />}
             </RootStack.Screen>
 
             <RootStack.Screen

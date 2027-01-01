@@ -46,6 +46,8 @@ import {
   tracksByIdFor,
 } from "./libraryList.logic.ts";
 import { SearchTrackRow, type SearchTrackActions } from "./SearchTrackRow.tsx";
+import { SearchHistoryPreview } from "./HistoryScreens.tsx";
+import { rememberSearch } from "./searchHistory.ts";
 import { useSearchScreenList } from "./searchScreenList.ts";
 
 const EMPTY_STRING_SET: ReadonlySet<string> = new Set();
@@ -94,6 +96,8 @@ export function SearchScreen(props: {
 
   const initialQuery = props.initialQuery?.trim() ?? "";
   const [query, setQuery] = useState(initialQuery);
+  const queryRef = useRef(query);
+  queryRef.current = query;
   const [lyricMatches, setLyricMatches] = useState<{
     readonly query: string;
     readonly tracks: ReadonlyArray<Track>;
@@ -230,6 +234,7 @@ export function SearchScreen(props: {
   const trackActions = useMemo<SearchTrackActions>(
     () => ({
       onPress: (track, index) => {
+        rememberSearch(queryRef.current);
         dismissKeyboard();
         const tracks = matchingTracksRef.current;
         const targetIndex = findSearchTrackActionIndex(tracks, track, index);
@@ -245,6 +250,7 @@ export function SearchScreen(props: {
         }
       },
       onOpenAlbum: (track) => {
+        rememberSearch(queryRef.current);
         dismissKeyboard();
         const latest = resolveLatestSearchTrack(
           matchingTracksRef.current,
@@ -258,6 +264,7 @@ export function SearchScreen(props: {
         });
       },
       onOpenArtist: (track) => {
+        rememberSearch(queryRef.current);
         dismissKeyboard();
         const latest = resolveLatestSearchTrack(
           matchingTracksRef.current,
@@ -289,6 +296,16 @@ export function SearchScreen(props: {
 
   const renderers = useMemo<ListRenderers<SearchRowTypes>>(
     () => ({
+      historyPreview: () => (
+        <SearchHistoryPreview
+          navigation={navigationRef.current}
+          onSelectSearch={(selected) => {
+            rememberSearch(selected);
+            updateQuery(selected);
+            inputRef.current?.setText(selected);
+          }}
+        />
+      ),
       heading: ({ item }) => (
         <View
           layout={{
@@ -330,6 +347,7 @@ export function SearchScreen(props: {
               <Pressable
                 key={album.key}
                 onPress={() => {
+                  rememberSearch(queryRef.current);
                   triggerHaptic("selection");
                   dismissKeyboard();
                   navigationRef.current.navigate("AlbumDetail", {
@@ -373,9 +391,11 @@ export function SearchScreen(props: {
         const onDemandAuthHeader = acquisitionApi.getAuthHeader();
         const handleOnDemandAction = (actionId: string) => {
           if (actionId === "play") {
+            rememberSearch(queryRef.current);
             dismissKeyboard();
             void store.playOnDemand(result);
           } else if (actionId === "favorite") {
+            rememberSearch(queryRef.current);
             void store.toggleOnDemandFavorite(result);
           }
         };
@@ -423,6 +443,7 @@ export function SearchScreen(props: {
               >
                 <Pressable
                   onPress={() => {
+                    rememberSearch(queryRef.current);
                     triggerHaptic("selection");
                     dismissKeyboard();
                     void store.playOnDemand(result);
@@ -470,6 +491,7 @@ export function SearchScreen(props: {
                   id={result.id}
                   title={result.title}
                   onPress={() => {
+                    rememberSearch(queryRef.current);
                     triggerHaptic("impact");
                     void store.toggleOnDemandFavorite(result);
                   }}
@@ -517,6 +539,7 @@ export function SearchScreen(props: {
             icon="arrow_back"
             contentDescription="Back"
             onPress={() => {
+              rememberSearch(queryRef.current);
               triggerHaptic("selection");
               dismissKeyboard();
               props.navigation.goBack();
@@ -551,6 +574,7 @@ export function SearchScreen(props: {
                 iconSize={18}
                 contentDescription="Clear search"
                 onPress={() => {
+                  rememberSearch(queryRef.current);
                   triggerHaptic("selection");
                   updateQuery("");
                   inputRef.current?.setText("");

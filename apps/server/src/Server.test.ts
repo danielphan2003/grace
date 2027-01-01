@@ -3124,6 +3124,15 @@ describe("@grace/server", () => {
             expect(exported.count).toBe(3);
             expect(exported.listens[0]?.listened_at).toBe(Math.floor(baseNow / 1000));
             expect(exported.listens[0]?.track_metadata.track_name).toBe(trackA.title);
+
+            const historyPageRes = yield* webRequest(
+              webHandler,
+              `/api/history/export?limit=1&offset=1&beforeMs=${baseNow - dayMs}`,
+              { headers: { "remote-user": "danie", "remote-groups": "admins" } },
+            );
+            const historyPage = yield* jsonAs<ListenBrainzExportResponse>(historyPageRes);
+            expect(historyPage.count).toBe(1);
+            expect(historyPage.listens[0]?.track_metadata.track_name).toBe(trackB.title);
           }),
         ),
         Effect.provide(BunServices.layer),

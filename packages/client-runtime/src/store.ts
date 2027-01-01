@@ -6477,6 +6477,9 @@ export class GraceClientStore {
   }
 
   clearQueue(): void {
+    if (this.telemetry.getActiveTrackId() !== null) {
+      this.finishActiveTelemetry("in_app");
+    }
     this.autoPlayIntent = false;
     this.pendingPlaybackRestore = null;
     this.unshuffledQueue = [];

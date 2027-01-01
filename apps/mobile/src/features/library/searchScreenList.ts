@@ -11,6 +11,7 @@ import {
 function createSearchListDataSource(): ListDataSource<SearchRowTypes> {
   return new ListDataSource<SearchRowTypes>({
     isContentEqualByType: {
+      historyPreview: () => true,
       heading: (a, b) =>
         a.data.title === b.data.title &&
         a.data.icon === b.data.icon &&

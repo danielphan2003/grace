@@ -21,6 +21,7 @@ import type {
   PlaybackQueueState,
   PlaybackQueueStatePatch,
   PlaybackSkipSource,
+  PlaybackTelemetryEvent,
   PlaybackTrigger,
   ProviderEnvironmentUpdate,
   ProviderSettingsResponse,
@@ -5782,6 +5783,14 @@ export class GraceClientStore {
     this.telemetryFlushTimer = undefined;
     this.telemetry.resetLocalData();
     this.emit({ telemetryRevision: this.telemetry.getRevision() });
+  }
+
+  getOnDevicePlaybackHistory(): ReadonlyArray<PlaybackTelemetryEvent> {
+    return this.telemetry.getEvents().filter((event) => {
+      if (!event.trackId || event.playedMs <= 0) return false;
+      const origin = this.getTrackOrigin(event.trackId);
+      return origin.environmentId === LOCAL_ENVIRONMENT_ID || isOnDemandTrackId(origin.rawTrackId);
+    });
   }
 
   getSuggestions(limit = 8): ReadonlyArray<TrackSuggestion<Track>> {

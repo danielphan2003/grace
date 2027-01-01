@@ -9,6 +9,7 @@ import type {
   CreateMusicMemoryInput,
   FederatedGlobalModelResponse,
   FederatedModelUpdateInput,
+  HistoryExportResponse,
   HistoryMlPriorsResponse,
   IdentifySongInput,
   IdentifySongResponse,
@@ -766,6 +767,22 @@ export class GraceApiClient {
     return this.runWithSignal(playback.history({ query: { limit } }), signal, {
       label: "Could not load listening history",
     });
+  }
+
+  async getPlaybackHistory(
+    limit = 100,
+    offset = 0,
+    beforeMs?: number,
+  ): Promise<HistoryExportResponse> {
+    const { playback } = this.clients();
+    return this.run(
+      playback.historyExport({
+        query: { limit, offset, ...(beforeMs === undefined ? {} : { beforeMs }) },
+      }),
+      {
+        label: "Could not load playback history",
+      },
+    );
   }
 
   async getListeningStats(

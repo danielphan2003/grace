@@ -8,6 +8,8 @@ export type DiscographyFilter = "all" | "library" | "album" | "ep";
 export type RootStackParamList = {
   Library: undefined;
   Search: { readonly initialQuery?: string } | undefined;
+  SearchHistory: undefined;
+  PlaybackHistory: undefined;
   AlbumDetail: { readonly album: string; readonly artist: string; readonly seedTrackId: string };
   ArtistDetail: { readonly artist: string };
   ArtistChooser: { readonly artists: ReadonlyArray<string> };

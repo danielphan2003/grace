@@ -734,6 +734,8 @@ export class LibraryStore extends Context.Service<
     readonly exportPlayEvents: (
       userId: UserId,
       limit?: number,
+      offset?: number,
+      beforeMs?: number,
     ) => Effect.Effect<ReadonlyArray<PlayEventEntry>, LibraryStoreError>;
     readonly getHistoryMlPriors: (
       userId: UserId,
@@ -5103,7 +5105,8 @@ const make = Effect.gen(function* () {
     }
 
     const fullRow = yield* readQueueRow(writer, userId);
-    const existingCount = fullRow !== undefined ? (yield* decodeTrackIdsJson(fullRow.track_ids_json)).length : 0;
+    const existingCount =
+      fullRow !== undefined ? (yield* decodeTrackIdsJson(fullRow.track_ids_json)).length : 0;
     const boundedIndex =
       existingCount === 0
         ? -1
@@ -7868,6 +7871,8 @@ const make = Effect.gen(function* () {
   const exportPlayEvents = Effect.fn("LibraryStore.exportPlayEvents")(function* (
     userId: UserId,
     limit = 10_000,
+    offset = 0,
+    beforeMs = Number.MAX_SAFE_INTEGER,
   ) {
     const clampedLimit = clampLimit(limit, 100_000);
     const rows = yield* reader
@@ -7875,10 +7880,10 @@ const make = Effect.gen(function* () {
         `SELECT ${PLAY_EVENT_SELECT}
       FROM play_events p
       LEFT JOIN tracks t ON t.id = p.track_id
-      WHERE p.user_id = ?
+      WHERE p.user_id = ? AND p.played_at_ms <= ?
       ORDER BY p.played_at_ms DESC, p.id DESC
-      LIMIT ?`,
-        [userId, clampedLimit],
+      LIMIT ? OFFSET ?`,
+        [userId, beforeMs, clampedLimit, Math.max(0, Math.trunc(offset))],
       )
       .pipe(Effect.flatMap(decodePlayEventRows));
     return rows.map(rowToPlayEventEntry);

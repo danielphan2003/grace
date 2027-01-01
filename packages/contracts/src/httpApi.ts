@@ -621,6 +621,8 @@ export class GracePlaybackHttpApi extends HttpApiGroup.make("playback")
     HttpApiEndpoint.get("historyExport", "/api/history/export", {
       query: {
         limit: Schema.optionalKey(Schema.Int),
+        offset: Schema.optionalKey(Schema.Int),
+        beforeMs: Schema.optionalKey(Schema.Int),
       },
       success: HistoryExportResponse,
       error: AuthReadErrors,

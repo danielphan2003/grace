@@ -1416,7 +1416,11 @@ const apiRoutes = Effect.gen(function* () {
     const url = requestUrl(request);
     const limitParam = Number.parseInt(url.searchParams.get("limit") ?? "10000", 10);
     const limit = Number.isFinite(limitParam) ? limitParam : 10_000;
-    const events = yield* store.exportPlayEvents(user.id, limit);
+    const offsetParam = Number.parseInt(url.searchParams.get("offset") ?? "0", 10);
+    const offset = Number.isSafeInteger(offsetParam) ? Math.max(0, offsetParam) : 0;
+    const beforeParam = Number.parseInt(url.searchParams.get("beforeMs") ?? "", 10);
+    const beforeMs = Number.isSafeInteger(beforeParam) ? Math.max(0, beforeParam) : undefined;
+    const events = yield* store.exportPlayEvents(user.id, limit, offset, beforeMs);
     const exportedAtMs = yield* Clock.currentTimeMillis;
     return yield* HttpConditional.jsonResponse(request, {
       format: "listenbrainz",

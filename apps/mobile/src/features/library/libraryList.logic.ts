@@ -1085,6 +1085,7 @@ export function resolveLatestSearchTrack(
 }
 
 export type SearchRowTypes = {
+  readonly historyPreview: Record<string, never>;
   readonly heading: {
     readonly title: string;
     readonly icon?: "public";
@@ -1139,20 +1140,7 @@ export function buildSearchListItems(
   };
 
   if (input.trimmed.length === 0) {
-    rows.push({
-      key: "hdr-recent",
-      type: "heading",
-      data: { title: "Recently played" },
-    });
-    if (input.matchingTracks.length === 0) {
-      rows.push({
-        key: "empty-recent",
-        type: "empty",
-        data: { message: "Recently played songs will appear here." },
-      });
-    } else {
-      pushTrackRows("rec", input.matchingTracks);
-    }
+    rows.push({ key: "history-preview", type: "historyPreview", data: {} });
   } else {
     const seenAlbumKeys = new Set<string>();
     const albums = input.matchingAlbums.filter((album) => {

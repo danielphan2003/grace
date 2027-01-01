@@ -51,3 +51,7 @@ export {
   type SheetMorphFrame,
   type SubSurfaceTransitionFrame,
 } from "@grace/client-runtime";
+
+export function shouldDismissMiniPlayer(dy: number, velocityY: number): boolean {
+  return dy >= 24 && (dy >= 60 || velocityY >= 800);
+}

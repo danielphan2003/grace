@@ -32,6 +32,7 @@ import {
   resolveMiniHorizontalCommit,
   resolveMiniHorizontalOffset,
   resolveMiniPanAxis,
+  shouldDismissMiniPlayer,
   rubberBand,
 } from "./playerMotion.logic.ts";
 
@@ -52,6 +53,13 @@ function makeTrack(id: string): Track {
 }
 
 describe("playerMotion.logic", () => {
+  it("dismisses the mini player only for deliberate downward swipes", () => {
+    expect(shouldDismissMiniPlayer(60, 0)).toBe(true);
+    expect(shouldDismissMiniPlayer(24, 800)).toBe(true);
+    expect(shouldDismissMiniPlayer(23, 1200)).toBe(false);
+    expect(shouldDismissMiniPlayer(40, 100)).toBe(false);
+    expect(shouldDismissMiniPlayer(-80, -1000)).toBe(false);
+  });
   it("formats clocks safely for edge values", () => {
     expect(formatClock(0)).toBe("0:00");
     expect(formatClock(-500)).toBe("0:00");

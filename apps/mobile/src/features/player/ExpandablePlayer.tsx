@@ -98,6 +98,7 @@ import {
   resolveMiniHorizontalCommit,
   resolveMiniHorizontalOffset,
   resolveMiniPanAxis,
+  shouldDismissMiniPlayer,
 } from "./playerMotion.logic.ts";
 import { PlayerLyricsView, PlayerQueueList, PlayerSeekBar } from "./PlayerPanels.tsx";
 
@@ -1810,7 +1811,7 @@ export function ExpandablePlayer(props: ExpandablePlayerProps) {
     dampingRatio: 0.92,
   });
 
-  // Mini player gestures: vertical swipe up morphs 1:1 into Now Playing; horizontal swipe switches track.
+  // Mini player gestures expand, dismiss playback, or switch tracks.
   const miniPanRecognizers = useMemo(() => {
     const pan = new PanGestureRecognizer();
     const velocityTracker = createGestureVelocityTracker();
@@ -1870,6 +1871,13 @@ export function ExpandablePlayer(props: ExpandablePlayerProps) {
         const v = velocityTracker.velocity(nowMs);
 
         if (axis === "vertical") {
+          if (!cancelled && shouldDismissMiniPlayer(t.y, v.vy)) {
+            triggerHaptic("selection");
+            progressRef.current = 0;
+            applyProgress(0);
+            store.clearQueue();
+            return;
+          }
           const { open } = cancelled
             ? { open: false }
             : resolveExpansionSettle(progressRef.current, v.vy, false, t.y);
@@ -1940,6 +1948,7 @@ export function ExpandablePlayer(props: ExpandablePlayerProps) {
     applyProgress,
     animateToExpanded,
     switchTrackDirection,
+    store,
   ]);
 
   const miniTapRecognizers = useMemo(() => {

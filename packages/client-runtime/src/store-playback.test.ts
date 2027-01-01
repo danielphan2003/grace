@@ -14,6 +14,44 @@ import {
 } from "./store-test-helpers.ts";
 
 describe("GraceClientStore playback", () => {
+  it("stops playback and persists an empty queue when dismissed", () => {
+    const storage = makeStorage();
+    const fakeAudio = makeFakeAudio();
+    const pause = vi.fn(fakeAudio.host.pause);
+    const store = new GraceClientStore({
+      storage,
+      audio: { ...fakeAudio.host, pause },
+      fetch: async () => jsonResponse({}),
+    });
+    store.playQueue([sampleTrack], 0, "Queue", true);
+    fakeAudio.emitSnapshot(
+      makeAudioSnapshot({
+        isPlaying: true,
+        positionMs: 15_000,
+        durationMs: sampleTrack.durationMs,
+        currentIndex: 0,
+        activeTrackId: sampleTrack.id,
+      }),
+    );
+    store.clearQueue();
+    expect(pause).toHaveBeenCalled();
+    expect(store.getSnapshot().currentTrack).toBeNull();
+    expect(store.getSnapshot().queue).toEqual([]);
+    expect(JSON.parse(storage.getItem("grace.playback.v1") ?? "{}")).toMatchObject({
+      queueIds: [],
+      queueIndex: -1,
+      currentTrackId: null,
+    });
+    store.flushPersistence();
+    const history = JSON.parse(storage.getItem("grace.telemetry.local.v1") ?? "[]") as Array<{
+      trackId: string;
+      playedMs: number;
+    }>;
+    expect(history).toHaveLength(1);
+    expect(history[0]?.trackId).toBe(sampleTrack.id);
+    expect(history[0]?.playedMs).toBeGreaterThan(0);
+    store.dispose();
+  });
   it("ignores stale audio ticks from the previous track during an async queue switch", () => {
     const storage = makeStorage();
     const fakeAudio = makeFakeAudio();

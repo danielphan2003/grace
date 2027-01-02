@@ -1,8 +1,8 @@
 diff --git a/Package.swift b/Package.swift
-index 1a9e554..0624ad9 100644
+index 8432c45..af4bab8 100644
 --- a/Package.swift
 +++ b/Package.swift
-@@ -77,6 +77,14 @@ let package = Package(
+@@ -82,6 +82,14 @@ let package = Package(
          .unsafeFlags(["-I${GENERATED_MODULEMAP_DIR}", "-fno-modules"])
        ]
      ),
@@ -18,10 +18,10 @@ index 1a9e554..0624ad9 100644
    cxxLanguageStandard: .cxx20
  )
 diff --git a/Sources/NitroUIRenderer/Components/HybridLabel.swift b/Sources/NitroUIRenderer/Components/HybridLabel.swift
-index a1e022a..8145b20 100644
+index 1b9beda..94a3b5b 100644
 --- a/Sources/NitroUIRenderer/Components/HybridLabel.swift
 +++ b/Sources/NitroUIRenderer/Components/HybridLabel.swift
-@@ -2,6 +2,122 @@ internal import NitroModules
+@@ -3,6 +3,122 @@ internal import NitroUIErrorReporting
  internal import UIKit
  internal import NitroLayout
  
@@ -144,7 +144,7 @@ index a1e022a..8145b20 100644
  final class HybridLabel: HybridLabelSpec {
    typealias AllowedChildrenType = Never
  
-@@ -9,24 +125,38 @@ final class HybridLabel: HybridLabelSpec {
+@@ -10,24 +126,38 @@ final class HybridLabel: HybridLabelSpec {
    let layoutNode: LayoutNode
    var parentReference: (any HybridViewSpec)?
    var gestureRecognizers: [any HybridGestureRecognizerSpec] = []
@@ -192,7 +192,7 @@ index a1e022a..8145b20 100644
        var measuredWidth = Float(measuredSize.width)
        var measuredHeight = Float(measuredSize.height)
  
-@@ -50,58 +180,105 @@ final class HybridLabel: HybridLabelSpec {
+@@ -51,58 +181,105 @@ final class HybridLabel: HybridLabelSpec {
    func setFrame(frame: Frame) throws {
      // setFrame gets called when we are done calculating the layout
      // For the text content we have to consider any insets, which we are applying here
@@ -327,136 +327,11 @@ index a1e022a..8145b20 100644
      guard fontSize.isFinite && fontSize > 0 else {
        throw RuntimeError("fontSize must be a positive, finite number.")
      }
-@@ -116,12 +293,6 @@ final class HybridLabel: HybridLabelSpec {
-         throw RuntimeError("lineHeight must be a positive, finite number.")
-       }
-     }
--    if iosRenderer == .coreText {
--      guard lines == 1 else {
--        throw RuntimeError("iosRenderer \"core-text\" draws a single line. Set numberOfLines to 1 or use the \"label\" renderer.")
--      }
--    }
--
-     let resolvedFont: UIFont
-     if let font {
-       resolvedFont = try AssetFonts.load(name: font, size: fontSize)
-@@ -129,30 +300,16 @@ final class HybridLabel: HybridLabelSpec {
-       let weight = fontWeight.toUIFontWeight()
-       resolvedFont = UIFont.systemFont(ofSize: fontSize, weight: weight)
-     }
--    let textColor = UIColor(rgba: rgba)
-+    return (resolvedFont, UIColor(rgba: rgba), lines)
-+  }
- 
--    switch iosRenderer {
--    case .label:
--      let paragraph = NSMutableParagraphStyle()
--      paragraph.alignment = view.resolvedParagraphAlignment
--      paragraph.lineBreakMode = ellipsizeMode == .tail ? .byTruncatingTail : .byClipping
--      if let lineHeight {
--        paragraph.minimumLineHeight = lineHeight
--        paragraph.maximumLineHeight = lineHeight
-+  func afterUpdate() throws {
-+    guard needsTextUpdate || needsStyleUpdate else { return }
-+    if iosRenderer == .coreText {
-+      let (resolvedFont, textColor, lines) = try resolvedStyle()
-+      guard lines == 1 else {
-+        throw RuntimeError("iosRenderer \"core-text\" draws a single line. Set numberOfLines to 1 or use the \"label\" renderer.")
-       }
--      let attributes: [NSAttributedString.Key: Any] = [
--        .font: resolvedFont,
--        .foregroundColor: textColor,
--        .paragraphStyle: paragraph,
--      ]
--      let attributedText = NSAttributedString(string: content ?? "", attributes: attributes)
--      view.font = resolvedFont
--      view.textColor = textColor
--      view.numberOfLines = lines
--      view.lineBreakMode = paragraph.lineBreakMode
--      view.attributedText = attributedText
--      layoutNode.markDirty()
--    case .coreText:
-       let style = TextLine.Style(font: resolvedFont,
-                                  color: textColor.cgColor,
-                                  alignment: view.paragraphAlignment,
-@@ -160,13 +317,70 @@ final class HybridLabel: HybridLabelSpec {
-                                  lineHeight: lineHeight.map { CGFloat($0) })
-       lineStyle = style
-       showLine(style: style)
-+      needsStyleUpdate = false
-+      needsTextUpdate = false
-+      return
-+    }
-+    if needsStyleUpdate {
-+      let (resolvedFont, textColor, lines) = try resolvedStyle()
-+      let alignment = view.resolvedParagraphAlignment
-+      let lineBreakMode: NSLineBreakMode = ellipsizeMode == .tail ? .byTruncatingTail : .byClipping
-+
-+      if view.font != resolvedFont { view.font = resolvedFont }
-+      if view.textColor != textColor { view.textColor = textColor }
-+      if view.numberOfLines != lines { view.numberOfLines = lines }
-+      if view.lineBreakMode != lineBreakMode { view.lineBreakMode = lineBreakMode }
-+      if view.textAlignment != alignment { view.textAlignment = alignment }
-+
-+      measureCache.styleKey = LabelStyleKey(
-+        fontSize: fontSize,
-+        fontWeight: fontWeight.toUIFontWeight().rawValue,
-+        font: font,
-+        lineHeight: lineHeight,
-+        lines: lines,
-+        ellipsizeTail: ellipsizeMode == .tail
-+      )
-+
-+      if let lineHeight {
-+        let paragraph = NSMutableParagraphStyle()
-+        paragraph.alignment = alignment
-+        paragraph.lineBreakMode = lineBreakMode
-+        paragraph.minimumLineHeight = lineHeight
-+        paragraph.maximumLineHeight = lineHeight
-+        cachedAttributes = [
-+          .font: resolvedFont,
-+          .foregroundColor: textColor,
-+          .paragraphStyle: paragraph,
-+        ]
-+        measureCache.singleLineFontAttrs = nil
-+        appliedAttributed = true
-+      } else {
-+        cachedAttributes = nil
-+        measureCache.singleLineFontAttrs = [.font: resolvedFont]
-+        if appliedAttributed {
-+          view.attributedText = nil
-+          appliedAttributed = false
-+        }
-+      }
-+      needsStyleUpdate = false
-     }
-+
-+    let content = _text ?? ""
-+    measureCache.content = content
-+    measureCache.hasNewline = content.utf8.contains(UInt8(ascii: "\n"))
-+    if let cachedAttributes {
-+      view.attributedText = NSAttributedString(string: content, attributes: cachedAttributes)
-+    } else {
-+      view.text = content
-+    }
-+    measureCache.invalidate()
-+    layoutNode.markDirty()
-     needsTextUpdate = false
-   }
- 
--  /// Shows `content` as the `core-text` line and requests layout when the line's size changed.
-+  /// Shows the text as the `core-text` line and requests layout when the line's size changed.
-   private func showLine(style: TextLine.Style) {
--    let line = TextLine(text: content, style: style, reusing: view.line)
-+    let line = TextLine(text: _text, style: style, reusing: view.line)
-     view.line = line
-     let size = line?.size(displayScale: view.displayScale) ?? .zero
-     guard size != lineSize else { return }
 diff --git a/Sources/NitroUIRenderer/Components/Image/CustomImageView.swift b/Sources/NitroUIRenderer/Components/Image/CustomImageView.swift
-index e0ae5c9..d2171c2 100644
+index a3bf0f0..4bee1d9 100644
 --- a/Sources/NitroUIRenderer/Components/Image/CustomImageView.swift
 +++ b/Sources/NitroUIRenderer/Components/Image/CustomImageView.swift
-@@ -7,7 +7,16 @@ final class CustomImageView: UIImageView, ShadowContentHost {
+@@ -9,7 +9,16 @@ final class CustomImageView: UIImageView, ShadowContentHost {
    // The image as loaded. A tint shows it as a template image instead.
    private var source: UIImage?
    var tint: UIColor? {
@@ -474,7 +349,7 @@ index e0ae5c9..d2171c2 100644
    }
  
    // UIKit reads this getter to draw, so it returns the image as shown.
-@@ -79,6 +88,8 @@ final class CustomImageView: UIImageView, ShadowContentHost {
+@@ -81,6 +90,8 @@ final class CustomImageView: UIImageView, ShadowContentHost {
  
    init() {
      super.init(image: nil)
@@ -483,7 +358,7 @@ index e0ae5c9..d2171c2 100644
    }
  
    required init?(coder: NSCoder) {
-@@ -134,7 +145,7 @@ final class CustomImageView: UIImageView, ShadowContentHost {
+@@ -136,7 +147,7 @@ final class CustomImageView: UIImageView, ShadowContentHost {
  
    override func layoutSubviews() {
      super.layoutSubviews()
@@ -492,7 +367,7 @@ index e0ae5c9..d2171c2 100644
      attachedSize = bounds.size
      do {
        try delegate?.layoutSizeDidChange()
-@@ -146,7 +157,10 @@ final class CustomImageView: UIImageView, ShadowContentHost {
+@@ -148,7 +159,10 @@ final class CustomImageView: UIImageView, ShadowContentHost {
    override func traitCollectionDidChange(_ previousTraitCollection: UITraitCollection?) {
      super.traitCollectionDidChange(previousTraitCollection)
      if traitCollection.displayScale != previousTraitCollection?.displayScale { updateShadowRasterizationScale() }
@@ -505,34 +380,10 @@ index e0ae5c9..d2171c2 100644
      do {
        try delegate?.displayTraitsDidChange()
 diff --git a/Sources/NitroUIRenderer/Components/Image/HybridImageLoader.swift b/Sources/NitroUIRenderer/Components/Image/HybridImageLoader.swift
-index 1ef0a92..5dd082c 100644
+index 9837cf9..162bb1c 100644
 --- a/Sources/NitroUIRenderer/Components/Image/HybridImageLoader.swift
 +++ b/Sources/NitroUIRenderer/Components/Image/HybridImageLoader.swift
-@@ -6,9 +6,23 @@
- //
- 
- import Foundation
-+import QuartzCore
- import UIKit
- internal import NitroModules
- 
-+private struct ImageCacheKey: Hashable {
-+  let target: ImageDecodeTarget?
-+  let userInterfaceStyle: Int
-+  let displayScale: Int
-+
-+  init(target: ImageDecodeTarget?, traits: UITraitCollection) {
-+    self.target = target
-+    self.userInterfaceStyle = traits.userInterfaceStyle.rawValue
-+    let scale = traits.displayScale > 0 ? traits.displayScale : UIScreen.main.scale
-+    self.displayScale = Int((scale * 100).rounded())
-+  }
-+}
-+
- final class HybridImageLoader: HybridImageLoaderSpec {
-   typealias LoadFunc = any Callback<(), any Promise<ImageSource>>
- 
-@@ -16,12 +30,8 @@ final class HybridImageLoader: HybridImageLoaderSpec {
+@@ -17,12 +17,8 @@ final class HybridImageLoader: HybridImageLoaderSpec {
    private let allowCaching: Bool
    let decodeOnLoad: Bool
    private var sourceTask: Task<ImageLoaderSource, Error>?
@@ -547,7 +398,7 @@ index 1ef0a92..5dd082c 100644
    private var cacheToken = ImageRequestToken()
    private let requests = NSMapTable<UIImageView, ImageRequestToken>.weakToStrongObjects()
  
-@@ -67,7 +77,8 @@ final class HybridImageLoader: HybridImageLoaderSpec {
+@@ -68,7 +64,8 @@ final class HybridImageLoader: HybridImageLoaderSpec {
      cacheToken = ImageRequestToken()
      requests.removeAllObjects()
      sourceTask = nil
@@ -557,7 +408,7 @@ index 1ef0a92..5dd082c 100644
    }
  
    func loadImage() throws -> any Promise<any HybridImageSpec> {
-@@ -79,28 +90,35 @@ final class HybridImageLoader: HybridImageLoaderSpec {
+@@ -80,28 +77,35 @@ final class HybridImageLoader: HybridImageLoaderSpec {
  
    @MainActor
    private func image(for target: ImageDecodeTarget?, traits: UITraitCollection) -> any Promise<any HybridImageSpec> {
@@ -603,7 +454,7 @@ index 1ef0a92..5dd082c 100644
      return result
    }
  
-@@ -159,28 +177,41 @@ final class HybridImageLoader: HybridImageLoaderSpec {
+@@ -160,28 +164,41 @@ final class HybridImageLoader: HybridImageLoaderSpec {
      return try HybridImage(uiImage: prepared)
    }
  
@@ -658,7 +509,7 @@ index 1ef0a92..5dd082c 100644
        return
      }
      if clearOnMiss { imageView.image = nil }
-@@ -192,7 +223,10 @@ final class HybridImageLoader: HybridImageLoaderSpec {
+@@ -193,7 +210,10 @@ final class HybridImageLoader: HybridImageLoaderSpec {
          guard isCurrent(), let promise = self?.image(for: target, traits: traits) else { return }
          let image = try await promise.await()
          guard isCurrent() else { return }
@@ -670,31 +521,10 @@ index 1ef0a92..5dd082c 100644
          guard isCurrent() else { return }
          // A view that keeps its bitmap on a hidden screen asks again when it returns.
 diff --git a/Sources/NitroUIRenderer/Components/Image/HybridImageView.swift b/Sources/NitroUIRenderer/Components/Image/HybridImageView.swift
-index 82c6588..4fd05b8 100644
+index ae6269b..3a03c9d 100644
 --- a/Sources/NitroUIRenderer/Components/Image/HybridImageView.swift
 +++ b/Sources/NitroUIRenderer/Components/Image/HybridImageView.swift
-@@ -30,14 +30,20 @@ final class HybridImageView: HybridImageViewSpec, ViewLifecycleDelegate {
-     try imageView.setDropShadows(shadows)
-   }
- 
-+  private var tintRgba: UInt32?
-+
-   func setTintColor(color: Double?) throws {
-     guard let color else {
-+      guard tintRgba != nil else { return }
-+      tintRgba = nil
-       imageView.tint = nil
-       return
-     }
-     guard let rgba = UInt32(exactly: color) else {
-       throw RuntimeError("Invalid tint color \(color): expected an integer between 0 and 0xffffffff in 0xRRGGBBAA format.")
-     }
-+    guard tintRgba != rgba else { return }
-+    tintRgba = rgba
-     imageView.tint = UIColor(rgba: rgba)
-   }
- 
-@@ -107,12 +113,13 @@ final class HybridImageView: HybridImageViewSpec, ViewLifecycleDelegate {
+@@ -102,12 +102,13 @@ final class HybridImageView: HybridImageViewSpec, ViewLifecycleDelegate {
        view.image = image.uiImage
      case .second(let loader):
        imageLoader = loader
@@ -724,7 +554,7 @@ index ac64704..55d4c5f 100644
    let height: CGFloat
    let contain: Bool
 diff --git a/Sources/NitroUIRenderer/Components/List/HybridListView.swift b/Sources/NitroUIRenderer/Components/List/HybridListView.swift
-index cc7d74d..fccc104 100644
+index 19b9057..18821a4 100644
 --- a/Sources/NitroUIRenderer/Components/List/HybridListView.swift
 +++ b/Sources/NitroUIRenderer/Components/List/HybridListView.swift
 @@ -126,8 +126,30 @@ final class HybridListView: HybridListViewSpec {
@@ -809,101 +639,10 @@ index 7a200d3..6d091ee 100644
    }
  
 diff --git a/Sources/NitroUIRenderer/Components/List/NativeListCollectionView.swift b/Sources/NitroUIRenderer/Components/List/NativeListCollectionView.swift
-index 2cff4bc..02f581b 100644
+index 56befd2..96cbd8d 100644
 --- a/Sources/NitroUIRenderer/Components/List/NativeListCollectionView.swift
 +++ b/Sources/NitroUIRenderer/Components/List/NativeListCollectionView.swift
-@@ -1,9 +1,88 @@
- internal import Dispatch
- internal import NitroModules
-+internal import QuartzCore
- internal import UIKit
- 
--final class NativeListCollectionView: UICollectionView, UICollectionViewDelegate {
--  private let flowLayout: UICollectionViewFlowLayout
-+/// A List that can pin to its end like a chat, set from native modules that wrap it.
-+public protocol EndAnchoredList: AnyObject {
-+  var anchorsToEnd: Bool { get set }
-+  /// Resting at the end: the list keeps it there itself as content and insets change.
-+  var isPinnedToEnd: Bool { get }
-+  func scrollToEnd(animated: Bool)
-+}
-+
-+private final class NativeListFlowLayout: UICollectionViewFlowLayout {
-+  override func shouldInvalidateLayout(
-+    forPreferredLayoutAttributes preferredAttributes: UICollectionViewLayoutAttributes,
-+    withOriginalAttributes originalAttributes: UICollectionViewLayoutAttributes
-+  ) -> Bool {
-+    guard let cv = collectionView as? NativeListCollectionView else {
-+      return super.shouldInvalidateLayout(
-+        forPreferredLayoutAttributes: preferredAttributes,
-+        withOriginalAttributes: originalAttributes
-+      )
-+    }
-+    let delta = cv.isHorizontal
-+      ? abs(preferredAttributes.size.width - originalAttributes.size.width)
-+      : abs(preferredAttributes.size.height - originalAttributes.size.height)
-+    return delta > 0.5
-+  }
-+
-+  override func invalidationContext(
-+    forPreferredLayoutAttributes preferredAttributes: UICollectionViewLayoutAttributes,
-+    withOriginalAttributes originalAttributes: UICollectionViewLayoutAttributes
-+  ) -> UICollectionViewLayoutInvalidationContext {
-+    let context = super.invalidationContext(
-+      forPreferredLayoutAttributes: preferredAttributes,
-+      withOriginalAttributes: originalAttributes
-+    )
-+    guard let cv = collectionView as? NativeListCollectionView, !cv.isHorizontal else {
-+      return context
-+    }
-+    let deltaH = preferredAttributes.size.height - originalAttributes.size.height
-+    guard abs(deltaH) > 0.5 else { return context }
-+
-+    let minOffset = -cv.adjustedContentInset.top
-+    guard cv.contentOffset.y > minOffset + 1, !cv.isPinnedToEnd else {
-+      context.contentOffsetAdjustment = CGPoint(x: context.contentOffsetAdjustment.x, y: 0)
-+      return context
-+    }
-+
-+    // Use the visible top below the navigation bar (not raw bounds.minY), and anchor against the
-+    // item index the user was reading so fast upward flings compensate every newly-sized cell above
-+    // it without flickering or fighting kinetic deceleration.
-+    let visibleTop = cv.bounds.minY + cv.adjustedContentInset.top
-+    let strictlyAbove = originalAttributes.frame.maxY <= visibleTop + 1
-+    let isScrolling = cv.isDragging || cv.isDecelerating
-+    let aboveVisibleAnchor: Bool
-+    if cv.anchorsToEnd, let anchorIndex = cv.visibleAnchorItemIndex,
-+      originalAttributes.indexPath.item < anchorIndex
-+    {
-+      aboveVisibleAnchor = isScrolling || originalAttributes.frame.minY < visibleTop - 1
-+    } else if cv.visibleAnchorItemIndex == nil {
-+      aboveVisibleAnchor =
-+        isScrolling
-+        && originalAttributes.frame.minY < visibleTop + 1
-+        && originalAttributes.frame.midY < cv.bounds.midY
-+    } else {
-+      aboveVisibleAnchor = false
-+    }
-+
-+    if strictlyAbove || aboveVisibleAnchor {
-+      let clampedDelta = max(minOffset - cv.contentOffset.y, deltaH)
-+      context.contentOffsetAdjustment = CGPoint(
-+        x: context.contentOffsetAdjustment.x,
-+        y: clampedDelta
-+      )
-+    } else {
-+      context.contentOffsetAdjustment = CGPoint(x: context.contentOffsetAdjustment.x, y: 0)
-+    }
-+    return context
-+  }
-+}
-+
-+final class NativeListCollectionView: UICollectionView, UICollectionViewDelegateFlowLayout, EndAnchoredList {
-+  private let flowLayout: NativeListFlowLayout
-   private var diffableDataSource: UICollectionViewDiffableDataSource<Int, String>!
-   private var anchorId: String?
-   private var anchorAlignment: CGFloat = 0
-@@ -11,6 +90,7 @@ final class NativeListCollectionView: UICollectionView, UICollectionViewDelegate
+@@ -13,6 +13,7 @@ final class NativeListCollectionView: UICollectionView, UICollectionViewDelegate
    // UIKit can request outgoing identifiers until an animated snapshot finishes.
    private var itemsById: [String: ListItemDescriptor] = [:]
    private var indices: [String: Int] = [:]
@@ -911,65 +650,7 @@ index 2cff4bc..02f581b 100644
    private var renderableIds: Set<String> = []
    private var registeredTypes: Set<String> = []
    private var nextCellId = 0.0
-@@ -19,23 +99,37 @@ final class NativeListCollectionView: UICollectionView, UICollectionViewDelegate
-   private var applyGeneration = 0
-   private weak var bindingCell: NativeListCell?
-   private var hasScheduledLayoutInvalidation = false
-+  private var resizedCells: [NativeListCell] = []
-   private(set) var crossAxisSize: CGFloat = 0
-   var onScroll: (any Callback<ScrollEvent, Void>)?
- 
-   init() {
--    let layout = UICollectionViewFlowLayout()
-+    let layout = NativeListFlowLayout()
-     layout.minimumLineSpacing = 0
-     layout.minimumInteritemSpacing = 0
-     flowLayout = layout
-     super.init(frame: .zero, collectionViewLayout: layout)
--    backgroundColor = .clear
--    contentInsetAdjustmentBehavior = .never
-     delegate = self
-+    backgroundColor = .clear
-+    // UIKit insets the list for the navigation bar, toolbars and home indicator, so its scroll edge
-+    // effects and title transitions behave natively. Only the scrolling axis is adjusted.
-+    contentInsetAdjustmentBehavior = .automatic
-     diffableDataSource = UICollectionViewDiffableDataSource<Int, String>(collectionView: self) { [weak self] _, indexPath, itemId in
-       return self?.makeCell(at: indexPath, itemId: itemId)
-     }
-   }
- 
-+  // The list pads its content for side insets (the iPhone Duo's tab rail), but UIKit also pulls
-+  // the scroll indicator in by the safe area; cancel that so it runs along the screen edge.
-+  override func safeAreaInsetsDidChange() {
-+    super.safeAreaInsetsDidChange()
-+    guard !isHorizontal else { return }
-+    var insets = verticalScrollIndicatorInsets
-+    insets.left = -safeAreaInsets.left
-+    insets.right = -safeAreaInsets.right
-+    if insets != verticalScrollIndicatorInsets { verticalScrollIndicatorInsets = insets }
-+  }
-+
-   required init?(coder: NSCoder) {
-     fatalError("init(coder:) has not been implemented")
-   }
-@@ -71,14 +165,14 @@ final class NativeListCollectionView: UICollectionView, UICollectionViewDelegate
-   // A cell can resize after its snapshot has finished applying. If it precedes the anchor,
-   // the anchor's frame can move without another snapshot. Read the frame after UIKit lays out
-   // the cells so the anchor stays aligned through those later size changes.
--  override func layoutSubviews() {
--    super.layoutSubviews()
-+  private func alignAnchorItemIfNeeded() {
-     guard let anchorId, bounds.width > 0, bounds.height > 0,
-           let indexPath = diffableDataSource.indexPath(for: anchorId),
-           let attributes = flowLayout.layoutAttributesForItem(at: indexPath) else { return }
-     let insets = flowLayout.sectionInset
-     let extent: CGFloat
-     let desired: CGFloat
-+    var minimum: CGFloat = 0
-     if isHorizontal {
-       extent = contentSize.width - bounds.width
-       let viewport = bounds.width - insets.left - insets.right
-@@ -89,14 +183,17 @@ final class NativeListCollectionView: UICollectionView, UICollectionViewDelegate
+@@ -114,14 +115,17 @@ final class NativeListCollectionView: UICollectionView, UICollectionViewDelegate
          desired = attributes.frame.minX - insets.left - shift
        }
      } else {
@@ -993,7 +674,7 @@ index 2cff4bc..02f581b 100644
      let previous = isHorizontal ? contentOffset.x : contentOffset.y
      let difference = abs(offset - previous)
      guard difference >= 1 / traitCollection.displayScale else { return }
-@@ -139,7 +236,20 @@ final class NativeListCollectionView: UICollectionView, UICollectionViewDelegate
+@@ -164,7 +168,20 @@ final class NativeListCollectionView: UICollectionView, UICollectionViewDelegate
      return crossAxisChanged
    }
  
@@ -1014,7 +695,7 @@ index 2cff4bc..02f581b 100644
      applyGeneration += 1
      let generation = applyGeneration
      var nativeSnapshot = NSDiffableDataSourceSnapshot<Int, String>()
-@@ -174,22 +284,321 @@ final class NativeListCollectionView: UICollectionView, UICollectionViewDelegate
+@@ -199,22 +216,321 @@ final class NativeListCollectionView: UICollectionView, UICollectionViewDelegate
        cellRenderer = renderer
        onApplied = completion
        animated = shouldAnimate
@@ -1336,7 +1017,7 @@ index 2cff4bc..02f581b 100644
    func updateContentLayout(crossAxisChanged: Bool) {
      if crossAxisChanged {
        for visibleCell in visibleCells {
-@@ -205,19 +614,56 @@ final class NativeListCollectionView: UICollectionView, UICollectionViewDelegate
+@@ -230,19 +546,56 @@ final class NativeListCollectionView: UICollectionView, UICollectionViewDelegate
      guard bindingCell !== cell else { return }
      let mainAxisChanged = isHorizontal ? size.width != previousSize.width : size.height != previousSize.height
      guard mainAxisChanged else { return }
@@ -1394,7 +1075,7 @@ index 2cff4bc..02f581b 100644
      }
    }
  
-@@ -227,9 +673,13 @@ final class NativeListCollectionView: UICollectionView, UICollectionViewDelegate
+@@ -252,9 +605,13 @@ final class NativeListCollectionView: UICollectionView, UICollectionViewDelegate
        itemsById = snapshot.itemsById
        indices = snapshot.indices
        renderableIds = Set(snapshot.indices.keys)
@@ -1408,70 +1089,6 @@ index 2cff4bc..02f581b 100644
      }
      let completion = onApplied
      onApplied = nil
-@@ -267,14 +717,55 @@ final class NativeListCollectionView: UICollectionView, UICollectionViewDelegate
-     } else {
-       width = width ?? Double(crossAxisSize)
-     }
--    cell.setLayoutConstraints(width: width, height: height)
--    guard renderableIds.contains(itemId), let cellRenderer, let cellId = cell.cellId, let index = indices[itemId] else { return }
--    let itemIndex = Double(index)
--    let arguments: (Double, any HybridViewSpec, String, Double) = (cellId, cell.container, itemId, itemIndex)
--    do {
--      try cellRenderer.callSync(arguments)
--    } catch {
--      UIErrorHandler.report(error)
-+    let start = CACurrentMediaTime()
-+    UIView.performWithoutAnimation {
-+      CATransaction.begin()
-+      CATransaction.setDisableActions(true)
-+      defer { CATransaction.commit() }
-+      cell.setLayoutConstraints(width: width, height: height)
-+      guard renderableIds.contains(itemId), let cellRenderer, let cellId = cell.cellId, let index = indices[itemId] else { return }
-+      let itemIndex = Double(index)
-+      let arguments: (Double, any HybridViewSpec, String, Double) = (cellId, cell.container, itemId, itemIndex)
-+      do {
-+        try cellRenderer.callSync(arguments)
-+      } catch {
-+        UIErrorHandler.report(error)
-+      }
-+      recordMeasuredSize(cell.container.view.bounds.size, forItemId: itemId)
-     }
-+    ListBindLog.record(type: item.type, start: start, end: CACurrentMediaTime())
-+  }
-+}
-+
-+@MainActor
-+public enum ListScrollActivity {
-+  fileprivate static weak var activeList: NativeListCollectionView?
-+
-+  public enum Phase {
-+    case dragging
-+    case decelerating
-+  }
-+
-+  public static var phase: Phase? {
-+    guard let activeList, activeList.window != nil else { return nil }
-+    if activeList.isDragging { return .dragging }
-+    return activeList.isDecelerating ? .decelerating : nil
-+  }
-+}
-+
-+/// Recent slow cell binds (rendering a row's React tree on the main thread), for hitch diagnostics.
-+public enum ListBindLog {
-+  public struct Entry: Sendable {
-+    public let type: String
-+    public let start: Double
-+    public let end: Double
-+  }
-+
-+  nonisolated(unsafe) public private(set) static var entries: [Entry] = []
-+
-+  static func record(type: String, start: Double, end: Double) {
-+    guard end - start > 0.002 else { return }
-+    entries.append(Entry(type: type, start: start, end: end))
-+    if entries.count > 64 { entries.removeFirst(entries.count - 64) }
-   }
- }
 diff --git a/Sources/NitroUIRenderer/Components/List/NativeListSnapshot.swift b/Sources/NitroUIRenderer/Components/List/NativeListSnapshot.swift
 index 7ed3b04..2bc9342 100644
 --- a/Sources/NitroUIRenderer/Components/List/NativeListSnapshot.swift
@@ -1559,10 +1176,10 @@ index 5d76f44..2eb119c 100644
    case clear
  }
 diff --git a/Sources/NitroUIRenderer/Components/TextInput/HybridTextInput.swift b/Sources/NitroUIRenderer/Components/TextInput/HybridTextInput.swift
-index 2c888df..b60518f 100644
+index 78e9a83..e479c37 100644
 --- a/Sources/NitroUIRenderer/Components/TextInput/HybridTextInput.swift
 +++ b/Sources/NitroUIRenderer/Components/TextInput/HybridTextInput.swift
-@@ -32,6 +32,7 @@ final class HybridTextInput<InputView: UIView & NativeTextInput>: HybridTextInpu
+@@ -34,6 +34,7 @@ final class HybridTextInput<InputView: UIView & NativeTextInput>: HybridTextInpu
        return self?.shouldChangeText(in: range, replacement: replacement) ?? true
      }
      view.observeChanges { [weak self] in self?.didChange() }
@@ -1664,7 +1281,7 @@ index fd36617..3729208 100644
      return onBeforeTextChange?(range, string) ?? true
    }
 diff --git a/Sources/NitroUIRenderer/Components/View.swift b/Sources/NitroUIRenderer/Components/View.swift
-index 5ec28f7..e730602 100644
+index 635c20d..3f53709 100644
 --- a/Sources/NitroUIRenderer/Components/View.swift
 +++ b/Sources/NitroUIRenderer/Components/View.swift
 @@ -51,7 +51,9 @@ public extension View {
@@ -1678,7 +1295,7 @@ index 5ec28f7..e730602 100644
      return view
    }
  
-@@ -272,9 +274,14 @@ public extension View {
+@@ -258,9 +260,14 @@ public extension View {
    }
  
    func setFrame(frame: Frame) throws {
@@ -1696,7 +1313,7 @@ index 5ec28f7..e730602 100644
    }
  
    func afterUpdate() {}
-@@ -349,9 +356,13 @@ public extension View where Self: HybridViewSpec {
+@@ -339,9 +346,13 @@ public extension View where Self: HybridViewSpec {
      if AllowedChildrenType.self == Never.self {
        throw RuntimeError("\(Self.self) does not support children!")
      }
@@ -1714,18 +1331,10 @@ index 5ec28f7..e730602 100644
      return child.view
    }
 diff --git a/Sources/NitroUIRenderer/LayoutNode.swift b/Sources/NitroUIRenderer/LayoutNode.swift
-index 7db0ff6..ad75e8d 100644
+index fbf44a8..4bf3b40 100644
 --- a/Sources/NitroUIRenderer/LayoutNode.swift
 +++ b/Sources/NitroUIRenderer/LayoutNode.swift
-@@ -14,6 +14,7 @@ public struct LayoutNode: ~Copyable {
- 
-   public let ref: NLNodeRef
-   private let measureContext: MeasureContext?
-+  private let frameOwner = FrameOwner()
- 
-   /// Creates a node that takes its size from the `layout` prop and its children.
-   public init() {
-@@ -65,13 +66,15 @@ public struct LayoutNode: ~Copyable {
+@@ -97,13 +97,15 @@ public struct LayoutNode: ~Copyable {
    }
  
    func bindFrameOwner(_ owner: any HybridViewSpec) {
@@ -1746,7 +1355,7 @@ index 7db0ff6..ad75e8d 100644
        let left = Double(x)
        let top = Double(y)
        let frameWidth = Double(width)
-@@ -85,8 +88,12 @@ public struct LayoutNode: ~Copyable {
+@@ -119,8 +121,12 @@ public struct LayoutNode: ~Copyable {
      }
    }
  
@@ -2026,7 +1635,7 @@ index 0000000..dc622e5
 +
 +} // namespace margelo::nitro::renderer
 diff --git a/android/src/main/java/com/margelo/nitro/renderer/AndroidHost.kt b/android/src/main/java/com/margelo/nitro/renderer/AndroidHost.kt
-index 16395f2..d0bf111 100644
+index 7f26831..a819467 100644
 --- a/android/src/main/java/com/margelo/nitro/renderer/AndroidHost.kt
 +++ b/android/src/main/java/com/margelo/nitro/renderer/AndroidHost.kt
 @@ -4,7 +4,7 @@ import android.content.Context
@@ -2050,7 +1659,7 @@ index 16395f2..d0bf111 100644
    val activity: FragmentActivity
      get() = checkNotNull(currentActivity) { "The NitroUI Activity is detached." }
  
-@@ -37,10 +40,38 @@ object AndroidHost {
+@@ -37,14 +40,46 @@ object AndroidHost {
    fun clearSession() {
      HybridApplication.clearRoot()
      attachments.clear()
@@ -2063,6 +1672,15 @@ index 16395f2..d0bf111 100644
 +      pruneAttachments()
 +    }
 +    attachments.add(WeakReference(attachment))
+   }
+ 
+   internal fun unregister(attachment: ActivityAttachment) {
+-    attachments.remove(attachment)
++    val iter = attachments.iterator()
++    while (iter.hasNext()) {
++      val current = iter.next().get()
++      if (current == null || current === attachment) iter.remove()
++    }
 +  }
 +
 +  private fun pruneAttachments() {
@@ -2090,7 +1708,7 @@ index 16395f2..d0bf111 100644
    }
  
    fun attach(activity: FragmentActivity, reload: () -> Unit) {
-@@ -62,9 +93,11 @@ object AndroidHost {
+@@ -66,9 +101,11 @@ object AndroidHost {
      if (wrapper == null) viewContext = MutableContextWrapper(activity)
      else wrapper.baseContext = activity
      this.reload = reload
@@ -2105,7 +1723,7 @@ index 16395f2..d0bf111 100644
      for (attachment in current) attachment.onActivityAttached(activity)
    }
  
-@@ -72,7 +105,7 @@ object AndroidHost {
+@@ -76,7 +113,7 @@ object AndroidHost {
      if (currentActivity !== activity) return
      keyboardDismissal?.close()
      keyboardDismissal = null
@@ -2114,7 +1732,7 @@ index 16395f2..d0bf111 100644
      for (attachment in current) attachment.onActivityDetached()
      viewContext?.baseContext = activity.applicationContext
      reload = null
-@@ -81,6 +114,7 @@ object AndroidHost {
+@@ -85,6 +122,7 @@ object AndroidHost {
      if (!preserve) {
        HybridApplication.clearRoot()
        attachments.clear()
@@ -2153,32 +1771,40 @@ index 0000000..e46dd28
 +  private external fun onIdleNative()
 +}
 diff --git a/android/src/main/java/com/margelo/nitro/renderer/AssetFonts.kt b/android/src/main/java/com/margelo/nitro/renderer/AssetFonts.kt
-index 00167f1..e848ec4 100644
+index 83d083a..93a3a5a 100644
 --- a/android/src/main/java/com/margelo/nitro/renderer/AssetFonts.kt
 +++ b/android/src/main/java/com/margelo/nitro/renderer/AssetFonts.kt
-@@ -23,6 +23,8 @@ internal object AssetFonts {
-     val resources = context.resources
-     val id = resources.getIdentifier(name, "font", context.packageName)
-     require(id != 0) { "Font asset $name is missing from the app's resources. Import the font file and rebuild the app." }
--    return resources.getFont(id)
-+    val typeface = resources.getFont(id)
-+    registered[name] = typeface
-+    return typeface
-   }
- }
+@@ -47,7 +47,11 @@ internal object AssetFonts {
+       return null
+     }
+     val id = resourceId(name)
+-    if (id != 0) return AndroidHost.context.resources.getFont(id)
++    if (id != 0) {
++      val typeface = AndroidHost.context.resources.getFont(id)
++      registered[name] = typeface
++      return typeface
++    }
+     val file = OTAAssetRegistry.provider?.resolveFont(name)
+     require(file != null) { "Font asset $name is missing from the app's resources. Import the font file and rebuild the app." }
+     val typeface = Typeface.createFromFile(file)
 diff --git a/android/src/main/java/com/margelo/nitro/renderer/GestureDispatcher.kt b/android/src/main/java/com/margelo/nitro/renderer/GestureDispatcher.kt
-index b730f04..40d2d46 100644
+index d8a64c0..7e610e3 100644
 --- a/android/src/main/java/com/margelo/nitro/renderer/GestureDispatcher.kt
 +++ b/android/src/main/java/com/margelo/nitro/renderer/GestureDispatcher.kt
-@@ -38,6 +38,7 @@ class GestureDispatcher(private val host: ViewState, recognizers: Array<HybridGe
-       require(recognizer is AndroidGesture) { "Unsupported Android gesture recognizer." }
+@@ -45,10 +45,11 @@ class GestureDispatcher(private val host: ViewState, recognizers: Array<HybridGe
        recognizer
      }
+ 
 +  private val ripple: PressRipple?
+   internal val gestures: List<ArbitratedGesture> get() = handlers
  
    init {
-     if (view is GestureHost) view.observeTouch = { event -> onTouch(view, event) }
-@@ -48,6 +49,17 @@ class GestureDispatcher(private val host: ViewState, recognizers: Array<HybridGe
+-    if (view is GestureHost) view.observeTouch = { event -> onDispatched(event) }
++    if (view is GestureHost) view.observeTouch = { event -> ripple?.onTouch(event); onDispatched(event) }
+     else view.setOnTouchListener(this)
+     val clickable =
+       handlers.any {
+@@ -56,6 +57,17 @@ class GestureDispatcher(private val host: ViewState, recognizers: Array<HybridGe
            it is HybridLongPressGestureRecognizer && it.minimumPressDuration == 0.0
        }
      if (clickable) view.setOnClickListener { for (handler in handlers) handler.onClick(host.owner) }
@@ -2196,32 +1822,33 @@ index b730f04..40d2d46 100644
      val longClickable = handlers.any { it is HybridLongPressGestureRecognizer }
      if (longClickable)
        view.setOnLongClickListener {
-@@ -60,6 +72,7 @@ class GestureDispatcher(private val host: ViewState, recognizers: Array<HybridGe
+@@ -68,6 +80,7 @@ class GestureDispatcher(private val host: ViewState, recognizers: Array<HybridGe
  
    override fun onTouch(v: View, event: MotionEvent): Boolean {
      if (!v.isEnabled) return false
 +    ripple?.onTouch(event)
-     for (handler in handlers) handler.onTouch(host, event)
+     onDispatched(event)
      return true
    }
-@@ -67,10 +80,12 @@ class GestureDispatcher(private val host: ViewState, recognizers: Array<HybridGe
+@@ -131,11 +144,13 @@ class GestureDispatcher(private val host: ViewState, recognizers: Array<HybridGe
    override fun onViewAttachedToWindow(v: View) {}
  
    override fun onViewDetachedFromWindow(v: View) {
 +    ripple?.cancel()
-     for (handler in handlers) handler.cancel(host.owner)
+     leaveTouch()
+     cancelGestures()
    }
  
    fun detach() {
 +    ripple?.detach()
-     for (handler in handlers) handler.cancel(host.owner)
+     leaveTouch()
+     cancelGestures()
      if (view is GestureHost) view.observeTouch = null else view.setOnTouchListener(null)
-     view.setOnClickListener(null)
 diff --git a/android/src/main/java/com/margelo/nitro/renderer/HybridImageLoader.kt b/android/src/main/java/com/margelo/nitro/renderer/HybridImageLoader.kt
-index 67be641..cad71d7 100644
+index 419ff96..bd29f79 100644
 --- a/android/src/main/java/com/margelo/nitro/renderer/HybridImageLoader.kt
 +++ b/android/src/main/java/com/margelo/nitro/renderer/HybridImageLoader.kt
-@@ -22,9 +22,8 @@ private constructor(
+@@ -21,9 +21,8 @@ private constructor(
    private val requests = WeakHashMap<HybridImageViewSpec, Any>()
    private var generation = Any()
    private var source: Promise<DecodeImage>? = null
@@ -2233,7 +1860,7 @@ index 67be641..cad71d7 100644
  
    init {
      RuntimeResources.register(this)
-@@ -76,11 +75,9 @@ private constructor(
+@@ -75,11 +74,9 @@ private constructor(
    override fun loadImage(): Promise<HybridImageSpec> = loadImage(null)
  
    private fun loadImage(target: ImageDecodeTarget?): Promise<HybridImageSpec> {
@@ -2248,7 +1875,7 @@ index 67be641..cad71d7 100644
      }
      val input = loadSource()
      val result = Promise.async {
-@@ -88,23 +85,22 @@ private constructor(
+@@ -87,23 +84,22 @@ private constructor(
        decode(target)
      }
      if (allowCaching) {
@@ -2279,7 +1906,7 @@ index 67be641..cad71d7 100644
              source = null
            }
          }
-@@ -128,8 +124,8 @@ private constructor(
+@@ -127,8 +123,8 @@ private constructor(
        val hardware = forView.androidEnableHardwareBitmap == true
        ImageDecodeTarget(view.width, view.height, forView.resizeMode == ResizeMode.CONTAIN, hardware)
      } else null
@@ -2290,7 +1917,7 @@ index 67be641..cad71d7 100644
        if (image != null) {
          cancelRequest(forView)
          forView.setLoadedImage(image)
-@@ -173,8 +169,8 @@ private constructor(
+@@ -172,8 +168,8 @@ private constructor(
      RuntimeResources.unregister(this)
      generation = Any()
      requests.clear()
@@ -2331,7 +1958,7 @@ index 510d7fc..172d911 100644
      else imageView.setColorFilter(ViewState.colorToArgb(color), PorterDuff.Mode.SRC_IN)
    }
 diff --git a/android/src/main/java/com/margelo/nitro/renderer/HybridLabel.kt b/android/src/main/java/com/margelo/nitro/renderer/HybridLabel.kt
-index 00e7b1a..87274cd 100644
+index b38f657..62f6022 100644
 --- a/android/src/main/java/com/margelo/nitro/renderer/HybridLabel.kt
 +++ b/android/src/main/java/com/margelo/nitro/renderer/HybridLabel.kt
 @@ -3,6 +3,7 @@ package com.margelo.nitro.renderer
@@ -2493,10 +2120,10 @@ index 00e7b1a..87274cd 100644
 +    measureCache.invalidate()
 +  }
 +
-   private fun applyFont() {
-     val asset = font
-     if (asset != null) {
-@@ -127,19 +170,14 @@ private constructor(
+   /** Shows the downloaded font and lays the text out again, or throws why the font never arrived. */
+   internal fun fontSettled() {
+     applyFont()
+@@ -141,19 +184,14 @@ private constructor(
        label.typeface = Typeface.DEFAULT
        return
      }
@@ -2519,7 +2146,7 @@ index 00e7b1a..87274cd 100644
  
    private fun updateLineHeight() {
      val height = lineHeight
-@@ -150,7 +188,8 @@ private constructor(
+@@ -164,7 +202,8 @@ private constructor(
      }
      if (heightSpan?.pixels == pixels) return
      heightSpan = pixels?.let(::TextLineHeightSpan)
@@ -2529,7 +2156,7 @@ index 00e7b1a..87274cd 100644
      nativeState.layoutNode.markDirty()
    }
  
-@@ -166,23 +205,185 @@ private constructor(
+@@ -180,23 +219,185 @@ private constructor(
    }
  
    override var text: String?
@@ -3394,7 +3021,7 @@ index 9450810..bac2dae 100644
    }
  
 diff --git a/android/src/main/java/com/margelo/nitro/renderer/HybridTextInput.kt b/android/src/main/java/com/margelo/nitro/renderer/HybridTextInput.kt
-index c9b2da4..29d782f 100644
+index ee3990d..2a0bead 100644
 --- a/android/src/main/java/com/margelo/nitro/renderer/HybridTextInput.kt
 +++ b/android/src/main/java/com/margelo/nitro/renderer/HybridTextInput.kt
 @@ -1,8 +1,8 @@
@@ -3807,7 +3434,7 @@ index dddd9ca..bd738b7 100644
  
    val markedRange: TextRange?
 diff --git a/android/src/main/java/com/margelo/nitro/renderer/NitroScrollView.kt b/android/src/main/java/com/margelo/nitro/renderer/NitroScrollView.kt
-index 214e7bc..1347e07 100644
+index 12d573b..18d1b73 100644
 --- a/android/src/main/java/com/margelo/nitro/renderer/NitroScrollView.kt
 +++ b/android/src/main/java/com/margelo/nitro/renderer/NitroScrollView.kt
 @@ -6,14 +6,14 @@ import android.view.MotionEvent
@@ -3826,33 +3453,32 @@ index 214e7bc..1347e07 100644
 +class NitroScrollView(context: Context) : NestedScrollView(context), GestureHost {
    override var observeTouch: ((MotionEvent) -> Unit)? = null
  
-   /** Called with the content offset in pixels when either axis scrolls. */
-@@ -24,6 +24,7 @@ class NitroScrollView(context: Context) : ScrollView(context), GestureHost {
-   private var downY = 0f
+   override var touchArbiter: TouchArbiter? = null
+@@ -32,6 +32,7 @@ class NitroScrollView(context: Context) : ScrollView(context), GestureHost {
+   private var dragged = false
  
    init {
 +    isNestedScrollingEnabled = true
      horizontal.clipChildren = false
      horizontal.clipToPadding = false
      // This view draws the horizontal indicator, so it stays at the bottom of the viewport instead of the content.
-@@ -57,9 +58,10 @@ class NitroScrollView(context: Context) : ScrollView(context), GestureHost {
-         downX = event.x
-         downY = event.y
-       }
+@@ -86,8 +87,9 @@ class NitroScrollView(context: Context) : ScrollView(context), GestureHost {
+     // ScrollView also takes ACTION_DOWN while a fling runs. A disabled pan leaves every touch to the content.
+     if (!scrollPan.isEnabled) return false
+     if (event.actionMasked == MotionEvent.ACTION_MOVE) {
 -      // ScrollView takes any drag past the touch slop vertically. Leave mostly sideways drags to the content scroller.
+-      if (horizontal.scrolls && abs(event.x - downX) > abs(event.y - downY)) return false
 +      // NestedScrollView intercepts any drag past the vertical touch slop regardless of horizontal
 +      // motion. Leave mostly sideways drags to children (horizontal scrollers, single-line inputs).
-       MotionEvent.ACTION_MOVE ->
--        if (horizontal.scrolls && abs(event.x - downX) > abs(event.y - downY)) return false
-+        if (abs(event.x - downX) > abs(event.y - downY)) return false
++      if (abs(event.x - downX) > abs(event.y - downY)) return false
+       if (!scrollPan.mayStart()) return false
      }
-     return super.onInterceptTouchEvent(event)
-   }
+     val intercepted = super.onInterceptTouchEvent(event)
 diff --git a/android/src/main/java/com/margelo/nitro/renderer/NitroViewGroup.kt b/android/src/main/java/com/margelo/nitro/renderer/NitroViewGroup.kt
-index 1fdd6db..63141b2 100644
+index 03f80f3..78d8158 100644
 --- a/android/src/main/java/com/margelo/nitro/renderer/NitroViewGroup.kt
 +++ b/android/src/main/java/com/margelo/nitro/renderer/NitroViewGroup.kt
-@@ -172,7 +172,13 @@ open class NitroViewGroup(context: Context) : ViewGroup(context), GestureHost {
+@@ -168,7 +168,13 @@ open class NitroViewGroup(context: Context) : ViewGroup(context), GestureHost {
      }
    }
  
@@ -4224,10 +3850,10 @@ index 9c19fa4..1f60ae2 100644
    val androidMode =
      when (mode) {
 diff --git a/android/src/main/java/com/margelo/nitro/renderer/ViewState.kt b/android/src/main/java/com/margelo/nitro/renderer/ViewState.kt
-index dc7cb05..f180968 100644
+index 79f24a6..d747568 100644
 --- a/android/src/main/java/com/margelo/nitro/renderer/ViewState.kt
 +++ b/android/src/main/java/com/margelo/nitro/renderer/ViewState.kt
-@@ -26,7 +26,7 @@ class ViewState(
+@@ -28,7 +28,7 @@ class ViewState(
    internal lateinit var owner: HybridViewSpec
      private set
    var parentReference: HybridViewSpec? = null
@@ -4236,7 +3862,7 @@ index dc7cb05..f180968 100644
      private set
    val layoutNode = LayoutNode(density, measure, this)
  
-@@ -35,8 +35,10 @@ class ViewState(
+@@ -37,8 +37,10 @@ class ViewState(
    internal var borderPixels = 0
      private set
    internal val clipsContent: Boolean get() = clipsToBounds
@@ -4246,9 +3872,9 @@ index dc7cb05..f180968 100644
 +  private var appliedStrokeWidth = 0
 +  private var appliedStrokeColor = 0
    private val textInsets = if (view is TextView) FloatArray(4) else null
-   var layoutFrame = Frame(0.0, 0.0, 0.0, 0.0)
- 
-@@ -52,7 +54,14 @@ class ViewState(
+   // Android can measure and lay out the same frame repeatedly, including from the parent.
+   internal var pixelLeft = 0
+@@ -80,7 +82,14 @@ class ViewState(
      AndroidHost.register(this)
      this.owner = owner
      view.tag = this
@@ -4264,7 +3890,7 @@ index dc7cb05..f180968 100644
    }
  
    /**
-@@ -124,7 +133,16 @@ class ViewState(
+@@ -153,7 +162,16 @@ class ViewState(
        val location = IntArray(2)
        view.getLocationInWindow(location)
        val root = view.rootView
@@ -4282,7 +3908,7 @@ index dc7cb05..f180968 100644
        val y = location[1]
        val top = maxOf(0, insets.top - y)
        val left = maxOf(0, insets.left - x)
-@@ -140,14 +158,22 @@ class ViewState(
+@@ -169,14 +187,22 @@ class ViewState(
      get() = backgroundColorValue
  
    override fun setBackgroundColor(color: Double?) {
@@ -4307,7 +3933,7 @@ index dc7cb05..f180968 100644
      }
    }
  
-@@ -171,18 +197,24 @@ class ViewState(
+@@ -200,18 +226,24 @@ class ViewState(
    override var opacity: Double
      get() = view.alpha.toDouble()
      set(value) {
@@ -4336,7 +3962,7 @@ index dc7cb05..f180968 100644
        updateBorder()
      }
  
-@@ -191,6 +223,7 @@ class ViewState(
+@@ -220,6 +252,7 @@ class ViewState(
      get() = borderColorValue
  
    override fun setBorderColor(color: Double?) {
@@ -4344,7 +3970,7 @@ index dc7cb05..f180968 100644
      HybridAnimator.record(this)
      if (color != null) colorToArgb(color)
      borderColorValue = color
-@@ -203,41 +236,66 @@ class ViewState(
+@@ -232,41 +265,66 @@ class ViewState(
      applyAnimatedBorder(color, width)
    }
  
@@ -4426,7 +4052,7 @@ index dc7cb05..f180968 100644
      view.invalidateOutline()
    }
  
-@@ -390,7 +448,11 @@ class ViewState(
+@@ -441,7 +499,11 @@ class ViewState(
      val state = of(child)
      val previous = state.view.parent as? ViewGroup
      previous?.removeView(state.view)
@@ -4439,7 +4065,7 @@ index dc7cb05..f180968 100644
      state.parentReference = owner
    }
  
-@@ -415,15 +477,19 @@ class ViewState(
+@@ -466,15 +528,19 @@ class ViewState(
      state.parentReference = null
    }
  
@@ -4463,7 +4089,7 @@ index dc7cb05..f180968 100644
  
    internal fun updateClipping() {
      val paintsOutside = when (view) {
-@@ -434,17 +500,79 @@ class ViewState(
+@@ -485,17 +551,79 @@ class ViewState(
      val clipToOutline = clipsToBounds && cornerRadius > 0 && !paintsOutside
      if (view.clipToOutline != clipToOutline) view.clipToOutline = clipToOutline
      // Both containers clip at their own edge in dispatchDraw.
@@ -4546,7 +4172,7 @@ index dc7cb05..f180968 100644
    override fun setGestureRecognizers(gestureRecognizers: Array<HybridGestureRecognizerSpec>?) {
      gestures?.detach()
      // A dispatcher consumes every touch, so with no recognizers the touch must reach the parent.
-@@ -465,15 +593,26 @@ class ViewState(
+@@ -516,15 +644,26 @@ class ViewState(
    }
  
    private fun updateSolidColor(color: Int?) {
@@ -4579,7 +4205,7 @@ index dc7cb05..f180968 100644
    }
  
    internal fun applyAnimatedRadius(radius: Double) {
-@@ -482,6 +621,8 @@ class ViewState(
+@@ -533,6 +672,8 @@ class ViewState(
  
    companion object {
      private val squareCorners = FloatArray(8)
@@ -4588,7 +4214,7 @@ index dc7cb05..f180968 100644
      // Scratch space for getFrameInWindow. Views are only measured on the main thread, one at a time.
      private val windowMatrix = Matrix()
      private val windowRect = RectF()
-@@ -492,6 +633,31 @@ class ViewState(
+@@ -543,6 +684,31 @@ class ViewState(
          else -> error("View does not expose an Android native view.")
        }
  
@@ -6146,7 +5772,7 @@ index 1559456..def3ca7 100644
    },
  };
 diff --git a/src/components/Image/Image.tsx b/src/components/Image/Image.tsx
-index de99141..b447d87 100644
+index 3335250..0ed93e0 100644
 --- a/src/components/Image/Image.tsx
 +++ b/src/components/Image/Image.tsx
 @@ -1,4 +1,6 @@
@@ -6156,9 +5782,9 @@ index de99141..b447d87 100644
  import type { View as NativeView } from "../../specs/View.nitro";
  import type { PropertiesOf } from "../../types/PropertiesOf";
  import { viewPropsSetters } from "../../ViewPropSetters";
-@@ -26,10 +28,13 @@ export type ImageStyleProps = SharedStyleProps & ImageFilterStyle & {
- export type ImageProps = Omit<SharedViewProps, "children" | "style"> &
-   PropertiesOf<ImageView, NativeView> & { style?: ImageStyleProps };
+@@ -49,10 +51,13 @@ export type ImageProps = Omit<SharedViewProps, "children" | "style"> &
+     image?: NativeImageProps["image"] | SymbolSource;
+   };
  
 -export const Image = registerView("Image", () => new ImageView(), {
 +export const Image = registerView(
@@ -6170,8 +5796,8 @@ index de99141..b447d87 100644
 -    applyStyleProps(view, style, previousStyle, imageStylePropSetters);
 +    return applyStyleProps(view, style, previousStyle, imageStylePropSetters);
    },
-   image(view, propValue) {
-     view.image = propValue;
+   image(view, propValue, previousPropValue) {
+     if (propValue === undefined || !isSymbolSource(propValue)) {
 diff --git a/src/components/List/List.tsx b/src/components/List/List.tsx
 index 3956d4e..59b6376 100644
 --- a/src/components/List/List.tsx

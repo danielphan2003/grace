@@ -38,12 +38,11 @@ allowBuilds:
   "@tsc-rs/typescript": true
 
 patchedDependencies:
-  nitro-ui-bundler@0.6.1: patches/nitro-ui-bundler@0.6.1.patch
-  nitro-ui-cli@0.6.1: patches/nitro-ui-cli@0.6.1.patch
-  nitro-ui-dev@0.6.1: patches/nitro-ui-dev@0.6.1.patch
-  nitro-ui-navigation@0.6.1: patches/nitro-ui-navigation@0.6.1.patch
-  nitro-ui-renderer@0.6.1: patches/nitro-ui-renderer@0.6.1.patch
-  nitro-ui-runtime@0.6.1: patches/nitro-ui-runtime@0.6.1.patch
+  nitro-ui-cli@0.8.0: patches/nitro-ui-cli@0.8.0.patch
+  nitro-ui-dev@0.8.0: patches/nitro-ui-dev@0.8.0.patch
+  nitro-ui-navigation@0.8.0: patches/nitro-ui-navigation@0.8.0.patch
+  nitro-ui-renderer@0.8.0: patches/nitro-ui-renderer@0.8.0.patch
+  nitro-ui-runtime@0.8.0: patches/nitro-ui-runtime@0.8.0.patch
   slsk-client@2.0.2: patches/slsk-client@2.0.2.patch
 
 permissions:
@@ -69,23 +68,23 @@ minimumReleaseAgeExclude:
   - knip@6.55.0
   - mediabunny@1.66.8
   - nitro-core@1.0.0-alpha.nightly.137.gd4793c40b8b8
-  - nitro-hermes@0.6.1
-  - nitro-hermes-darwin-arm64@0.0.0-g563b73fc868409b3b59ca77278b9fad963e507aa.bd8fa4c217e528a82
-  - nitro-hermes-darwin-x64@0.0.0-g563b73fc868409b3b59ca77278b9fad963e507aa.bd8fa4c217e528a82
-  - nitro-hermes-linux-x64@0.0.0-g563b73fc868409b3b59ca77278b9fad963e507aa.bd8fa4c217e528a82
-  - nitro-hermes-windows64@0.0.0-g563b73fc868409b3b59ca77278b9fad963e507aa.bd8fa4c217e528a82
-  - nitro-mmkv@0.6.1
-  - nitro-networking@0.6.1
-  - nitro-ui-bundler@0.6.1
-  - nitro-ui-cli@0.6.1
-  - nitro-ui-core@0.6.1
-  - nitro-ui-dev@0.6.1
-  - nitro-ui-glass@0.6.1
-  - nitro-ui-harness@0.6.1
-  - nitro-ui-layout@0.6.1
-  - nitro-ui-layout-starlight@0.6.1
-  - nitro-ui-navigation@0.6.1
-  - nitro-ui-renderer@0.6.1
-  - nitro-ui-runtime@0.6.1
+  - nitro-hermes@0.8.0
+  - nitro-hermes-darwin-arm64@0.0.0-g563b73fc868409b3b59ca77278b9fad963e507aa.bf7f5ca8a568c2414
+  - nitro-hermes-darwin-x64@0.0.0-g563b73fc868409b3b59ca77278b9fad963e507aa.bf7f5ca8a568c2414
+  - nitro-hermes-linux-x64@0.0.0-g563b73fc868409b3b59ca77278b9fad963e507aa.bf7f5ca8a568c2414
+  - nitro-hermes-windows64@0.0.0-g563b73fc868409b3b59ca77278b9fad963e507aa.bf7f5ca8a568c2414
+  - nitro-mmkv@0.8.0
+  - nitro-networking@0.8.0
+  - nitro-ui-bundler@0.8.0
+  - nitro-ui-cli@0.8.0
+  - nitro-ui-core@0.8.0
+  - nitro-ui-dev@0.8.0
+  - nitro-ui-glass@0.8.0
+  - nitro-ui-harness@0.8.0
+  - nitro-ui-layout@0.8.0
+  - nitro-ui-layout-starlight@0.8.0
+  - nitro-ui-navigation@0.8.0
+  - nitro-ui-renderer@0.8.0
+  - nitro-ui-runtime@0.8.0
   - "@types/bun@1.5.0"
   - bun-types@1.5.0

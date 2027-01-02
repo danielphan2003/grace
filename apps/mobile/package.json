@@ -19,12 +19,12 @@
     "app-graceplatform": "workspace:*",
     "app-graceuikit": "workspace:*",
     "effect": "catalog:",
-    "nitro-networking": "0.6.1",
-    "nitro-ui-cli": "0.6.1",
-    "nitro-ui-core": "0.6.1",
-    "nitro-ui-navigation": "0.6.1",
-    "nitro-ui-renderer": "0.6.1",
-    "nitro-ui-runtime": "0.6.1",
+    "nitro-networking": "0.8.0",
+    "nitro-ui-cli": "0.8.0",
+    "nitro-ui-core": "0.8.0",
+    "nitro-ui-navigation": "0.8.0",
+    "nitro-ui-renderer": "0.8.0",
+    "nitro-ui-runtime": "0.8.0",
     "react": "catalog:"
   },
   "devDependencies": {

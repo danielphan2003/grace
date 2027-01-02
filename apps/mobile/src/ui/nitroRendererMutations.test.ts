@@ -2,7 +2,10 @@ import { describe, expect, it, vi } from "vite-plus/test";
 import listPatchVectors from "./nitroListPatchVectors.json";
 
 vi.mock("nitro-ui-runtime", () => ({}));
-vi.mock("nitro-ui-core", () => ({ Platform: { OS: "ios", select: (v: any) => v.ios } }));
+vi.mock("nitro-ui-core", () => ({
+  Platform: { OS: "ios", select: (v: any) => v.ios },
+  Application: { state: "active", addOnStateChangedListener: () => ({ remove() {} }) },
+}));
 
 type FakeNode = { id: number; children: FakeNode[]; parent: FakeNode | null };
 
@@ -180,7 +183,12 @@ class FakeListView extends FakeView {
 
 const hybridClasses = new Map<string, any>([
   ["core.Platform", { OS: "ios" }],
-  ["renderer.Application", { createView: () => new FakeView() }],
+  [
+    "renderer.Application",
+    class {
+      static createView = () => new FakeView();
+    },
+  ],
   ["renderer.View", FakeView],
   ["renderer.ContainerView", FakeView],
   ["renderer.Label", FakeLabel],

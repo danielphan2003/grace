@@ -3,7 +3,10 @@ import type { Track, TrackId } from "@grace/contracts";
 import { describe, expect, it, vi } from "vite-plus/test";
 
 vi.mock("nitro-ui-runtime", () => ({}));
-vi.mock("nitro-ui-core", () => ({ Platform: { OS: "ios", select: (v: any) => v.ios } }));
+vi.mock("nitro-ui-core", () => ({
+  Platform: { OS: "ios", select: (v: any) => v.ios },
+  Application: { state: "active", addOnStateChangedListener: () => ({ remove() {} }) },
+}));
 
 const fakeStore = vi.hoisted(() => {
   const listeners = new Set<() => void>();

@@ -22,6 +22,7 @@ import androidx.annotation.OptIn
 import androidx.core.content.ContextCompat
 import androidx.media3.common.AudioAttributes
 import androidx.media3.common.C
+import androidx.media3.common.Format
 import androidx.media3.common.MediaItem
 import androidx.media3.common.MediaMetadata
 import androidx.media3.common.PlaybackException
@@ -39,9 +40,12 @@ import androidx.media3.datasource.cache.CacheWriter
 import androidx.media3.datasource.cache.LeastRecentlyUsedCacheEvictor
 import androidx.media3.datasource.cache.SimpleCache
 import androidx.media3.datasource.okhttp.OkHttpDataSource
+import androidx.media3.exoplayer.DecoderReuseEvaluation
 import androidx.media3.exoplayer.DefaultLoadControl
 import androidx.media3.exoplayer.ExoPlayer
+import androidx.media3.exoplayer.analytics.AnalyticsListener
 import androidx.media3.exoplayer.audio.AudioOffloadSupport
+import androidx.media3.exoplayer.audio.AudioSink
 import androidx.media3.exoplayer.audio.AudioTrackAudioOutputProvider
 import androidx.media3.exoplayer.audio.DefaultAudioOffloadSupportProvider
 import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
@@ -896,6 +900,155 @@ object GraceAudioController {
   private fun isLocalUri(uri: String): Boolean =
     uri.startsWith("file://") || uri.startsWith("content://")
 
+  private fun playbackStateName(state: Int): String =
+    when (state) {
+      Player.STATE_IDLE -> "IDLE"
+      Player.STATE_BUFFERING -> "BUFFERING"
+      Player.STATE_READY -> "READY"
+      Player.STATE_ENDED -> "ENDED"
+      else -> state.toString()
+    }
+
+  private fun transitionReasonName(reason: Int): String =
+    when (reason) {
+      Player.MEDIA_ITEM_TRANSITION_REASON_REPEAT -> "REPEAT"
+      Player.MEDIA_ITEM_TRANSITION_REASON_AUTO -> "AUTO"
+      Player.MEDIA_ITEM_TRANSITION_REASON_SEEK -> "SEEK"
+      Player.MEDIA_ITEM_TRANSITION_REASON_PLAYLIST_CHANGED -> "PLAYLIST_CHANGED"
+      else -> reason.toString()
+    }
+
+  private fun formatAudioTrackConfig(cfg: AudioSink.AudioTrackConfig): String =
+    "offload=${cfg.offload}, tunneling=${cfg.tunneling}, encoding=${cfg.encoding}, " +
+      "sampleRate=${cfg.sampleRate}, channelConfig=${cfg.channelConfig}, bufferSize=${cfg.bufferSize}"
+
+  private fun audioEventContext(eventTime: AnalyticsListener.EventTime): String {
+    val idx = eventTime.windowIndex
+    val trackId = currentTracks.getOrNull(idx)?.id ?: ""
+    return "trackId=$trackId, index=$idx, pos=${eventTime.eventPlaybackPositionMs}"
+  }
+
+  private fun createPlaybackAnalyticsListener(): AnalyticsListener =
+    object : AnalyticsListener {
+      override fun onMediaItemTransition(
+        eventTime: AnalyticsListener.EventTime,
+        mediaItem: MediaItem?,
+        reason: Int,
+      ) {
+        val mediaId = mediaItem?.mediaId ?: ""
+        Log.i(
+          TAG,
+          "analytics:mediaItemTransition mediaId=$mediaId reason=${transitionReasonName(reason)} " +
+            "uiActive=$uiActive offloadPref=$audioOffloadEnabled aacOffloadPref=$aacOffloadEnabled " +
+            "${audioEventContext(eventTime)}",
+        )
+      }
+
+      override fun onPlaybackStateChanged(
+        eventTime: AnalyticsListener.EventTime,
+        state: Int,
+      ) {
+        Log.i(
+          TAG,
+          "analytics:playbackState state=${playbackStateName(state)} uiActive=$uiActive " +
+            "${audioEventContext(eventTime)}",
+        )
+      }
+
+      override fun onAudioInputFormatChanged(
+        eventTime: AnalyticsListener.EventTime,
+        format: Format,
+        decoderReuseEvaluation: DecoderReuseEvaluation?,
+      ) {
+        Log.i(
+          TAG,
+          "analytics:audioInputFormat mime=${format.sampleMimeType} sampleRate=${format.sampleRate} " +
+            "channels=${format.channelCount} delay=${format.encoderDelay} padding=${format.encoderPadding} " +
+            "reuse=${decoderReuseEvaluation?.result} ${audioEventContext(eventTime)}",
+        )
+      }
+
+      override fun onAudioDecoderInitialized(
+        eventTime: AnalyticsListener.EventTime,
+        decoderName: String,
+        initializedTimestampMs: Long,
+        initializationDurationMs: Long,
+      ) {
+        Log.i(
+          TAG,
+          "analytics:audioDecoderInit decoder=$decoderName initMs=$initializationDurationMs " +
+            "${audioEventContext(eventTime)}",
+        )
+      }
+
+      override fun onAudioDecoderReleased(
+        eventTime: AnalyticsListener.EventTime,
+        decoderName: String,
+      ) {
+        Log.i(
+          TAG,
+          "analytics:audioDecoderReleased decoder=$decoderName ${audioEventContext(eventTime)}",
+        )
+      }
+
+      override fun onAudioTrackInitialized(
+        eventTime: AnalyticsListener.EventTime,
+        audioTrackConfig: AudioSink.AudioTrackConfig,
+      ) {
+        Log.i(
+          TAG,
+          "analytics:audioTrackInit ${formatAudioTrackConfig(audioTrackConfig)} " +
+            "${audioEventContext(eventTime)}",
+        )
+      }
+
+      override fun onAudioTrackReleased(
+        eventTime: AnalyticsListener.EventTime,
+        audioTrackConfig: AudioSink.AudioTrackConfig,
+      ) {
+        Log.i(
+          TAG,
+          "analytics:audioTrackReleased ${formatAudioTrackConfig(audioTrackConfig)} " +
+            "${audioEventContext(eventTime)}",
+        )
+      }
+
+      override fun onAudioPositionAdvancing(
+        eventTime: AnalyticsListener.EventTime,
+        playoutStartSystemTimeMs: Long,
+      ) {
+        Log.i(
+          TAG,
+          "analytics:audioPositionAdvancing playoutStartMs=$playoutStartSystemTimeMs " +
+            "${audioEventContext(eventTime)}",
+        )
+      }
+
+      override fun onAudioUnderrun(
+        eventTime: AnalyticsListener.EventTime,
+        bufferSize: Int,
+        bufferSizeMs: Long,
+        elapsedSinceLastFeedMs: Long,
+      ) {
+        Log.w(
+          TAG,
+          "analytics:audioUnderrun bufferSize=$bufferSize bufferSizeMs=$bufferSizeMs " +
+            "elapsedMs=$elapsedSinceLastFeedMs ${audioEventContext(eventTime)}",
+        )
+      }
+
+      override fun onAudioSinkError(
+        eventTime: AnalyticsListener.EventTime,
+        audioSinkError: Exception,
+      ) {
+        Log.w(
+          TAG,
+          "analytics:audioSinkError error=${audioSinkError.javaClass.simpleName}: " +
+            "${audioSinkError.message} ${audioEventContext(eventTime)}",
+        )
+      }
+    }
+
   private fun syncWakeMode(p: ExoPlayer) {
     val activeUri = currentTracks.getOrNull(p.currentMediaItemIndex)?.streamUrl.orEmpty()
     val desired = if (isLocalUri(activeUri)) C.WAKE_MODE_LOCAL else C.WAKE_MODE_NETWORK
@@ -1717,6 +1870,7 @@ object GraceAudioController {
         }
       }
     })
+    created.addAnalyticsListener(createPlaybackAnalyticsListener())
     player = created
     // A MediaSession or queue edit can recreate the player before the next play command.
     // Restore its timeline without starting a load while paused.

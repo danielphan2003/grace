@@ -1036,7 +1036,9 @@ hermes_inc = (hermes_headers / "include").as_posix()
 hermes_cfg = (hermes_headers / "config").as_posix()
 core_dir = (workdir / "nitro-core-config").as_posix()
 rt_android = f"{p('nitro-ui-runtime')}/android"
-rt_cxx = f"{p('nitro-ui-runtime')}/Sources/NitroUIRuntimeCxx"
+rt_cxx = f"{p('nitro-ui-runtime')}/Sources/NitroUIRuntimeCoreCxx"
+core_callbacks = f"{p('nitro-ui-core')}/Sources/NitroUICallbacks"
+core_errors_inc = f"{p('nitro-ui-core')}/Sources/NitroUIErrors/include"
 rnd_cpp = f"{p('nitro-ui-renderer')}/android/src/main/cpp"
 fw_obj = framework_obj.as_posix()
 
@@ -1089,7 +1091,7 @@ lines = [
     "add_library(NitroUISimdUTF STATIC IMPORTED GLOBAL)",
     f'set_target_properties(NitroUISimdUTF PROPERTIES IMPORTED_LOCATION "{find_lib("libNitroUISimdUTF.a")}" INTERFACE_INCLUDE_DIRECTORIES "{csimdutf_inc}")',
     "add_library(NitroUICore STATIC IMPORTED GLOBAL)",
-    f'set_target_properties(NitroUICore PROPERTIES IMPORTED_LOCATION "{find_lib("libNitroUICore.a")}" INTERFACE_INCLUDE_DIRECTORIES "{";".join(mod_incs("nitro-ui-core") + [p("nitro-ui-core") + "/android/src/main/cpp/include"])}" INTERFACE_LINK_LIBRARIES "NitroUISimdUTF;fbjni::fbjni;NitroModules")',
+    f'set_target_properties(NitroUICore PROPERTIES IMPORTED_LOCATION "{find_lib("libNitroUICore.a")}" INTERFACE_INCLUDE_DIRECTORIES "{";".join(mod_incs("nitro-ui-core") + [p("nitro-ui-core") + "/android/src/main/cpp/include", core_errors_inc])}" INTERFACE_LINK_LIBRARIES "NitroUISimdUTF;fbjni::fbjni;NitroModules")',
     "add_library(NitroUINetworking STATIC IMPORTED GLOBAL)",
     f'set_target_properties(NitroUINetworking PROPERTIES IMPORTED_LOCATION "{find_lib("libNitroUINetworking.a")}" INTERFACE_INCLUDE_DIRECTORIES "{";".join(mod_incs("nitro-networking") + [p("nitro-networking") + "/android/src/main/cpp/include"])}" INTERFACE_LINK_LIBRARIES "{";".join(extra_libs + ["fbjni::fbjni", "NitroModules"])}")',
     "add_library(NitroUIRenderer STATIC IMPORTED GLOBAL)",
@@ -1104,13 +1106,14 @@ lines = [
     f'  "{rt_android}/src/main/cpp/AssetBuffer.cpp"',
     f'  "{rt_android}/src/main/cpp/AndroidDispatcher.cpp"',
     f'  "{rt_android}/src/main/cpp/LayoutNode.cpp"',
+    f'  "{core_callbacks}/CallbackBatch.cpp"',
     f'  "{rt_cxx}/MappedFileBuffer.cpp"',
     f'  "{rnd_cpp}/ImagePixels.cpp"',
     f'  "{rnd_cpp}/AndroidViewFastPath.cpp"',
     '  "${NITRO_UI_CONFIG_DIRECTORY}/NitroUIAppOnLoad.cpp"',
     f'  "{fw_obj}"',
     ")",
-    f'target_include_directories(NitroUIRuntime PRIVATE "{rt_cxx}" "{rt_cxx}/include" "{rnd_cpp}" "${{NITRO_UI_CONFIG_DIRECTORY}}")',
+    f'target_include_directories(NitroUIRuntime PRIVATE "{rt_cxx}" "{rt_cxx}/include" "{core_callbacks}/include" "{rnd_cpp}" "${{NITRO_UI_CONFIG_DIRECTORY}}")',
     "target_compile_definitions(NitroUIRuntime PRIVATE NITRO_UI_STATIC_FRAMEWORK)",
     "target_link_libraries(NitroUIRuntime PRIVATE NitroUILayout NitroLayoutProvider NitroUICore NitroUINetworking NitroUIRenderer NitroUINavigation NitroModules jnigraphics android)",
     'include("${NITRO_UI_CONFIG_DIRECTORY}/modules.cmake")',

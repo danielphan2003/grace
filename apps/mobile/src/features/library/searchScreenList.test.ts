@@ -463,7 +463,7 @@ describe("SearchScreen list pipeline", () => {
       const state = selectSearchScreenState(base);
       latest = useSearchScreenList({
         state,
-        trimmed: "",
+        trimmed: "a",
         matchingTracks: [t1!, duplicateT1, t2!],
         matchingAlbums: albums,
         bottomSpacerHeight: 20,
@@ -486,12 +486,12 @@ describe("SearchScreen list pipeline", () => {
     });
     await flushMicrotasks();
     expect(latest!.items.map((item) => item.key)).toEqual([
-      "hdr-recent",
-      "rec:t1",
-      "rec:t2",
+      "hdr-library",
+      "lib:t1",
+      "lib:t2",
       "spacer",
     ]);
-    const duplicateIndex = latest!.items.find((item) => item.key === "rec:t2");
+    const duplicateIndex = latest!.items.find((item) => item.key === "lib:t2");
     expect(duplicateIndex?.type).toBe("track");
     if (duplicateIndex?.type === "track") expect(duplicateIndex.data.index).toBe(1);
     const listView = fakeListViews.find((view) => view.snapshotApplications > 0)!;
